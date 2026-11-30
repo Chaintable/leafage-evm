@@ -27,7 +27,7 @@ use quick_cache::sync::{Cache as QuickCache, GuardResult};
 use quick_cache::Weighter;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -82,6 +82,18 @@ pub(crate) struct Options {
     pub(crate) block_cache_bytes: u64,
     /// How often the background looks whether a base rewrite is due.
     pub(crate) rewrite_check: Duration,
+    /// Segment merges and base rewrites wait while lookups read this many
+    /// pages a second or more from outside the store's page cache (0: they
+    /// never wait), see [`LoadGate`]...
+    pub(crate) pause_reads_per_sec: f64,
+    /// ...and go on once the lookups have read fewer for this long.
+    pub(crate) resume_after: Duration,
+    /// The delta at which this node starts a base rewrite is raised by up
+    /// to this share, by a hash of the host name: replicas restored from one
+    /// snapshot hold the same delta and would otherwise all start together.
+    pub(crate) rewrite_jitter: f64,
+    /// Nice value of the merge and rewrite threads (0: as the process).
+    pub(crate) background_nice: i32,
     /// Run flushes, merges and base rewrites on background threads. Without
     /// it a flush runs inside the write that fills the memtable, and the
     /// rest only when called.
@@ -106,6 +118,12 @@ impl Options {
             rewrite_check: Duration::from_secs_f64(
                 env_f64("ARCHIVE_V4_REWRITE_CHECK_SECS", 30.0).max(0.01),
             ),
+            pause_reads_per_sec: env_f64("ARCHIVE_V4_PAUSE_READS", 2000.0),
+            resume_after: Duration::from_secs_f64(
+                env_f64("ARCHIVE_V4_RESUME_SECS", 300.0).max(0.0),
+            ),
+            rewrite_jitter: env_f64("ARCHIVE_V4_REWRITE_JITTER_PERCENT", 25.0).max(0.0) / 100.0,
+            background_nice: env_u64("ARCHIVE_V4_BACKGROUND_NICE", 19).min(19) as i32,
             background: true,
         }
     }
@@ -117,6 +135,8 @@ impl Options {
             rewrite_bytes_per_sec: 0.0,
             delta_ratio: 0.5,
             delta_filter_bytes: u64::MAX,
+            pause_reads_per_sec: 0.0,
+            rewrite_jitter: 0.0,
             ..Self::serving(budget_bytes)
         }
     }
@@ -125,6 +145,8 @@ impl Options {
     pub(crate) fn maintenance(budget_bytes: u64) -> Self {
         Self {
             rewrite_bytes_per_sec: 0.0,
+            pause_reads_per_sec: 0.0,
+            rewrite_jitter: 0.0,
             background: false,
             ..Self::serving(budget_bytes)
         }
@@ -285,6 +307,14 @@ struct Inner {
     /// When the background IO accounted so far is paid for: see
     /// [`Throttle`].
     paced: Mutex<Instant>,
+    /// Pages lookups read from outside the page cache, and whether that
+    /// keeps background IO waiting: see [`LoadGate`].
+    lookup_reads: AtomicU64,
+    gate: Mutex<LoadGate>,
+    /// Background threads waiting at the gate now.
+    gate_waiters: AtomicUsize,
+    /// See [`Options::rewrite_jitter`].
+    rewrite_factor: f64,
     stop: AtomicBool,
     /// A background flush or merge failed; writes report it.
     failed: Mutex<Option<String>>,
@@ -507,7 +537,8 @@ fn dict_file(id: u32) -> String {
 /// one budget for all of it. Time in which less was done than the rate
 /// allows (the work was slower, or there was none) gives no credit beyond
 /// [`THROTTLE_BURST`]: it is not made up for at the device's speed
-/// afterwards.
+/// afterwards. While lookups keep the device busy it waits altogether: see
+/// [`LoadGate`].
 struct Throttle<'a> {
     inner: &'a Inner,
 }
@@ -540,9 +571,162 @@ impl<'a> Throttle<'a> {
                 until.saturating_duration_since(Instant::now())
             });
             if wait.is_zero() {
-                return Ok(());
+                break;
             }
             std::thread::sleep(wait.min(Duration::from_millis(200)));
+        }
+        self.inner.wait_for_quiet()
+    }
+}
+
+/// How often the lookups' rate of page reads is taken.
+const GATE_SAMPLE: Duration = Duration::from_secs(1);
+/// A delta this many times the size that starts a base rewrite no longer
+/// waits for the lookups: on a node that is never quiet the rewrite would
+/// otherwise never run, and the delta grow without end.
+const OVERDUE: f64 = 2.0;
+
+/// Whether a delta of `load` ([`Inner::delta_load`]) is due for a base
+/// rewrite on a node whose jitter is `factor`: by its size, or by its
+/// filters at the memory reserved for them divided by `factor` (the jitter
+/// starts a rewrite below that limit, not above it).
+fn rewrite_due_at((size, filters): (f64, f64), factor: f64) -> bool {
+    size >= 1.0 || filters * factor >= 1.0
+}
+
+/// Whether a base rewrite of a delta of `load` no longer waits for the
+/// lookups: the delta is [`OVERDUE`] times the size that starts one, or its
+/// filters take all the memory reserved for them.
+fn rewrite_overdue((size, filters): (f64, f64)) -> bool {
+    size >= OVERDUE || filters >= 1.0
+}
+
+/// Whether lookups keep the device busy, judged by the pages they read from
+/// outside the store's page cache (each one a `pread`, from the kernel's
+/// page cache or the device). Background IO pauses as soon as a second of
+/// lookups reads `limit` pages or more, and goes on once they have read
+/// fewer for `quiet` without a break: the traffic of the archive nodes comes
+/// in bursts of hours with lulls between, and a lull of a few minutes inside
+/// a burst should not let a rewrite in.
+pub(crate) struct LoadGate {
+    limit: f64,
+    quiet: Duration,
+    /// The last sample: when, and the lookups' reads up to then.
+    at: Instant,
+    reads: u64,
+    /// The rate of the last sample, pages a second.
+    rate: f64,
+    paused: bool,
+    /// While paused: since when the rate has been below the limit.
+    calm_since: Option<Instant>,
+    /// While paused: that an overdue rewrite going on anyway was logged.
+    overdue_noted: bool,
+    /// The delta's [`Inner::delta_load`], and when it was taken: while
+    /// lookups are busy every page of background IO asks, and it is a sum
+    /// over every file.
+    load: (f64, f64),
+    load_at: Option<Instant>,
+}
+
+impl LoadGate {
+    pub(crate) fn new(limit: f64, quiet: Duration, now: Instant, reads: u64) -> Self {
+        Self {
+            limit,
+            quiet,
+            at: now,
+            reads,
+            rate: 0.0,
+            paused: false,
+            calm_since: None,
+            overdue_noted: false,
+            load: (0.0, 0.0),
+            load_at: None,
+        }
+    }
+
+    /// Note that the lookups have read `reads` pages by `now`; whether
+    /// background IO is to wait. Samples are taken a second apart at least;
+    /// a first one after a long time without any covers all of it, and the
+    /// next, a second later, sees the rate of the moment.
+    pub(crate) fn observe(&mut self, now: Instant, reads: u64) -> bool {
+        if self.limit <= 0.0 {
+            return false;
+        }
+        let dt = now.saturating_duration_since(self.at);
+        if dt < GATE_SAMPLE {
+            return self.paused;
+        }
+        let from = self.at;
+        self.rate = reads.saturating_sub(self.reads) as f64 / dt.as_secs_f64();
+        (self.at, self.reads) = (now, reads);
+        if self.rate >= self.limit {
+            self.paused = true;
+            self.calm_since = None;
+        } else if self.paused {
+            let since = *self.calm_since.get_or_insert(from);
+            if now.saturating_duration_since(since) >= self.quiet {
+                self.paused = false;
+                self.calm_since = None;
+                self.overdue_noted = false;
+            }
+        }
+        self.paused
+    }
+}
+
+/// The factor by which a host raises the delta that starts its base
+/// rewrite: from 1 to `1 + jitter`, by a hash of `host`, so the same on
+/// every start.
+pub(crate) fn rewrite_factor(jitter: f64, host: &str) -> f64 {
+    if jitter <= 0.0 {
+        return 1.0;
+    }
+    // FNV-1a, stable across builds unlike the standard hasher, then a
+    // finalizer: host names of one fleet differ in their last characters.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in host.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    1.0 + jitter * (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; the name is cut at its NUL.
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if r != 0 {
+        return String::new();
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// Give the calling thread the nice value `nice` (on Linux a thread's own):
+/// background work then takes the CPU the requests leave.
+fn lower_priority(nice: i32) {
+    if nice <= 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain system calls on the calling thread.
+        let r = unsafe {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::setpriority(libc::PRIO_PROCESS, tid, nice)
+        };
+        if r != 0 {
+            warn!(
+                target: "archive_v4",
+                "could not lower the priority of {:?}: {}",
+                std::thread::current().name(),
+                std::io::Error::last_os_error()
+            );
         }
     }
 }
@@ -850,6 +1034,7 @@ impl Inner {
             GuardResult::Guard(g) => {
                 let page = f.read_page(c)?;
                 *reads += 1;
+                self.lookup_reads.fetch_add(1, Ordering::Relaxed);
                 let _ = g.insert(page.clone());
                 Ok(page)
             }
@@ -1687,18 +1872,103 @@ impl Inner {
 
     /// Whether the delta has grown enough for a base rewrite.
     fn rewrite_due(&self) -> bool {
+        rewrite_due_at(self.delta_load(), self.rewrite_factor)
+    }
+
+    /// The delta's size against the size that starts a base rewrite on this
+    /// node (1 at that size, 2 at twice it), and the memory of its filters
+    /// against `delta_filter_bytes`, which is reserved for them; 0 and 0
+    /// without a delta.
+    fn delta_load(&self) -> (f64, f64) {
         let v = self.view.load();
         let delta: u64 = (0..2)
             .flat_map(|k| v.delta(k))
             .map(|s| s.file.data_len())
             .sum();
         if delta == 0 {
-            return false;
+            return (0.0, 0.0);
         }
         let base: u64 = v.base.iter().flatten().map(|b| b.file.data_len()).sum();
         let filters: u64 = v.segs.iter().flatten().map(|s| s.bloom.mem_bytes()).sum();
-        (delta >= self.opts.delta_min_bytes && delta as f64 >= base as f64 * self.opts.delta_ratio)
-            || filters >= self.opts.delta_filter_bytes
+        let at_size = (self.opts.delta_min_bytes.max(1) as f64)
+            .max(base as f64 * self.opts.delta_ratio)
+            * self.rewrite_factor;
+        let by_filters = if self.opts.delta_filter_bytes > 0 {
+            filters as f64 / self.opts.delta_filter_bytes as f64
+        } else {
+            f64::INFINITY
+        };
+        (delta as f64 / at_size, by_filters)
+    }
+
+    /// Wait while lookups keep the device busy ([`LoadGate`]), unless the
+    /// delta is [`OVERDUE`]. Returns an error once the store is closing.
+    fn wait_for_quiet(&self) -> Result<(), Error> {
+        let mut waiting = false;
+        let result = loop {
+            if self.stop.load(Ordering::Relaxed) {
+                break Err(Error::ArchiveV4("store is closing".into()));
+            }
+            let mut gate = self.gate.lock().unwrap();
+            // Under the lock: a count taken before another thread's sample
+            // would be behind it.
+            let reads = self.lookup_reads.load(Ordering::Relaxed);
+            let was = gate.paused;
+            let busy = gate.observe(Instant::now(), reads);
+            if busy != was {
+                if busy {
+                    info!(
+                        target: "archive_v4",
+                        "background IO paused: lookups read {:.0} pages/s (pause at {:.0})",
+                        gate.rate, gate.limit
+                    );
+                } else {
+                    info!(
+                        target: "archive_v4",
+                        "background IO resumed: lookups below {:.0} pages/s for {:.0}s",
+                        gate.limit,
+                        gate.quiet.as_secs_f64()
+                    );
+                }
+            }
+            if !busy {
+                break Ok(());
+            }
+            let now = Instant::now();
+            if gate
+                .load_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= GATE_SAMPLE)
+            {
+                gate.load = self.delta_load();
+                gate.load_at = Some(now);
+            }
+            let (size, filters) = gate.load;
+            if rewrite_overdue((size, filters)) {
+                if !gate.overdue_noted {
+                    gate.overdue_noted = true;
+                    warn!(
+                        target: "archive_v4",
+                        "background IO goes on although lookups read {:.0} pages/s: the delta is {size:.1} times the size that starts a base rewrite, its filters {:.0} % of the memory reserved for them",
+                        gate.rate,
+                        filters * 100.0
+                    );
+                }
+                break Ok(());
+            }
+            drop(gate);
+            if !waiting {
+                waiting = true;
+                self.gate_waiters.fetch_add(1, Ordering::Relaxed);
+            }
+            // Every round: the last waiter that leaves may set it to 0 just
+            // after this one came.
+            M.background_paused.set(1.0);
+            std::thread::sleep(GATE_SAMPLE);
+        };
+        if waiting && self.gate_waiters.fetch_sub(1, Ordering::Relaxed) == 1 {
+            M.background_paused.set(0.0);
+        }
+        result
     }
 
     // ---- background threads ----
@@ -2021,6 +2291,19 @@ impl Store {
             });
         let cache_bytes = opts.budget_bytes.saturating_sub(reserved).max(64 << 20);
         let next_block = view.durable().map_or(0, |d| d + 1);
+        let host = host_name();
+        let rewrite_factor = rewrite_factor(opts.rewrite_jitter, &host);
+        if opts.background {
+            info!(
+                target: "archive_v4",
+                "background IO: {:.0} MB/s, paused while lookups read {:.0} pages/s or more until {:.0}s below (0: never), nice {}; base rewrite at {rewrite_factor:.3} times the configured delta, or its filters at 1/{rewrite_factor:.3} of their limit (host {host:?})",
+                opts.rewrite_bytes_per_sec / 1e6,
+                opts.pause_reads_per_sec,
+                opts.resume_after.as_secs_f64(),
+                opts.background_nice,
+            );
+        }
+        M.rewrite_threshold_factor.set(rewrite_factor);
         info!(
             target: "archive_v4",
             "opened {dir:?} in {:.1}s: {} base files, {} segments, {} blocks and {} codes, through block {:?}; index {:.2} GiB, segment filters {:.1} MiB, page cache {:.2} GiB",
@@ -2060,6 +2343,15 @@ impl Store {
             merge_lock: Mutex::new(false),
             merge_cv: Condvar::new(),
             paced: Mutex::new(Instant::now()),
+            lookup_reads: AtomicU64::new(0),
+            gate: Mutex::new(LoadGate::new(
+                opts.pause_reads_per_sec,
+                opts.resume_after,
+                Instant::now(),
+                0,
+            )),
+            gate_waiters: AtomicUsize::new(0),
+            rewrite_factor,
             rewrite_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             failed: Mutex::new(None),
@@ -2078,10 +2370,20 @@ impl Store {
                 ("v4-rewrite", Inner::rewriter),
             ] {
                 let inner = inner.clone();
+                // Flushes keep the priority of the writes: a memtable must
+                // get out.
+                let nice = if name == "v4-flush" {
+                    0
+                } else {
+                    inner.opts.background_nice
+                };
                 threads.push(
                     std::thread::Builder::new()
                         .name(name.into())
-                        .spawn(move || run(&inner))?,
+                        .spawn(move || {
+                            lower_priority(nice);
+                            run(&inner)
+                        })?,
                 );
             }
         }
@@ -2705,6 +3007,10 @@ pub(crate) mod tests {
             delta_filter_bytes: u64::MAX,
             block_cache_bytes: 1 << 20,
             rewrite_check: Duration::from_millis(20),
+            pause_reads_per_sec: 0.0,
+            resume_after: Duration::ZERO,
+            rewrite_jitter: 0.0,
+            background_nice: 0,
             background: false,
         }
     }
@@ -3435,6 +3741,172 @@ pub(crate) mod tests {
         let started = Instant::now();
         other.spend(300_000).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(250));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_load_gate_pauses_on_a_busy_second_and_resumes_after_a_quiet_spell() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut g = LoadGate::new(100.0, Duration::from_secs(3), t0, 0);
+        assert!(!g.observe(at(500), 1000), "no sample within a second");
+        assert!(!g.observe(at(1000), 50), "50/s");
+        assert!(g.observe(at(2000), 200), "150/s");
+        assert!(g.observe(at(3000), 210), "calm for 1 s");
+        assert!(g.observe(at(4000), 220), "calm for 2 s");
+        assert!(!g.observe(at(5000), 230), "calm for 3 s: resumed");
+        assert!(g.observe(at(6000), 730), "busy again");
+        assert!(g.observe(at(8000), 750), "calm for 2 s");
+        assert!(
+            g.observe(at(9000), 950),
+            "a busy second starts the spell over"
+        );
+        assert!(g.observe(at(11000), 970), "calm for 2 s");
+        assert!(!g.observe(at(12000), 980), "calm for 3 s");
+        // A first sample after a long time without any averages over all of
+        // it; the next sees the rate of the moment.
+        let mut g = LoadGate::new(100.0, Duration::from_secs(3), t0, 0);
+        assert!(!g.observe(at(3_600_000), 10_000));
+        assert!(g.observe(at(3_601_000), 10_500));
+        // A limit of 0: never.
+        let mut off = LoadGate::new(0.0, Duration::ZERO, t0, 0);
+        assert!(!off.observe(at(1000), 1 << 40));
+    }
+
+    #[test]
+    fn the_jitter_raises_the_delta_size_and_lowers_the_filter_memory_that_start_a_rewrite() {
+        // By size: from the factor-raised size on (the factor is in the
+        // size measure), and overdue at twice it.
+        assert!(!rewrite_due_at((0.99, 0.0), 1.2));
+        assert!(rewrite_due_at((1.0, 0.0), 1.2));
+        assert!(!rewrite_overdue((1.99, 0.0)));
+        assert!(rewrite_overdue((2.0, 0.0)));
+        // By filters: below their reserved memory by the factor, and
+        // overdue at all of it, so they never take more than is reserved.
+        assert!(!rewrite_due_at((0.0, 0.8), 1.2));
+        assert!(rewrite_due_at((0.0, 0.84), 1.2));
+        assert!(!rewrite_overdue((0.0, 0.99)));
+        assert!(rewrite_overdue((0.0, 1.0)));
+        assert!(rewrite_due_at((0.0, 1.0), 1.0));
+    }
+
+    #[test]
+    fn rewrite_factors_spread_the_hosts_of_one_fleet() {
+        assert_eq!(rewrite_factor(0.0, "archive-rpc-0"), 1.0);
+        let f: Vec<f64> = (0..50)
+            .map(|i| rewrite_factor(0.25, &format!("archive-rpc-{i}")))
+            .collect();
+        assert!(f.iter().all(|x| (1.0..1.25).contains(x)), "{f:?}");
+        assert_eq!(f[3], rewrite_factor(0.25, "archive-rpc-3"));
+        // Neighbouring names land apart: every fifth of the range is used.
+        for fifth in 0..5 {
+            let (lo, hi) = (1.0 + 0.05 * fifth as f64, 1.05 + 0.05 * fifth as f64);
+            assert!(f.iter().any(|x| (lo..hi).contains(x)), "{f:?}");
+        }
+    }
+
+    /// Merges and rewrites wait while lookups read many pages, until they
+    /// calm down, the store closes, or the delta is overdue.
+    #[test]
+    fn background_io_waits_while_lookups_are_busy() {
+        let dir = test_dir("gate");
+        Store::create(&dir).unwrap();
+        let mut opts = small_options();
+        opts.pause_reads_per_sec = 100.0;
+        opts.resume_after = Duration::from_millis(300);
+        let store = Store::open(&dir, opts).unwrap();
+        let inner = &store.inner;
+        // Quiet: no wait.
+        let started = Instant::now();
+        Throttle::new(inner).spend(1).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // A busy second, then quiet: it waits for the next sample.
+        std::thread::sleep(GATE_SAMPLE);
+        inner.lookup_reads.fetch_add(1000, Ordering::Relaxed);
+        let started = Instant::now();
+        Throttle::new(inner).spend(1).unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(900), "{waited:?}");
+        // Lookups that stay busy hold it; an overdue delta lets it go on.
+        let busy = AtomicBool::new(true);
+        let (held, overdue_waited, resumed) = std::thread::scope(|s| {
+            // Stops the lookups however the scope ends, so that a failed
+            // check fails the test instead of hanging it.
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(&busy);
+            s.spawn(|| {
+                while busy.load(Ordering::Relaxed) {
+                    inner.lookup_reads.fetch_add(100, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            std::thread::sleep(GATE_SAMPLE);
+            let waiter = s.spawn(|| Throttle::new(inner).spend(1));
+            std::thread::sleep(Duration::from_millis(2500));
+            let held = !waiter.is_finished();
+            // No base and a few blocks: a delta far past the size that
+            // starts a rewrite.
+            let (mut model, mut r) = (Model::new(), Rng(7));
+            for b in 1..=20 {
+                apply_block(&store, &mut model, &mut r, b);
+            }
+            store.flush().unwrap();
+            assert!(rewrite_overdue(inner.delta_load()));
+            // The gate takes the delta's size once a second.
+            let started = Instant::now();
+            let overdue = s.spawn(move || {
+                let r = Throttle::new(inner).spend(1);
+                (r.is_ok(), started.elapsed())
+            });
+            // A wait that does not end is cut short by closing the store,
+            // so that the test fails instead of hanging.
+            while !(overdue.is_finished() && waiter.is_finished())
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            inner.stop.store(true, Ordering::SeqCst);
+            let (overdue_ok, overdue_waited) = overdue.join().unwrap();
+            assert!(overdue_ok, "an overdue delta goes on");
+            let resumed = waiter.join().unwrap().is_ok();
+            (held, overdue_waited, resumed)
+        });
+        assert!(held, "waits while lookups are busy");
+        assert!(
+            overdue_waited <= GATE_SAMPLE + Duration::from_millis(500),
+            "{overdue_waited:?}"
+        );
+        assert!(resumed, "the one waiting goes on too");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_that_closes_ends_a_wait_at_the_gate() {
+        let dir = test_dir("gate-close");
+        Store::create(&dir).unwrap();
+        let mut opts = small_options();
+        opts.pause_reads_per_sec = 100.0;
+        opts.resume_after = Duration::from_secs(3600);
+        let store = Store::open(&dir, opts).unwrap();
+        let inner = &store.inner;
+        std::thread::sleep(GATE_SAMPLE);
+        inner.lookup_reads.fetch_add(1000, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| Throttle::new(inner).spend(1));
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(!waiter.is_finished(), "waits for an hour of quiet");
+            let started = Instant::now();
+            inner.stop.store(true, Ordering::SeqCst);
+            assert!(waiter.join().unwrap().is_err());
+            assert!(started.elapsed() <= GATE_SAMPLE + Duration::from_millis(500));
+        });
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

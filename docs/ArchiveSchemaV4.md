@@ -325,9 +325,12 @@ for one.
 ### Base rewrite
 
 When the delta exceeds `ARCHIVE_V4_DELTA_PERCENT` (4 %) of the base and
-`ARCHIVE_V4_DELTA_MIN_MB`, or its filters take more than
-`ARCHIVE_V4_DELTA_FILTER_MB` (1024), a background thread folds it into the
-base, one base file at a time: it merges the file with the versions of its
+`ARCHIVE_V4_DELTA_MIN_MB`, raised on this node by a factor of up to 1 +
+`ARCHIVE_V4_REWRITE_JITTER_PERCENT` (25 %) by a hash of the host name,
+or its filters take more than `ARCHIVE_V4_DELTA_FILTER_MB` (1024) divided
+by the same factor (that limit is memory reserved for them, so the jitter
+starts a pass below it rather than above), a background thread folds it
+into the base, one base file at a time: it merges the file with the versions of its
 key range from every segment above the file's block, writes new files, and
 swaps them in. Pages no new version falls into are copied as stored: they
 are decompressed, to see where they begin, and not encoded or compressed
@@ -345,13 +348,38 @@ being written and keeps the files already rewritten; when it is due again
 that are still below that block. The delta flushed since the pass began
 stays for the next one.
 
+Replicas restored from one snapshot hold the same delta and flush at the
+same blocks, so without the jitter they would all start a pass within the
+same minute and all be slower at once. With it they start over the time
+the delta takes to grow by a quarter, or its filters by a fifth (about a
+week on a chain that adds 4 % of its base a month), the same moment on
+every start of a node.
+
 Background IO is paced by the node, since the device has no IO scheduler
 to do it: segment merges and base rewrites together read and write at
 most `ARCHIVE_V4_REWRITE_MBPS` (32) of device IO. Flushes are not paced: a
-memtable must get out. The rate is all there is: the rewrite does not
-watch the lookups, so a pass ends after `2 × base / rate`, plus the
-merges that ran meanwhile. Time in which less was done than the rate
-allows is not made up for afterwards at the speed of the device.
+memtable must get out. Time in which less was done than the rate allows
+is not made up for afterwards at the speed of the device.
+
+Merges and rewrites also wait while lookups keep the device busy: as soon
+as a second of lookups reads `ARCHIVE_V4_PAUSE_READS` (2000) pages or more
+from outside the store's page cache, they stop where they are, and they
+go on once the lookups have read fewer for `ARCHIVE_V4_RESUME_SECS` (300)
+without a break. Archive nodes serve their traffic in bursts of hours with
+lulls between (production nodes read 10 – 45 thousand pages a second in a
+burst and next to none outside), so a pass runs in the lulls; on a volume
+that serves lookups near its IOPS or throughput limit, a rewrite running
+beside them would take what they need. A delta of twice the size that
+starts a pass no longer waits, nor one whose filters take all the memory
+reserved for them: on a node that is never quiet the delta would otherwise
+grow without end, and its filters past what `--db-cache` holds for them.
+Waiting merges leave the segments flushed in a burst apart until it ends,
+one each `ARCHIVE_V4_FLUSH_BLOCKS` (4800) blocks: about a dozen on bsc in
+a burst of seven hours, each one more filter for a lookup to probe. The
+merge and rewrite threads run at nice `ARCHIVE_V4_BACKGROUND_NICE` (19), so a node short of
+CPU gives it to the requests first; the flush thread keeps the priority of
+the writes. A pass ends after `2 × base / rate` of time it may run, plus
+the merges that ran meanwhile.
 Unthrottled, a rewrite at 200 MB/s on a 125 MB/s volume cut read
 throughput by 3.5 (measured on the prototype), so do not raise the rate to
 the volume's limit on a serving node. At 32 MB/s a pass over bsc takes
@@ -529,8 +557,11 @@ replicas from the snapshot, as for v2 → v3. `--db-cache` stays as it is.
 | `ARCHIVE_V4_FLUSH_MB` / `ARCHIVE_V4_FLUSH_BLOCKS` | 512 / 4800 | memtable size and age at which it becomes a segment |
 | `ARCHIVE_V4_TIERS` | 8 | segments of a level merged into one |
 | `ARCHIVE_V4_DELTA_PERCENT` / `ARCHIVE_V4_DELTA_MIN_MB` | 4 / 4096 | delta size, relative to the base and absolute, that starts a base rewrite |
-| `ARCHIVE_V4_DELTA_FILTER_MB` | 1024 | segment filter memory that starts one; reserved from `--db-cache` |
+| `ARCHIVE_V4_DELTA_FILTER_MB` | 1024 | segment filter memory that starts one (divided by the jitter's factor); reserved from `--db-cache`, and a pass whose filters reach it no longer waits for lookups |
 | `ARCHIVE_V4_REWRITE_MBPS` | 32 | device IO of segment merges and base rewrites together, read plus written (0: no limit); about 1.2 for even writes on bsc ("Base rewrite") |
+| `ARCHIVE_V4_PAUSE_READS` / `ARCHIVE_V4_RESUME_SECS` | 2000 / 300 | merges and rewrites wait while lookups read this many pages a second from outside the store's page cache (0: never), until they have read fewer for that long ("Base rewrite") |
+| `ARCHIVE_V4_REWRITE_JITTER_PERCENT` | 25 | the delta size that starts a base rewrite is multiplied, and the filter memory divided, by a factor of up to 1 + this share, by a hash of the host name, so that replicas of one snapshot do not all rewrite at once |
+| `ARCHIVE_V4_BACKGROUND_NICE` | 19 | nice value of the merge and rewrite threads (0: as the process) |
 | `ARCHIVE_V4_PAGE_KB` | 12 | raw size at which a page is closed (4 to 32): applies to the pages a process writes (conversion, flushes, merges, rewrites); readers take any page size |
 | `ARCHIVE_V4_BASE_FILE_MB` | 2048 | size at which a base file is closed: what a rewrite that is interrupted loses, and the free space a pass needs beside the delta. A larger file of an older archive is cut when a pass rewrites it |
 | `ARCHIVE_V4_BASE_ZSTD_LEVEL` | 3 | zstd level of base files (15 – 19: about 3 % smaller, 5 – 10 times slower to write) |
