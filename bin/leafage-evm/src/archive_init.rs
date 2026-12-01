@@ -231,7 +231,10 @@ impl ProjectionCursor {
         let mut parent = if hash == H256::ZERO {
             None
         } else {
-            db.read_block_info(hash)?
+            Some(
+                db.read_block_info(hash)?
+                    .ok_or_else(|| anyhow::anyhow!("missing Tempo archive head {hash}"))?,
+            )
         };
         if let Some(block) = &mut parent {
             if block.header.number <= baseline.anchor.block_number {
@@ -315,8 +318,11 @@ impl ProjectionCursor {
 impl ArchiveStorage {
     /// Header repair must neither accept a remote coverage claim nor erase a
     /// record already committed locally with the matching block's state.
-    fn preserve_coverage(&self, info: &mut BlockInfo) -> Result<()> {
+    fn preserve_coverage(&self, info: &mut BlockInfo, tempo: bool) -> Result<()> {
         tempo_projection::clear_coverage(info);
+        if !tempo {
+            return Ok(());
+        }
         if let Some(stored) = self.read_block_info(info.header.hash)? {
             tempo_projection::copy_coverage(&stored, info);
         }
@@ -1512,6 +1518,12 @@ impl Command {
         s3_client: Client,
         rpc_client: Option<HttpClient>,
     ) -> Result<()> {
+        let tempo = self
+            .s3_chain_id
+            .parse::<u64>()
+            .ok()
+            .and_then(tempo_projection::activation)
+            .is_some();
         if self.start_block > self.end_block {
             anyhow::bail!(
                 "--start-block ({}) must not be greater than --end-block ({})",
@@ -1585,7 +1597,7 @@ impl Command {
                             );
                         }
                     }
-                    db.preserve_coverage(&mut info)?;
+                    db.preserve_coverage(&mut info, tempo)?;
                     db.write_block_hash(&mut batch, number, info.header.hash)?;
                     db.write_block_info(&mut batch, info)?;
                     last = number;
@@ -1671,7 +1683,7 @@ impl Command {
                             );
                         }
                     }
-                    db.preserve_coverage(&mut info)?;
+                    db.preserve_coverage(&mut info, tempo)?;
                     db.write_block_hash(&mut batch, number, info.header.hash)?;
                     db.write_block_info(&mut batch, info)?;
                     written += 1;
