@@ -51,6 +51,7 @@ alloy-consensus = { version = "2.5.0", default-features = false, features = ["se
 procfs.workspace = true
 
 [dev-dependencies]
+tempo-primitives.workspace = true
 k256.workspace = true
 metrics-util.workspace = true
 criterion.workspace = true

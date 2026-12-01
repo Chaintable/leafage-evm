@@ -776,33 +776,33 @@ fn t14_attached_configurable_grant_checks_real_approvals_and_keeps_sponsor_bytes
     bytes[offset..].copy_from_slice(&signature.as_bytes());
     request["keyAuthorization"]["signature"] = json!(alloy::hex::encode_prefixed(bytes));
     request["feePayerSignature"] = self::signature();
+    use tempo_primitives::transaction::{AccountSignature, KeyAuthorization, SignatureType};
+    let writer_signature: AccountSignature =
+        serde_json::from_value(request["keyAuthorization"]["signature"].clone()).unwrap();
+    let writer_grant = KeyAuthorization::unrestricted(4217, SignatureType::Secp256k1, DELEGATE)
+        .into_signed(writer_signature);
     let tx = t14_tx(request, &db).unwrap();
     let fields = tx.tempo_fields.unwrap();
     assert!(fields.has_fee_payer_signature);
     let grant = fields.key_auth.unwrap().signed_authorization.unwrap();
     assert_eq!(grant.recover_signer().unwrap(), CALLER);
-    let expected = fp::recover_fee_payer(
-        &serde_json::from_value(self::signature()).unwrap(),
-        4217,
-        0,
-        0,
-        2_000_000,
-        &[fp::Call {
-            to: Some(TOKEN),
+    // Construct the writer's signed payload independently of Leafage's fee-payer encoder.
+    let reference = tempo_primitives::transaction::TempoTransaction {
+        chain_id: 4217,
+        gas_limit: 2_000_000,
+        calls: vec![tempo_primitives::transaction::Call {
+            to: TOKEN.into(),
             value: U256::ZERO,
             input: Default::default(),
         }],
-        &Default::default(),
-        U256::ZERO,
-        tx.base.nonce,
-        None,
-        None,
-        None,
-        CALLER,
-        &[],
-        Some(&grant),
+        fee_payer_signature: Some(serde_json::from_value(self::signature()).unwrap()),
+        key_authorization: Some(writer_grant),
+        ..Default::default()
+    };
+    assert_eq!(
+        fields.fee_payer,
+        Some(reference.recover_fee_payer(CALLER).unwrap())
     );
-    assert_eq!(fields.fee_payer, expected);
 }
 
 #[test]
