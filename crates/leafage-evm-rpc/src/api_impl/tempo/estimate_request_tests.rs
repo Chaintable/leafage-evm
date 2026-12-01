@@ -619,9 +619,11 @@ fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
             .storage
             .insert((NAMESPACE, keccak256(account)), U256::from(91));
         let mut core = tests::review_api();
+        let header = state.block.header.clone();
         core.db = TempoStorage::fixture(state, None);
         let request = Api::new(core).execution();
         request.inner.db.state_at(Default::default()).unwrap();
+        assert!(request.inner.db.accounts().unwrap().select_block(&header));
         let _scope = request.inner.db.accounts().unwrap().enter();
         let result = commitment::read(account);
         if timestamp == fork {
@@ -656,13 +658,20 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
     });
     std::fs::write(&path, serde_json::to_vec(&anchor)?)?;
     let mut core = tests::review_api();
+    let header = state.block.header.clone();
     let reads = state.field_reads.clone();
     core.db = TempoStorage::fixture(state, Some(path.clone()));
     let api = Api::new(core);
     let request = api.execution();
     request.inner.db.state_at(Default::default())?;
     assert_eq!(reads.load(Ordering::SeqCst), 0);
-    let _parent = request.inner.db.accounts().unwrap().enter();
+    let storage = request.inner.db.accounts().unwrap();
+    assert!(storage.select_block(&header));
+    let mut newer = header.clone();
+    newer.hash = B256::repeat_byte(0xa1);
+    assert!(!storage.select_block(&newer));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    let _parent = storage.enter();
     assert_eq!(commitment::read(owner).unwrap(), value);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     let simulated = B256::with_last_byte(92);
@@ -681,6 +690,7 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
         threads.spawn(|| {
             let fresh = api.execution();
             fresh.inner.db.state_at(Default::default()).unwrap();
+            assert!(fresh.inner.db.accounts().unwrap().select_block(&header));
             let _scope = fresh.inner.db.accounts().unwrap().enter();
             assert!(commitment::read(owner)
                 .unwrap_err()
