@@ -1383,7 +1383,7 @@ async fn arc_normal_and_inspect_paths_share_nca_pq_and_p256_precompiles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
+async fn arc_rpc_calls_do_not_reserve_business_funds() {
     let fixture =
         build_arc_fixture_at_timestamp(100, ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
     let addresses = fixture.addresses;
@@ -1398,18 +1398,17 @@ async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
         input.extend_from_slice(&address_word(addresses.empty));
         input.extend_from_slice(&amount.to_be_bytes::<32>());
         let mut request = request_with_input(addresses.native_fiat_token, nca, input.into());
-        request.gas = Some(ARC_RPC_GAS_CAP);
         request.gas_price = Some(price);
 
-        // The original high-gas execution consumes business funds in both cases.
-        assert!(matches!(
-            execute_arc_estimate_probe(&fixture.api, request.clone(), None, ARC_RPC_GAS_CAP),
-            ExecutionResult::Revert { .. }
-        ));
+        let anchor = BlockId::Number(BlockNumberOrTag::Number(ANCHOR_NUMBER));
+        fixture
+            .api
+            .call(request.clone(), anchor, None, None)
+            .await
+            .unwrap();
         let mut zero_price = request.clone();
         zero_price.gas_price = Some(0);
         let expected = estimate(&fixture.api, zero_price, None).await.unwrap();
-        // Mixed requests share the API, but must not share the estimation config.
         for _ in 0..4 {
             let (estimated, calls, simulated) = tokio::join!(
                 estimate(&fixture.api, request.clone(), None),
@@ -1431,21 +1430,13 @@ async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
                 expected,
                 "affordable gas: {affordable_gas}"
             );
-            assert_eq!(
-                calls.unwrap().results[0].code,
-                DebankErrorCode::EvmRevert as i32
-            );
-            assert_eq!(
-                simulated.unwrap().results[0].code,
-                DebankErrorCode::EvmRevert as i32
-            );
+            assert_eq!(calls.unwrap().results[0].code, 0);
+            assert_eq!(simulated.unwrap().results[0].code, 0);
         }
         let gas: u64 = expected.try_into().unwrap();
         assert!(gas < 200_000);
-
-        // Writer-style estimation is not a guarantee of fee affordability.
         let normal = execute_arc_estimate_probe(&fixture.api, request.clone(), None, gas);
-        assert_eq!(normal.is_success(), affordable_gas == 200_000);
+        assert!(normal.is_success());
         request.gas = Some(gas);
         let calls = fixture
             .api
@@ -1460,7 +1451,7 @@ async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
             )
             .await
             .unwrap();
-        assert_eq!(calls.results[0].code == 0, normal.is_success());
+        assert_eq!(calls.results[0].code, 0);
         assert_eq!(
             calls.results[0].gas_used,
             i64::try_from(normal.tx_gas_used()).unwrap()
@@ -1470,7 +1461,7 @@ async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
             .simulate_transactions(vec![request], anchor_context(), None)
             .await
             .unwrap();
-        assert_eq!(simulated.results[0].code == 0, normal.is_success());
+        assert_eq!(simulated.results[0].code, 0);
         assert_eq!(simulated.results[0].gas_used, normal.tx_gas_used());
     }
     fixture.close();
@@ -1559,9 +1550,9 @@ async fn arc_estimate_fee_mode_preserves_prices_and_discards_refund_state() {
             );
             assert_eq!(
                 output_words(&success_output(normal.clone()))[2],
-                balance - U256::from(gas) * U256::from(effective) - U256::from(7)
+                balance - U256::from(7)
             );
-            // Normal calls after estimation still charge fees and see fresh state.
+            // Repeated calls start from the original state.
             assert_eq!(
                 fixture.api.inner.transact(&block_env, &state, tx).unwrap(),
                 normal
