@@ -35,20 +35,14 @@ Build this section from the complete sequence of canonical writer diffs after th
 
 On open the Tempo reader checks the range's canonical ancestry. At query time it compares the actual local slot at the selected block with the value implied by the baseline and the sparse changes. Missing or stale data returns a data-unavailable error. A covered account without a commitment reads as zero. The archive contains the EVM state used for execution.
 
-### Restoring a snapshot and following the live feed
+### Following the live feed
 
-Use the usual `db-migrate` command when copying a snapshot. To populate a legacy snapshot from a trusted complete commitment export, run the following command on the offline snapshot at the pinned block.
-
-```sh
-leafage-evm tempo-seed --db-path SNAPSHOT --db-type rocksdb --manifest manifest.json
-```
-
-The command checks the local head and existing rows, then writes missing slots in one batch. It also supports MDBX. Start `standalone` with the same manifest. A versioned Kafka/S3 updater checks the chain ID, stream version and each incoming transition. It stores `tempo-projection.key` in the database directory to authenticate its own coverage metadata across restarts. Keep the file with a backup of that database. Unversioned HTTP updates cannot establish coverage.
+Start `standalone` with the manifest for the database. A versioned Kafka/S3 updater checks the chain ID, stream version and each incoming transition. It stores `tempo-projection.key` in the database directory to authenticate its own coverage metadata across restarts. Keep the file with a backup of that database. Unversioned HTTP updates cannot establish coverage.
 
 ## Wire format
 
 Within the writer's existing six-field RLP diff, the storage group address is the 32-byte namespace. Each row contains the already-hashed account key and the commitment as a big-endian U256. The writer emits at most one nonempty group per block and one nonzero value per changed account. Account and code rows for the marker belong to the real account. Snapshot copying must preserve storage rows whose group has no corresponding account row.
 
-`standalone --evm-type tempo` attaches a `TempoStorage` view to the existing state tree. Its RPC handler reads the commitment from the block selected by the request. The live updater checks the parent before publishing the block. Snapshot seeding enumerates just the reserved namespace through a Tempo-specific reader.
+`standalone --evm-type tempo` attaches a `TempoStorage` view to the existing state tree. Its RPC handler reads the commitment from the block selected by the request. The live updater checks the parent before publishing the block.
 
 The projected commitment supports execution and historical queries. Native trie proofs and their account extensions come from the writer. This adapter serves Tempo L1. Independent Zone execution and native Nitro attestation verification are outside its supported scope.
