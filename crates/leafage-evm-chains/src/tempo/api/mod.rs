@@ -589,7 +589,8 @@ mod tests {
                     input: Bytes::new(),
                 });
             }
-            let mut tx = make_aa_tx(calls, 0, U256::ZERO, 10_000_000);
+            let account_nonce = db.load_account(caller).unwrap().info.nonce;
+            let mut tx = make_aa_tx(calls, account_nonce, U256::ZERO, 10_000_000);
             tx.base.caller = caller;
             let mut evm = TempoEvm::new(make_env_aa(1796742000), db.clone(), NoOpInspector, false);
             let result = evm.transact(tx).unwrap().result;

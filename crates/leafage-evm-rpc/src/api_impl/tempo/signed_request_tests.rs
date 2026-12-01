@@ -794,7 +794,7 @@ fn t14_attached_configurable_grant_checks_real_approvals_and_keeps_sponsor_bytes
         }],
         &Default::default(),
         U256::ZERO,
-        0,
+        tx.base.nonce,
         None,
         None,
         None,
