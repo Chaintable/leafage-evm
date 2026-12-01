@@ -1,7 +1,11 @@
-use super::{api::TempoApiImpl, projection::Source};
-use crate::api_impl::core::Api;
+use super::{
+    api::{TempoApiImpl, TempoEvmCustomConfig},
+    projection::Source,
+};
+use crate::api_impl::{core::Api, ApiImpl};
 use alloy::primitives::{Address, B256};
 use leafage_evm_chains::tempo::commitment;
+use leafage_evm_chains::tempo::hardfork::TempoHardfork;
 use leafage_evm_storage::{BlockIndex, EvmStorageRead};
 use leafage_evm_types::{BlockId, BlockInfo, Header};
 use std::sync::{Arc, OnceLock};
@@ -72,7 +76,7 @@ impl<D: EvmStorageRead> TempoStorage<D> {
 }
 
 impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> TempoStorage<D> {
-    pub(crate) fn open(chain_id: u64, db: D) -> Self {
+    pub(super) fn open(chain_id: u64, db: D) -> Self {
         let path = std::env::var_os("LEAFAGE_TEMPO_PROJECTION_MANIFEST").map(Into::into);
         Self {
             source: Source::open(path, chain_id, db.clone()),
@@ -92,16 +96,25 @@ impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> Api<TempoAp
         let api = self.inner.as_ref();
         let mut db = api.db.clone();
         db.accounts = Some(Arc::new(OnceLock::new()));
+        api.with_tempo_storage(db)
+    }
+}
+
+impl<DB> ApiImpl<DB, TempoHardfork, TempoEvmCustomConfig> {
+    pub(super) fn with_tempo_storage<D: EvmStorageRead>(
+        &self,
+        db: TempoStorage<D>,
+    ) -> TempoApiImpl<D> {
         TempoApiImpl {
             db,
-            evm_cfg: api.evm_cfg.clone(),
-            historical_client: api.historical_client.clone(),
-            historical_height: api.historical_height,
-            rpc_block_zero: api.rpc_block_zero.clone(),
-            upstream_client: api.upstream_client.clone(),
-            forward_simulate: api.forward_simulate,
-            forward_estimategas: api.forward_estimategas,
-            token_collector: api.token_collector.clone(),
+            evm_cfg: self.evm_cfg.clone(),
+            historical_client: self.historical_client.clone(),
+            historical_height: self.historical_height,
+            rpc_block_zero: self.rpc_block_zero.clone(),
+            upstream_client: self.upstream_client.clone(),
+            forward_simulate: self.forward_simulate,
+            forward_estimategas: self.forward_estimategas,
+            token_collector: self.token_collector.clone(),
         }
     }
 }

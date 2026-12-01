@@ -470,7 +470,7 @@ where
                 // Tempo: set virtual balance placeholder (no native token).
                 // Writer returns this for all eth_getBalance calls.
                 let mut api_impl = ApiImpl::new(
-                    super::tempo::TempoStorage::open(env.chain_id, self.db),
+                    self.db,
                     env,
                     Some(TempoEvmCustomConfig),
                     self.ovm_address.clone(),
@@ -490,13 +490,12 @@ where
                 api_impl.forward_estimategas = self.forward_estimategas;
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
-                let api = Api::new(api_impl);
-                register_api(&mut rpc_module, api.clone())?;
                 super::tempo::install(
                     &mut rpc_module,
-                    api,
+                    api_impl,
                     self.replay_blocks.take(),
                     self.warmup_erc20_addresses.take(),
+                    register_api,
                 )
                 .await?;
             }
