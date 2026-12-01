@@ -59,8 +59,8 @@ where
         let block_env = block_env_from_block(&block);
         let _commitments = self
             .inner
-            .state_projection()
-            .map(|projection| projection.call_scope(&state, &block, std::slice::from_ref(&request)))
+            .tempo_config()
+            .map(|tempo| tempo.call_scope(&state, &block, std::slice::from_ref(&request)))
             .transpose()?;
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
 
@@ -137,8 +137,8 @@ where
         let block_env = block_env_from_block(&block);
         let _commitments = self
             .inner
-            .state_projection()
-            .map(|projection| projection.call_scope(&state, &block, &txs))
+            .tempo_config()
+            .map(|tempo| tempo.call_scope(&state, &block, &txs))
             .transpose()?;
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
         let mut tx_index: u64 = 0;

@@ -74,9 +74,9 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let projection = self.inner.state_projection();
-        let _commitments = projection
-            .map(|p| p.call_scope(&state, &block, std::slice::from_ref(&request)))
+        let tempo = self.inner.tempo_config();
+        let _commitments = tempo
+            .map(|cfg| cfg.call_scope(&state, &block, std::slice::from_ref(&request)))
             .transpose()?;
         let mut block_env = block_env_from_block(&block);
         let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
@@ -277,9 +277,9 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let _commitments = if let Some(projection) = self.inner.state_projection() {
-            projection.check_multicall_requests(&requests)?;
-            Some(projection.scope(&state, &block))
+        let _commitments = if let Some(tempo) = self.inner.tempo_config() {
+            tempo.check_multicall_requests(&requests)?;
+            Some(tempo.scope(&state, &block))
         } else {
             None
         };

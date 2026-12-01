@@ -70,9 +70,9 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
-    fn state_projection(
+    fn tempo_config(
         &self,
-    ) -> Option<&super::tempo::Projection<<Self::DB as EvmStorageRead>::StateDB>>
+    ) -> Option<&super::tempo::api::TempoEvmCustomConfig<<Self::DB as EvmStorageRead>::StateDB>>
     where
         Self::DB: EvmStorageRead,
     {
@@ -86,8 +86,8 @@ pub(crate) trait ApiCore:
     where
         Self::DB: EvmStorageRead,
     {
-        if let Some(projection) = self.state_projection() {
-            projection.check_addresses(addresses)?;
+        if let Some(tempo) = self.tempo_config() {
+            tempo.check_addresses(addresses)?;
         }
         Ok(())
     }

@@ -679,9 +679,9 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let commitments = if let Some(projection) = self.inner.state_projection() {
-            projection.check_multicall_requests(&requests)?;
-            Some(projection.pin(&state, &block))
+        let commitments = if let Some(tempo) = self.inner.tempo_config() {
+            tempo.check_multicall_requests(&requests)?;
+            Some(tempo.pin(&state, &block))
         } else {
             None
         };
@@ -1085,8 +1085,10 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let projection = self.inner.state_projection();
-        let _commitments = projection.map(|p| p.call_scope(&state, &block, &txs)).transpose()?;
+        let tempo = self.inner.tempo_config();
+        let _commitments = tempo
+            .map(|cfg| cfg.call_scope(&state, &block, &txs))
+            .transpose()?;
         let mut block_env = block_env_from_block(&block);
         let mut stats = DebankSimulateStats {
             block_num: block.header.number,
@@ -1343,8 +1345,7 @@ where
             return Ok(DebankSimulateResp { stats, results });
         }
 
-        let receipt_projection =
-            projection.filter(|p| p.is_t14(block_env.timestamp.saturating_to()));
+        let tempo_t14 = tempo.filter(|cfg| cfg.is_t14(block_env.timestamp.saturating_to()));
         let mut next_log_index = 0;
         for tx in txs {
             if cancel_token.is_cancelled() {
@@ -1390,8 +1391,8 @@ where
                 )
                 .map_err(|e| e.to_rpc_error())?;
             let tx_hash = tx_info.hash.unwrap();
-            let pre_res = if let Some(p) = receipt_projection {
-                p.simulation_result(tx_hash, arena, exec_res, &mut next_log_index)
+            let pre_res = if let Some(cfg) = tempo_t14 {
+                cfg.simulation_result(tx_hash, arena, exec_res, &mut next_log_index)
             } else {
                 let (traces, events) = super::utils::build_debank_traces(tx_hash, arena);
                 let mut result: DebankSingleSimulateResult = exec_res.into();
@@ -1418,9 +1419,9 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let projection = self.inner.state_projection();
-        let _commitments = projection
-            .map(|p| p.call_scope(&state, &block, std::slice::from_ref(&request)))
+        let tempo = self.inner.tempo_config();
+        let _commitments = tempo
+            .map(|cfg| cfg.call_scope(&state, &block, std::slice::from_ref(&request)))
             .transpose()?;
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
@@ -1473,8 +1474,8 @@ where
             return Ok(U256::from(gas));
         }
 
-        let sponsor_access = projection.map_or(0, |p| {
-            p.reserve_sponsor_access(block_env.timestamp.saturating_to(), &mut request)
+        let sponsor_access = tempo.map_or(0, |cfg| {
+            cfg.reserve_sponsor_access(block_env.timestamp.saturating_to(), &mut request)
         });
         // Keep a copy of gas related request values
         let tx_request_gas_limit = request.gas;
