@@ -268,10 +268,9 @@ impl<DB: EvmStorageRead + BlockIndex + Send + Sync + 'static> Source<DB> {
         Ok(Some(manifest))
     }
 
-    pub(super) fn pin(
+    pub(super) fn read_account(
         self: &Arc<Self>,
         state: DB::StateDB,
-        block: Arc<BlockInfo>,
     ) -> impl Fn(Address) -> Result<B256> + Send + Sync + 'static {
         let source = self.clone();
         // Reuse the EVM's selected header even if the disk checkpoint advances.
@@ -279,14 +278,21 @@ impl<DB: EvmStorageRead + BlockIndex + Send + Sync + 'static> Source<DB> {
         let pinned = OnceLock::new();
         move |account| {
             let pinned = pinned.get_or_init(|| {
-                source.view(&block).map_err(|e| {
-                    format!(
-                        "{UNAVAILABLE}: block {} {}: {e:#}",
-                        block.header.number, block.header.hash
-                    )
-                })
+                let block = state
+                    .block_info_arc()
+                    .map_err(|e| format!("{UNAVAILABLE}: {e}"))?;
+                source
+                    .view(&block)
+                    .map(|manifest| (block.clone(), manifest))
+                    .map_err(|e| {
+                        format!(
+                            "{UNAVAILABLE}: block {} {}: {e:#}",
+                            block.header.number, block.header.hash
+                        )
+                    })
             });
-            let Some(manifest) = pinned.as_ref().map_err(|err| anyhow!("{err}"))? else {
+            let (block, manifest) = pinned.as_ref().map_err(|err| anyhow!("{err}"))?;
+            let Some(manifest) = manifest else {
                 return Ok(B256::ZERO);
             };
             check_public_address(account)?;

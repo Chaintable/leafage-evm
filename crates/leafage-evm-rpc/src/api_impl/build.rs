@@ -2,7 +2,6 @@ use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
 use super::mainnet::trace::EthPipeline;
-use super::tempo::api::TempoEvmCustomConfig;
 use super::token_collector::TokenCollector;
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
@@ -469,9 +468,9 @@ where
             MultiChainCfgEnv::Tempo(env) => {
                 // Tempo: set virtual balance placeholder (no native token).
                 // Writer returns this for all eth_getBalance calls.
-                let custom_cfg = TempoEvmCustomConfig::from_env(env.chain_id, self.db.clone());
+                let (db, custom_cfg) = super::tempo::storage::TempoStorage::open(env.chain_id, self.db);
                 let mut api_impl = ApiImpl::new(
-                    self.db,
+                    db,
                     env,
                     custom_cfg,
                     self.ovm_address.clone(),
@@ -492,13 +491,11 @@ where
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
                 let api = Api::new(api_impl);
-                warmup_api(
-                    &api,
-                    self.replay_blocks.take(),
-                    self.warmup_erc20_addresses.take(),
-                )
-                .await;
-                register_api(&mut rpc_module, api)?;
+                super::tempo::warmup(&api, self.replay_blocks.take(), self.warmup_erc20_addresses.take()).await;
+                register_api(&mut rpc_module, api.clone())?;
+                if api.inner.evm_cfg.custom_cfg.is_some() {
+                    super::tempo::guard::register(&mut rpc_module, api)?;
+                }
             }
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)

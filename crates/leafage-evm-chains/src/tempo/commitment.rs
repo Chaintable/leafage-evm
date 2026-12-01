@@ -33,6 +33,15 @@ pub fn enter(reader: impl Fn(Address) -> Result<B256, String> + 'static) -> Scop
     }
 }
 
+impl Scope {
+    /// Consume the current transaction's surviving field writes before restoring the outer session.
+    pub fn into_changes(self) -> HashMap<Address, B256> {
+        CURRENT.with_borrow_mut(|current| {
+            std::mem::take(&mut current.as_mut().expect("active commitment session").changes)
+        })
+    }
+}
+
 impl Drop for Scope {
     fn drop(&mut self) {
         CURRENT.with(|current| current.replace(self.previous.take()));

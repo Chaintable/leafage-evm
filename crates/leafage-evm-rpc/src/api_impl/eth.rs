@@ -1,7 +1,5 @@
 use crate::api::EthApiServer;
-use crate::api_impl::core::{
-    Api, ApiCore, GetHaltReason, GetTransactionError, ToJsonRpcError,
-};
+use crate::api_impl::core::{Api, ApiCore, GetHaltReason, GetTransactionError, ToJsonRpcError};
 use crate::api_impl::utils;
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err, rpc_error_with_code};
 use alloy::rpc::types::state::StateOverride;
@@ -76,7 +74,6 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let _guard = self.inner.enter_block(&state, &block);
         let mut block_env = block_env_from_block(&block);
         let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
         if let Some(overrides) = block_overrides {
@@ -275,7 +272,6 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let _guard = self.inner.enter_block(&state, &block);
         let state = self.inner.wrap_storage(state.clone());
         let block_env = block_env_from_block(&block);
         let mut stats = MultiCallStats {
@@ -542,11 +538,6 @@ where
         state_override: Option<StateOverride>,
         block_overrides: Option<BlockOverrides>,
     ) -> RpcResult<Bytes> {
-        self.inner.check_call_addresses(
-            std::slice::from_ref(&request),
-            false,
-            state_override.as_ref(),
-        )?;
         self.call_impl(request, block_id, state_override, block_overrides)
             .await
     }
@@ -559,7 +550,6 @@ where
         use_parallel: Option<bool>,
         disable_cache: Option<bool>,
     ) -> RpcResult<MultiCallResp> {
-        self.inner.check_call_addresses(&requests, true, None)?;
         self.multi_call_impl(requests, block_id, fast_fail, use_parallel, disable_cache)
             .await
     }
@@ -569,7 +559,6 @@ where
     }
 
     async fn get_balance(&self, address: Address, block_id: BlockId) -> RpcResult<U256> {
-        self.inner.check_public_addresses([address])?;
         self.get_balance_impl(address, block_id).await
     }
 
@@ -588,7 +577,6 @@ where
     }
 
     async fn get_code(&self, address: Address, block_number: BlockId) -> RpcResult<Bytes> {
-        self.inner.check_public_addresses([address])?;
         self.get_code_impl(address, block_number).await
     }
 
@@ -598,7 +586,6 @@ where
         position: JsonStorageKey,
         block_number: BlockId,
     ) -> RpcResult<H256> {
-        self.inner.check_public_addresses([address])?;
         self.get_storage_at_impl(address, position.as_b256(), block_number)
             .await
     }
@@ -608,7 +595,6 @@ where
         address: Address,
         block_number: BlockId,
     ) -> RpcResult<U256> {
-        self.inner.check_public_addresses([address])?;
         self.get_transaction_count_impl(address, block_number).await
     }
 

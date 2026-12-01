@@ -467,6 +467,22 @@ where
             })
             .collect()
     }
+
+    pub(super) async fn blockx_read_decoded(&self, batch: BsrbRequest) -> RpcResult<Bytes> {
+        let results = match self.inner.virtual_balance() {
+            Some(vb) => self.blockx_resolve_with_virtual_balance(&batch, vb).await,
+            None => match self.blockx_resolve_batch(&batch).await {
+                Ok(results) => results,
+                Err(err) => {
+                    counter!("leafage_state_batch_requests_total", "outcome" => "error")
+                        .increment(1);
+                    return Err(err);
+                }
+            },
+        };
+        counter!("leafage_state_batch_requests_total", "outcome" => "ok").increment(1);
+        Ok(Bytes::from(BsrbResponse { results }.encode()))
+    }
 }
 
 async fn historical_item(
@@ -503,38 +519,13 @@ where
     DebankErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
 {
     async fn state_read_batch(&self, payload: Bytes) -> RpcResult<Bytes> {
-        // Strict binary decoding doubles as request validation: version,
-        // context kind, read kinds, item count and exact length are all
-        // enforced before any state work.
-        let batch = match BsrbRequest::decode(&payload) {
-            Ok(batch) => batch,
-            Err(err) => {
-                counter!("leafage_state_batch_requests_total", "outcome" => "invalid").increment(1);
-                return Err(invalid_params_rpc_err(err.to_string()));
-            }
-        };
-
-        self.inner.check_public_addresses(
-            batch.reads.iter().map(|read| match read {
-                BsrbRead::AddressCode { address }
-                | BsrbRead::StorageAt { address, .. }
-                | BsrbRead::Balance { address }
-                | BsrbRead::Nonce { address } => *address,
-            }),
-        )?;
-
-        let results = match self.inner.virtual_balance() {
-            Some(vb) => self.blockx_resolve_with_virtual_balance(&batch, vb).await,
-            None => match self.blockx_resolve_batch(&batch).await {
-                Ok(results) => results,
-                Err(err) => {
-                    counter!("leafage_state_batch_requests_total", "outcome" => "error")
-                        .increment(1);
-                    return Err(err);
-                }
-            },
-        };
-        counter!("leafage_state_batch_requests_total", "outcome" => "ok").increment(1);
-        Ok(Bytes::from(BsrbResponse { results }.encode()))
+        self.blockx_read_decoded(decode_batch(&payload)?).await
     }
+}
+
+pub(super) fn decode_batch(payload: &Bytes) -> RpcResult<BsrbRequest> {
+    BsrbRequest::decode(payload).map_err(|err| {
+        counter!("leafage_state_batch_requests_total", "outcome" => "invalid").increment(1);
+        invalid_params_rpc_err(err.to_string())
+    })
 }

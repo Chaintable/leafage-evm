@@ -93,7 +93,7 @@ async fn formal_t11_rpc_uses_requested_timestamp_for_strict_abi() {
             };
             db.block.header.gas_limit = 100_000_000;
             let core = ApiImpl {
-                db,
+                db: super::super::storage::TempoStorage::open(4217, db).0,
                 evm_cfg: tests::review_api().evm_cfg,
                 historical_client: None,
                 historical_height: None,
@@ -242,7 +242,7 @@ async fn review_signed_sponsor_estimate_dispatch_uses_state_nonce_without_fallba
 
     for with_fallback in [false, true] {
         let core = ApiImpl {
-            db: db.clone(),
+            db: super::super::storage::TempoStorage::open(4217, db.clone()).0,
             evm_cfg: tests::review_api().evm_cfg,
             historical_client: with_fallback.then(|| {
                 jsonrpsee::http_client::HttpClientBuilder::default()
@@ -350,7 +350,7 @@ async fn upstream_forwarding_simulate_and_estimate_gas() {
 
     let db = EstimateState::default();
     let core = ApiImpl {
-        db: db.clone(),
+        db: super::super::storage::TempoStorage::open(4217, db.clone()).0,
         evm_cfg: tests::review_api().evm_cfg,
         historical_client: None,
         historical_height: None,

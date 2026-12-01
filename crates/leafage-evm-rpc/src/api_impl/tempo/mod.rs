@@ -1,85 +1,11 @@
 pub(crate) mod api;
 mod events;
+pub(super) mod guard;
 mod projection;
+pub(super) mod storage;
 
-use self::api::TempoEvmCustomConfig;
 use alloy::primitives::Address;
-use jsonrpsee::core::RpcResult;
-use leafage_evm_chains::tempo::commitment;
-use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
-use leafage_evm_types::{BlockInfo, CallRequest, H256};
-use std::{fmt, path::PathBuf, sync::Arc};
-
-#[derive(Clone)]
-pub(super) struct CommitmentReader(Arc<dyn Fn(Address) -> anyhow::Result<H256> + Send + Sync>);
-
-impl CommitmentReader {
-    pub(super) fn scope(&self) -> commitment::Scope {
-        let read = self.0.clone();
-        commitment::enter(move |account| read(account).map_err(|e| e.to_string()))
-    }
-}
-
-type Pin<S> = Arc<dyn Fn(&S, &Arc<BlockInfo>) -> CommitmentReader + Send + Sync>;
-
-impl<S> fmt::Debug for TempoEvmCustomConfig<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TempoEvmCustomConfig")
-            .field("chain_id", &self.chain_id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<S> TempoEvmCustomConfig<S>
-where
-    S: BlockContext<Error = <S as StateDB>::Error> + StateDB + Send + Sync + Clone + 'static,
-{
-    pub(super) fn from_env<DB>(chain_id: u64, db: DB) -> Option<Self>
-    where
-        DB: EvmStorageRead<StateDB = S> + BlockIndex + Send + Sync + 'static,
-    {
-        let path = std::env::var_os("LEAFAGE_TEMPO_PROJECTION_MANIFEST").map(PathBuf::from);
-        Self::new(chain_id, db, path)
-    }
-
-    fn new<DB>(chain_id: u64, db: DB, path: Option<PathBuf>) -> Option<Self>
-    where
-        DB: EvmStorageRead<StateDB = S> + BlockIndex + Send + Sync + 'static,
-    {
-        if !matches!(chain_id, 4217 | 42431) {
-            return None;
-        }
-        let source = projection::Source::open(path, chain_id, db);
-        Some(Self {
-            chain_id,
-            reader: None,
-            pin: Arc::new(move |state, block| {
-                CommitmentReader(Arc::new(source.pin(state.clone(), block.clone())))
-            }),
-        })
-    }
-}
-
-impl<S> TempoEvmCustomConfig<S> {
-    pub(super) fn pin(&self, state: &S, block: &Arc<BlockInfo>) -> CommitmentReader {
-        (self.pin)(state, block)
-    }
-
-    pub(super) fn check_addresses(
-        &self,
-        addresses: impl IntoIterator<Item = Address>,
-    ) -> RpcResult<()> {
-        for address in addresses {
-            projection::check_public_address(address)
-                .map_err(|e| crate::error::database_rpc_err(e.to_string()))?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_multicall_requests(&self, requests: &[CallRequest]) -> RpcResult<()> {
-        self.check_addresses(requests.iter().flat_map(multicall_addresses))
-    }
-}
+use leafage_evm_types::CallRequest;
 
 fn request_addresses(req: &CallRequest) -> impl Iterator<Item = Address> + '_ {
     let access_list = req
@@ -139,5 +65,51 @@ mod tests {
             }
             assert_eq!(multicall_addresses(&req).collect::<Vec<_>>(), expected);
         }
+    }
+}
+
+pub(super) async fn warmup<D>(
+    api: &super::core::Api<api::TempoApiImpl<D>>,
+    blocks: Option<Vec<Vec<leafage_evm_types::DebankTransaction>>>,
+    tokens: Option<(Address, Vec<Address>)>,
+) where
+    D: leafage_evm_storage::EvmStorageRead
+        + leafage_evm_storage::BlockIndex
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    for block in blocks.into_iter().flatten() {
+        let valid = block.iter().try_for_each(|tx| {
+            let request = CallRequest {
+                inner: tx.clone().into(),
+                ..Default::default()
+            };
+            guard::addresses(request_addresses(&request))
+        });
+        if let Err(error) = valid {
+            tracing::warn!(%error, "Skipping invalid Tempo replay block");
+            continue;
+        }
+        if let Err(error) = api.execution().replay_blocks(vec![block]).await {
+            tracing::warn!(%error, "Tempo block warmup failed");
+        }
+    }
+    if let Some((owner, tokens)) = tokens {
+        use futures::StreamExt;
+        futures::stream::iter(tokens.chunks(super::warmup::ERC20_ADDRESS_BATCH))
+            .for_each_concurrent(super::warmup::TASK_CONCURRENT, |batch| async move {
+                if let Err(error) =
+                    guard::addresses(std::iter::once(owner).chain(batch.iter().copied()))
+                {
+                    tracing::warn!(%error, "Skipping invalid Tempo warmup batch");
+                    return;
+                }
+                if let Err(error) = api.execution().warmup_erc20_address(&owner, batch).await {
+                    tracing::warn!(%error, "Tempo ERC20 warmup failed");
+                }
+            })
+            .await;
     }
 }
