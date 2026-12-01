@@ -1140,8 +1140,6 @@ impl Command {
             self.kafka_s3_config.clone(),
             state_diff_key,
             self.genesis_number,
-            tempo,
-            baseline.as_deref(),
         )
         .await?;
 
@@ -1156,7 +1154,12 @@ impl Command {
         );
         let tree = Arc::new(StateTree::new(db, config)?);
         let tempo_storage = if tempo {
-            Some(Arc::new(TempoStorage::attach(tree.clone(), baseline)?))
+            let key = if baseline.is_some() {
+                tempo::live_key(&self.db_path, self.kafka_s3_config.is_some())?
+            } else {
+                None
+            };
+            Some(Arc::new(TempoStorage::attach(tree.clone(), baseline, key)?))
         } else {
             None
         };

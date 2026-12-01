@@ -1,5 +1,3 @@
-mod tempo;
-
 use crate::bundle::{bundle_end, bundle_id, s3_read_bundle, s3_read_header_bundle, BundleReadArgs};
 use crate::utils::{
     s3_get_block_info_and_diff_by_number, s3_get_block_info_and_diff_by_number_for_genesis,
@@ -21,7 +19,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tempo::ProjectionCursor;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -99,10 +96,6 @@ pub struct Command {
     /// S3 version (optional)
     #[arg(long, default_value = "")]
     s3_version: String,
-
-    /// Writer projection manifest bound to this Tempo S3 stream version.
-    #[arg(long)]
-    tempo_projection_baseline: Option<PathBuf>,
 
     /// S3 StateDiff key. Omitted: block-hash for S3 chain 999, state-root otherwise.
     #[arg(long = "statediff-key", value_enum)]
@@ -196,7 +189,6 @@ struct EncodedBlockData {
     block_num: u64,
     block_hash: H256,
     block_info: BlockInfo,
-    diff_parent_root: H256,
     /// Pre-encoded account writes: `(address(32) || block_num(32), Some(rlp(SlimAccount)))`
     /// or `(.., None)` for deletions.
     accounts: Vec<([u8; 64], Option<Vec<u8>>)>,
@@ -516,8 +508,7 @@ fn spawn_rocksdb_batch_accumulator(
     db: Arc<ArchiveRocksDBStorage>,
     start_block: u64,
     checkpoint_interval: u64,
-    mut projection: Option<ProjectionCursor>,
-) -> tokio::task::JoinHandle<Result<u64>> {
+) -> tokio::task::JoinHandle<u64> {
     tokio::task::spawn_blocking(move || {
         let mut pending: BTreeMap<u64, EncodedBlockData> = BTreeMap::new();
         let mut max_contiguous: Option<u64> = if start_block == 0 {
@@ -550,10 +541,7 @@ fn spawn_rocksdb_batch_accumulator(
             }
 
             let mut next = max_contiguous.map(|mc| mc + 1).unwrap_or(start_block);
-            while let Some(mut b) = pending.remove(&next) {
-                if let Some(cursor) = &mut projection {
-                    cursor.accept(&mut b.block_info, b.diff_parent_root)?;
-                }
+            while let Some(b) = pending.remove(&next) {
                 let bh = b.block_hash;
                 let bnum = b.block_num;
 
@@ -593,7 +581,7 @@ fn spawn_rocksdb_batch_accumulator(
                     };
                     if batch_tx.blocking_send(payload).is_err() {
                         // Worker pool dropped the receiver: pipeline aborted.
-                        return Ok(max_contiguous.unwrap_or(start_block.saturating_sub(1)));
+                        return max_contiguous.unwrap_or(start_block.saturating_sub(1));
                     }
                     batch_seq += 1;
                     last_checkpoint_num = chk;
@@ -618,7 +606,7 @@ fn spawn_rocksdb_batch_accumulator(
             let _ = batch_tx.blocking_send(payload);
         }
 
-        Ok(max_contiguous.unwrap_or(start_block.saturating_sub(1)))
+        max_contiguous.unwrap_or(start_block.saturating_sub(1))
     })
 }
 
@@ -1015,8 +1003,6 @@ impl Command {
         // Determine start block (support resume)
         let (start_block, parent_state_root) = self.get_start_block(&db)?;
 
-        let projection = ProjectionCursor::open(self, &db)?;
-        let feed = tempo::Feed::new(&self.s3_chain_id, projection.as_ref());
         if start_block > self.end_block {
             info!(target: "archive_init", "Database already contains blocks up to {}, nothing to do", start_block - 1);
             return Ok(());
@@ -1066,7 +1052,6 @@ impl Command {
                     rocks.clone(),
                     start_block,
                     self.checkpoint_interval,
-                    projection,
                 );
                 let dispatcher_handle = spawn_rocksdb_ingest_dispatcher(
                     batch_rx,
@@ -1098,7 +1083,6 @@ impl Command {
                     parent_state_root,
                     self.end_block,
                     max_tasks,
-                    feed,
                 )
                 .await;
 
@@ -1114,7 +1098,7 @@ impl Command {
                 // archive-init startup anyway.
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 fetch_result?;
-                let _accumulator_high_water = accumulator_result??;
+                let _accumulator_high_water = accumulator_result?;
                 dispatcher_result??;
                 advancer_result?
             }
@@ -1127,7 +1111,6 @@ impl Command {
                     total_blocks,
                     overall_start,
                     self.checkpoint_interval,
-                    projection,
                 );
 
                 let fetch_result = Self::fetch_blocks(
@@ -1145,11 +1128,10 @@ impl Command {
                     parent_state_root,
                     self.end_block,
                     max_tasks,
-                    feed,
                 )
                 .await;
 
-                let stats = checkpoint_worker.await??;
+                let stats = checkpoint_worker.await?;
                 fetch_result?;
                 stats
             }
@@ -1222,8 +1204,7 @@ impl Command {
         total_blocks: u64,
         overall_start: Instant,
         checkpoint_interval: u64,
-        mut projection: Option<ProjectionCursor>,
-    ) -> tokio::task::JoinHandle<Result<(u64, u64)>> {
+    ) -> tokio::task::JoinHandle<(u64, u64)> {
         tokio::task::spawn_blocking(move || {
             // Pending blocks waiting to be written (out-of-order arrivals)
             let mut pending_blocks: BTreeMap<u64, EncodedBlockData> = BTreeMap::new();
@@ -1269,10 +1250,7 @@ impl Command {
 
                 // Write all consecutive blocks we have
                 let mut next_to_write = write_start;
-                while let Some(mut block) = pending_blocks.remove(&next_to_write) {
-                    if let Some(cursor) = &mut projection {
-                        cursor.accept(&mut block.block_info, block.diff_parent_root)?;
-                    }
+                while let Some(block) = pending_blocks.remove(&next_to_write) {
                     let block_hash = block.block_hash;
 
                     // Write block data to batch (archive batches sort at commit time)
@@ -1350,7 +1328,7 @@ impl Command {
             }
             db.flush().expect("Failed to flush database");
 
-            Ok((written_count, final_contiguous))
+            (written_count, final_contiguous)
         })
     }
 
@@ -1368,7 +1346,6 @@ impl Command {
             block_num: _,
             block_hash,
             block_info,
-            diff_parent_root: _,
             accounts,
             storage,
             codes,
@@ -1403,7 +1380,6 @@ impl Command {
         s3_client: Client,
         rpc_client: Option<HttpClient>,
     ) -> Result<()> {
-        let tempo = tempo::is_tempo(&self.s3_chain_id);
         if self.start_block > self.end_block {
             anyhow::bail!(
                 "--start-block ({}) must not be greater than --end-block ({})",
@@ -1461,7 +1437,7 @@ impl Command {
                 let bundle_last = bundle_end(next).min(self.end_block);
                 let mut batch = db.prepare_write_batch()?;
                 let mut last = next.saturating_sub(1);
-                for mut info in headers {
+                for info in headers {
                     let number = info.header.number;
                     if number < next || number > bundle_last {
                         continue;
@@ -1476,9 +1452,6 @@ impl Command {
                                 info.header.hash
                             );
                         }
-                    }
-                    if tempo {
-                        tempo::refresh_header(db, &mut info)?;
                     }
                     db.write_block_hash(&mut batch, number, info.header.hash)?;
                     db.write_block_info(&mut batch, info)?;
@@ -1554,7 +1527,7 @@ impl Command {
                     .await?;
 
                 let mut batch = db.prepare_write_batch()?;
-                for mut info in infos {
+                for info in infos {
                     let number = info.header.number;
                     if let Some(stored) = Self::stored_hash(db, number)? {
                         if stored != info.header.hash {
@@ -1564,9 +1537,6 @@ impl Command {
                                 info.header.hash
                             );
                         }
-                    }
-                    if tempo {
-                        tempo::refresh_header(db, &mut info)?;
                     }
                     db.write_block_hash(&mut batch, number, info.header.hash)?;
                     db.write_block_info(&mut batch, info)?;
@@ -1642,7 +1612,6 @@ impl Command {
         mut parent_state_root: Option<H256>,
         end_block: u64,
         max_tasks: usize,
-        feed: tempo::Feed,
     ) -> Result<()> {
         let mut next_block = start_block;
         let read_bundle = !bundle_bucket.is_empty();
@@ -1661,7 +1630,7 @@ impl Command {
                 |block_info, block_diff| {
                     let tx = tx.clone();
                     async move {
-                        let block_data = Self::encode_block(block_info, block_diff, feed)?;
+                        let block_data = Self::encode_block(block_info, block_diff)?;
                         tx.send(block_data)
                             .await
                             .map_err(|_| anyhow::anyhow!("archive block writer channel closed"))
@@ -1707,7 +1676,6 @@ impl Command {
                 state_diff_key,
                 next_block,
                 Some(parent_state_root),
-                feed,
             )
             .await?;
             tx.send(block_data)
@@ -1739,7 +1707,6 @@ impl Command {
                             state_diff_key,
                             block_num,
                             None,
-                            feed,
                         )
                         .await
                     }
@@ -1771,7 +1738,6 @@ impl Command {
         state_diff_key: StateDiffKey,
         block_num: u64,
         parent_state_root: Option<H256>,
-        feed: tempo::Feed,
     ) -> Result<EncodedBlockData> {
         let mut last_error = String::new();
 
@@ -1786,7 +1752,6 @@ impl Command {
                 state_diff_key,
                 block_num,
                 parent_state_root,
-                feed,
             )
             .await
             {
@@ -1828,7 +1793,6 @@ impl Command {
         state_diff_key: StateDiffKey,
         block_num: u64,
         parent_state_root: Option<H256>,
-        feed: tempo::Feed,
     ) -> Result<EncodedBlockData> {
         let (block_info, block_diff) = if block_num == 0 {
             // Genesis block has no parent
@@ -1870,16 +1834,14 @@ impl Command {
             .await?
         };
 
-        Self::encode_block(block_info, block_diff, feed)
+        Self::encode_block(block_info, block_diff)
     }
 
     /// Pre-encode a fetched block for either archive writer backend.
     fn encode_block(
-        mut block_info: BlockInfo,
+        block_info: BlockInfo,
         block_diff: BlockStorageDiff,
-        feed: tempo::Feed,
     ) -> Result<EncodedBlockData> {
-        feed.prepare(&mut block_info, &block_diff)?;
         let block_num = block_info.header.number;
         let block_hash = block_info.header.hash;
 
@@ -1908,7 +1870,6 @@ impl Command {
             block_num,
             block_hash,
             block_info,
-            diff_parent_root: block_diff.parent_hash,
             accounts,
             storage,
             codes: block_diff.new_codes,

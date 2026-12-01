@@ -21,19 +21,16 @@ where
         Ok(Self { rpc_client, db })
     }
 
-    pub async fn init(&mut self, tempo: bool) -> Result<()> {
+    pub async fn init(&mut self) -> Result<()> {
         let debank_output = self
             .rpc_client
             .debank_block(BlockId::Number(BlockNumberOrTag::Number(0)))
             .await?;
         let HeaderInfo { inner: header, other } = debank_output.header;
-        let mut block_info = BlockInfo {
+        let block_info = BlockInfo {
             inner: Block::empty(header),
             other,
         };
-        if tempo {
-            leafage_evm_storage::tempo_projection::clear_coverage(&mut block_info);
-        }
         let block_diff: BlockStorageDiff =
             BlockStorageDiff::decode(&mut debank_output.state_diff.as_ref())?;
         self.db.update_block(block_info.clone(), block_diff)?;

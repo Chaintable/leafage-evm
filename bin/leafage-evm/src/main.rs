@@ -15,6 +15,7 @@ mod register;
 mod rewind;
 mod runner;
 mod standalone;
+mod tempo_seed;
 mod updater;
 mod utils;
 mod pprof;

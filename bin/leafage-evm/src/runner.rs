@@ -1,6 +1,6 @@
 use crate::{
     archive_clear_deleted, archive_init, archive_scan, archive_udt, archive_v4, compact,
-    db_migrate, force_compact, pipeline_export, put_code, rewind, standalone,
+    db_migrate, force_compact, pipeline_export, put_code, rewind, standalone, tempo_seed,
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -30,6 +30,8 @@ pub(crate) enum Commands {
     Standalone(standalone::Command),
     #[command(name = "db-migrate")]
     DBMigrate(db_migrate::Command),
+    /// Seed configurable account commitments in an offline Tempo snapshot
+    TempoSeed(tempo_seed::Command),
     /// Initialize archive database from S3 and RPC
     #[command(name = "archive-init")]
     ArchiveInit(archive_init::Command),
@@ -68,6 +70,7 @@ impl Commands {
         match self {
             Commands::Standalone(mut cmd) => cmd.run().await,
             Commands::DBMigrate(mut cmd) => cmd.run().await,
+            Commands::TempoSeed(cmd) => cmd.run(),
             Commands::ArchiveInit(mut cmd) => cmd.run().await,
             Commands::Compact(mut cmd) => cmd.run().await,
             Commands::ForceCompact(mut cmd) => cmd.run().await,

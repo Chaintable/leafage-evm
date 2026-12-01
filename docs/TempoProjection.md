@@ -15,20 +15,40 @@ Select a canonical block before activation and obtain the writer's exclusion pro
 | `stream_version` | Actual writer object stream version, as a nonempty string |
 | `proof` | Pre-T14 baseline account trie exclusion proof, as an array of hex-encoded RLP nodes |
 
-Pass `--tempo-projection-baseline <manifest.json>` to `archive-init` alongside its usual S3 arguments. Use the same manifest with `standalone --evm-type tempo --chain-cfg <chain-id>` on the resulting archive. A live Kafka/S3 updater checks the feed's chain ID and version. An offline standalone can serve the certified archive directly. The HTTP updater has no versioned projection feed.
+Run `archive-init` with its usual S3 arguments. It stores the writer's projection as ordinary storage. Supply `--tempo-projection-baseline <manifest.json>` to `standalone --evm-type tempo --chain-cfg <chain-id>` when serving the data.
 
-An existing post-T14 snapshot can be seeded from a complete trusted commitment export pinned to its tip. Use `commitments` in place of `proof`, containing a JSON object mapping `keccak256(raw20(account))` to its nonzero 32-byte commitment. Completeness is an assertion of the trusted export. The importer checks the pinned header and reconciles existing rows.
+### Serving an imported archive
 
-```sh
-leafage-evm db-migrate --src OLD --dst NEW --tempo-projection-baseline manifest.json
+For a trusted post-T14 baseline, replace `proof` with `commitments`, the complete map from hashed account keys to nonzero commitment words at the pinned block. An empty object denotes a verified empty set. Use the optional `archive` section to serve a contiguous interval beyond the baseline. For example, a range with one changed slot has the following shape (hex strings abbreviated).
+
+```json
+{
+  "archive": {
+    "end_block": 46790534,
+    "end_hash": "0x…",
+    "changes": { "0x…hashedSlot": [[46790337, "0x…newCommitment"]] }
+  }
+}
 ```
 
-Supply the usual source mode and storage engine flags when migrating an archive or an MDBX database. Serve the resulting snapshot with the same manifest. Certified history begins at the baseline. Subsequent blocks must connect by parent hash and match the writer diff's state roots. If a T14 request needs a commitment at an uncovered block, it returns a data-unavailable error. A covered account with no projection row reads as zero.
+Build this section from the complete sequence of canonical writer diffs after the baseline through `end_block`, inclusive. For each row in the reserved storage group, append its height and new 32-byte value under its already-hashed slot. Entries for each slot are ordered by height. Use an independently verified writer stream as the source. Two imports may have identical canonical blocks while only one contains every projection row.
+
+On open the Tempo reader checks the range's canonical ancestry. At query time it compares the actual local slot at the selected block with the value implied by the baseline and the sparse changes. Missing or stale data returns a data-unavailable error. A covered account without a commitment reads as zero. The archive contains the EVM state used for execution.
+
+### Restoring a snapshot and following the live feed
+
+Use the usual `db-migrate` command when copying a snapshot. To populate a legacy snapshot from a trusted complete commitment export, run the following command on the offline snapshot at the pinned block.
+
+```sh
+leafage-evm tempo-seed --db-path SNAPSHOT --db-type rocksdb --manifest manifest.json
+```
+
+The command checks the local head and existing rows, then writes missing slots in one batch. It also supports MDBX. Start `standalone` with the same manifest. A versioned Kafka/S3 updater checks the chain ID, stream version and each incoming transition. It stores `tempo-projection.key` in the database directory to authenticate its own coverage metadata across restarts. Keep the file with a backup of that database. Unversioned HTTP updates cannot establish coverage.
 
 ## Wire format
 
 Within the writer's existing six-field RLP diff, the storage group address is the 32-byte namespace. Each row contains the already-hashed account key and the commitment as a big-endian U256. The writer emits at most one nonempty group per block and one nonzero value per changed account. Account and code rows for the marker belong to the real account. Snapshot copying must preserve storage rows whose group has no corresponding account row.
 
-`standalone --evm-type tempo` attaches a `TempoStorage` view to the existing state tree. Its RPC handler reads the commitment from the block selected by the request. The live updater checks the parent before publishing the block, and `archive-init` performs the same check during ordered import. Snapshot seeding enumerates just the reserved namespace through a Tempo-specific reader.
+`standalone --evm-type tempo` attaches a `TempoStorage` view to the existing state tree. Its RPC handler reads the commitment from the block selected by the request. The live updater checks the parent before publishing the block. Snapshot seeding enumerates just the reserved namespace through a Tempo-specific reader.
 
 The projected commitment supports execution and historical queries. Native trie proofs and their account extensions come from the writer. This adapter serves Tempo L1. Independent Zone execution and native Nitro attestation verification are outside its supported scope.

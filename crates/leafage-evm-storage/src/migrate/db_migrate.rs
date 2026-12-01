@@ -1,5 +1,3 @@
-mod tempo;
-
 use crate::db::{BlockIterator, LatestStateDBIterator, StateDBProvider, StateDBWrite};
 use crate::db_impl::BulkColumn;
 use crate::db_impl::{
@@ -144,7 +142,8 @@ impl DBSource {
         Ok(())
     }
 
-    fn migrate_block_hashes(&self) -> anyhow::Result<()> {
+    fn migrate_block_info(&self) -> anyhow::Result<()> {
+        self.migrate_latest_block()?;
         let dst_db = self
             .dst
             .db_at(BlockId::Number(BlockNumberOrTag::Latest))?
@@ -195,11 +194,7 @@ impl DBSource {
     /// The scans drop accounts deleted at the tip and slots that are zero
     /// there. The batch path turns those into `delete_cf` calls, which is the
     /// same thing on a destination that never held the key.
-    fn migrate_bulk(
-        &self,
-        dst: &RocksDBStorage,
-        publish_head: impl FnOnce() -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+    fn migrate_bulk(&self, dst: &RocksDBStorage) -> anyhow::Result<()> {
         // Staged inside the destination so ingest moves the files in rather
         // than copying them across filesystems.
         let staging = dst.path().join(".migrate_sst");
@@ -283,7 +278,7 @@ impl DBSource {
             "migrated block hash done, count: {}", count
         );
 
-        publish_head()?;
+        self.migrate_latest_block()?;
         std::fs::remove_dir_all(&staging)?;
         Ok(())
     }
@@ -291,16 +286,13 @@ impl DBSource {
     pub fn migrate(&self) -> anyhow::Result<()> {
         info!(target = "migrate", "migrating all data...");
         match &self.dst {
-            MultiStorage::RocksDBState(dst) => {
-                self.migrate_bulk(dst, || self.migrate_latest_block())?
-            }
+            MultiStorage::RocksDBState(dst) => self.migrate_bulk(dst)?,
             // MDBX has no SstFileWriter; it keeps the batch path.
             _ => {
                 self.migrate_account()?;
                 self.migrate_code()?;
                 self.migrate_storage()?;
-                self.migrate_latest_block()?;
-                self.migrate_block_hashes()?;
+                self.migrate_block_info()?;
             }
         }
         info!(target = "migrate", "migrated all data done");

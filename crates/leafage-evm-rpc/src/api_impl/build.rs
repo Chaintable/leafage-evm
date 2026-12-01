@@ -481,7 +481,7 @@ where
             }
             MultiChainCfgEnv::Tempo(env) => {
                 if let Some(storage) = self.tempo_storage {
-                    let projection = Projection::for_chain(env.chain_id, tempo_projection::config_commitment);
+                    let projection = Projection::for_chain(env.chain_id, tempo_projection::ProjectionState::config_commitment);
                     run_chain_setup!(storage, env, projection, |_api| {})
                 } else {
                     let projection = Projection::for_chain(env.chain_id, super::tempo::uncovered_commitment);

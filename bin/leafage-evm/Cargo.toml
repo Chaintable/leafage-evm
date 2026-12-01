@@ -13,6 +13,7 @@ leafage-evm-storage.workspace = true
 leafage-evm-types.workspace = true
 leafage-evm-rpc.workspace = true
 leafage-evm-chains.workspace = true
+tempfile = "3"
 anyhow.workspace = true
 jsonrpsee.workspace = true
 tokio.workspace = true
