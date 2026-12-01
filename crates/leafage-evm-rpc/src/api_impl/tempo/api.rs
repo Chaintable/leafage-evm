@@ -1,5 +1,6 @@
 use crate::api_impl::core::{
-    ApiCore, EvmExecutor, GasFeeHandler, GetTransactionError, ToJsonRpcError, TxSetter,
+    ApiCore, EvmExecutor, GasFeeHandler, GetTransactionError, SimulationFormatter, ToJsonRpcError,
+    TxSetter,
 };
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::ApiImpl;
@@ -104,6 +105,12 @@ type TempoApiImpl<DB> =
     ApiImpl<DB, TempoHardfork, TempoEvmCustomConfig<<DB as EvmStorageRead>::StateDB>>;
 
 impl<DB: EvmStorageRead> TempoApiImpl<DB> {
+    fn is_t14(&self, block: &BlockEnv) -> bool {
+        self.evm_cfg.custom_cfg.as_ref().is_some_and(|cfg| {
+            TempoHardfork::for_chain(cfg.chain_id, block.timestamp.saturating_to()).is_t14()
+        })
+    }
+
     fn cfg_for_call(&self, block_env: &BlockEnv) -> revm::context::CfgEnv<TempoHardfork> {
         let mut cfg = self.evm_cfg.cfg.clone();
         // RPC zero means unlimited, not a literal zero REVM validation cap.
@@ -493,6 +500,15 @@ fn resolve_fee_payer(
     Ok(Some(payer))
 }
 
+/// Independent calls discard their temporary changes, including on unwind.
+struct CommitmentCheckpoint(usize);
+
+impl Drop for CommitmentCheckpoint {
+    fn drop(&mut self) {
+        leafage_evm_chains::tempo::commitment::revert(self.0);
+    }
+}
+
 impl<DB> EvmExecutor for TempoApiImpl<DB>
 where
     DB: EvmStorageRead + Sync + Send + 'static,
@@ -859,10 +875,13 @@ where
         let db = Vcv2CodeInjector::new(state, self.evm_cfg.cfg.chain_id, ts);
         let wrap_database_ref = WrapDatabaseRef(db);
         let mut evm = TempoEvm::new(evm_env, wrap_database_ref, NoOpInspector {}, false);
-        let checkpoint = leafage_evm_chains::tempo::commitment::checkpoint();
-        let result = evm.transact(tx).map(|res| res.result.into());
-        leafage_evm_chains::tempo::commitment::revert(checkpoint);
-        result
+        let _restore = CommitmentCheckpoint(leafage_evm_chains::tempo::commitment::checkpoint());
+        evm.transact(tx).map(|res| res.result.into())
+    }
+
+    fn simulation_formatter(&self, block: &BlockEnv) -> Option<SimulationFormatter<HaltReason>> {
+        self.is_t14(block)
+            .then_some(super::events::simulation_result)
     }
 
     fn inspect_tx_commit<StateDB, R, F>(
@@ -927,6 +946,31 @@ where
         Some(leafage_evm_chains::tempo::VIRTUAL_BALANCE)
     }
 
+    fn prepare_estimate_request(&self, block: &BlockEnv, request: &mut CallRequest) -> u64 {
+        use alloy::primitives::{Signature, U256};
+
+        if !self.is_t14(block) {
+            return 0;
+        }
+        let marker = Signature::new(U256::ZERO, U256::ZERO, false);
+        if request
+            .other
+            .get_deserialized::<Signature>("feePayerSignature")
+            .and_then(Result::ok)
+            != Some(marker)
+        {
+            return 0;
+        }
+        // With an unspecified sponsor the writer reserves a cold account access
+        // and estimates the remaining gas as a transaction with no payer.
+        const COLD_ACCOUNT_ACCESS: u64 = 2_600;
+        request.other.remove("feePayerSignature");
+        request.gas = request
+            .gas
+            .map(|gas| gas.saturating_sub(COLD_ACCOUNT_ACCESS));
+        COLD_ACCOUNT_ACCESS
+    }
+
     fn gas_allowance<StateDB: DatabaseRef>(
         &self,
         _request: &CallRequest,
@@ -975,8 +1019,32 @@ impl<DB> ApiCore for TempoApiImpl<DB>
 where
     DB: EvmStorageRead + Sync + Send + 'static,
 {
-    fn tempo_config(&self) -> Option<&TempoEvmCustomConfig<DB::StateDB>> {
-        self.evm_cfg.custom_cfg.as_ref()
+    fn check_public_addresses(
+        &self,
+        addresses: impl IntoIterator<Item = alloy::primitives::Address>,
+    ) -> RpcResult<()> {
+        if let Some(config) = &self.evm_cfg.custom_cfg {
+            config.check_addresses(addresses)?;
+        }
+        Ok(())
+    }
+
+    fn request_scope(
+        &self,
+        state: &DB::StateDB,
+        block: &std::sync::Arc<BlockInfo>,
+        requests: &[CallRequest],
+        is_multicall: bool,
+    ) -> RpcResult<impl crate::api_impl::core::RequestScope> {
+        let Some(config) = &self.evm_cfg.custom_cfg else {
+            return Ok(None);
+        };
+        if is_multicall {
+            config.check_multicall_requests(requests)?;
+        } else {
+            config.check_addresses(requests.iter().flat_map(super::request_addresses))?;
+        }
+        Ok(Some(config.pin(state, block)))
     }
 }
 

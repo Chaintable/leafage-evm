@@ -18,14 +18,15 @@ use leafage_evm_chains::rsk::RskHardfork;
 use leafage_evm_chains::tempo::hardfork::TempoHardfork;
 use leafage_evm_storage::EvmStorageRead;
 use leafage_evm_types::{
-    BlockEnv, BlockId, BlockInfo, CallRequest, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId, H256,
+    BlockEnv, BlockId, BlockInfo, CallRequest, CfgEnv, DebankBlock, DebankSingleSimulateResult,
+    MainnetSpecId, OpSpecId, H256,
 };
 use revm::context::result::{EVMError, InvalidTransaction};
 use revm::context::result::{ExecutionResult, HaltReason};
 use revm::context::Transaction as TransactionTrait;
 use revm::primitives::{eip7825, hardfork::SpecId as EthSpecId};
 use revm::{DatabaseCommit, DatabaseRef};
-use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
+use revm_inspectors::tracing::{CallTraceArena, TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -67,28 +68,34 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
     }
 }
 
+/// Per-request execution context shared by multicall workers. Enter it on the
+/// thread that runs the EVM and keep the guard alive for the synchronous work.
+pub(crate) trait RequestScope: Clone + Send + 'static {
+    fn enter(&self) -> impl Sized + 'static {}
+}
+
+impl RequestScope for () {}
+
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
-    fn tempo_config(
+    fn request_scope(
         &self,
-    ) -> Option<&super::tempo::api::TempoEvmCustomConfig<<Self::DB as EvmStorageRead>::StateDB>>
+        _state: &<Self::DB as EvmStorageRead>::StateDB,
+        _block: &Arc<BlockInfo>,
+        _requests: &[CallRequest],
+        _is_multicall: bool,
+    ) -> RpcResult<impl RequestScope>
     where
         Self::DB: EvmStorageRead,
     {
-        None
+        Ok(())
     }
 
     fn check_public_addresses(
         &self,
-        addresses: impl IntoIterator<Item = alloy::primitives::Address>,
-    ) -> RpcResult<()>
-    where
-        Self::DB: EvmStorageRead,
-    {
-        if let Some(tempo) = self.tempo_config() {
-            tempo.check_addresses(addresses)?;
-        }
+        _addresses: impl IntoIterator<Item = alloy::primitives::Address>,
+    ) -> RpcResult<()> {
         Ok(())
     }
 }
@@ -166,6 +173,11 @@ pub(crate) trait GasFeeHandler: Sync + Send + 'static {
             .checked_div(alloy::primitives::U256::from(tx.gas_price()))
             .unwrap_or_default()
             .saturating_to::<u64>())
+    }
+
+    /// Prepare a gas-estimation request and return any gas reserved outside its probes.
+    fn prepare_estimate_request(&self, _block: &BlockEnv, _request: &mut CallRequest) -> u64 {
+        0
     }
 
     fn estimate_l1_overhead<StateDB>(
@@ -264,6 +276,13 @@ pub(crate) trait EvmExecutor: Sync + Send + 'static {
         f(&mut |tx| self.transact(block_env, state.clone(), tx))
     }
 
+    fn simulation_formatter(
+        &self,
+        _block: &BlockEnv,
+    ) -> Option<SimulationFormatter<Self::EvmHaltReason>> {
+        None
+    }
+
     fn inspect_tx_commit<StateDB, R, F>(
         &self,
         block_env: &BlockEnv,
@@ -280,6 +299,10 @@ pub(crate) trait EvmExecutor: Sync + Send + 'static {
         StateDB::Error: Sync + Send + 'static,
         F: FnOnce(TracingInspector) -> R;
 }
+
+/// Builds a chain-specific simulation response from the execution and its call trace.
+pub(crate) type SimulationFormatter<H> =
+    fn(H256, CallTraceArena, ExecutionResult<H>, &mut u32) -> DebankSingleSimulateResult;
 
 /// One read-only call of a [`EvmExecutor::with_call_executor`] run.
 pub(crate) type CallExecutor<'a, E, StateDB> = dyn FnMut(

@@ -1,5 +1,7 @@
 use crate::api::EthApiServer;
-use crate::api_impl::core::{Api, ApiCore, GetHaltReason, GetTransactionError, ToJsonRpcError};
+use crate::api_impl::core::{
+    Api, ApiCore, GetHaltReason, GetTransactionError, RequestScope, ToJsonRpcError,
+};
 use crate::api_impl::utils;
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err, rpc_error_with_code};
 use alloy::rpc::types::state::StateOverride;
@@ -23,7 +25,7 @@ use tracing::error;
 /// The account an ERC-20 `balanceOf(address)` call asks about: the low 20
 /// bytes of the word after the selector. `None` when the calldata is shorter
 /// than that; it may be longer.
-pub(super) fn balance_of_account(data: &[u8]) -> Option<Address> {
+fn balance_of_account(data: &[u8]) -> Option<Address> {
     data.get(16..36).map(Address::from_slice)
 }
 
@@ -74,10 +76,10 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let tempo = self.inner.tempo_config();
-        let _commitments = tempo
-            .map(|cfg| cfg.call_scope(&state, &block, std::slice::from_ref(&request)))
-            .transpose()?;
+        let _guard = self
+            .inner
+            .request_scope(&state, &block, std::slice::from_ref(&request), false)?
+            .enter();
         let mut block_env = block_env_from_block(&block);
         let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
         if let Some(overrides) = block_overrides {
@@ -277,12 +279,10 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let _commitments = if let Some(tempo) = self.inner.tempo_config() {
-            tempo.check_multicall_requests(&requests)?;
-            Some(tempo.scope(&state, &block))
-        } else {
-            None
-        };
+        let _guard = self
+            .inner
+            .request_scope(&state, &block, &requests, true)?
+            .enter();
         let state = self.inner.wrap_storage(state.clone());
         let block_env = block_env_from_block(&block);
         let mut stats = MultiCallStats {

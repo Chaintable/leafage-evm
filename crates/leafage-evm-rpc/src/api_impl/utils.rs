@@ -239,29 +239,26 @@ where
     Ok(())
 }
 
-pub(super) enum DebankTraceOrLog {
+enum DebankTraceOrLog {
     Trace(DebankTraceNode),
     Log(DebankEvent),
 }
 
-pub(super) struct DebankTraceNode {
-    pub(super) trace: DebankTrace,
-    pub(super) children: Vec<DebankTraceOrLog>,
-    pub(super) success: bool,
+struct DebankTraceNode {
+    trace: DebankTrace,
+    children: Vec<DebankTraceOrLog>,
 }
 
-pub(super) fn build_trace_node(
+fn build_trace_node(
     tx_id: H256,
     parent_trace_id: String,
     pos_in_parent_trace: usize,
     node: &CallTraceNode,
-    nodes: &[CallTraceNode],
-    include_reverted: bool,
+    nodes: &Vec<CallTraceNode>,
 ) -> DebankTraceNode {
     let mut debank_node = DebankTraceNode {
         trace: node.into(),
         children: Vec::new(),
-        success: node.trace.success,
     };
 
     debank_node.trace.parent_trace_id = parent_trace_id;
@@ -275,7 +272,7 @@ pub(super) fn build_trace_node(
         match &pos {
             TraceMemberOrder::Call(i) => {
                 let child_node = &nodes[node.children[*i]];
-                if !include_reverted && !child_node.trace.success {
+                if !child_node.trace.success {
                     continue;
                 }
                 let child_trace = build_trace_node(
@@ -284,9 +281,8 @@ pub(super) fn build_trace_node(
                     debank_node.children.len(),
                     child_node,
                     nodes,
-                    include_reverted,
                 );
-                if child_trace.success && child_trace.trace.storage_change {
+                if child_trace.trace.storage_change {
                     debank_node.trace.storage_change = true;
                 }
                 debank_node
@@ -336,7 +332,7 @@ pub(crate) fn build_debank_traces(
     if nodes.is_empty() {
         return (vec![], vec![]);
     }
-    let mut top = build_trace_node(tx_id, "".to_string(), 0, &nodes[0], &nodes, false);
+    let mut top = build_trace_node(tx_id, "".to_string(), 0, &nodes[0], &nodes);
     let mut traces = vec![];
     let mut events = vec![];
     finish_build_traces(&mut top, &mut traces, &mut events);
