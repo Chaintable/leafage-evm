@@ -66,6 +66,12 @@ pub const ESTIMATE_GAS_ERROR_RATIO: f64 = 0.015;
 type MulticallDb<C> =
     utils::RequestCacheDB<EvmStorageWrapper<<<C as ApiBase>::DB as EvmStorageRead>::StateDB>>;
 
+#[derive(Clone)]
+struct MulticallState<S> {
+    db: S,
+    commitments: Option<super::tempo::CommitmentReader>,
+}
+
 impl<C> Api<C> {
     pub fn new(core: C) -> Self {
         Self {
@@ -518,14 +524,14 @@ where
 
     fn debank_single_call_from_state_impl_inner(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
+        state: &MulticallState<<C::DB as EvmStorageRead>::StateDB>,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
         exec: &mut CallExecutor<'_, C, &MulticallDb<C>>,
         request: CallRequest,
     ) -> RpcResult<DebankSingleCallResult> {
-        let _commitments = self.inner.state_projection().map(|p| p.scope(state));
+        let _commitments = state.commitments.as_ref().map(|reader| reader.scope());
         let start = std::time::Instant::now();
 
         // Collect ERC20 token address if token_collector is enabled
@@ -540,7 +546,7 @@ where
                 if *address == *utils::NATIVE_TOKEN_SENTINEL {
                     let mut res = Self::debank_eth_erc20_handle(
                         &block.header,
-                        self.inner.wrap_storage(state.clone()),
+                        self.inner.wrap_storage(state.db.clone()),
                         request,
                     );
                     res.time_cost = start.elapsed().as_secs_f64();
@@ -673,9 +679,12 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        if let Some(projection) = self.inner.state_projection() {
+        let commitments = if let Some(projection) = self.inner.state_projection() {
             projection.check_multicall_requests(&requests)?;
-        }
+            Some(projection.pin(&state, &block))
+        } else {
+            None
+        };
         let mut stats = DebankMultiCallStats {
             block_num: block.header.number,
             block_time: block.header.timestamp,
@@ -707,6 +716,10 @@ where
         if cache_db.db.supports_batched_reads() {
             Self::prefetch_multi_call_accounts(&requests, &mut cache_db, &cancel_token);
         }
+        let state = MulticallState {
+            db: state,
+            commitments,
+        };
         if workers > 1 {
             let results = self.debank_multi_call_parallel(
                 &handle,
@@ -757,7 +770,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn multicall_worker_loop(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
+        state: &MulticallState<<C::DB as EvmStorageRead>::StateDB>,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
@@ -807,7 +820,7 @@ where
     /// failure mask this call exactly as the serial loop does.
     fn multicall_run_call_catching_panic(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
+        state: &MulticallState<<C::DB as EvmStorageRead>::StateDB>,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
@@ -850,7 +863,7 @@ where
     fn debank_multi_call_parallel(
         &self,
         handle: &tokio::runtime::Handle,
-        state: &<C::DB as EvmStorageRead>::StateDB,
+        state: &MulticallState<<C::DB as EvmStorageRead>::StateDB>,
         block: &Arc<BlockInfo>,
         block_env: &BlockEnv,
         base_db: CacheDB<EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>>,
@@ -1069,11 +1082,11 @@ where
         cancel_token: CancellationToken,
     ) -> RpcResult<DebankSimulateResp> {
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
-        let projection = self.inner.state_projection();
-        let _commitments = projection.map(|p| p.call_scope(&state, &txs)).transpose()?;
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
+        let projection = self.inner.state_projection();
+        let _commitments = projection.map(|p| p.call_scope(&state, &block, &txs)).transpose()?;
         let mut block_env = block_env_from_block(&block);
         let mut stats = DebankSimulateStats {
             block_num: block.header.number,
@@ -1402,13 +1415,13 @@ where
         cancel_token: CancellationToken,
     ) -> RpcResult<U256> {
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
-        let projection = self.inner.state_projection();
-        let _commitments = projection
-            .map(|p| p.call_scope(&state, std::slice::from_ref(&request)))
-            .transpose()?;
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
+        let projection = self.inner.state_projection();
+        let _commitments = projection
+            .map(|p| p.call_scope(&state, &block, std::slice::from_ref(&request)))
+            .transpose()?;
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
         let mut block_env = block_env_from_block(&block);

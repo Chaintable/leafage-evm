@@ -216,17 +216,6 @@ impl StateDBProvider for MultiStorage {
     }
 }
 
-impl crate::tempo_projection::ProjectionSlots for MultiStateDB {
-    fn projection_slots(&self) -> Result<Vec<(H256, U256)>, StorageError> {
-        match self {
-            Self::RocksDBState(db) => db.projection_slots(),
-            Self::RocksDBArchive(db) => db.projection_slots(),
-            Self::MDBXState(db) => db.projection_slots(),
-            Self::MDBXArchive(db) => db.projection_slots(),
-        }
-    }
-}
-
 impl StateDBRead for MultiStateDB {
     fn read_account(&self, address: H256) -> Result<Option<NewAccount>, StorageError> {
         match self {

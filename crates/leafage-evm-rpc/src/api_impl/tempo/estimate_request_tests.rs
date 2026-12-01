@@ -26,17 +26,23 @@ pub(super) struct EstimateState {
     storage: HashMap<(B256, B256), U256>,
 }
 
-impl leafage_evm_storage::tempo_projection::ProjectionState for EstimateState {
-    fn config_commitment(&self, chain_id: u64, account: Address) -> anyhow::Result<B256> {
-        use leafage_evm_storage::tempo_projection::activation;
-        if activation(chain_id).is_some_and(|time| self.block.header.timestamp < time) {
-            return Ok(B256::ZERO);
+impl EstimateState {
+    pub(super) fn projection() -> crate::api_impl::tempo::Projection<Self> {
+        use crate::api_impl::tempo::{CommitmentReader, Projection};
+        Projection {
+            chain_id: 4217,
+            pin: Arc::new(|state: &Self, block| {
+                let state = state.clone();
+                let pre_t14 = block.header.timestamp < 1_796_742_000;
+                CommitmentReader(Arc::new(move |account| {
+                    if pre_t14 {
+                        return Ok(B256::ZERO);
+                    }
+                    anyhow::ensure!(state.covered_t14, "Tempo projection coverage unavailable");
+                    Ok(state.storage(NAMESPACE, keccak256(account))?.into())
+                }))
+            }),
         }
-        anyhow::ensure!(
-            self.covered_t14 && chain_id == 4217,
-            "Tempo projection coverage unavailable"
-        );
-        Ok(self.storage(NAMESPACE, keccak256(account))?.into())
     }
 }
 
@@ -532,34 +538,81 @@ async fn t14_simulation_rpc_orders_handler_and_frame_events() {
 
 #[test]
 fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
-    use crate::api_impl::tempo::{uncovered_commitment, Projection};
+    use crate::api_impl::tempo::Projection;
     use leafage_evm_chains::tempo::commitment;
-    use leafage_evm_storage::tempo_projection::activation;
 
     let account = Address::repeat_byte(0x11);
-    let fork = activation(4217).unwrap();
-    let projection = Projection::for_chain(4217, uncovered_commitment).unwrap();
+    let fork = 1_796_742_000;
+    let projection = Projection::new(4217, EstimateState::default(), None).unwrap();
     let mut state = EstimateState::default();
     state
         .storage
         .insert((NAMESPACE, keccak256(account)), U256::from(91));
     state.block.header.timestamp = fork - 1;
     {
-        let _scope = projection.scope(&state);
+        let _scope = projection.scope(&state, &state.block_info_arc().unwrap());
         assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
     }
     state.block.header.timestamp = fork;
-    let _scope = projection.scope(&state);
+    let _scope = projection.scope(&state, &state.block_info_arc().unwrap());
     assert!(commitment::read(account)
         .unwrap_err()
         .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
+}
+
+#[test]
+fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Result<()> {
+    use crate::api_impl::tempo::Projection;
+    use leafage_evm_chains::tempo::commitment;
+
+    let owner = Address::repeat_byte(0x11);
+    let hash = B256::repeat_byte(0xa0);
+    let value = B256::with_last_byte(91);
+    let mut state = EstimateState::default();
+    state.block.header.hash = hash;
+    state.block.header.timestamp = 1_796_742_000;
+    state
+        .storage
+        .insert((NAMESPACE, keccak256(owner)), U256::from(91));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("coverage.json");
+    let mut anchor = json!({
+        "chain_id":4217, "block_number":0, "block_hash":hash, "state_root":state.block.header.state_root,
+        "stream_version":"t14", "projection_version":1, "namespace":NAMESPACE,
+        "commitments":{(keccak256(owner).to_string()):value}
+    });
+    std::fs::write(&path, serde_json::to_vec(&anchor)?)?;
+    let projection = Projection::new(4217, state.clone(), Some(path.clone())).unwrap();
+    let block = state.block_info_arc()?;
+    let request = projection.pin(&state, &block);
+    {
+        let _scope = request.scope();
+        assert_eq!(commitment::read(owner).unwrap(), value);
+    }
+    anchor["commitments"] = json!({});
+    let next = dir.path().join("next");
+    std::fs::write(&next, serde_json::to_vec(&anchor)?)?;
+    std::fs::rename(next, path)?;
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let _scope = request.scope();
+            assert_eq!(commitment::read(owner).unwrap(), value);
+        });
+        threads.spawn(|| {
+            let _scope = projection.scope(&state, &block);
+            assert!(commitment::read(owner)
+                .unwrap_err()
+                .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
+        });
+    });
+    Ok(())
 }
 
 #[tokio::test]
 async fn ethereum_rpc_with_tempo_chain_id_preserves_estimate_events_and_block_fields() {
     use crate::api_impl::api_impl::NoneEvmCustomConfig;
     use alloy::primitives::bytes;
-    use leafage_evm_storage::tempo_projection::COVERAGE_FIELD;
+    const COVERAGE_FIELD: &str = "_leafageTempoProjectionV1";
     use leafage_evm_types::MainnetSpecId;
     use revm::state::AccountInfo;
 

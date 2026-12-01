@@ -3463,12 +3463,6 @@ impl StateDB {
     }
 }
 
-impl crate::tempo_projection::ProjectionSlots for StateDB {
-    fn projection_slots(&self) -> Result<Vec<(H256, U256)>, Error> {
-        self.storage_slots(crate::tempo_projection::NAMESPACE)
-    }
-}
-
 impl StateDBRead for StateDB {
     fn read_account(&self, address: H256) -> Result<Option<NewAccount>, Error> {
         disable_perf_counters();

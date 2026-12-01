@@ -25,16 +25,12 @@ use jsonrpsee::{
 use leafage_evm_chains::arc::ARC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::bsc::mainnet::BSC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
-use leafage_evm_storage::{
-    tempo_projection::{self, TempoStorage},
-    ApeYieldStorage, BlockIndex, EvmStorageRead, MultiStorage,
-};
+use leafage_evm_storage::{ApeYieldStorage, BlockIndex, EvmStorageRead};
 use leafage_evm_types::{Address, DebankBlock, DebankErrorCode, DebankTransaction, PreErrorCode};
 use std::time::Duration;
 use tracing::{error, warn};
 
 pub struct ApiBuilder<DB> {
-    tempo_storage: Option<std::sync::Arc<TempoStorage<MultiStorage>>>,
     db: DB,
     cfg: MultiChainCfgEnv,
     ovm_address: Option<Address>,
@@ -68,7 +64,6 @@ where
         Self {
             db,
             cfg,
-            tempo_storage: None,
             ovm_address: None,
             #[cfg(target_os = "linux")]
             interceptor_cfg: None,
@@ -89,14 +84,6 @@ where
             state_read_concurrency: 0,
             multicall_parallelism: 0,
         }
-    }
-
-    pub fn with_tempo_storage(
-        mut self,
-        storage: std::sync::Arc<TempoStorage<MultiStorage>>,
-    ) -> Self {
-        self.tempo_storage = Some(storage);
-        self
     }
 
     pub fn with_ovm_address(mut self, ovm_address: Option<Address>) -> Self {
@@ -480,13 +467,8 @@ where
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
             MultiChainCfgEnv::Tempo(env) => {
-                if let Some(storage) = self.tempo_storage {
-                    let projection = Projection::for_chain(env.chain_id, tempo_projection::ProjectionState::config_commitment);
-                    run_chain_setup!(storage, env, projection, |_api| {})
-                } else {
-                    let projection = Projection::for_chain(env.chain_id, super::tempo::uncovered_commitment);
-                    run_chain_setup!(env, projection)
-                }
+                let projection = Projection::from_env(env.chain_id, self.db.clone());
+                run_chain_setup!(env, projection)
             }
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
