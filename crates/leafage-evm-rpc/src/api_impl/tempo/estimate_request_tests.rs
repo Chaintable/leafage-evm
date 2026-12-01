@@ -339,6 +339,70 @@ async fn review_signed_sponsor_estimate_dispatch_uses_state_nonce_without_fallba
     handle.stopped().await;
 }
 
+// In a disposable source copy set projection::NAMESPACE to keccak256([0x11; 20]),
+// then run this test with cargo test -p leafage-evm-rpc --lib routed_collision -- --ignored.
+#[tokio::test]
+#[ignore = "requires a test namespace with a known address preimage"]
+async fn routed_collision_is_rejected_before_historical_or_upstream_rpc() {
+    use crate::api_impl::tempo::projection;
+
+    let collision = Address::repeat_byte(0x11);
+    assert_eq!(keccak256(collision), projection::NAMESPACE);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let client = jsonrpsee::http_client::HttpClientBuilder::default()
+        .build(format!("http://{}", server.local_addr().unwrap()))
+        .unwrap();
+    let mut peer = jsonrpsee::RpcModule::new(calls.clone());
+    let methods = ["contractMultiCall", "simulateTransactions", "estimateGas"];
+    for method in methods {
+        peer.register_method(method, |_, hits, _| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            "unexpected request"
+        })
+        .unwrap();
+    }
+    let server = server.start(peer);
+
+    for forward in [false, true] {
+        let mut core = tests::review_api();
+        core.db.block.header.number = 100;
+        core.historical_client = Some(client.clone());
+        core.historical_height = Some(101);
+        core.upstream_client = Some(client.clone());
+        core.forward_simulate = forward;
+        core.forward_estimategas = forward;
+        let rpc = DebankApiServer::into_rpc(Api::new(core));
+        let block = json!({"block_id": "0x64", "type": "Equals"});
+        let tx = json!({"from": collision, "to": Address::repeat_byte(0x22)});
+        for method in methods {
+            let request = if method == "estimateGas" {
+                tx.clone()
+            } else {
+                json!([tx])
+            };
+            let raw = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":[request, block]});
+            let (reply, _) = rpc.raw_json_request(&raw.to_string(), 1).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(
+                reply["error"],
+                json!({"code":-39005, "message":"TEMPO_PROJECTION_NAMESPACE_COLLISION"}),
+                "{method} forward={forward}: {reply}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{method} forward={forward}"
+            );
+        }
+    }
+    server.stop().unwrap();
+    server.stopped().await;
+}
+
 #[tokio::test]
 async fn upstream_forwarding_simulate_and_estimate_gas() {
     let simulate_calls = Arc::new(AtomicUsize::new(0));
