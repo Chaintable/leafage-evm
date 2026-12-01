@@ -717,6 +717,19 @@ async fn t14_unspecified_fee_payer_reserves_cold_access_within_the_request_gas_l
     );
     let (_manifest, db) = state.certified();
     core.db = db;
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let mut historical = jsonrpsee::RpcModule::new(());
+    historical.register_method("estimateGas", |params, _, _| {
+        let args: Vec<serde_json::Value> = params.parse()?;
+        assert_eq!(args[0]["gas"], "0x5c2f");
+        assert_eq!(args[0]["feePayerSignature"], json!(Signature::new(U256::ZERO, U256::ZERO, false)));
+        Ok::<_, jsonrpsee::types::ErrorObjectOwned>(U256::from(777))
+    }).unwrap();
+    let server = server.start(historical);
+    core.historical_client = Some(jsonrpsee::http_client::HttpClientBuilder::default().build(url).unwrap());
+    core.historical_height = Some(100);
     let module = test_rpc(Api::new(core));
     let estimate = |cap: u64, sponsored: bool| {
         let module = &module;
@@ -739,6 +752,19 @@ async fn t14_unspecified_fee_payer_reserves_cold_access_within_the_request_gas_l
     assert_eq!(sponsored["result"], json!("0x5c30"), "{sponsored}");
     let insufficient = estimate(23_599, true).await;
     assert!(insufficient.get("error").is_some(), "{insufficient}");
+
+    // The same locally insufficient request with a historical selector must be forwarded
+    // with its original gas cap and marker, and return the remote estimate verbatim.
+    let raw = json!({"jsonrpc":"2.0","id":1,"method":"estimateGas","params":[
+        {"from": caller, "to": Address::repeat_byte(0x44), "gas":"0x5c2f",
+         "feePayerSignature":Signature::new(U256::ZERO,U256::ZERO,false)},
+        {"block_id":"0x0","type":"Equals"}
+    ]});
+    let (reply, _) = module.raw_json_request(&raw.to_string(), 1).await.unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"], json!("0x309"), "{reply}");
+    server.stop().unwrap();
+
 }
 
 #[tokio::test]
