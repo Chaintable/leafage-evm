@@ -396,28 +396,6 @@ impl FlattenedLayerView {
         EMPTY.clone()
     }
 
-    pub(crate) fn diff_layers(&self) -> impl Iterator<Item = &DiffLayer> {
-        self.layers.iter().map(|layer| layer.unwrap_diff_layer())
-    }
-
-    /// Reattach a sibling view at its durable checkpoint without replaying
-    /// the layer that has already reached disk. Existing read views retain
-    /// their immutable layer slices.
-    pub(crate) fn head_above_checkpoint(&self, hash: H256) -> Arc<LinkedDiffLayer> {
-        let position = self
-            .diff_layers()
-            .position(|layer| layer.block_info.header.hash == hash);
-        match position {
-            Some(0) => self.terminal.clone(),
-            Some(i) => {
-                let child = self.layers[i - 1].unwrap_diff_layer();
-                *child.next.write().unwrap() = self.terminal.clone();
-                self.head().clone()
-            }
-            None => self.head().clone(),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn diff_layer_count(&self) -> usize {
         self.layers.len()

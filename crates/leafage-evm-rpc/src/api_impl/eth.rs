@@ -71,13 +71,13 @@ where
         }
 
         let state = self.resolve_state(block_id)?;
-        let projection = self.inner.state_projection();
-        let _commitments = projection
-            .map(|p| p.call_scope(&state, std::slice::from_ref(&request)))
-            .transpose()?;
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
+        let projection = self.inner.state_projection();
+        let _commitments = projection
+            .map(|p| p.call_scope(&state, &block, std::slice::from_ref(&request)))
+            .transpose()?;
         let mut block_env = block_env_from_block(&block);
         let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
         if let Some(overrides) = block_overrides {
@@ -279,7 +279,7 @@ where
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let _commitments = if let Some(projection) = self.inner.state_projection() {
             projection.check_multicall_requests(&requests)?;
-            Some(projection.scope(&state))
+            Some(projection.scope(&state, &block))
         } else {
             None
         };
@@ -420,10 +420,7 @@ where
             .map_err(|e| block_lookup_err(block_id, e))?
             .or_else(|| self.block_zero_fallback(block_id))
             .ok_or_else(|| self.block_unavailable_err(block_id))?;
-        let mut value = serde_json::to_value(block).map_err(|e| internal_rpc_err(e.to_string()))?;
-        if let Some(projection) = self.inner.state_projection() {
-            projection.public_block(&mut value);
-        }
+        let value = serde_json::to_value(block).map_err(|e| internal_rpc_err(e.to_string()))?;
         Ok(Some(value))
     }
 

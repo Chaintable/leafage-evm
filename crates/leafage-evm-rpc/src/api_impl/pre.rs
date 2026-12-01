@@ -60,7 +60,7 @@ where
         let _commitments = self
             .inner
             .state_projection()
-            .map(|projection| projection.call_scope(&state, std::slice::from_ref(&request)))
+            .map(|projection| projection.call_scope(&state, &block, std::slice::from_ref(&request)))
             .transpose()?;
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
 
@@ -138,7 +138,7 @@ where
         let _commitments = self
             .inner
             .state_projection()
-            .map(|projection| projection.call_scope(&state, &txs))
+            .map(|projection| projection.call_scope(&state, &block, &txs))
             .transpose()?;
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
         let mut tx_index: u64 = 0;

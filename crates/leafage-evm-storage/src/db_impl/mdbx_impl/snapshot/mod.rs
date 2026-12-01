@@ -393,36 +393,6 @@ pub struct StateDB {
     dbis: Arc<HashMap<&'static str, u32>>,
 }
 
-impl crate::tempo_projection::ProjectionSlots for StateDB {
-    fn projection_slots(&self) -> Result<Vec<(H256, U256)>, Error> {
-        let address = crate::tempo_projection::NAMESPACE;
-        let dbi = self.dbis[StorageTable::AddressToStorage.to_str()];
-        let mut cursor = self
-            .txn
-            .cursor_with_dbi(dbi)
-            .map_err(|e| Error::UnSupported(e.to_string()))?;
-        let mut slots = Vec::new();
-        let map_error = |e: libmdbx::Error| Error::UnSupported(e.to_string());
-        let mut row = cursor
-            .set_range::<Vec<u8>, Vec<u8>>(address.as_slice())
-            .map_err(map_error)?;
-        while let Some((key, value)) = row {
-            if !key.starts_with(address.as_slice()) {
-                break;
-            }
-            if key.len() != 64 || value.len() != 32 {
-                return Err(Error::UnSupported("invalid snapshot storage row".into()));
-            }
-            let value = U256::from_be_slice(&value);
-            if !value.is_zero() {
-                slots.push((H256::from_slice(&key[32..]), value));
-            }
-            row = cursor.next().map_err(map_error)?;
-        }
-        Ok(slots)
-    }
-}
-
 impl StateDBRead for StateDB {
     fn read_block_hash(&self, block_num: u64) -> Result<H256, Error> {
         let start = std::time::Instant::now();

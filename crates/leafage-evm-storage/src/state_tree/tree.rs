@@ -149,36 +149,17 @@ where
     }
 }
 
-impl<DB: StateDBProvider> StateTree<DB> {
-    pub(crate) fn durable_state(
+impl<DB> EvmStorageWrite for StateTree<DB>
+where
+    DB: StateDBProvider,
+{
+    type Error = Error<StorageError>;
+    /// update_block updates the state of the StateTree.
+    fn update_block(
         &self,
-    ) -> Result<StateDBWrapper<DB::StateDBReadWrite>, Error<StorageError>> {
-        self.db
-            .state_at(BlockId::Number(BlockNumberOrTag::Latest))?
-            .ok_or(Error::NoLatestBlockInDB)
-    }
-
-    pub(crate) fn overlay_hash(&self, height: u64) -> Option<H256> {
-        self.index
-            .load()
-            .latest
-            .diff_layers()
-            .find(|layer| layer.block_info.header.number == height)
-            .map(|layer| layer.block_info.header.hash)
-    }
-
-    /// Validate the transition and select its parent under the publication lock.
-    pub(crate) fn update_block_checked(
-        &self,
-        mut block_info: BlockInfo,
+        block_info: BlockInfo,
         block_diff: BlockStorageDiff,
-        validate: impl FnOnce(
-            &FlattenedLayerView,
-            &StateDBWrapper<DB::StateDBReadWrite>,
-            &mut BlockInfo,
-            &BlockStorageDiff,
-        ) -> Result<Arc<LinkedDiffLayer>, Error<StorageError>>,
-    ) -> Result<(), Error<StorageError>> {
+    ) -> Result<(), Self::Error> {
         let _update_guard = self.update_lock.lock().unwrap();
         let current_index = self.index.load_full();
         if current_index
@@ -193,14 +174,16 @@ impl<DB: StateDBProvider> StateTree<DB> {
             .get(&block_info.header.parent_hash)
             .cloned();
 
-        let latest_statedb = self.durable_state()?;
+        let latest_statedb = self
+            .db
+            .state_at(BlockId::Number(BlockNumberOrTag::Latest))?
+            .ok_or(Error::NoLatestBlockInDB)?;
 
         if let Some(parent_view) = res {
-            let next_layer = validate(&parent_view, &latest_statedb, &mut block_info, &block_diff)?;
             let new_diff_layer = Arc::new(LinkedDiffLayer::DiffLayer(DiffLayer::new(
                 block_info.clone(),
                 block_diff,
-                next_layer,
+                parent_view.head().clone(),
             )));
 
             // Metadata-only; None disables refill.
@@ -255,23 +238,6 @@ impl<DB: StateDBProvider> StateTree<DB> {
                 block_info.header.parent_hash,
             ))
         }
-    }
-}
-
-impl<DB> EvmStorageWrite for StateTree<DB>
-where
-    DB: StateDBProvider,
-{
-    type Error = Error<StorageError>;
-    /// update_block updates the state of the StateTree.
-    fn update_block(
-        &self,
-        block_info: BlockInfo,
-        block_diff: BlockStorageDiff,
-    ) -> Result<(), Self::Error> {
-        self.update_block_checked(block_info, block_diff, |parent, _, _, _| {
-            Ok(parent.head().clone())
-        })
     }
 
     fn has_block(&self, hash: H256) -> bool {

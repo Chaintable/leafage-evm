@@ -1016,7 +1016,7 @@ mod tests {
         ApiImpl::new(
             estimate_request_tests::EstimateState::default(),
             cfg,
-            super::super::Projection::for_chain(4217, super::super::uncovered_commitment),
+            super::super::Projection::new(4217, estimate_request_tests::EstimateState::default(), None),
             None,
             None,
             None,

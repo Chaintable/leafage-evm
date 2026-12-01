@@ -1,5 +1,3 @@
-mod tempo;
-
 use crate::bundle::BundleReadArgs;
 use crate::initializer::initialize_check;
 use crate::pprof::PProf;
@@ -24,8 +22,8 @@ use leafage_evm_chains::hemi::HemiHardfork;
 use leafage_evm_rpc::InterceptorConfig;
 use leafage_evm_rpc::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
 use leafage_evm_storage::{
-    tempo_projection::TempoStorage, ArchiveSchema, EvmStorageRead, EvmStorageWrite, MultiStorage,
-    StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig, StorageKind,
+    ArchiveSchema, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
+    StorageKind,
 };
 use leafage_evm_types::{Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId};
 use metrics::gauge;
@@ -75,10 +73,6 @@ pub struct Command {
         default_value = "mainnet"
     )]
     evm_type: String,
-
-    /// Verified Tempo projection baseline or complete pinned snapshot manifest.
-    #[arg(long)]
-    tempo_projection_baseline: Option<PathBuf>,
 
     /// Chain-specific EVM parameters as JSON, including Arbitrum execution_mode
     /// and Celo execution_mode ("l1" for historical mainnet, "l2" by default).
@@ -1129,8 +1123,7 @@ impl Command {
             }
         }
 
-        let tempo = matches!(&chain_cfg, MultiChainCfgEnv::Tempo(_));
-        let baseline = self.tempo_projection(tempo)?;
+        // check if db shoud be initialized
         initialize_check(
             StateDBWrapper(
                 db.db_at(BlockId::Number(BlockNumberOrTag::Latest))?
@@ -1145,24 +1138,17 @@ impl Command {
 
         // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
         // would blur those boundaries, so disable it for MDBX backends.
-        let config = StateTreeConfig::new(
-            self.diff_depth_limit,
-            self.account_cache_size,
-            self.storage_cache_size,
-            self.code_cache_size,
-            matches!(self.db_type, StorageKind::Rocksdb),
-        );
-        let tree = Arc::new(StateTree::new(db, config)?);
-        let tempo_storage = if tempo {
-            let key = if baseline.is_some() {
-                tempo::live_key(&self.db_path, self.kafka_s3_config.is_some())?
-            } else {
-                None
-            };
-            Some(Arc::new(TempoStorage::attach(tree.clone(), baseline, key)?))
-        } else {
-            None
-        };
+        let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
+        let tree = Arc::new(StateTree::new(
+            db,
+            StateTreeConfig::new(
+                self.diff_depth_limit,
+                self.account_cache_size,
+                self.storage_cache_size,
+                self.code_cache_size,
+                enable_cache,
+            ),
+        )?);
 
         if (self.forward_simulate || self.forward_estimategas || self.forward_read_precompiles)
             && self.upstream_url.is_none()
@@ -1188,9 +1174,6 @@ impl Command {
             .with_state_read_concurrency(self.state_read_concurrency)
             .with_multicall_parallelism(self.multicall_parallelism);
 
-        if let Some(storage) = &tempo_storage {
-            rpc_builder = rpc_builder.with_tempo_storage(storage.clone());
-        }
         #[cfg(target_os = "linux")]
         {
             rpc_builder = rpc_builder.with_interceptor_cfg(self.interceptor_config.clone());
@@ -1235,10 +1218,19 @@ impl Command {
             )
             .await?;
 
-        let (updater_handle, mut caught_up) = match tempo_storage {
-            Some(storage) => self.start_updater(storage, state_diff_key).await?,
-            None => self.start_updater(tree, state_diff_key).await?,
-        };
+        let (updater_handle, mut caught_up) = updater_build(
+            tree.clone(),
+            self.rpc_addr.clone(),
+            self.kafka_s3_config.clone(),
+            state_diff_key,
+            self.update_interval,
+            self.diff_depth_limit,
+            self.init_task_queue_size,
+            self.catchup_safe_depth,
+            self.bundle_read.bundle_range_size_mib,
+            std::time::Duration::from_secs(self.catchup_max_lag_secs),
+        )
+        .await?;
 
         // Register to etcd only once the updater has caught up with the chain
         // head, so a backfilling replica is not counted by the consistency
@@ -1290,36 +1282,6 @@ impl Command {
         info!(target:"updater", "leafage server started");
 
         Ok((updater_handle, rpc_handle, registry_handle))
-    }
-
-    async fn start_updater<Tree>(
-        &self,
-        tree: Arc<Tree>,
-        state_diff_key: StateDiffKey,
-    ) -> Result<(
-        tokio::sync::watch::Sender<()>,
-        tokio::sync::watch::Receiver<bool>,
-    )>
-    where
-        Tree: EvmStorageRead
-            + EvmStorageWrite<Error = <Tree as EvmStorageRead>::Error>
-            + Send
-            + Sync
-            + 'static,
-    {
-        updater_build(
-            tree,
-            self.rpc_addr.clone(),
-            self.kafka_s3_config.clone(),
-            state_diff_key,
-            self.update_interval,
-            self.diff_depth_limit,
-            self.init_task_queue_size,
-            self.catchup_safe_depth,
-            self.bundle_read.bundle_range_size_mib,
-            std::time::Duration::from_secs(self.catchup_max_lag_secs),
-        )
-        .await
     }
 
     pub async fn run(&mut self) -> Result<()> {

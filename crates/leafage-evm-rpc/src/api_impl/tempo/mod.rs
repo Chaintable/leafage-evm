@@ -1,47 +1,95 @@
 pub(crate) mod api;
 pub(super) mod events;
+mod projection;
 
 use alloy::primitives::Address;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::tempo::commitment;
-use leafage_evm_storage::tempo_projection;
-use leafage_evm_types::{CallRequest, DebankErrorCode, DebankSingleSimulateResult, H256};
+use leafage_evm_chains::tempo::hardfork::TempoHardfork;
+use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
+use leafage_evm_types::{
+    BlockInfo, CallRequest, DebankErrorCode, DebankSingleSimulateResult, H256,
+};
 use revm::context::result::ExecutionResult;
 use revm_inspectors::tracing::CallTraceArena;
+use std::{fmt, path::PathBuf, sync::Arc};
 
-pub(crate) type Reader<S> = fn(&S, u64, Address) -> anyhow::Result<H256>;
+#[derive(Clone)]
+pub(super) struct CommitmentReader(Arc<dyn Fn(Address) -> anyhow::Result<H256> + Send + Sync>);
 
-/// Present only on a Tempo L1 RPC implementation with a known projection format.
-#[derive(Debug, Clone)]
+impl CommitmentReader {
+    pub(super) fn scope(&self) -> commitment::Scope {
+        let read = self.0.clone();
+        commitment::enter(move |account| read(account).map_err(|e| e.to_string()))
+    }
+}
+
+type Pin<S> = Arc<dyn Fn(&S, &Arc<BlockInfo>) -> CommitmentReader + Send + Sync>;
+
+#[derive(Clone)]
 pub(crate) struct Projection<S> {
-    read: Reader<S>,
+    pin: Pin<S>,
     chain_id: u64,
 }
 
-impl<S: Clone + 'static> Projection<S> {
-    pub(super) fn for_chain(chain_id: u64, read: Reader<S>) -> Option<Self> {
-        tempo_projection::activation(chain_id).map(|_| Self { chain_id, read })
+impl<S> fmt::Debug for Projection<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Projection")
+            .field("chain_id", &self.chain_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S> Projection<S>
+where
+    S: BlockContext<Error = <S as StateDB>::Error> + StateDB + Send + Sync + Clone + 'static,
+{
+    pub(super) fn from_env<DB>(chain_id: u64, db: DB) -> Option<Self>
+    where
+        DB: EvmStorageRead<StateDB = S> + BlockIndex + Send + Sync + 'static,
+    {
+        let path = std::env::var_os("LEAFAGE_TEMPO_PROJECTION_MANIFEST").map(PathBuf::from);
+        Self::new(chain_id, db, path)
+    }
+
+    fn new<DB>(chain_id: u64, db: DB, path: Option<PathBuf>) -> Option<Self>
+    where
+        DB: EvmStorageRead<StateDB = S> + BlockIndex + Send + Sync + 'static,
+    {
+        if !matches!(chain_id, 4217 | 42431) {
+            return None;
+        }
+        let source = projection::Source::open(path, chain_id, db);
+        Some(Self {
+            chain_id,
+            pin: Arc::new(move |state, block| {
+                CommitmentReader(Arc::new(source.pin(state.clone(), block.clone())))
+            }),
+        })
+    }
+}
+
+impl<S> Projection<S> {
+    pub(super) fn pin(&self, state: &S, block: &Arc<BlockInfo>) -> CommitmentReader {
+        (self.pin)(state, block)
     }
 
     pub(super) fn call_scope(
         &self,
         state: &S,
+        block: &Arc<BlockInfo>,
         requests: &[CallRequest],
     ) -> RpcResult<commitment::Scope> {
         self.check_addresses(requests.iter().flat_map(request_addresses))?;
-        Ok(self.scope(state))
+        Ok(self.scope(state, block))
     }
 
-    pub(super) fn scope(&self, state: &S) -> commitment::Scope {
-        let state = state.clone();
-        let chain_id = self.chain_id;
-        let read = self.read;
-        commitment::enter(move |account| read(&state, chain_id, account).map_err(|e| e.to_string()))
+    pub(super) fn scope(&self, state: &S, block: &Arc<BlockInfo>) -> commitment::Scope {
+        self.pin(state, block).scope()
     }
 
     pub(super) fn is_t14(&self, timestamp: u64) -> bool {
-        leafage_evm_chains::tempo::hardfork::TempoHardfork::for_chain(self.chain_id, timestamp)
-            .is_t14()
+        TempoHardfork::for_chain(self.chain_id, timestamp).is_t14()
     }
 
     pub(super) fn simulation_result<H: std::fmt::Debug + Clone>(
@@ -73,7 +121,7 @@ impl<S: Clone + 'static> Projection<S> {
         addresses: impl IntoIterator<Item = Address>,
     ) -> RpcResult<()> {
         for address in addresses {
-            tempo_projection::check_public_address(self.chain_id, address)
+            projection::check_public_address(address)
                 .map_err(|e| crate::error::database_rpc_err(e.to_string()))?;
         }
         Ok(())
@@ -81,12 +129,6 @@ impl<S: Clone + 'static> Projection<S> {
 
     pub(super) fn check_multicall_requests(&self, requests: &[CallRequest]) -> RpcResult<()> {
         self.check_addresses(requests.iter().flat_map(multicall_addresses))
-    }
-
-    pub(super) fn public_block(&self, block: &mut serde_json::Value) {
-        if let Some(fields) = block.as_object_mut() {
-            fields.remove(tempo_projection::COVERAGE_FIELD);
-        }
     }
 
     /// A sponsored estimate can precede selection of its payer. The writer reserves
@@ -134,23 +176,6 @@ fn multicall_addresses(req: &CallRequest) -> impl Iterator<Item = Address> + '_ 
         .filter(|data| data.starts_with(&[0x70, 0xa0, 0x82, 0x31]))
         .and_then(|data| super::eth::balance_of_account(data));
     request_addresses(req).chain(native_balance)
-}
-
-/// A plain state can prove an empty commitment only before the fork.
-pub(super) fn uncovered_commitment<S: leafage_evm_storage::BlockContext>(
-    state: &S,
-    chain_id: u64,
-    _account: Address,
-) -> anyhow::Result<H256> {
-    let block = state.block_info_arc()?;
-    if tempo_projection::activation(chain_id).is_some_and(|fork| block.header.timestamp < fork) {
-        return Ok(H256::ZERO);
-    }
-    anyhow::bail!(
-        "TEMPO_PROJECTION_DATA_UNAVAILABLE: block {} {}",
-        block.header.number,
-        block.header.hash
-    )
 }
 
 #[cfg(test)]
