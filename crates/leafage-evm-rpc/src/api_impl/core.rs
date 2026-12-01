@@ -69,25 +69,28 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
     }
 }
 
-/// Per-request execution context shared by multicall workers. Enter it on the
-/// thread that runs the EVM and keep the guard alive for the synchronous work.
-pub(crate) trait RequestScope: Clone + Send + 'static {
-    fn enter(&self) -> impl Sized + 'static {}
-}
-
-impl RequestScope for () {}
-
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
-    fn request_scope(
+    fn enter_block(
         &self,
         _state: &<Self::DB as EvmStorageRead>::StateDB,
         _block: &Arc<BlockInfo>,
-    ) -> impl RequestScope
+    ) -> impl Sized + 'static
     where
         Self::DB: EvmStorageRead,
     {
+    }
+
+    fn for_multicall(
+        self: &Arc<Self>,
+        _state: &<Self::DB as EvmStorageRead>::StateDB,
+        _block: &Arc<BlockInfo>,
+    ) -> Arc<Self>
+    where
+        Self::DB: EvmStorageRead,
+    {
+        Arc::clone(self)
     }
 
     fn check_call_addresses(

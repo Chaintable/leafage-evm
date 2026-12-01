@@ -2,7 +2,7 @@ use super::utils;
 use crate::api::{DebankApiClient, DebankApiServer};
 use crate::api_impl::core::{
     Api, ApiBase, ApiCore, CallExecutor, EvmExecutor, GetHaltReason, GetTransactionError,
-    RequestScope, ToJsonRpcError, TxSetter,
+    ToJsonRpcError, TxSetter,
 };
 use crate::api_impl::historical_overload::{
     historical_rpc_overloaded_error, is_historical_rpc_overloaded,
@@ -672,8 +672,9 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let scope = self.inner.request_scope(&state, &block);
-        let _guard = scope.enter();
+        let api = Api {
+            inner: self.inner.for_multicall(&state, &block),
+        };
         let mut stats = DebankMultiCallStats {
             block_num: block.header.number,
             block_time: block.header.timestamp,
@@ -705,8 +706,7 @@ where
             Self::prefetch_multi_call_accounts(&requests, &mut cache_db, &cancel_token);
         }
         if workers > 1 {
-            let results = self.debank_multi_call_parallel(
-                scope,
+            let results = api.debank_multi_call_parallel(
                 &handle,
                 &state,
                 &block,
@@ -722,7 +722,7 @@ where
         }
         let db = utils::RequestCacheDB::new(cache_db);
         // run in sequence, on one executor for the whole multicall
-        let results = self.inner.with_call_executor(&block_env, &db, |exec| {
+        let results = api.inner.with_call_executor(&block_env, &db, |exec| {
             let mut results: Vec<DebankSingleCallResult> = vec![];
             for request in requests {
                 if cancel_token.is_cancelled() {
@@ -735,7 +735,7 @@ where
                     results.push(res);
                     continue;
                 }
-                let res = self.debank_single_call_from_state_impl_inner(
+                let res = api.debank_single_call_from_state_impl_inner(
                     &state, &block, &block_env, &db, exec, request,
                 )?;
                 results.push(res);
@@ -847,7 +847,6 @@ where
     #[allow(clippy::too_many_arguments)]
     fn debank_multi_call_parallel(
         &self,
-        scope: impl RequestScope,
         handle: &tokio::runtime::Handle,
         state: &<C::DB as EvmStorageRead>::StateDB,
         block: &Arc<BlockInfo>,
@@ -879,7 +878,6 @@ where
             .iter()
             .map(|gate| {
                 let gate = gate.clone();
-                let scope = scope.clone();
                 let this = self.clone();
                 let state = state.clone();
                 let block = block.clone();
@@ -897,7 +895,6 @@ where
                     {
                         return;
                     }
-                    let _guard = scope.enter();
                     this.multicall_worker_loop(
                         &state,
                         &block,
@@ -1075,7 +1072,7 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let _guard = self.inner.request_scope(&state, &block).enter();
+        let _guard = self.inner.enter_block(&state, &block);
         let mut block_env = block_env_from_block(&block);
         let mut stats = DebankSimulateStats {
             block_num: block.header.number,
@@ -1406,7 +1403,7 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let _guard = self.inner.request_scope(&state, &block).enter();
+        let _guard = self.inner.enter_block(&state, &block);
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
         let mut block_env = block_env_from_block(&block);

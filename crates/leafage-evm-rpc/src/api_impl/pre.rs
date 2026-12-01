@@ -1,6 +1,6 @@
 use crate::api::PreApiServer;
 use crate::api_impl::core::{
-    Api, ApiCore, EvmExecutor, GetHaltReason, GetTransactionError, RequestScope, ToJsonRpcError,
+    Api, ApiCore, EvmExecutor, GetHaltReason, GetTransactionError, ToJsonRpcError,
     TxSetter,
 };
 use crate::api_impl::utils;
@@ -58,7 +58,7 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let block_env = block_env_from_block(&block);
-        let _guard = self.inner.request_scope(&state, &block).enter();
+        let _guard = self.inner.enter_block(&state, &block);
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
 
         // Use geth config to enable step recording for struct logs
@@ -132,7 +132,7 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let block_env = block_env_from_block(&block);
-        let _guard = self.inner.request_scope(&state, &block).enter();
+        let _guard = self.inner.enter_block(&state, &block);
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
         let mut tx_index: u64 = 0;
         let mut log_index = 0;
