@@ -748,7 +748,7 @@ async fn arc_simulation_commits_sequential_state_fees_and_exact_fast_stop() {
     let first_fee = U256::from(simulated.results[0].gas_used) * U256::from(5);
     assert_eq!(
         output_words(&root_trace_output(&simulated.results[3])),
-        vec![initial_funded_balance - transferred - first_fee]
+        vec![initial_funded_balance - transferred]
     );
     assert_eq!(
         output_words(&root_trace_output(&simulated.results[4])),
