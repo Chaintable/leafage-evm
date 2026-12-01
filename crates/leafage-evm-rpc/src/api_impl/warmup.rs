@@ -17,9 +17,6 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
-pub(super) const ERC20_ADDRESS_BATCH: usize = 16;
-pub(super) const TASK_CONCURRENT: usize = 12;
-
 sol! {
     #[sol(rpc)]
     interface IERC20 {
@@ -82,6 +79,8 @@ where
         owner: &Address,
         erc20_addresses: &[Address],
     ) -> RpcResult<()> {
+        const ERC20_ADDRESS_BATCH: usize = 16;
+        const TASK_CONCURRENT: usize = 12;
 
         let start = std::time::Instant::now();
         let input = IERC20::balanceOfCall { owner: *owner };

@@ -10,7 +10,6 @@ use revm::primitives::keccak256;
 use std::str::FromStr;
 
 /// [`ApiImpl`] implements the EthApi trait.
-#[derive(Clone)]
 pub struct ApiImpl<DB, SpecId, CustomCfg> {
     pub db: DB,
     pub evm_cfg: EvmCfg<SpecId, CustomCfg>,

@@ -2,6 +2,7 @@ pub(crate) mod api;
 mod events;
 pub(super) mod guard;
 mod projection;
+mod rpc;
 pub(super) mod storage;
 
 use alloy::primitives::Address;
@@ -98,8 +99,11 @@ pub(super) async fn warmup<D>(
     }
     if let Some((owner, tokens)) = tokens {
         use futures::StreamExt;
-        futures::stream::iter(tokens.chunks(super::warmup::ERC20_ADDRESS_BATCH))
-            .for_each_concurrent(super::warmup::TASK_CONCURRENT, |batch| async move {
+        // Each warmup batch selects its own block view.
+        const BATCH_SIZE: usize = 16;
+        const CONCURRENCY: usize = 12;
+        futures::stream::iter(tokens.chunks(BATCH_SIZE))
+            .for_each_concurrent(CONCURRENCY, |batch| async move {
                 if let Err(error) =
                     guard::addresses(std::iter::once(owner).chain(batch.iter().copied()))
                 {
