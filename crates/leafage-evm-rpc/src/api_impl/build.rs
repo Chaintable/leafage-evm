@@ -2,6 +2,7 @@ use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
 use super::mainnet::trace::EthPipeline;
+use super::tempo::api::TempoEvmCustomConfig;
 use super::token_collector::TokenCollector;
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
@@ -468,11 +469,10 @@ where
             MultiChainCfgEnv::Tempo(env) => {
                 // Tempo: set virtual balance placeholder (no native token).
                 // Writer returns this for all eth_getBalance calls.
-                let (db, custom_cfg) = super::tempo::storage::TempoStorage::open(env.chain_id, self.db);
                 let mut api_impl = ApiImpl::new(
-                    db,
+                    super::tempo::TempoStorage::open(env.chain_id, self.db),
                     env,
-                    custom_cfg,
+                    Some(TempoEvmCustomConfig),
                     self.ovm_address.clone(),
                     self.historical_client.clone(),
                     self.historical_height,
@@ -491,17 +491,14 @@ where
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
                 let api = Api::new(api_impl);
-                let blocks = self.replay_blocks.take();
-                let tokens = self.warmup_erc20_addresses.take();
-                if api.inner.evm_cfg.custom_cfg.is_some() {
-                    super::tempo::warmup(&api, blocks, tokens).await;
-                } else {
-                    warmup_api(&api, blocks, tokens).await;
-                }
                 register_api(&mut rpc_module, api.clone())?;
-                if api.inner.evm_cfg.custom_cfg.is_some() {
-                    super::tempo::guard::register(&mut rpc_module, api)?;
-                }
+                super::tempo::install(
+                    &mut rpc_module,
+                    api,
+                    self.replay_blocks.take(),
+                    self.warmup_erc20_addresses.take(),
+                )
+                .await?;
             }
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)

@@ -71,39 +71,9 @@ mod nonzero_quantity_opt {
     }
 }
 
-/// One simulated quorum. The configuration is a canonical RLP byte string.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TempoQuorumWitness {
-    pub signer: Option<Address>,
-    pub config: Bytes,
-    pub approvals: Vec<TempoOwnerApproval>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TempoOwnerApproval {
-    pub owner: Address,
-    pub key_type: Option<TempoOwnerKeyType>,
-    pub key_data: Option<Bytes>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TempoOwnerKeyType {
-    Secp256k1,
-    P256,
-    WebAuthn,
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TempoCallExtension {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub configurable_account_simulation: Option<TempoQuorumWitness>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_authorization_simulation: Option<TempoQuorumWitness>,
-
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "calls")]
     pub tempo_calls: Option<Vec<TransactionRequest>>,
 

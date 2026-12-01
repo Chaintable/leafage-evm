@@ -8,7 +8,7 @@ use crate::error::{database_rpc_err, invalid_params_rpc_err, rpc_error_with_code
 use alloy_evm::EvmEnv;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::tempo::hardfork::TempoHardfork;
-use leafage_evm_chains::tempo::tx::TempoTxEnv;
+use leafage_evm_chains::tempo::tx::{configurable::TempoQuorumWitness, TempoTxEnv};
 use leafage_evm_chains::tempo::{TempoEvm, TempoInvalidTransaction};
 use leafage_evm_storage::EvmStorageRead;
 use leafage_evm_types::{
@@ -94,20 +94,21 @@ impl<DB: DatabaseRef> DatabaseRef for Vcv2CodeInjector<DB> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct TempoEvmCustomConfig {
-    pub(super) sponsor_estimate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+#[derive(Clone, Debug)]
+pub struct TempoEvmCustomConfig;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TempoCallParams {
+    #[serde(flatten)]
+    tx: TempoCallExtension,
+    configurable_account_simulation: Option<TempoQuorumWitness>,
+    key_authorization_simulation: Option<TempoQuorumWitness>,
 }
 
 pub(super) type TempoApiImpl<DB> = ApiImpl<super::storage::TempoStorage<DB>, TempoHardfork, TempoEvmCustomConfig>;
 
 impl<DB: EvmStorageRead> TempoApiImpl<DB> {
-    pub(super) fn is_t14(&self, block: &BlockEnv) -> bool {
-        self.evm_cfg.custom_cfg.as_ref().is_some_and(|_| {
-            TempoHardfork::for_chain(self.evm_cfg.cfg.chain_id, block.timestamp.saturating_to()).is_t14()
-        })
-    }
-
     fn cfg_for_call(&self, block_env: &BlockEnv) -> revm::context::CfgEnv<TempoHardfork> {
         let mut cfg = self.evm_cfg.cfg.clone();
         // RPC zero means unlimited, not a literal zero REVM validation cap.
@@ -534,17 +535,11 @@ where
             ));
         }
 
-        if let Some(reservation) = self.evm_cfg.custom_cfg.as_ref().and_then(|cfg| cfg.sponsor_estimate.as_ref()) {
-            if self.is_t14(block_env) {
-                // Only the estimate route for an unspecified sponsor installs this reservation.
-                request.other.remove("feePayerSignature");
-                request.gas = request.gas.map(|gas| gas.saturating_sub(super::rpc::SPONSOR_GAS));
-                reservation.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-
-        // Only the selected chain interprets the opaque request extensions.
-        let te: TempoCallExtension = request
+        let TempoCallParams {
+            tx: te,
+            configurable_account_simulation,
+            key_authorization_simulation,
+        } = request
             .other
             .deserialize_as()
             .map_err(|error| invalid_params_rpc_err(error.to_string()))?;
@@ -620,7 +615,7 @@ where
                 })
         };
         use leafage_evm_chains::tempo::tx::configurable::{decode_config, mock_quorum};
-        let grant_mock = match (&te.key_authorization_simulation, &te.key_authorization) {
+        let grant_mock = match (&key_authorization_simulation, &te.key_authorization) {
             (Some(witness), Some(_)) => Some(
                 mock_quorum(witness, witness.signer.unwrap_or(require_from()?))
                     .map_err(invalid_params_rpc_err)?,
@@ -640,7 +635,7 @@ where
             .transpose()
             .map_err(invalid_params_rpc_err)?
             .flatten();
-        let configurable_signature = match &te.configurable_account_simulation {
+        let configurable_signature = match &configurable_account_simulation {
             Some(witness) => {
                 let parent = require_from()?;
                 if te.key_id == Some(parent) {
@@ -712,7 +707,7 @@ where
                 .is_some_and(|l| !l.is_empty())
             || nonce_key.is_some()
             || key_authorization.is_some()
-            || te.key_authorization_simulation.is_some()
+            || key_authorization_simulation.is_some()
             || configurable_signature.is_some()
             || key_id.is_some()
             || key_type.is_some()
@@ -1051,9 +1046,9 @@ mod tests {
         cfg.disable_balance_check = true;
         cfg.disable_base_fee = true;
         ApiImpl::new(
-            super::super::storage::TempoStorage::open(4217, estimate_request_tests::EstimateState::default()).0,
+            super::super::storage::TempoStorage::open(4217, estimate_request_tests::EstimateState::default()),
             cfg,
-            Some(TempoEvmCustomConfig::default()),
+            Some(TempoEvmCustomConfig),
             None,
             None,
             None,
