@@ -4,7 +4,7 @@ use alloy_trie::{proof::verify_proof, Nibbles};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use leafage_evm_chains::tempo::hardfork::TempoHardfork;
 use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
-use leafage_evm_types::{BlockId, BlockInfo, BlockNumberOrTag};
+use leafage_evm_types::{BlockId, BlockNumberOrTag, Header};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -93,12 +93,12 @@ impl Manifest {
         Ok(())
     }
 
-    fn check_anchor(&self, block: &BlockInfo) -> Result<()> {
+    fn check_anchor(&self, header: &Header) -> Result<()> {
         ensure!(
-            block.header.number == self.block_number
-                && block.header.hash == self.block_hash
-                && block.header.state_root == self.state_root
-                && TempoHardfork::for_chain(self.chain_id, block.header.timestamp).is_t14()
+            header.number == self.block_number
+                && header.hash == self.block_hash
+                && header.state_root == self.state_root
+                && TempoHardfork::for_chain(self.chain_id, header.timestamp).is_t14()
                     == self.commitments.is_some(),
             "Tempo baseline header or fork mismatch"
         );
@@ -125,7 +125,7 @@ impl Archive {
         &self,
         db: &impl BlockIndex,
         baseline: &Manifest,
-        block: &BlockInfo,
+        header: &Header,
     ) -> Result<()> {
         let distance = usize::try_from(self.end_block - baseline.block_number)?;
         let mut hashes = self
@@ -148,9 +148,9 @@ impl Archive {
             hashes.last() == Some(&baseline.block_hash),
             "Tempo archive does not descend from its baseline"
         );
-        let index = usize::try_from(self.end_block - block.header.number - 1)?;
+        let index = usize::try_from(self.end_block - header.number - 1)?;
         ensure!(
-            hashes[index] == block.header.hash,
+            hashes[index] == header.hash,
             "selected block is outside Tempo archive ancestry"
         );
         Ok(())
@@ -207,19 +207,19 @@ impl<DB: EvmStorageRead + BlockIndex + Send + Sync + 'static> Source<DB> {
         Ok(manifest)
     }
 
-    fn covered(&self, block: &BlockInfo, manifest: &Manifest) -> Result<()> {
-        let height = block.header.number;
+    fn covered(&self, header: &Header, manifest: &Manifest) -> Result<()> {
+        let height = header.number;
         let latest = self
             .db
             .state_at(BlockId::Number(BlockNumberOrTag::Latest))?
             .context("missing canonical Tempo head")?;
         let head = latest.block_info_arc()?;
         ensure!(
-            height <= head.header.number && latest.block_hash(height)? == block.header.hash,
+            height <= head.header.number && latest.block_hash(height)? == header.hash,
             "noncanonical selected Tempo block"
         );
         if height == manifest.block_number {
-            return manifest.check_anchor(block);
+            return manifest.check_anchor(header);
         }
         let archive = manifest
             .archive
@@ -247,7 +247,7 @@ impl<DB: EvmStorageRead + BlockIndex + Send + Sync + 'static> Source<DB> {
                 "noncanonical Tempo baseline"
             );
             if let Some(anchor) = anchor {
-                manifest.check_anchor(&anchor)?;
+                manifest.check_anchor(&anchor.header)?;
             }
             return Ok(());
         }
@@ -255,43 +255,37 @@ impl<DB: EvmStorageRead + BlockIndex + Send + Sync + 'static> Source<DB> {
             canonical_anchor == manifest.block_hash,
             "noncanonical Tempo baseline"
         );
-        manifest.check_anchor(anchor.context("missing Tempo baseline header")?.as_ref())?;
-        archive.check_interior(&self.db, manifest, block)
+        manifest.check_anchor(&anchor.context("missing Tempo baseline header")?.header)?;
+        archive.check_interior(&self.db, manifest, header)
     }
 
-    fn view(&self, block: &BlockInfo) -> Result<Option<Arc<Manifest>>> {
-        if !TempoHardfork::for_chain(self.chain_id, block.header.timestamp).is_t14() {
+    fn view(&self, header: &Header) -> Result<Option<Arc<Manifest>>> {
+        if !TempoHardfork::for_chain(self.chain_id, header.timestamp).is_t14() {
             return Ok(None);
         }
         let manifest = self.manifest()?;
-        self.covered(block, &manifest)?;
+        self.covered(header, &manifest)?;
         Ok(Some(manifest))
     }
 
     pub(super) fn read_account(
         self: &Arc<Self>,
         state: DB::StateDB,
-    ) -> impl Fn(Address) -> Result<B256> + Send + Sync + 'static {
+    ) -> impl Fn(&Header, Address) -> Result<B256> + Send + Sync + 'static {
         let source = self.clone();
         // Reuse the EVM's selected header even if the disk checkpoint advances.
         // All workers share the evidence loaded by the first commitment read.
         let pinned = OnceLock::new();
-        move |account| {
+        move |header, account| {
             let pinned = pinned.get_or_init(|| {
-                let block = state
-                    .block_info_arc()
-                    .map_err(|e| format!("{UNAVAILABLE}: {e}"))?;
-                source
-                    .view(&block)
-                    .map(|manifest| (block.clone(), manifest))
-                    .map_err(|e| {
-                        format!(
-                            "{UNAVAILABLE}: block {} {}: {e:#}",
-                            block.header.number, block.header.hash
-                        )
-                    })
+                source.view(header).map_err(|e| {
+                    format!(
+                        "{UNAVAILABLE}: block {} {}: {e:#}",
+                        header.number, header.hash
+                    )
+                })
             });
-            let (block, manifest) = pinned.as_ref().map_err(|err| anyhow!("{err}"))?;
+            let manifest = pinned.as_ref().map_err(|err| anyhow!("{err}"))?;
             let Some(manifest) = manifest else {
                 return Ok(B256::ZERO);
             };
@@ -300,8 +294,8 @@ impl<DB: EvmStorageRead + BlockIndex + Send + Sync + 'static> Source<DB> {
             let io = |err| {
                 anyhow!(
                     "{UNAVAILABLE}: block {} {}: {err}",
-                    block.header.number,
-                    block.header.hash
+                    header.number,
+                    header.hash
                 )
             };
             ensure!(state.basic(NAMESPACE).map_err(io)?.is_none(), "{COLLISION}");
@@ -312,10 +306,10 @@ impl<DB: EvmStorageRead + BlockIndex + Send + Sync + 'static> Source<DB> {
                     .to_be_bytes::<32>(),
             );
             ensure!(
-                value == manifest.expected(&slot, block.header.number),
+                value == manifest.expected(&slot, header.number),
                 "{UNAVAILABLE}: block {} {} slot {slot}",
-                block.header.number,
-                block.header.hash
+                header.number,
+                header.hash
             );
             Ok(value)
         }

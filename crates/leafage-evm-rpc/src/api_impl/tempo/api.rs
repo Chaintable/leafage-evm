@@ -514,7 +514,7 @@ where
 
     fn create_txn_env<StateDB: DatabaseRef>(
         &self,
-        _block: &BlockInfo,
+        block: &BlockInfo,
         block_env: &BlockEnv,
         mut request: CallRequest,
         db: StateDB,
@@ -524,6 +524,13 @@ where
             TempoCall, TempoKeyAuthGas, TempoSigType, TempoTxFields,
         };
         use revm::primitives::TxKind;
+
+        if self.db.accounts().is_some_and(|s| !s.select_block(&block.header)) {
+            return Err(rpc_error_with_code(
+                -39004,
+                "TEMPO_PROJECTION_DATA_UNAVAILABLE: selected block changed",
+            ));
+        }
 
         // Only the selected chain interprets the opaque request extensions.
         let te: TempoCallExtension = request
