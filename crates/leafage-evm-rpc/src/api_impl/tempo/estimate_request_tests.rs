@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    api_impl::core::{Api, RequestScope},
-    DebankApiServer,
-};
+use crate::{api_impl::core::Api, DebankApiServer};
 use alloy::primitives::{address, keccak256, Address, Signature, B256, U256};
 use leafage_evm_chains::tempo::{fee_payer as fp, precompile::storage_types::StorageKey};
 use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
@@ -33,6 +30,7 @@ impl EstimateState {
     pub(super) fn tempo_config() -> TempoEvmCustomConfig<Self> {
         use crate::api_impl::tempo::CommitmentReader;
         TempoEvmCustomConfig {
+            reader: None,
             chain_id: 4217,
             pin: Arc::new(|state: &Self, block| {
                 let state = state.clone();
@@ -617,15 +615,11 @@ fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
         .insert((NAMESPACE, keccak256(account)), U256::from(91));
     state.block.header.timestamp = fork - 1;
     {
-        let _scope = api
-            .request_scope(&state, &state.block_info_arc().unwrap())
-            .enter();
+        let _scope = api.enter_block(&state, &state.block_info_arc().unwrap());
         assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
     }
     state.block.header.timestamp = fork;
-    let _scope = api
-        .request_scope(&state, &state.block_info_arc().unwrap())
-        .enter();
+    let _scope = api.enter_block(&state, &state.block_info_arc().unwrap());
     assert!(commitment::read(account)
         .unwrap_err()
         .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
@@ -655,31 +649,47 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
     let mut api = tests::review_api();
     api.evm_cfg.custom_cfg = TempoEvmCustomConfig::new(4217, state.clone(), Some(path.clone()));
     let block = state.block_info_arc()?;
-    let request = api.request_scope(&state, &block);
-    let _parent = request.enter();
-    assert_eq!(commitment::read(owner).unwrap(), value);
-    let simulated = B256::with_last_byte(92);
-    commitment::write(owner, simulated).unwrap();
-    anchor["commitments"] = json!({});
-    let next = dir.path().join("next");
-    std::fs::write(&next, serde_json::to_vec(&anchor)?)?;
-    std::fs::rename(next, path)?;
-    std::thread::scope(|threads| {
-        let worker = request.clone();
-        threads.spawn(move || {
-            let _scope = worker.enter();
+    let api = Arc::new(api);
+    let request = api.for_multicall(&state, &block);
+    request.with_call_executor(
+        &Default::default(),
+        revm::database::EmptyDB::default(),
+        |_| -> anyhow::Result<()> {
             assert_eq!(commitment::read(owner).unwrap(), value);
-            commitment::write(owner, B256::ZERO).unwrap();
-        });
-        threads.spawn(|| {
-            let _scope = api.request_scope(&state, &block).enter();
-            assert!(commitment::read(owner)
-                .unwrap_err()
-                .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
-        });
-    });
-    assert_eq!(commitment::read(owner).unwrap(), simulated);
-    Ok(())
+            let simulated = B256::with_last_byte(92);
+            commitment::write(owner, simulated).unwrap();
+            anchor["commitments"] = json!({});
+            let next = dir.path().join("next");
+            std::fs::write(&next, serde_json::to_vec(&anchor)?)?;
+            std::fs::rename(next, path)?;
+            std::thread::scope(|threads| {
+                let worker = request.clone();
+                threads.spawn(move || {
+                    worker.with_call_executor(
+                        &Default::default(),
+                        revm::database::EmptyDB::default(),
+                        |_| {
+                            assert_eq!(commitment::read(owner).unwrap(), value);
+                            commitment::write(owner, B256::ZERO).unwrap();
+                        },
+                    );
+                });
+                threads.spawn(|| {
+                    api.for_multicall(&state, &block).with_call_executor(
+                        &Default::default(),
+                        revm::database::EmptyDB::default(),
+                        |_| {
+                            assert!(commitment::read(owner)
+                                .unwrap_err()
+                                .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
+                        },
+                    );
+                });
+            });
+            assert_eq!(commitment::read(owner).unwrap(), simulated);
+            Ok(())
+        },
+    )
 }
 
 #[tokio::test]
