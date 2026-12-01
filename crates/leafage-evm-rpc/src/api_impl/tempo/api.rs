@@ -93,8 +93,15 @@ impl<DB: DatabaseRef> DatabaseRef for Vcv2CodeInjector<DB> {
     }
 }
 
+/// Tempo RPC execution settings and its block-scoped commitment reader.
+#[derive(Clone)]
+pub struct TempoEvmCustomConfig<S> {
+    pub(super) chain_id: u64,
+    pub(super) pin: super::Pin<S>,
+}
+
 type TempoApiImpl<DB> =
-    ApiImpl<DB, TempoHardfork, super::Projection<<DB as EvmStorageRead>::StateDB>>;
+    ApiImpl<DB, TempoHardfork, TempoEvmCustomConfig<<DB as EvmStorageRead>::StateDB>>;
 
 impl<DB: EvmStorageRead> TempoApiImpl<DB> {
     fn cfg_for_call(&self, block_env: &BlockEnv) -> revm::context::CfgEnv<TempoHardfork> {
@@ -968,7 +975,7 @@ impl<DB> ApiCore for TempoApiImpl<DB>
 where
     DB: EvmStorageRead + Sync + Send + 'static,
 {
-    fn state_projection(&self) -> Option<&super::Projection<DB::StateDB>> {
+    fn tempo_config(&self) -> Option<&TempoEvmCustomConfig<DB::StateDB>> {
         self.evm_cfg.custom_cfg.as_ref()
     }
 }
@@ -1016,7 +1023,7 @@ mod tests {
         ApiImpl::new(
             estimate_request_tests::EstimateState::default(),
             cfg,
-            Some(estimate_request_tests::EstimateState::projection()),
+            Some(estimate_request_tests::EstimateState::tempo_config()),
             None,
             None,
             None,

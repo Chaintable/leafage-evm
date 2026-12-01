@@ -2,6 +2,7 @@ pub(crate) mod api;
 pub(super) mod events;
 mod projection;
 
+use self::api::TempoEvmCustomConfig;
 use alloy::primitives::Address;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::tempo::commitment;
@@ -26,21 +27,15 @@ impl CommitmentReader {
 
 type Pin<S> = Arc<dyn Fn(&S, &Arc<BlockInfo>) -> CommitmentReader + Send + Sync>;
 
-#[derive(Clone)]
-pub(crate) struct Projection<S> {
-    pin: Pin<S>,
-    chain_id: u64,
-}
-
-impl<S> fmt::Debug for Projection<S> {
+impl<S> fmt::Debug for TempoEvmCustomConfig<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Projection")
+        f.debug_struct("TempoEvmCustomConfig")
             .field("chain_id", &self.chain_id)
             .finish_non_exhaustive()
     }
 }
 
-impl<S> Projection<S>
+impl<S> TempoEvmCustomConfig<S>
 where
     S: BlockContext<Error = <S as StateDB>::Error> + StateDB + Send + Sync + Clone + 'static,
 {
@@ -69,7 +64,7 @@ where
     }
 }
 
-impl<S> Projection<S> {
+impl<S> TempoEvmCustomConfig<S> {
     pub(super) fn pin(&self, state: &S, block: &Arc<BlockInfo>) -> CommitmentReader {
         (self.pin)(state, block)
     }

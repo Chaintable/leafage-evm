@@ -27,9 +27,9 @@ pub(super) struct EstimateState {
 }
 
 impl EstimateState {
-    pub(super) fn projection() -> crate::api_impl::tempo::Projection<Self> {
-        use crate::api_impl::tempo::{CommitmentReader, Projection};
-        Projection {
+    pub(super) fn tempo_config() -> TempoEvmCustomConfig<Self> {
+        use crate::api_impl::tempo::CommitmentReader;
+        TempoEvmCustomConfig {
             chain_id: 4217,
             pin: Arc::new(|state: &Self, block| {
                 let state = state.clone();
@@ -538,23 +538,22 @@ async fn t14_simulation_rpc_orders_handler_and_frame_events() {
 
 #[test]
 fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
-    use crate::api_impl::tempo::Projection;
     use leafage_evm_chains::tempo::commitment;
 
     let account = Address::repeat_byte(0x11);
     let fork = 1_796_742_000;
-    let projection = Projection::new(4217, EstimateState::default(), None).unwrap();
+    let config = TempoEvmCustomConfig::new(4217, EstimateState::default(), None).unwrap();
     let mut state = EstimateState::default();
     state
         .storage
         .insert((NAMESPACE, keccak256(account)), U256::from(91));
     state.block.header.timestamp = fork - 1;
     {
-        let _scope = projection.scope(&state, &state.block_info_arc().unwrap());
+        let _scope = config.scope(&state, &state.block_info_arc().unwrap());
         assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
     }
     state.block.header.timestamp = fork;
-    let _scope = projection.scope(&state, &state.block_info_arc().unwrap());
+    let _scope = config.scope(&state, &state.block_info_arc().unwrap());
     assert!(commitment::read(account)
         .unwrap_err()
         .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
@@ -562,7 +561,6 @@ fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
 
 #[test]
 fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Result<()> {
-    use crate::api_impl::tempo::Projection;
     use leafage_evm_chains::tempo::commitment;
 
     let owner = Address::repeat_byte(0x11);
@@ -582,9 +580,9 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
         "commitments":{(keccak256(owner).to_string()):value}
     });
     std::fs::write(&path, serde_json::to_vec(&anchor)?)?;
-    let projection = Projection::new(4217, state.clone(), Some(path.clone())).unwrap();
+    let config = TempoEvmCustomConfig::new(4217, state.clone(), Some(path.clone())).unwrap();
     let block = state.block_info_arc()?;
-    let request = projection.pin(&state, &block);
+    let request = config.pin(&state, &block);
     {
         let _scope = request.scope();
         assert_eq!(commitment::read(owner).unwrap(), value);
@@ -599,7 +597,7 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
             assert_eq!(commitment::read(owner).unwrap(), value);
         });
         threads.spawn(|| {
-            let _scope = projection.scope(&state, &block);
+            let _scope = config.scope(&state, &block);
             assert!(commitment::read(owner)
                 .unwrap_err()
                 .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));

@@ -2,7 +2,7 @@ use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
 use super::mainnet::trace::EthPipeline;
-use super::tempo::Projection;
+use super::tempo::api::TempoEvmCustomConfig;
 use super::token_collector::TokenCollector;
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
@@ -467,8 +467,8 @@ where
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
             MultiChainCfgEnv::Tempo(env) => {
-                let projection = Projection::from_env(env.chain_id, self.db.clone());
-                run_chain_setup!(env, projection)
+                let custom_cfg = TempoEvmCustomConfig::from_env(env.chain_id, self.db.clone());
+                run_chain_setup!(env, custom_cfg)
             }
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
