@@ -23,6 +23,7 @@ const NAMESPACE: B256 =
 pub(super) struct EstimateState {
     block: BlockInfo,
     field_reads: Arc<AtomicUsize>,
+    reject_hash_lookup: bool,
     accounts: HashMap<B256, revm::state::AccountInfo>,
     storage: HashMap<(B256, B256), U256>,
 }
@@ -87,7 +88,10 @@ impl BlockIndex for EstimateState {
 impl EvmStorageRead for EstimateState {
     type Error = Infallible;
     type StateDB = Self;
-    fn state_at(&self, _: BlockId) -> Result<Option<Self>, Self::Error> {
+    fn state_at(&self, id: BlockId) -> Result<Option<Self>, Self::Error> {
+        if self.reject_hash_lookup && matches!(id, BlockId::Hash(_)) {
+            return Ok(None);
+        }
         Ok(Some(self.clone()))
     }
 }
@@ -706,6 +710,8 @@ async fn t14_unspecified_fee_payer_reserves_cold_access_within_the_request_gas_l
     let caller = Address::repeat_byte(0x11);
     let mut core = tests::review_api();
     let mut state = EstimateState::default();
+    // Snapshot backends can serve latest without supporting a second lookup by hash.
+    state.reject_hash_lookup = true;
     state.block.header.timestamp = 1_796_742_000;
     state.block.header.gas_limit = 100_000_000;
     state.accounts.insert(
@@ -761,6 +767,15 @@ async fn t14_unspecified_fee_payer_reserves_cold_access_within_the_request_gas_l
     assert_eq!(plain["result"], json!("0x5208"), "{plain}");
     let sponsored = estimate(23_600, true).await;
     assert_eq!(sponsored["result"], json!("0x5c30"), "{sponsored}");
+    // The effective timestamp can switch off the reservation for a historical simulation.
+    let raw = json!({"jsonrpc":"2.0","id":1,"method":"estimateGas","params":[
+        {"from":caller, "to":Address::repeat_byte(0x44), "gas":"0x5c30",
+         "feePayerSignature":Signature::new(U256::ZERO,U256::ZERO,false)},
+        null, {"time": format!("0x{:x}", 1_796_741_999u64)}
+    ]});
+    let (reply, _) = module.raw_json_request(&raw.to_string(), 1).await.unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert!(reply["error"]["message"].as_str().unwrap().contains("fee payer signature recovery failed"), "{reply}");
     let insufficient = estimate(23_599, true).await;
     assert!(insufficient.get("error").is_some(), "{insufficient}");
 

@@ -145,6 +145,7 @@ impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> TempoStorag
             source: Source::open(path, 4217, db.clone()),
             db,
             accounts: None,
+            selected: None,
         }
     }
 }
