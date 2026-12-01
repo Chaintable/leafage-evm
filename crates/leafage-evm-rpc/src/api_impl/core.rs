@@ -1,6 +1,5 @@
 use crate::api_impl::token_collector::TokenCollector;
 use alloy::consensus::BlockHeader;
-use alloy::rpc::types::state::StateOverride;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::http_client::HttpClient;
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
@@ -72,42 +71,6 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
-    fn enter_block(
-        &self,
-        _state: &<Self::DB as EvmStorageRead>::StateDB,
-        _block: &Arc<BlockInfo>,
-    ) -> impl Sized + 'static
-    where
-        Self::DB: EvmStorageRead,
-    {
-    }
-
-    fn for_multicall(
-        self: &Arc<Self>,
-        _state: &<Self::DB as EvmStorageRead>::StateDB,
-        _block: &Arc<BlockInfo>,
-    ) -> Arc<Self>
-    where
-        Self::DB: EvmStorageRead,
-    {
-        Arc::clone(self)
-    }
-
-    fn check_call_addresses(
-        &self,
-        _requests: &[CallRequest],
-        _is_multicall: bool,
-        _overrides: Option<&StateOverride>,
-    ) -> RpcResult<()> {
-        Ok(())
-    }
-
-    fn check_public_addresses(
-        &self,
-        _addresses: impl IntoIterator<Item = alloy::primitives::Address>,
-    ) -> RpcResult<()> {
-        Ok(())
-    }
 }
 
 pub(crate) trait ApiBase: Sync + Send + 'static {

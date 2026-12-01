@@ -5,7 +5,6 @@ use crate::api_impl::core::{
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::ApiImpl;
 use crate::error::{database_rpc_err, invalid_params_rpc_err, rpc_error_with_code};
-use alloy::rpc::types::state::StateOverride;
 use alloy_evm::EvmEnv;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::tempo::hardfork::TempoHardfork;
@@ -95,21 +94,15 @@ impl<DB: DatabaseRef> DatabaseRef for Vcv2CodeInjector<DB> {
     }
 }
 
-/// Tempo RPC execution settings and its block-scoped commitment reader.
-#[derive(Clone)]
-pub struct TempoEvmCustomConfig<S> {
-    pub(super) chain_id: u64,
-    pub(super) pin: super::Pin<S>,
-    pub(super) reader: Option<super::CommitmentReader>,
-}
+#[derive(Clone, Debug)]
+pub struct TempoEvmCustomConfig;
 
-type TempoApiImpl<DB> =
-    ApiImpl<DB, TempoHardfork, TempoEvmCustomConfig<<DB as EvmStorageRead>::StateDB>>;
+pub(super) type TempoApiImpl<DB> = ApiImpl<super::storage::TempoStorage<DB>, TempoHardfork, TempoEvmCustomConfig>;
 
 impl<DB: EvmStorageRead> TempoApiImpl<DB> {
     fn is_t14(&self, block: &BlockEnv) -> bool {
-        self.evm_cfg.custom_cfg.as_ref().is_some_and(|cfg| {
-            TempoHardfork::for_chain(cfg.chain_id, block.timestamp.saturating_to()).is_t14()
+        self.evm_cfg.custom_cfg.as_ref().is_some_and(|_| {
+            TempoHardfork::for_chain(self.evm_cfg.cfg.chain_id, block.timestamp.saturating_to()).is_t14()
         })
     }
 
@@ -513,7 +506,7 @@ impl Drop for CommitmentCheckpoint {
 
 impl<DB> EvmExecutor for TempoApiImpl<DB>
 where
-    DB: EvmStorageRead + Sync + Send + 'static,
+    DB: EvmStorageRead + leafage_evm_storage::BlockIndex + Sync + Send + 'static,
 {
     type Tx = TempoTxEnv;
     type TransactionError = TempoInvalidTransaction;
@@ -877,24 +870,9 @@ where
         let db = Vcv2CodeInjector::new(state, self.evm_cfg.cfg.chain_id, ts);
         let wrap_database_ref = WrapDatabaseRef(db);
         let mut evm = TempoEvm::new(evm_env, wrap_database_ref, NoOpInspector {}, false);
+        let _storage = self.db.accounts().map(|storage| storage.enter());
         let _restore = CommitmentCheckpoint(leafage_evm_chains::tempo::commitment::checkpoint());
         evm.transact(tx).map(|res| res.result.into())
-    }
-
-    fn with_call_executor<StateDB, R>(
-        &self,
-        block_env: &BlockEnv,
-        state: StateDB,
-        f: impl FnOnce(&mut crate::api_impl::core::CallExecutor<'_, Self, StateDB>) -> R,
-    ) -> R
-    where
-        StateDB: DatabaseRef + Debug + Clone,
-        StateDB::Error: Sync + Send + 'static,
-    {
-        let _guard = self.evm_cfg.custom_cfg.as_ref()
-            .and_then(|cfg| cfg.reader.as_ref())
-            .map(super::CommitmentReader::scope);
-        f(&mut |tx| self.transact(block_env, state.clone(), tx))
     }
 
     fn simulation_formatter(&self, block: &BlockEnv) -> Option<SimulationFormatter<HaltReason>> {
@@ -928,12 +906,17 @@ where
         let mut inspector = TracingInspector::new(inspector_cfg);
         let is_aa = tx.tempo_fields.is_some();
         let caller = tx.base.caller;
+        let storage = self.db.accounts();
+        let session = storage.map(|storage| storage.enter());
         let res = {
             let mut evm = TempoEvm::new(evm_env, wrap_database_ref, &mut inspector, true);
             let checkpoint = leafage_evm_chains::tempo::commitment::checkpoint();
             evm.inspect_tx_commit(tx)
                 .inspect_err(|_| leafage_evm_chains::tempo::commitment::revert(checkpoint))?
         };
+        if let (Some(storage), Some(session)) = (storage, session) {
+            storage.commit(session);
+        }
         if is_aa {
             // AA subcalls start below the batch checkpoint, leaving a synthetic
             // inspector root whose caller is not initialized by a call hook.
@@ -945,7 +928,7 @@ where
 
 impl<DB> GasFeeHandler for TempoApiImpl<DB>
 where
-    DB: EvmStorageRead + Sync + Send + 'static,
+    DB: EvmStorageRead + leafage_evm_storage::BlockIndex + Sync + Send + 'static,
 {
     type Tx = TempoTxEnv;
 
@@ -1035,60 +1018,8 @@ impl TxSetter for TempoTxEnv {
 
 impl<DB> ApiCore for TempoApiImpl<DB>
 where
-    DB: EvmStorageRead + Clone + Sync + Send + 'static,
+    DB: EvmStorageRead + leafage_evm_storage::BlockIndex + Sync + Send + 'static,
 {
-    fn check_public_addresses(
-        &self,
-        addresses: impl IntoIterator<Item = alloy::primitives::Address>,
-    ) -> RpcResult<()> {
-        if let Some(config) = &self.evm_cfg.custom_cfg {
-            config.check_addresses(addresses)?;
-        }
-        Ok(())
-    }
-
-    fn enter_block(
-        &self,
-        state: &DB::StateDB,
-        block: &std::sync::Arc<BlockInfo>,
-    ) -> impl Sized + 'static {
-        self.evm_cfg
-            .custom_cfg
-            .as_ref()
-            .map(|cfg| cfg.pin(state, block).scope())
-    }
-
-    fn for_multicall(
-        self: &std::sync::Arc<Self>,
-        state: &DB::StateDB,
-        block: &std::sync::Arc<BlockInfo>,
-    ) -> std::sync::Arc<Self> {
-        let mut api = self.as_ref().clone();
-        if let Some(cfg) = &mut api.evm_cfg.custom_cfg {
-            cfg.reader = Some(cfg.pin(state, block));
-        }
-        std::sync::Arc::new(api)
-    }
-
-    fn check_call_addresses(
-        &self,
-        requests: &[CallRequest],
-        is_multicall: bool,
-        overrides: Option<&StateOverride>,
-    ) -> RpcResult<()> {
-        let Some(config) = &self.evm_cfg.custom_cfg else {
-            return Ok(());
-        };
-        if is_multicall {
-            config.check_multicall_requests(requests)?;
-        } else {
-            config.check_addresses(requests.iter().flat_map(super::request_addresses))?;
-        }
-        if let Some(overrides) = overrides {
-            config.check_addresses(overrides.keys().copied())?;
-        }
-        Ok(())
-    }
 }
 
 /// Parse WebAuthn data size from `key_data`.
@@ -1132,9 +1063,9 @@ mod tests {
         cfg.disable_balance_check = true;
         cfg.disable_base_fee = true;
         ApiImpl::new(
-            estimate_request_tests::EstimateState::default(),
+            super::super::storage::TempoStorage::open(4217, estimate_request_tests::EstimateState::default()).0,
             cfg,
-            Some(estimate_request_tests::EstimateState::tempo_config()),
+            Some(TempoEvmCustomConfig),
             None,
             None,
             None,

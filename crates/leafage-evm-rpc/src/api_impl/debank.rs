@@ -672,9 +672,6 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let api = Api {
-            inner: self.inner.for_multicall(&state, &block),
-        };
         let mut stats = DebankMultiCallStats {
             block_num: block.header.number,
             block_time: block.header.timestamp,
@@ -706,7 +703,7 @@ where
             Self::prefetch_multi_call_accounts(&requests, &mut cache_db, &cancel_token);
         }
         if workers > 1 {
-            let results = api.debank_multi_call_parallel(
+            let results = self.debank_multi_call_parallel(
                 &handle,
                 &state,
                 &block,
@@ -722,7 +719,7 @@ where
         }
         let db = utils::RequestCacheDB::new(cache_db);
         // run in sequence, on one executor for the whole multicall
-        let results = api.inner.with_call_executor(&block_env, &db, |exec| {
+        let results = self.inner.with_call_executor(&block_env, &db, |exec| {
             let mut results: Vec<DebankSingleCallResult> = vec![];
             for request in requests {
                 if cancel_token.is_cancelled() {
@@ -735,7 +732,7 @@ where
                     results.push(res);
                     continue;
                 }
-                let res = api.debank_single_call_from_state_impl_inner(
+                let res = self.debank_single_call_from_state_impl_inner(
                     &state, &block, &block_env, &db, exec, request,
                 )?;
                 results.push(res);
@@ -1006,8 +1003,6 @@ where
         use_parallel: Option<bool>,
         _disable_cache: Option<bool>,
     ) -> RpcResult<DebankMultiCallResp> {
-        self.inner
-            .check_call_addresses(&requests, true, state_override.as_ref())?;
         let evm_cfg = self.inner.evm_cfg();
         let limiter = evm_cfg.exec_limiter.clone();
         // Parallel execution needs the server knob on and the client
@@ -1072,7 +1067,6 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let _guard = self.inner.enter_block(&state, &block);
         let mut block_env = block_env_from_block(&block);
         let mut stats = DebankSimulateStats {
             block_num: block.header.number,
@@ -1403,7 +1397,6 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let _guard = self.inner.enter_block(&state, &block);
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
         let mut block_env = block_env_from_block(&block);
@@ -1861,7 +1854,6 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<U256> {
-        self.inner.check_public_addresses([address])?;
         match self
             .debank_get_address_nonce_impl(address, block_ctx.clone())
             .await
@@ -1888,7 +1880,6 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<U256> {
-        self.inner.check_public_addresses([address])?;
         match self
             .debank_get_address_balance_impl(address, block_ctx.clone())
             .await
@@ -1915,7 +1906,6 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<Bytes> {
-        self.inner.check_public_addresses([address])?;
         match self.debank_get_code_impl(address, block_ctx.clone()).await {
             Ok(result) => Ok(result),
             Err(err) => {
@@ -1937,7 +1927,6 @@ where
         position: JsonStorageKey,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<H256> {
-        self.inner.check_public_addresses([address])?;
         match self
             .debank_get_storage_at_impl(address, position.as_b256(), block_ctx.clone())
             .await
@@ -1984,8 +1973,6 @@ where
             Ok(result) => Ok(result),
             Err(err) => {
                 if let Some(historical_client) = self.should_try_historical(&block_ctx) {
-                    self.inner
-                        .check_call_addresses(&requests, true, state_override.as_ref())?;
                     match historical_client
                         .contract_multi_call(
                             requests,
@@ -2014,7 +2001,6 @@ where
         block_ctx: Option<DebankBlockContext>,
         block_overrides: Option<BlockOverrides>,
     ) -> RpcResult<DebankSimulateResp> {
-        self.inner.check_call_addresses(&requests, false, None)?;
         if self.inner.forward_simulate() {
             if let Some(upstream_client) = self.inner.upstream_client() {
                 return upstream_client
@@ -2126,8 +2112,6 @@ where
         block_ctx: Option<DebankBlockContext>,
         block_overrides: Option<BlockOverrides>,
     ) -> RpcResult<U256> {
-        self.inner
-            .check_call_addresses(std::slice::from_ref(&request), false, None)?;
         if self.inner.forward_estimategas() {
             if let Some(upstream_client) = self.inner.upstream_client() {
                 return upstream_client

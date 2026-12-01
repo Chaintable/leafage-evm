@@ -1,3 +1,4 @@
+use super::super::{guard::test_rpc, storage::TempoStorage};
 use super::*;
 use crate::{api_impl::core::Api, DebankApiServer};
 use alloy::primitives::{address, keccak256, Address, Signature, B256, U256};
@@ -21,29 +22,28 @@ const NAMESPACE: B256 =
 #[derive(Clone, Debug, Default)]
 pub(super) struct EstimateState {
     block: BlockInfo,
-    covered_t14: bool,
+    field_reads: Arc<AtomicUsize>,
     accounts: HashMap<B256, revm::state::AccountInfo>,
     storage: HashMap<(B256, B256), U256>,
 }
 
 impl EstimateState {
-    pub(super) fn tempo_config() -> TempoEvmCustomConfig<Self> {
-        use crate::api_impl::tempo::CommitmentReader;
-        TempoEvmCustomConfig {
-            reader: None,
-            chain_id: 4217,
-            pin: Arc::new(|state: &Self, block| {
-                let state = state.clone();
-                let pre_t14 = block.header.timestamp < 1_796_742_000;
-                CommitmentReader(Arc::new(move |account| {
-                    if pre_t14 {
-                        return Ok(B256::ZERO);
-                    }
-                    anyhow::ensure!(state.covered_t14, "Tempo projection coverage unavailable");
-                    Ok(state.storage(NAMESPACE, keccak256(account))?.into())
-                }))
-            }),
-        }
+    fn certified(mut self) -> (tempfile::NamedTempFile, TempoStorage<Self>) {
+        let manifest = tempfile::NamedTempFile::new().unwrap();
+        self.block.header.hash = B256::repeat_byte(0xa0);
+        let commitments: std::collections::BTreeMap<_, B256> = self
+            .storage
+            .iter()
+            .filter(|((address, _), value)| *address == NAMESPACE && !value.is_zero())
+            .map(|((_, slot), value)| (*slot, (*value).into()))
+            .collect();
+        let anchor = json!({"chain_id":4217, "block_number":self.block.header.number,
+            "block_hash":self.block.header.hash, "state_root":self.block.header.state_root,
+            "stream_version":"fixture", "projection_version":1, "namespace":NAMESPACE,
+            "commitments":commitments});
+        std::fs::write(manifest.path(), serde_json::to_vec(&anchor).unwrap()).unwrap();
+        let db = TempoStorage::fixture(self, Some(manifest.path().into()));
+        (manifest, db)
     }
 }
 
@@ -56,6 +56,9 @@ impl StateDB for EstimateState {
         Ok(Bytecode::default())
     }
     fn storage(&self, address: B256, key: B256) -> Result<U256, Self::Error> {
+        if address == NAMESPACE {
+            self.field_reads.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(self
             .storage
             .get(&(address, key))
@@ -119,7 +122,7 @@ async fn formal_t11_rpc_uses_requested_timestamp_for_strict_abi() {
             };
             db.block.header.gas_limit = 100_000_000;
             let core = ApiImpl {
-                db,
+                db: super::super::storage::TempoStorage::open(4217, db).0,
                 evm_cfg: tests::review_api().evm_cfg,
                 historical_client: None,
                 historical_height: None,
@@ -268,7 +271,7 @@ async fn review_signed_sponsor_estimate_dispatch_uses_state_nonce_without_fallba
 
     for with_fallback in [false, true] {
         let core = ApiImpl {
-            db: db.clone(),
+            db: super::super::storage::TempoStorage::open(4217, db.clone()).0,
             evm_cfg: tests::review_api().evm_cfg,
             historical_client: with_fallback.then(|| {
                 jsonrpsee::http_client::HttpClientBuilder::default()
@@ -367,13 +370,15 @@ async fn routed_collision_is_rejected_before_historical_or_upstream_rpc() {
 
     for forward in [false, true] {
         let mut core = tests::review_api();
-        core.db.block.header.number = 100;
+        let mut state = EstimateState::default();
+        state.block.header.number = 100;
+        core.db = TempoStorage::fixture(state, None);
         core.historical_client = Some(client.clone());
         core.historical_height = Some(101);
         core.upstream_client = Some(client.clone());
         core.forward_simulate = forward;
         core.forward_estimategas = forward;
-        let rpc = DebankApiServer::into_rpc(Api::new(core));
+        let rpc = test_rpc(Api::new(core));
         let block = json!({"block_id": "0x64", "type": "Equals"});
         let tx = json!({"from": collision, "to": Address::repeat_byte(0x22)});
         for method in methods {
@@ -440,7 +445,7 @@ async fn upstream_forwarding_simulate_and_estimate_gas() {
 
     let db = EstimateState::default();
     let core = ApiImpl {
-        db: db.clone(),
+        db: super::super::storage::TempoStorage::open(4217, db.clone()).0,
         evm_cfg: tests::review_api().evm_cfg,
         historical_client: None,
         historical_height: None,
@@ -492,7 +497,6 @@ async fn t14_simulation_rpc_orders_handler_and_frame_events() {
     db.block.header.number = 100;
     db.block.header.timestamp = 1_796_742_000;
     db.block.header.gas_limit = 100_000_000;
-    db.covered_t14 = true;
     let event_contract = Address::repeat_byte(0x84);
     // Emit LOG0 and revert if calldata is nonempty.
     let emit = Bytecode::new_legacy(alloy::primitives::bytes!("5f5fa03615600b575f5ffd5b00"));
@@ -518,7 +522,8 @@ async fn t14_simulation_rpc_orders_handler_and_frame_events() {
             revm::state::AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
         );
     }
-    let module = DebankApiServer::into_rpc(Api::new(ApiImpl {
+    let (_manifest, db) = db.certified();
+    let module = test_rpc(Api::new(ApiImpl {
         db,
         evm_cfg: tests::review_api().evm_cfg,
         historical_client: None,
@@ -607,22 +612,26 @@ fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
 
     let account = Address::repeat_byte(0x11);
     let fork = 1_796_742_000;
-    let mut api = tests::review_api();
-    api.evm_cfg.custom_cfg = TempoEvmCustomConfig::new(4217, EstimateState::default(), None);
-    let mut state = EstimateState::default();
-    state
-        .storage
-        .insert((NAMESPACE, keccak256(account)), U256::from(91));
-    state.block.header.timestamp = fork - 1;
-    {
-        let _scope = api.enter_block(&state, &state.block_info_arc().unwrap());
-        assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
+    for timestamp in [fork - 1, fork] {
+        let mut state = EstimateState::default();
+        state.block.header.timestamp = timestamp;
+        state
+            .storage
+            .insert((NAMESPACE, keccak256(account)), U256::from(91));
+        let mut core = tests::review_api();
+        core.db = TempoStorage::fixture(state, None);
+        let request = Api::new(core).execution();
+        request.inner.db.state_at(Default::default()).unwrap();
+        let _scope = request.inner.db.accounts().unwrap().enter();
+        let result = commitment::read(account);
+        if timestamp == fork {
+            assert!(result
+                .unwrap_err()
+                .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
+        } else {
+            assert_eq!(result.unwrap(), B256::ZERO);
+        }
     }
-    state.block.header.timestamp = fork;
-    let _scope = api.enter_block(&state, &state.block_info_arc().unwrap());
-    assert!(commitment::read(account)
-        .unwrap_err()
-        .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
 }
 
 #[test]
@@ -646,67 +655,59 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
         "commitments":{(keccak256(owner).to_string()):value}
     });
     std::fs::write(&path, serde_json::to_vec(&anchor)?)?;
-    let mut api = tests::review_api();
-    api.evm_cfg.custom_cfg = TempoEvmCustomConfig::new(4217, state.clone(), Some(path.clone()));
-    let block = state.block_info_arc()?;
-    let api = Arc::new(api);
-    let request = api.for_multicall(&state, &block);
-    request.with_call_executor(
-        &Default::default(),
-        revm::database::EmptyDB::default(),
-        |_| -> anyhow::Result<()> {
+    let mut core = tests::review_api();
+    let reads = state.field_reads.clone();
+    core.db = TempoStorage::fixture(state, Some(path.clone()));
+    let api = Api::new(core);
+    let request = api.execution();
+    request.inner.db.state_at(Default::default())?;
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    let _parent = request.inner.db.accounts().unwrap().enter();
+    assert_eq!(commitment::read(owner).unwrap(), value);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let simulated = B256::with_last_byte(92);
+    commitment::write(owner, simulated).unwrap();
+    anchor["commitments"] = json!({});
+    let next = dir.path().join("next");
+    std::fs::write(&next, serde_json::to_vec(&anchor)?)?;
+    std::fs::rename(next, path)?;
+    std::thread::scope(|threads| {
+        let worker = request.clone();
+        threads.spawn(move || {
+            let _scope = worker.inner.db.accounts().unwrap().enter();
             assert_eq!(commitment::read(owner).unwrap(), value);
-            let simulated = B256::with_last_byte(92);
-            commitment::write(owner, simulated).unwrap();
-            anchor["commitments"] = json!({});
-            let next = dir.path().join("next");
-            std::fs::write(&next, serde_json::to_vec(&anchor)?)?;
-            std::fs::rename(next, path)?;
-            std::thread::scope(|threads| {
-                let worker = request.clone();
-                threads.spawn(move || {
-                    worker.with_call_executor(
-                        &Default::default(),
-                        revm::database::EmptyDB::default(),
-                        |_| {
-                            assert_eq!(commitment::read(owner).unwrap(), value);
-                            commitment::write(owner, B256::ZERO).unwrap();
-                        },
-                    );
-                });
-                threads.spawn(|| {
-                    api.for_multicall(&state, &block).with_call_executor(
-                        &Default::default(),
-                        revm::database::EmptyDB::default(),
-                        |_| {
-                            assert!(commitment::read(owner)
-                                .unwrap_err()
-                                .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
-                        },
-                    );
-                });
-            });
-            assert_eq!(commitment::read(owner).unwrap(), simulated);
-            Ok(())
-        },
-    )
+            commitment::write(owner, B256::ZERO).unwrap();
+        });
+        threads.spawn(|| {
+            let fresh = api.execution();
+            fresh.inner.db.state_at(Default::default()).unwrap();
+            let _scope = fresh.inner.db.accounts().unwrap().enter();
+            assert!(commitment::read(owner)
+                .unwrap_err()
+                .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
+        });
+    });
+    assert_eq!(commitment::read(owner).unwrap(), simulated);
+    Ok(())
 }
 
 #[tokio::test]
 async fn t14_unspecified_fee_payer_reserves_cold_access_within_the_request_gas_limit() {
     let caller = Address::repeat_byte(0x11);
     let mut core = tests::review_api();
-    core.db.block.header.timestamp = 1_796_742_000;
-    core.db.block.header.gas_limit = 100_000_000;
-    core.db.covered_t14 = true;
-    core.db.accounts.insert(
+    let mut state = EstimateState::default();
+    state.block.header.timestamp = 1_796_742_000;
+    state.block.header.gas_limit = 100_000_000;
+    state.accounts.insert(
         keccak256(caller),
         revm::state::AccountInfo {
             nonce: 1,
             ..Default::default()
         },
     );
-    let module = DebankApiServer::into_rpc(Api::new(core));
+    let (_manifest, db) = state.certified();
+    core.db = db;
+    let module = test_rpc(Api::new(core));
     let estimate = |cap: u64, sponsored: bool| {
         let module = &module;
         async move {
@@ -816,7 +817,6 @@ async fn t14_pre_trace_reads_selected_state_and_shares_commitments_only_within_a
     db.block.header.number = 100;
     db.block.header.timestamp = 1_796_742_000;
     db.block.header.gas_limit = 100_000_000;
-    db.covered_t14 = true;
     let existing = Address::repeat_byte(0x88);
     let stored = B256::repeat_byte(0x65);
     db.storage.insert(
@@ -824,8 +824,9 @@ async fn t14_pre_trace_reads_selected_state_and_shares_commitments_only_within_a
         U256::from_be_bytes(stored.0),
     );
     let mut core = tests::review_api();
+    let (_manifest, db) = db.certified();
     core.db = db;
-    let module = crate::api::PreApiServer::into_rpc(Api::new(core));
+    let module = test_rpc(Api::new(core));
     let call = |method: &'static str, request: serde_json::Value| {
         let module = &module;
         async move {
