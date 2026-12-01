@@ -1,13 +1,38 @@
 //! Convert the configurable-account RPC witness into the exact signature shape
 //! priced by Tempo. Real inline grant signatures are verified separately.
-use alloy::primitives::{Address, Signature, B256, U256};
-use leafage_evm_types::{TempoOwnerApproval, TempoOwnerKeyType, TempoQuorumWitness};
+use alloy::primitives::{Address, Bytes, Signature, B256, U256};
+use serde::{Deserialize, Serialize};
 use tempo_primitives::transaction::{
     tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
     ConfigurableAccountWeightAccumulator, PrimitiveSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURES,
     MAX_WEBAUTHN_SIGNATURE_LENGTH,
 };
+
+/// One simulated quorum. The configuration is a canonical RLP byte string.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TempoQuorumWitness {
+    pub signer: Option<Address>,
+    pub config: Bytes,
+    pub approvals: Vec<TempoOwnerApproval>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TempoOwnerApproval {
+    pub owner: Address,
+    pub key_type: Option<TempoOwnerKeyType>,
+    pub key_data: Option<Bytes>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TempoOwnerKeyType {
+    Secp256k1,
+    P256,
+    WebAuthn,
+}
 
 pub fn decode_config(bytes: &[u8]) -> Result<ConfigurableAccountConfig, String> {
     alloy_rlp::decode_exact(bytes).map_err(|e| e.to_string())

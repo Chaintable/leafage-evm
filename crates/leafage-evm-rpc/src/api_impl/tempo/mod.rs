@@ -3,7 +3,9 @@ mod events;
 pub(super) mod guard;
 mod projection;
 mod rpc;
-pub(super) mod storage;
+mod storage;
+
+pub(super) use storage::TempoStorage;
 
 use alloy::primitives::Address;
 use leafage_evm_types::CallRequest;
@@ -69,7 +71,39 @@ mod tests {
     }
 }
 
-pub(super) async fn warmup<D>(
+pub(super) async fn install<D>(
+    module: &mut jsonrpsee::RpcModule<()>,
+    api: super::core::Api<api::TempoApiImpl<D>>,
+    blocks: Option<Vec<Vec<leafage_evm_types::DebankTransaction>>>,
+    tokens: Option<(Address, Vec<Address>)>,
+) -> std::io::Result<()>
+where
+    D: leafage_evm_storage::EvmStorageRead
+        + leafage_evm_storage::BlockIndex
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    if matches!(api.inner.evm_cfg.cfg.chain_id, 4217 | 42431) {
+        warmup(&api, blocks, tokens).await;
+        guard::register(module, api)
+    } else {
+        if let Some(blocks) = blocks {
+            if let Err(error) = api.replay_blocks(blocks).await {
+                tracing::error!(%error, "Error while replaying blocks");
+            }
+        }
+        if let Some((owner, tokens)) = tokens {
+            if let Err(error) = api.warmup_erc20_address(&owner, &tokens).await {
+                tracing::error!(%error, "Error while warming ERC20 addresses");
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn warmup<D>(
     api: &super::core::Api<api::TempoApiImpl<D>>,
     blocks: Option<Vec<Vec<leafage_evm_types::DebankTransaction>>>,
     tokens: Option<(Address, Vec<Address>)>,

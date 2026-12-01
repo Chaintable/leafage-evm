@@ -15,20 +15,17 @@ use jsonrpsee::{
     core::{ClientError, RpcResult},
     types::ErrorObjectOwned,
 };
+use leafage_evm_chains::tempo::hardfork::TempoHardfork;
 use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead};
 use leafage_evm_types::{
-    block_env_from_block, BlockOverrides, CallRequest, DebankBlockContext, DebankSimulateResp,
-    DebankSimulateStats, DebankSingleSimulateResult, H256, U256,
+    block_env_from_block, BlockId, BlockOverrides, BlockType, CallRequest, DebankBlockContext,
+    DebankSimulateResp, DebankSimulateStats, DebankSingleSimulateResult, H256, U256,
 };
 use revm::{bytecode::OpCode, database::CacheDB};
 use revm_inspectors::tracing::{OpcodeFilter, TracingInspectorConfig};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 use tokio_util::sync::CancellationToken;
 
-pub(super) const SPONSOR_GAS: u64 = 2_600;
+const SPONSOR_GAS: u64 = 2_600;
 
 fn historical_error(local: ErrorObjectOwned, remote: ClientError) -> ErrorObjectOwned {
     if is_historical_rpc_overloaded(&remote) {
@@ -60,21 +57,10 @@ impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> Api<TempoAp
             return DebankApiServer::estimate_gas(&self.execution(), request, ctx, overrides).await;
         }
 
-        // The local estimator chooses the block (including overrides) before building the tx.
-        // A historical retry must receive the original marker and gas limit.
-        let reserved = Arc::new(AtomicBool::new(false));
-        let mut local = self.execution_core();
-        if let Some(cfg) = &mut local.evm_cfg.custom_cfg {
-            cfg.sponsor_estimate = Some(reserved.clone());
-        }
-        local.historical_client = None;
-        let api = Api::new(local);
-        match DebankApiServer::estimate_gas(&api, request.clone(), ctx.clone(), overrides.clone())
-            .await
-        {
-            Ok(gas) if reserved.load(Ordering::Relaxed) => Ok(U256::from(
-                gas.saturating_to::<u64>().saturating_add(SPONSOR_GAS),
-            )),
+        let result = self
+            .estimate_unspecified_sponsor(request.clone(), ctx.clone(), overrides.clone())
+            .await;
+        match result {
             Ok(gas) => Ok(gas),
             Err(err) => match self.should_try_historical(&ctx) {
                 Some(client) => client
@@ -84,6 +70,51 @@ impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> Api<TempoAp
                 None => Err(err),
             },
         }
+    }
+
+    async fn estimate_unspecified_sponsor(
+        &self,
+        mut request: CallRequest,
+        ctx: Option<DebankBlockContext>,
+        overrides: Option<BlockOverrides>,
+    ) -> RpcResult<U256> {
+        // Bind fork selection and the common estimator to the same block, including for latest.
+        let mut core = self.execution_core();
+        core.historical_client = None;
+        let select = self.clone();
+        let (block, state) = utils::spawn_blocking_limited_with_cancel(
+            core.evm_cfg.exec_limiter.clone(),
+            move |_| {
+                let state = select.debank_get_state_by_ctx_impl(ctx)?;
+                let block = state
+                    .block_info_arc()
+                    .map_err(|e| database_rpc_err(e.to_string()))?;
+                RpcResult::Ok((block, state))
+            },
+        )
+        .await
+        .map_err(|_| internal_rpc_err("estimate failed"))??;
+        core.db.pin(block.header.clone(), state);
+        let api = Api::new(core);
+        let timestamp = overrides
+            .as_ref()
+            .and_then(|o| o.time)
+            .unwrap_or(block.header.timestamp);
+        let reserve = TempoHardfork::for_chain(api.inner.evm_cfg.cfg.chain_id, timestamp).is_t14();
+        if reserve {
+            request.other.remove("feePayerSignature");
+            request.gas = request.gas.map(|gas| gas.saturating_sub(SPONSOR_GAS));
+        }
+        let fixed = DebankBlockContext {
+            block_id: BlockId::Hash(block.header.hash.into()),
+            block_type: BlockType::Equals,
+        };
+        let gas = DebankApiServer::estimate_gas(&api, request, Some(fixed), overrides).await?;
+        Ok(if reserve {
+            U256::from(gas.saturating_to::<u64>().saturating_add(SPONSOR_GAS))
+        } else {
+            gas
+        })
     }
 
     pub(super) async fn tempo_simulate(
@@ -173,7 +204,12 @@ impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> Api<TempoAp
                 .inspect_tx_commit(&env, &mut db, trace_cfg.clone(), |i| i.into_traces(), tx)
                 .map_err(|err| err.to_rpc_error())?;
             let hash = H256::random();
-            let result = if self.inner.is_t14(&env) {
+            let result = if TempoHardfork::for_chain(
+                self.inner.evm_cfg.cfg.chain_id,
+                env.timestamp.saturating_to(),
+            )
+            .is_t14()
+            {
                 events::simulation_result(hash, arena, execution, &mut next_log_index)
             } else {
                 let (traces, events) = utils::build_debank_traces(hash, arena);
