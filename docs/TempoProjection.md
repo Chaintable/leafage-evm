@@ -28,7 +28,7 @@ To cover subsequent blocks, add an `archive` object. Obtain every commitment cha
 }
 ```
 
-Tempo RPC binds each request to its selected block hash and a single manifest version. It checks the canonical hash and reads the actual slot from that block's state. A certified absent commitment reads as zero. An uncovered block, missing registration or stale rotation returns a database error (`-39004`). Two imports can contain identical block headers even when one omitted a projection row.
+Tempo RPC binds each request to its selected block hash and a single manifest version. It checks the canonical hash and reads the actual slot from that block's state. A certified absent commitment reads as zero. An uncovered block, missing registration or stale rotation fails the RPC with code `-39004` and the diagnostic `TEMPO_PROJECTION_DATA_UNAVAILABLE`. Two imports can contain identical block headers even when one omitted a projection row.
 
 For a live feed, extend the interval from trusted writer data and atomically rename the new manifest over the configured path. New requests can then read the newly certified blocks. After a reorg, publish an interval for the new canonical branch. While coverage lags, requests that need a commitment beyond the certified range return `-39004`. The ordinary updater continues to import blocks.
 
