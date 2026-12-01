@@ -1,5 +1,5 @@
 //! Tempo's V1 projection stores a configurable account's extension in already-hashed storage.
-use crate::db::{StateDBRead, StateDBWrite};
+use crate::db::StateDBRead;
 use crate::StorageError;
 mod live;
 use alloy::primitives::{b256, keccak256, Address, Bytes, B256};
@@ -85,7 +85,7 @@ impl Baseline {
         Ok(baseline)
     }
 
-    pub fn read(path: &std::path::Path) -> Result<Self> {
+    fn read(path: &std::path::Path) -> Result<Self> {
         let baseline: Self = serde_json::from_reader(std::fs::File::open(path)?)?;
         ensure!(
             baseline.projection_version == 1 && baseline.namespace == NAMESPACE,
@@ -173,57 +173,6 @@ impl Baseline {
             );
         } else {
             ensure!(actual.is_empty(), "{COLLISION}");
-        }
-        Ok(())
-    }
-
-    /// Fill the reserved storage of an offline snapshot at the manifest's pinned block.
-    pub fn seed_snapshot(
-        &self,
-        db: &(impl StateDBRead + StateDBWrite + ProjectionSlots),
-    ) -> Result<()> {
-        let hash = db.read_latest_block_hash()?;
-        ensure!(
-            hash == self.anchor.block_hash,
-            "Tempo projection baseline block mismatch"
-        );
-        let block = db
-            .read_block_info(hash)
-            .context("cannot decode the head of the Tempo snapshot database")?
-            .context("missing Tempo snapshot head")?;
-        self.check_block(&block)?;
-        let expected = self
-            .commitments
-            .as_ref()
-            .context("tempo-seed requires a complete post-T14 commitment snapshot")?;
-        ensure!(db.read_account(NAMESPACE)?.is_none(), "{COLLISION}");
-        // Every registered account has the protocol marker. An archive opened as a
-        // snapshot cannot resolve that account using an unversioned address key.
-        if let Some(key) = expected.keys().next() {
-            ensure!(
-                db.read_account(*key)?.is_some_and(|account| account.code_hash == keccak256([0xef])),
-                "missing Tempo account marker in snapshot; verify the snapshot database and manifest"
-            );
-        }
-        let mut missing: BTreeMap<_, _> = expected.iter().collect();
-        for (key, value) in db.projection_slots()? {
-            ensure!(
-                missing.remove(&key) == Some(&B256::from(value.to_be_bytes::<32>())),
-                "conflicting Tempo projection snapshot slot {key}"
-            );
-        }
-        if !missing.is_empty() {
-            let mut batch = db.prepare_write_batch()?;
-            for (key, value) in missing {
-                db.write_storage(
-                    &mut batch,
-                    NAMESPACE,
-                    *key,
-                    block.header.number,
-                    U256::from_be_bytes(value.0),
-                )?;
-            }
-            db.commit(batch)?;
         }
         Ok(())
     }
