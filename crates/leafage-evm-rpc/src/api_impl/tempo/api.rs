@@ -1,5 +1,5 @@
 use crate::api_impl::core::{
-    ApiCore, EvmExecutor, GasFeeHandler, GetTransactionError, SimulationFormatter, ToJsonRpcError,
+    ApiCore, EvmExecutor, GasFeeHandler, GetTransactionError, ToJsonRpcError,
     TxSetter,
 };
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
@@ -94,13 +94,15 @@ impl<DB: DatabaseRef> DatabaseRef for Vcv2CodeInjector<DB> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct TempoEvmCustomConfig;
+#[derive(Clone, Debug, Default)]
+pub struct TempoEvmCustomConfig {
+    pub(super) sponsor_estimate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
 
 pub(super) type TempoApiImpl<DB> = ApiImpl<super::storage::TempoStorage<DB>, TempoHardfork, TempoEvmCustomConfig>;
 
 impl<DB: EvmStorageRead> TempoApiImpl<DB> {
-    fn is_t14(&self, block: &BlockEnv) -> bool {
+    pub(super) fn is_t14(&self, block: &BlockEnv) -> bool {
         self.evm_cfg.custom_cfg.as_ref().is_some_and(|_| {
             TempoHardfork::for_chain(self.evm_cfg.cfg.chain_id, block.timestamp.saturating_to()).is_t14()
         })
@@ -532,6 +534,15 @@ where
             ));
         }
 
+        if let Some(reservation) = self.evm_cfg.custom_cfg.as_ref().and_then(|cfg| cfg.sponsor_estimate.as_ref()) {
+            if self.is_t14(block_env) {
+                // Only the estimate route for an unspecified sponsor installs this reservation.
+                request.other.remove("feePayerSignature");
+                request.gas = request.gas.map(|gas| gas.saturating_sub(super::rpc::SPONSOR_GAS));
+                reservation.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
         // Only the selected chain interprets the opaque request extensions.
         let te: TempoCallExtension = request
             .other
@@ -882,11 +893,6 @@ where
         evm.transact(tx).map(|res| res.result.into())
     }
 
-    fn simulation_formatter(&self, block: &BlockEnv) -> Option<SimulationFormatter<HaltReason>> {
-        self.is_t14(block)
-            .then_some(super::events::simulation_result)
-    }
-
     fn inspect_tx_commit<StateDB, R, F>(
         &self,
         block_env: &BlockEnv,
@@ -952,31 +958,6 @@ where
 
     fn virtual_balance(&self) -> Option<alloy::primitives::U256> {
         Some(leafage_evm_chains::tempo::VIRTUAL_BALANCE)
-    }
-
-    fn prepare_estimate_request(&self, block: &BlockEnv, request: &mut CallRequest) -> u64 {
-        use alloy::primitives::{Signature, U256};
-
-        if !self.is_t14(block) {
-            return 0;
-        }
-        let marker = Signature::new(U256::ZERO, U256::ZERO, false);
-        if request
-            .other
-            .get_deserialized::<Signature>("feePayerSignature")
-            .and_then(Result::ok)
-            != Some(marker)
-        {
-            return 0;
-        }
-        // With an unspecified sponsor the writer reserves a cold account access
-        // and estimates the remaining gas as a transaction with no payer.
-        const COLD_ACCOUNT_ACCESS: u64 = 2_600;
-        request.other.remove("feePayerSignature");
-        request.gas = request
-            .gas
-            .map(|gas| gas.saturating_sub(COLD_ACCOUNT_ACCESS));
-        COLD_ACCOUNT_ACCESS
     }
 
     fn gas_allowance<StateDB: DatabaseRef>(
@@ -1072,7 +1053,7 @@ mod tests {
         ApiImpl::new(
             super::super::storage::TempoStorage::open(4217, estimate_request_tests::EstimateState::default()).0,
             cfg,
-            Some(TempoEvmCustomConfig),
+            Some(TempoEvmCustomConfig::default()),
             None,
             None,
             None,

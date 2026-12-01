@@ -1,12 +1,12 @@
 //! Validate public addresses before a virtual result, cache hit or upstream forwarding.
 use super::{api::TempoApiImpl, multicall_addresses, projection, request_addresses};
-use crate::api::{DebankApiServer, EthApiServer, PreApiServer};
+use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::core::Api;
 use alloy::rpc::types::state::StateOverride;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, RpcModule};
 use leafage_evm_storage::{BlockIndex, EvmStorageRead};
 use leafage_evm_types::{
-    Address, BlockId, BlockOverrides, BsrbRead, Bytes, CallRequest, DebankBlockContext,
+    Address, BlockId, BlockOverrides, BsrbRequest, BsrbRead, Bytes, CallRequest, DebankBlockContext,
     DebankMultiCallResp, DebankSimulateResp, DefaultFrame, JsonStorageKey, MultiCallResp,
     PreResult, H256, U256,
 };
@@ -135,7 +135,7 @@ guarded_routes! {
         block_overrides: Option<BlockOverrides>,
     ) -> DebankSimulateResp |api| {
         addresses(requests.iter().flat_map(request_addresses))?;
-        DebankApiServer::simulate_transactions(&api.execution(), requests, block_ctx, block_overrides).await
+        api.tempo_simulate(requests, block_ctx, block_overrides).await
     };
     "estimateGas" => debank_estimate_gas(
         request: CallRequest,
@@ -143,7 +143,7 @@ guarded_routes! {
         block_overrides: Option<BlockOverrides>,
     ) -> U256 |api| {
         addresses(request_addresses(&request))?;
-        DebankApiServer::estimate_gas(&api.execution(), request, block_ctx, block_overrides).await
+        api.tempo_estimate(request, block_ctx, block_overrides).await
     };
     "pre_traceMany" => pre_trace_many(
         tx_hash: Vec<CallRequest>,
@@ -160,12 +160,14 @@ guarded_routes! {
         PreApiServer::trace_call(&api.execution(), request, block_id).await
     };
     "blockx_stateReadBatch" => blockx_state_read_batch(payload: Bytes) -> Bytes |api| {
-        let batch = crate::api_impl::blockx::decode_batch(&payload)?;
-        addresses(batch.reads.iter().map(|r| match r {
-            BsrbRead::AddressCode { address } | BsrbRead::StorageAt { address, .. } |
-            BsrbRead::Balance { address } | BsrbRead::Nonce { address } => *address,
-        }))?;
-        api.blockx_read_decoded(batch).await
+        // Delegate malformed payloads too, preserving BlockX errors and metrics.
+        if let Ok(batch) = BsrbRequest::decode(&payload) {
+            addresses(batch.reads.iter().map(|r| match r {
+                BsrbRead::AddressCode { address } | BsrbRead::StorageAt { address, .. } |
+                BsrbRead::Balance { address } | BsrbRead::Nonce { address } => *address,
+            }))?;
+        }
+        BlockxApiServer::state_read_batch(api, payload).await
     };
 }
 

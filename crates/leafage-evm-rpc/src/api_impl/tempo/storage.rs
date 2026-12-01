@@ -73,7 +73,7 @@ impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> TempoStorag
     pub(crate) fn open(chain_id: u64, db: D) -> (Self, Option<TempoEvmCustomConfig>) {
         let path = std::env::var_os("LEAFAGE_TEMPO_PROJECTION_MANIFEST").map(Into::into);
         let source = Source::open(path, chain_id, db.clone());
-        let cfg = matches!(chain_id, 4217 | 42431).then_some(TempoEvmCustomConfig);
+        let cfg = matches!(chain_id, 4217 | 42431).then(TempoEvmCustomConfig::default);
         (
             Self {
                 db,
@@ -87,9 +87,24 @@ impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> TempoStorag
 
 impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> Api<TempoApiImpl<D>> {
     pub(super) fn execution(&self) -> Self {
-        let mut api = self.inner.as_ref().clone();
-        api.db.accounts = Some(Arc::new(OnceLock::new()));
-        Api::new(api)
+        Api::new(self.execution_core())
+    }
+
+    pub(super) fn execution_core(&self) -> TempoApiImpl<D> {
+        let api = self.inner.as_ref();
+        let mut db = api.db.clone();
+        db.accounts = Some(Arc::new(OnceLock::new()));
+        TempoApiImpl {
+            db,
+            evm_cfg: api.evm_cfg.clone(),
+            historical_client: api.historical_client.clone(),
+            historical_height: api.historical_height,
+            rpc_block_zero: api.rpc_block_zero.clone(),
+            upstream_client: api.upstream_client.clone(),
+            forward_simulate: api.forward_simulate,
+            forward_estimategas: api.forward_estimategas,
+            token_collector: api.token_collector.clone(),
+        }
     }
 }
 

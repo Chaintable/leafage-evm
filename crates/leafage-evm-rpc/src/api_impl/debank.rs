@@ -7,6 +7,7 @@ use crate::api_impl::core::{
 use crate::api_impl::historical_overload::{
     historical_rpc_overloaded_error, is_historical_rpc_overloaded,
 };
+use crate::api_impl::utils::build_debank_traces;
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err, rpc_error_with_code};
 
 use alloy::rpc::types::state::StateOverride;
@@ -1323,17 +1324,6 @@ where
             return Ok(DebankSimulateResp { stats, results });
         }
 
-        let format = self.inner.simulation_formatter(&block_env).unwrap_or(
-            |tx_hash, arena, execution, _| {
-                let (traces, events) = super::utils::build_debank_traces(tx_hash, arena);
-                DebankSingleSimulateResult {
-                    traces,
-                    events,
-                    ..execution.into()
-                }
-            },
-        );
-        let mut next_log_index = 0;
         for tx in txs {
             if cancel_token.is_cancelled() {
                 return Err(internal_rpc_err(
@@ -1367,17 +1357,19 @@ where
                 self.inner.evm_cfg().cfg.chain_id,
             )?;
             tx.set_stateful_simulation_context(block.header.hash, tx_info.index.unwrap());
-            let (exec_res, arena) = self
+            let (exec_res, (traces, events)) = self
                 .inner
                 .inspect_tx_commit(
                     &block_env,
                     &mut memory_db,
                     trace_cfg,
-                    |inspector| inspector.into_traces(),
+                    |inspector| build_debank_traces(tx_info.hash.unwrap(), inspector.into_traces()),
                     tx,
                 )
                 .map_err(|e| e.to_rpc_error())?;
-            let pre_res = format(tx_info.hash.unwrap(), arena, exec_res, &mut next_log_index);
+            let mut pre_res: DebankSingleSimulateResult = exec_res.into();
+            pre_res.traces = traces;
+            pre_res.events = events;
             if pre_res.code != 0 {
                 stats.success = false;
             }
@@ -1448,9 +1440,6 @@ where
             return Ok(U256::from(gas));
         }
 
-        let reserved_gas = self
-            .inner
-            .prepare_estimate_request(&block_env, &mut request);
         // Keep a copy of gas related request values
         let tx_request_gas_limit = request.gas;
         // the gas limit of the corresponding block
@@ -1501,9 +1490,7 @@ where
                                     .inner
                                     .estimate_l1_overhead(&block, &block_env, tx, &memory_db);
                                 return Ok(U256::from(
-                                    MIN_TRANSACTION_GAS
-                                        .saturating_add(l1_overhead)
-                                        .saturating_add(reserved_gas),
+                                    MIN_TRANSACTION_GAS.saturating_add(l1_overhead),
                                 ));
                             }
                         }
@@ -1636,11 +1623,7 @@ where
             self.inner
                 .estimate_l1_overhead(&block, &block_env, tx.clone(), &memory_db);
 
-        Ok(U256::from(
-            final_gas
-                .saturating_add(l1_overhead)
-                .saturating_add(reserved_gas),
-        ))
+        Ok(U256::from(final_gas.saturating_add(l1_overhead)))
     }
 
     async fn debank_estimate_gas_impl(
