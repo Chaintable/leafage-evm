@@ -554,15 +554,13 @@ fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
     state.block.header.timestamp = fork - 1;
     {
         let _scope = api
-            .request_scope(&state, &state.block_info_arc().unwrap(), &[], false)
-            .unwrap()
+            .request_scope(&state, &state.block_info_arc().unwrap())
             .enter();
         assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
     }
     state.block.header.timestamp = fork;
     let _scope = api
-        .request_scope(&state, &state.block_info_arc().unwrap(), &[], false)
-        .unwrap()
+        .request_scope(&state, &state.block_info_arc().unwrap())
         .enter();
     assert!(commitment::read(account)
         .unwrap_err()
@@ -593,7 +591,7 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
     let mut api = tests::review_api();
     api.evm_cfg.custom_cfg = TempoEvmCustomConfig::new(4217, state.clone(), Some(path.clone()));
     let block = state.block_info_arc()?;
-    let request = api.request_scope(&state, &block, &[], true).unwrap();
+    let request = api.request_scope(&state, &block);
     let _parent = request.enter();
     assert_eq!(commitment::read(owner).unwrap(), value);
     let simulated = B256::with_last_byte(92);
@@ -610,10 +608,7 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
             commitment::write(owner, B256::ZERO).unwrap();
         });
         threads.spawn(|| {
-            let _scope = api
-                .request_scope(&state, &block, &[], true)
-                .unwrap()
-                .enter();
+            let _scope = api.request_scope(&state, &block).enter();
             assert!(commitment::read(owner)
                 .unwrap_err()
                 .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
