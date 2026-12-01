@@ -1,11 +1,12 @@
 pub(crate) mod api;
 mod events;
-pub(super) mod guard;
+mod guard;
 mod projection;
 mod rpc;
 mod storage;
 
-pub(super) use storage::TempoStorage;
+use super::{core::Api, ApiImpl};
+use leafage_evm_chains::tempo::hardfork::TempoHardfork;
 
 use alloy::primitives::Address;
 use leafage_evm_types::CallRequest;
@@ -73,9 +74,13 @@ mod tests {
 
 pub(super) async fn install<D>(
     module: &mut jsonrpsee::RpcModule<()>,
-    api: super::core::Api<api::TempoApiImpl<D>>,
+    core: ApiImpl<D, TempoHardfork, api::TempoEvmCustomConfig>,
     blocks: Option<Vec<Vec<leafage_evm_types::DebankTransaction>>>,
     tokens: Option<(Address, Vec<Address>)>,
+    register: impl FnOnce(
+        &mut jsonrpsee::RpcModule<()>,
+        Api<api::TempoApiImpl<D>>,
+    ) -> std::io::Result<()>,
 ) -> std::io::Result<()>
 where
     D: leafage_evm_storage::EvmStorageRead
@@ -85,6 +90,9 @@ where
         + Sync
         + 'static,
 {
+    let db = storage::TempoStorage::open(core.evm_cfg.cfg.chain_id, core.db.clone());
+    let api = Api::new(core.with_tempo_storage(db));
+    register(module, api.clone())?;
     if matches!(api.inner.evm_cfg.cfg.chain_id, 4217 | 42431) {
         warmup(&api, blocks, tokens).await;
         guard::register(module, api)
