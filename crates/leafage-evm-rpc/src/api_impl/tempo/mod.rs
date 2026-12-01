@@ -1,4 +1,5 @@
 pub(crate) mod api;
+pub(super) mod events;
 
 use alloy::primitives::Address;
 use jsonrpsee::core::RpcResult;

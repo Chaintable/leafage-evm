@@ -1333,6 +1333,13 @@ where
             return Ok(DebankSimulateResp { stats, results });
         }
 
+        let tempo_receipts = matches!(chain_id, 4217 | 42431)
+            && leafage_evm_chains::tempo::hardfork::TempoHardfork::for_chain(
+                chain_id,
+                block_env.timestamp.saturating_to(),
+            )
+            .is_t14();
+        let mut next_log_index = 0;
         for tx in txs {
             if cancel_token.is_cancelled() {
                 return Err(internal_rpc_err(
@@ -1366,19 +1373,34 @@ where
                 self.inner.evm_cfg().cfg.chain_id,
             )?;
             tx.set_stateful_simulation_context(block.header.hash, tx_info.index.unwrap());
-            let (exec_res, (traces, events)) = self
+            let (exec_res, arena) = self
                 .inner
                 .inspect_tx_commit(
                     &block_env,
                     &mut memory_db,
                     trace_cfg,
-                    |inspector| build_debank_traces(tx_info.hash.unwrap(), inspector.into_traces()),
+                    |inspector| inspector.into_traces(),
                     tx,
                 )
                 .map_err(|e| e.to_rpc_error())?;
-            let mut pre_res: DebankSingleSimulateResult = exec_res.into();
-            pre_res.traces = traces;
-            pre_res.events = events;
+            let tx_hash = tx_info.hash.unwrap();
+            let pre_res = if tempo_receipts {
+                let traces = super::tempo::events::from_receipt(
+                    tx_hash, arena, exec_res.is_success(), exec_res.logs(), &mut next_log_index,
+                );
+                let mut result: DebankSingleSimulateResult = exec_res.into();
+                result.traces = traces.traces;
+                result.events = traces.events;
+                result.error_traces = Some(traces.error_traces);
+                result.error_events = Some(traces.error_events);
+                result
+            } else {
+                let (traces, events) = build_debank_traces(tx_hash, arena);
+                let mut result: DebankSingleSimulateResult = exec_res.into();
+                result.traces = traces;
+                result.events = events;
+                result
+            };
             if pre_res.code != 0 {
                 stats.success = false;
             }

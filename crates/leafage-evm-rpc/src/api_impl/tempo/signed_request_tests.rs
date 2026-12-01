@@ -832,7 +832,7 @@ fn t14_estimation_probes_discard_initial_registration() {
     assert_eq!(commitment::read(caller).unwrap(), B256::ZERO);
 }
 
-fn t14_registered_request(db: &InMemoryDB) -> (Address, B256, Value) {
+pub(super) fn t14_registered_request(db: &InMemoryDB) -> (Address, B256, Value) {
     let mut args = json!({
         "from":CALLER,"to":Address::repeat_byte(0x91),"gas":"0x1e8480",
         "configurableAccountSimulation":t14_witness(DELEGATE)
@@ -900,22 +900,15 @@ fn t14_registration_and_log_survive_reverted_user_batch() {
     );
 }
 
-#[test]
-fn t14_committed_rotation_changes_the_next_transactions_witness() {
+pub(super) fn t14_rotation(new_owner: Address) -> String {
     use alloy::sol_types::SolCall;
-    use leafage_evm_chains::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
 
     alloy::sol! {
         struct Owner { address owner; uint8 weight; }
         struct Config { bytes32 salt; uint64 version; uint8 threshold; Owner[] owners; }
         function updateConfig(Config current, uint8 threshold, Owner[] owners);
     }
-    let mut db = InMemoryDB::default();
-    let (caller, initial, args) = t14_registered_request(&db);
-    let new_owner = Address::repeat_byte(0x42);
-    let mut rotate = args.clone();
-    rotate["to"] = json!(CONFIGURABLE_ACCOUNT_ADDRESS);
-    rotate["data"] = json!(alloy::hex::encode_prefixed(
+    alloy::hex::encode_prefixed(
         updateConfigCall {
             current: Config {
                 salt: B256::ZERO,
@@ -933,7 +926,18 @@ fn t14_committed_rotation_changes_the_next_transactions_witness() {
             }],
         }
         .abi_encode()
-    ));
+    )
+}
+
+#[test]
+fn t14_committed_rotation_changes_the_next_transactions_witness() {
+    use leafage_evm_chains::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
+    let mut db = InMemoryDB::default();
+    let (caller, initial, args) = t14_registered_request(&db);
+    let new_owner = Address::repeat_byte(0x42);
+    let mut rotate = args.clone();
+    rotate["to"] = json!(CONFIGURABLE_ACCOUNT_ADDRESS);
+    rotate["data"] = json!(t14_rotation(new_owner));
     let _scope = commitment::enter(|_| Ok(B256::ZERO));
     let result = t14_commit(&mut db, rotate).unwrap();
     assert!(result.is_success(), "{result:?}");

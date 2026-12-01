@@ -17,12 +17,16 @@ use std::{
 #[derive(Clone, Debug, Default)]
 struct EstimateState {
     block: BlockInfo,
+    covered_t14: bool,
     accounts: HashMap<B256, revm::state::AccountInfo>,
     storage: HashMap<(B256, B256), U256>,
 }
 
 impl StateDB for EstimateState {
     type Error = Infallible;
+    fn tempo_projection_covers(&self, chain_id: u64, block: &BlockInfo) -> bool {
+        self.covered_t14 && chain_id == 4217 && block.header.hash == self.block.header.hash
+    }
     fn basic(&self, address: B256) -> Result<Option<revm::state::AccountInfo>, Self::Error> {
         Ok(self.accounts.get(&address).cloned())
     }
@@ -391,4 +395,122 @@ async fn upstream_forwarding_simulate_and_estimate_gas() {
 
     handle.stop().unwrap();
     handle.stopped().await;
+}
+
+#[tokio::test]
+async fn t14_simulation_rpc_orders_handler_and_frame_events() {
+    use super::signed_request_tests::{t14_registered_request, t14_rotation};
+    use leafage_evm_chains::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS;
+    use revm::database::InMemoryDB;
+    let mut db = EstimateState::default();
+    db.block.header.number = 100;
+    db.block.header.timestamp = 1_796_742_000;
+    db.block.header.gas_limit = 100_000_000;
+    db.covered_t14 = true;
+    let event_contract = Address::repeat_byte(0x84);
+    // Emit LOG0 and revert if calldata is nonempty.
+    let emit = Bytecode::new_legacy(alloy::primitives::bytes!("5f5fa03615600b575f5ffd5b00"));
+    let catcher = Address::repeat_byte(0x85);
+    let quiet_revert = Address::repeat_byte(0x86);
+    let mut calls = Vec::new();
+    for size in [1u8, 0] {
+        calls.extend_from_slice(&[0x5f, 0x5f, 0x60, size, 0x5f, 0x5f, 0x73]);
+        calls.extend_from_slice(event_contract.as_slice());
+        calls.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+    }
+    calls.push(0);
+    for (address, code) in [
+        (event_contract, emit),
+        (catcher, Bytecode::new_legacy(calls.into())),
+        (
+            quiet_revert,
+            Bytecode::new_legacy(alloy::primitives::bytes!("5f5ffd")),
+        ),
+    ] {
+        db.accounts.insert(
+            keccak256(address),
+            revm::state::AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+        );
+    }
+    let module = DebankApiServer::into_rpc(Api::new(ApiImpl {
+        db,
+        evm_cfg: tests::review_api().evm_cfg,
+        historical_client: None,
+        historical_height: None,
+        rpc_block_zero: None,
+        upstream_client: None,
+        forward_simulate: false,
+        forward_estimategas: false,
+        token_collector: None,
+    }));
+    let (_, _, args) = t14_registered_request(&InMemoryDB::default());
+    let mut rotate = args.clone();
+    rotate["to"] = json!(CONFIGURABLE_ACCOUNT_ADDRESS);
+    rotate["data"] = json!(t14_rotation(Address::repeat_byte(0x42)));
+    let mut reverted = args.clone();
+    reverted["to"] = json!(event_contract);
+    reverted["data"] = json!("0x01");
+    let mut no_log = args.clone();
+    no_log["to"] = json!(quiet_revert);
+    let mut caught = args.clone();
+    caught["to"] = json!(catcher);
+    let topic = keccak256(
+        "ConfigurableAccountConfigUpdated(address,bytes32,uint64,uint8,(address,uint8)[])",
+    );
+    for (request, count, fails) in [
+        (args, 1, false),
+        (rotate, 2, false),
+        (reverted, 2, true),
+        (no_log, 1, true),
+        (caught, 2, false),
+    ] {
+        let raw =
+            json!({"jsonrpc":"2.0","id":1,"method":"simulateTransactions","params":[[request]]})
+                .to_string();
+        let (response, _) = module.raw_json_request(&raw, 1).await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        let result = &response["result"]["results"][0];
+        if fails {
+            assert_ne!(result["code"], 0, "{response}");
+            assert!(result["events"].as_array().unwrap().is_empty());
+            let events = result["error_events"].as_array().unwrap();
+            assert_eq!(events.len(), count, "{response}");
+            let root = &result["error_traces"][0]["id"];
+            if count == 1 {
+                assert_eq!(events[0]["selector"], json!(topic));
+                assert_eq!(&events[0]["parent_trace_id"], root);
+                continue;
+            }
+            assert_eq!(events[0]["contract_id"], json!(event_contract));
+            assert_ne!(&events[0]["parent_trace_id"], root);
+            assert_eq!(events[1]["selector"], json!(topic));
+            assert_eq!(&events[1]["parent_trace_id"], root);
+            assert_eq!(events[0]["idx"], 0);
+            assert_eq!(events[1]["idx"], 0);
+        } else {
+            assert_eq!(result["code"], 0, "{response}");
+            let events = result["events"].as_array().unwrap();
+            assert_eq!(events.len(), count, "{response}");
+            let root = &result["traces"][0]["id"];
+            assert_eq!(events[0]["selector"], json!(topic));
+            assert_eq!(events[0]["idx"], 0);
+            assert_eq!(&events[0]["parent_trace_id"], root);
+            if count == 2 {
+                if events[1]["contract_id"] == json!(event_contract) {
+                    let errors = result["error_events"].as_array().unwrap();
+                    assert_eq!(errors.len(), 1);
+                    assert_eq!(errors[0]["contract_id"], events[1]["contract_id"]);
+                    assert_eq!(errors[0]["selector"], events[1]["selector"]);
+                    assert_ne!(errors[0]["parent_trace_id"], events[1]["parent_trace_id"]);
+                    assert_eq!(errors[0]["idx"], 1);
+                } else {
+                    assert_eq!(events[1]["selector"], json!(topic));
+                }
+                assert_eq!(events[1]["idx"], 1);
+                assert_ne!(&events[1]["parent_trace_id"], root);
+                assert_ne!(events[0]["id"], events[1]["id"]);
+            }
+        }
+    }
 }
