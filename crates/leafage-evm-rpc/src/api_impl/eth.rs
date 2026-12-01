@@ -23,7 +23,7 @@ use tracing::error;
 /// The account an ERC-20 `balanceOf(address)` call asks about: the low 20
 /// bytes of the word after the selector. `None` when the calldata is shorter
 /// than that; it may be longer.
-fn balance_of_account(data: &[u8]) -> Option<Address> {
+pub(super) fn balance_of_account(data: &[u8]) -> Option<Address> {
     data.get(16..36).map(Address::from_slice)
 }
 
@@ -277,10 +277,12 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let projection = self.inner.state_projection();
-        let _commitments = projection
-            .map(|p| p.call_scope(&state, &requests))
-            .transpose()?;
+        let _commitments = if let Some(projection) = self.inner.state_projection() {
+            projection.check_multicall_requests(&requests)?;
+            Some(projection.scope(&state))
+        } else {
+            None
+        };
         let state = self.inner.wrap_storage(state.clone());
         let block_env = block_env_from_block(&block);
         let mut stats = MultiCallStats {

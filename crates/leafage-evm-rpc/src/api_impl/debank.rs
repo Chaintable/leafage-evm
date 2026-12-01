@@ -674,7 +674,7 @@ where
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
         if let Some(projection) = self.inner.state_projection() {
-            projection.check_requests(&requests)?;
+            projection.check_multicall_requests(&requests)?;
         }
         let mut stats = DebankMultiCallStats {
             block_num: block.header.number,

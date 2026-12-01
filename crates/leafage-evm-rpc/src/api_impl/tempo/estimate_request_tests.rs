@@ -625,3 +625,60 @@ async fn ethereum_rpc_with_tempo_chain_id_preserves_estimate_events_and_block_fi
     assert_eq!(tx["events"].as_array().unwrap().len(), 1);
     assert!(tx.get("error_events").is_none());
 }
+
+#[tokio::test]
+async fn t14_pre_trace_reads_selected_state_and_shares_commitments_only_within_a_batch() {
+    use alloy::sol_types::SolCall;
+    use leafage_evm_chains::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS;
+    use leafage_evm_storage::tempo_projection::NAMESPACE;
+    use revm::database::InMemoryDB;
+
+    alloy::sol! { function getConfigCommitment(address account) external view returns (bytes32); }
+    let mut db = EstimateState::default();
+    db.block.header.number = 100;
+    db.block.header.timestamp = 1_796_742_000;
+    db.block.header.gas_limit = 100_000_000;
+    db.covered_t14 = true;
+    let existing = Address::repeat_byte(0x88);
+    let stored = B256::repeat_byte(0x65);
+    db.storage.insert(
+        (NAMESPACE, keccak256(existing)),
+        U256::from_be_bytes(stored.0),
+    );
+    let mut core = tests::review_api();
+    core.db = db;
+    let module = crate::api::PreApiServer::into_rpc(Api::new(core));
+    let call = |method: &'static str, request: serde_json::Value| {
+        let module = &module;
+        async move {
+            let raw = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[request, "0x64"]})
+                .to_string();
+            let (response, _) = module.raw_json_request(&raw, 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert!(response.get("error").is_none(), "{method}: {response}");
+            response["result"].clone()
+        }
+    };
+    let get = |account| {
+        json!({"from":Address::repeat_byte(0x11), "to":CONFIGURABLE_ACCOUNT_ADDRESS,
+        "gas":"0x1e8480","data":alloy::hex::encode_prefixed(getConfigCommitmentCall {account}.abi_encode())})
+    };
+    let single = call("pre_traceCall", get(existing)).await;
+    assert_eq!(single["returnValue"], json!(stored), "{single}");
+
+    let (account, expected, register) =
+        super::signed_request_tests::t14_registered_request(&InMemoryDB::default());
+    let batch = call("pre_traceMany", json!([register, get(account)])).await;
+    let results = batch.as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["error"]["code"], 0, "{batch}");
+    assert_eq!(results[0]["logs"].as_array().unwrap().len(), 1, "{batch}");
+    assert_eq!(results[1]["error"]["code"], 0, "{batch}");
+    assert_eq!(
+        results[1]["trace"][0]["result"]["output"],
+        json!(expected),
+        "{batch}"
+    );
+    let fresh = call("pre_traceCall", get(account)).await;
+    assert_eq!(fresh["returnValue"], json!(B256::ZERO), "{fresh}");
+}

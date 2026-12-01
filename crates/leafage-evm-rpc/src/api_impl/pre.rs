@@ -57,6 +57,11 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let block_env = block_env_from_block(&block);
+        let _commitments = self
+            .inner
+            .state_projection()
+            .map(|projection| projection.call_scope(&state, std::slice::from_ref(&request)))
+            .transpose()?;
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
 
         // Use geth config to enable step recording for struct logs
@@ -130,6 +135,11 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let block_env = block_env_from_block(&block);
+        let _commitments = self
+            .inner
+            .state_projection()
+            .map(|projection| projection.call_scope(&state, &txs))
+            .transpose()?;
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
         let mut tx_index: u64 = 0;
         let mut log_index = 0;

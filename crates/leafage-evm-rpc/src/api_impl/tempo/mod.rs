@@ -28,7 +28,7 @@ impl<S: Clone + 'static> Projection<S> {
         state: &S,
         requests: &[CallRequest],
     ) -> RpcResult<commitment::Scope> {
-        self.check_requests(requests)?;
+        self.check_addresses(requests.iter().flat_map(request_addresses))?;
         Ok(self.scope(state))
     }
 
@@ -79,20 +79,8 @@ impl<S: Clone + 'static> Projection<S> {
         Ok(())
     }
 
-    pub(super) fn check_requests(&self, requests: &[CallRequest]) -> RpcResult<()> {
-        for req in requests {
-            let access_list = req
-                .access_list
-                .iter()
-                .flat_map(|list| list.iter().map(|item| item.address));
-            self.check_addresses(
-                req.from
-                    .into_iter()
-                    .chain(req.to.and_then(|kind| kind.to().copied()))
-                    .chain(access_list),
-            )?;
-        }
-        Ok(())
+    pub(super) fn check_multicall_requests(&self, requests: &[CallRequest]) -> RpcResult<()> {
+        self.check_addresses(requests.iter().flat_map(multicall_addresses))
     }
 
     pub(super) fn public_block(&self, block: &mut serde_json::Value) {
@@ -125,6 +113,29 @@ impl<S: Clone + 'static> Projection<S> {
     }
 }
 
+fn request_addresses(req: &CallRequest) -> impl Iterator<Item = Address> + '_ {
+    let access_list = req
+        .access_list
+        .iter()
+        .flat_map(|list| list.iter().map(|item| item.address));
+    req.from
+        .into_iter()
+        .chain(req.to.and_then(|kind| kind.to().copied()))
+        .chain(access_list)
+}
+
+fn multicall_addresses(req: &CallRequest) -> impl Iterator<Item = Address> + '_ {
+    // The native-token shortcut also reads the ABI argument before executing the EVM.
+    let native_balance = req
+        .to
+        .and_then(|kind| kind.to().copied())
+        .filter(|to| *to == *super::utils::NATIVE_TOKEN_SENTINEL)
+        .and_then(|_| req.input.input())
+        .filter(|data| data.starts_with(&[0x70, 0xa0, 0x82, 0x31]))
+        .and_then(|data| super::eth::balance_of_account(data));
+    request_addresses(req).chain(native_balance)
+}
+
 /// A plain state can prove an empty commitment only before the fork.
 pub(super) fn uncovered_commitment<S: leafage_evm_storage::BlockContext>(
     state: &S,
@@ -140,4 +151,41 @@ pub(super) fn uncovered_commitment<S: leafage_evm_storage::BlockContext>(
         block.header.number,
         block.header.hash
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multicall_guard_includes_native_balance_argument_only_when_decoded() {
+        let sentinel = *super::super::utils::NATIVE_TOKEN_SENTINEL;
+        let sender = Address::repeat_byte(0x11);
+        let owner = Address::repeat_byte(0x77);
+        let token = Address::repeat_byte(0x22);
+        let mut data = vec![0x70, 0xa0, 0x82, 0x31];
+        data.extend_from_slice(owner.into_word().as_slice());
+        let mut other_selector = data.clone();
+        other_selector[0] = 0x80;
+        let mut trailing = data.clone();
+        trailing.push(0xff);
+        for (to, calldata, checked) in [
+            (sentinel, data.as_slice(), true),
+            (sentinel, trailing.as_slice(), true),
+            (sentinel, &data[..35], false),
+            (sentinel, &data[..3], false),
+            (sentinel, other_selector.as_slice(), false),
+            (token, data.as_slice(), false),
+        ] {
+            let req = serde_json::from_value(serde_json::json!({
+                "from":sender, "to":to, "data":alloy::hex::encode_prefixed(calldata),
+            }))
+            .unwrap();
+            let mut expected = vec![sender, to];
+            if checked {
+                expected.push(owner);
+            }
+            assert_eq!(multicall_addresses(&req).collect::<Vec<_>>(), expected);
+        }
+    }
 }
