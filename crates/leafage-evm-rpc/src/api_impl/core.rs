@@ -70,6 +70,27 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
+    fn state_projection(
+        &self,
+    ) -> Option<&super::tempo::Projection<<Self::DB as EvmStorageRead>::StateDB>>
+    where
+        Self::DB: EvmStorageRead,
+    {
+        None
+    }
+
+    fn check_public_addresses(
+        &self,
+        addresses: impl IntoIterator<Item = alloy::primitives::Address>,
+    ) -> RpcResult<()>
+    where
+        Self::DB: EvmStorageRead,
+    {
+        if let Some(projection) = self.state_projection() {
+            projection.check_addresses(addresses)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) trait ApiBase: Sync + Send + 'static {

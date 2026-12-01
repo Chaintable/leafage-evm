@@ -71,9 +71,10 @@ where
         }
 
         let state = self.resolve_state(block_id)?;
-        let chain_id = self.inner.evm_cfg().cfg.chain_id;
-        super::tempo::check_request(chain_id, &request)?;
-        let _commitments = super::tempo::scope(chain_id, &state);
+        let projection = self.inner.state_projection();
+        let _commitments = projection
+            .map(|p| p.call_scope(&state, std::slice::from_ref(&request)))
+            .transpose()?;
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
@@ -88,7 +89,7 @@ where
             );
         }
         if let Some(state_override) = state_override {
-            super::tempo::check_addresses(chain_id, state_override.keys().copied())?;
+            self.inner.check_public_addresses(state_override.keys().copied())?;
             super::utils::apply_state_overrides(state_override, &mut db)?;
         }
         let tx = self.inner.create_txn_env(
@@ -276,8 +277,10 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let chain_id = self.inner.evm_cfg().cfg.chain_id;
-        let _commitments = super::tempo::scope(chain_id, &state);
+        let projection = self.inner.state_projection();
+        let _commitments = projection
+            .map(|p| p.call_scope(&state, &requests))
+            .transpose()?;
         let state = self.inner.wrap_storage(state.clone());
         let block_env = block_env_from_block(&block);
         let mut stats = MultiCallStats {
@@ -291,7 +294,6 @@ where
         let mut results: Vec<SingleCallResult> = vec![];
         let token_collector = self.inner.token_collector();
         for request in requests {
-            super::tempo::check_request(chain_id, &request)?;
             // Collect ERC20 token address if token_collector is enabled
             if let Some(collector) = token_collector {
                 let to = request.to.and_then(|txkind| txkind.to().copied());
@@ -417,8 +419,8 @@ where
             .or_else(|| self.block_zero_fallback(block_id))
             .ok_or_else(|| self.block_unavailable_err(block_id))?;
         let mut value = serde_json::to_value(block).map_err(|e| internal_rpc_err(e.to_string()))?;
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove(leafage_evm_storage::tempo_projection::COVERAGE_FIELD);
+        if let Some(projection) = self.inner.state_projection() {
+            projection.public_block(&mut value);
         }
         Ok(Some(value))
     }
@@ -569,7 +571,7 @@ where
     }
 
     async fn get_balance(&self, address: Address, block_id: BlockId) -> RpcResult<U256> {
-        super::tempo::check_addresses(self.inner.evm_cfg().cfg.chain_id, [address])?;
+        self.inner.check_public_addresses([address])?;
         self.get_balance_impl(address, block_id).await
     }
 
@@ -588,7 +590,7 @@ where
     }
 
     async fn get_code(&self, address: Address, block_number: BlockId) -> RpcResult<Bytes> {
-        super::tempo::check_addresses(self.inner.evm_cfg().cfg.chain_id, [address])?;
+        self.inner.check_public_addresses([address])?;
         self.get_code_impl(address, block_number).await
     }
 
@@ -598,7 +600,7 @@ where
         position: JsonStorageKey,
         block_number: BlockId,
     ) -> RpcResult<H256> {
-        super::tempo::check_addresses(self.inner.evm_cfg().cfg.chain_id, [address])?;
+        self.inner.check_public_addresses([address])?;
         self.get_storage_at_impl(address, position.as_b256(), block_number)
             .await
     }
@@ -608,7 +610,7 @@ where
         address: Address,
         block_number: BlockId,
     ) -> RpcResult<U256> {
-        super::tempo::check_addresses(self.inner.evm_cfg().cfg.chain_id, [address])?;
+        self.inner.check_public_addresses([address])?;
         self.get_transaction_count_impl(address, block_number).await
     }
 

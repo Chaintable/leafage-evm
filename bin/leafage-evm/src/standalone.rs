@@ -1,3 +1,5 @@
+mod tempo;
+
 use crate::bundle::BundleReadArgs;
 use crate::initializer::initialize_check;
 use crate::pprof::PProf;
@@ -22,8 +24,8 @@ use leafage_evm_chains::hemi::HemiHardfork;
 use leafage_evm_rpc::InterceptorConfig;
 use leafage_evm_rpc::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
 use leafage_evm_storage::{
-    ArchiveSchema, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
+    tempo_projection::TempoStorage, ArchiveSchema, EvmStorageRead, EvmStorageWrite, MultiStorage,
+    StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig, StorageKind,
 };
 use leafage_evm_types::{Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId};
 use metrics::gauge;
@@ -1127,42 +1129,8 @@ impl Command {
             }
         }
 
-        // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
-        // would blur those boundaries, so disable it for MDBX backends.
-        let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
-        let mut tree_config = StateTreeConfig::new(
-            self.diff_depth_limit,
-            self.account_cache_size,
-            self.storage_cache_size,
-            self.code_cache_size,
-            enable_cache,
-        );
-        tree_config.tempo = self.evm_type == "tempo";
-        if let Some(path) = &self.tempo_projection_baseline {
-            anyhow::ensure!(
-                tree_config.tempo,
-                "Tempo baseline requires --evm-type tempo"
-            );
-            use leafage_evm_storage::tempo_projection::Baseline;
-            let baseline = match self.kafka_s3_config.as_ref() {
-                Some(feed) => {
-                    anyhow::ensure!(
-                        feed.s3_chain_id == self.chain_cfg.to_string(),
-                        "Tempo S3 feed chain mismatch"
-                    );
-                    Baseline::load(path, self.chain_cfg, &feed.version)?
-                }
-                None => {
-                    anyhow::ensure!(
-                        self.rpc_addr.is_none(),
-                        "the HTTP updater cannot attest a Tempo projection stream"
-                    );
-                    Baseline::open(path, self.chain_cfg)?
-                }
-            };
-            tree_config.tempo_projection = Some(Arc::new(baseline));
-        }
-        // check if db shoud be initialized
+        let tempo = matches!(&chain_cfg, MultiChainCfgEnv::Tempo(_));
+        let baseline = self.tempo_projection(tempo)?;
         initialize_check(
             StateDBWrapper(
                 db.db_at(BlockId::Number(BlockNumberOrTag::Latest))?
@@ -1172,11 +1140,26 @@ impl Command {
             self.kafka_s3_config.clone(),
             state_diff_key,
             self.genesis_number,
-            tree_config.tempo_projection.as_deref(),
+            tempo,
+            baseline.as_deref(),
         )
         .await?;
 
-        let tree = Arc::new(StateTree::new(db, tree_config)?);
+        // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
+        // would blur those boundaries, so disable it for MDBX backends.
+        let config = StateTreeConfig::new(
+            self.diff_depth_limit,
+            self.account_cache_size,
+            self.storage_cache_size,
+            self.code_cache_size,
+            matches!(self.db_type, StorageKind::Rocksdb),
+        );
+        let tree = Arc::new(StateTree::new(db, config)?);
+        let tempo_storage = if tempo {
+            Some(Arc::new(TempoStorage::attach(tree.clone(), baseline)?))
+        } else {
+            None
+        };
 
         if (self.forward_simulate || self.forward_estimategas || self.forward_read_precompiles)
             && self.upstream_url.is_none()
@@ -1202,6 +1185,9 @@ impl Command {
             .with_state_read_concurrency(self.state_read_concurrency)
             .with_multicall_parallelism(self.multicall_parallelism);
 
+        if let Some(storage) = &tempo_storage {
+            rpc_builder = rpc_builder.with_tempo_storage(storage.clone());
+        }
         #[cfg(target_os = "linux")]
         {
             rpc_builder = rpc_builder.with_interceptor_cfg(self.interceptor_config.clone());
@@ -1246,19 +1232,10 @@ impl Command {
             )
             .await?;
 
-        let (updater_handle, mut caught_up) = updater_build(
-            tree.clone(),
-            self.rpc_addr.clone(),
-            self.kafka_s3_config.clone(),
-            state_diff_key,
-            self.update_interval,
-            self.diff_depth_limit,
-            self.init_task_queue_size,
-            self.catchup_safe_depth,
-            self.bundle_read.bundle_range_size_mib,
-            std::time::Duration::from_secs(self.catchup_max_lag_secs),
-        )
-        .await?;
+        let (updater_handle, mut caught_up) = match tempo_storage {
+            Some(storage) => self.start_updater(storage, state_diff_key).await?,
+            None => self.start_updater(tree, state_diff_key).await?,
+        };
 
         // Register to etcd only once the updater has caught up with the chain
         // head, so a backfilling replica is not counted by the consistency
@@ -1310,6 +1287,36 @@ impl Command {
         info!(target:"updater", "leafage server started");
 
         Ok((updater_handle, rpc_handle, registry_handle))
+    }
+
+    async fn start_updater<Tree>(
+        &self,
+        tree: Arc<Tree>,
+        state_diff_key: StateDiffKey,
+    ) -> Result<(
+        tokio::sync::watch::Sender<()>,
+        tokio::sync::watch::Receiver<bool>,
+    )>
+    where
+        Tree: EvmStorageRead
+            + EvmStorageWrite<Error = <Tree as EvmStorageRead>::Error>
+            + Send
+            + Sync
+            + 'static,
+    {
+        updater_build(
+            tree,
+            self.rpc_addr.clone(),
+            self.kafka_s3_config.clone(),
+            state_diff_key,
+            self.update_interval,
+            self.diff_depth_limit,
+            self.init_task_queue_size,
+            self.catchup_safe_depth,
+            self.bundle_read.bundle_range_size_mib,
+            std::time::Duration::from_secs(self.catchup_max_lag_secs),
+        )
+        .await
     }
 
     pub async fn run(&mut self) -> Result<()> {

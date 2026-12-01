@@ -14,13 +14,14 @@ pub async fn initialize_check<DB: EvmStorageWrite + Send + Sync + 'static>(
     kafka_s3_cfg: Option<KafkaS3Config>,
     state_diff_key: StateDiffKey,
     genesis_number: u64,
+    tempo: bool,
     projection: Option<&leafage_evm_storage::tempo_projection::Baseline>,
 ) -> Result<()> {
     if db.last_committed_block()?.is_none() {
         match (rpc_url, kafka_s3_cfg) {
             (Some(rpc_url), None) => {
                 let mut initializer = HttpInitializer::new(db, rpc_url)?;
-                initializer.init().await?;
+                initializer.init(tempo).await?;
             }
             (rpc_url, Some(kafka_s3_cfg)) => {
                 let mut initializer = KafkaInitializer::new(
@@ -31,7 +32,7 @@ pub async fn initialize_check<DB: EvmStorageWrite + Send + Sync + 'static>(
                     genesis_number,
                 )
                 .await?;
-                initializer.init(projection).await?;
+                initializer.init(tempo, projection).await?;
             }
             (None, None) => {
                 anyhow::bail!("The database is uninitialized, please provide rpc_url or kafka_s3_cfg to initialize the database.");

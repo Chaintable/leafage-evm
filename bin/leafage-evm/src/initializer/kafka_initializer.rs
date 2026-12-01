@@ -93,10 +93,13 @@ where
 
     pub async fn init(
         &mut self,
+        tempo: bool,
         projection: Option<&leafage_evm_storage::tempo_projection::Baseline>,
     ) -> Result<()> {
         let (mut first_block_info, first_block_diff) = self.load_genesis().await?;
-        leafage_evm_storage::tempo_projection::clear_coverage(&mut first_block_info);
+        if tempo {
+            leafage_evm_storage::tempo_projection::clear_coverage(&mut first_block_info);
+        }
         if let Some(baseline) = projection {
             anyhow::ensure!(
                 first_block_info.header.number == 0,

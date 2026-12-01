@@ -243,11 +243,6 @@ impl CacheDiskLayer {
 
         let old_head = self.old_diff_layer_lock().clone();
         if let Some(old_head) = old_head {
-            // Sibling views can both retain the same already-flushed bottom
-            // layer. Reattaching it to the disk needs no second durable write.
-            if old_head.unwrap_diff_layer().block_info.header.hash == diff.block_info.header.hash {
-                return Ok(());
-            }
             assert_eq!(
                 old_head.unwrap_diff_layer().block_info.header.hash,
                 diff.block_info.header.parent_hash
@@ -401,12 +396,26 @@ impl FlattenedLayerView {
         EMPTY.clone()
     }
 
-    pub(crate) fn hash_at(&self, number: u64) -> Option<H256> {
-        self.layers
-            .iter()
-            .map(|layer| &layer.unwrap_diff_layer().block_info.header)
-            .find(|header| header.number == number)
-            .map(|header| header.hash)
+    pub(crate) fn diff_layers(&self) -> impl Iterator<Item = &DiffLayer> {
+        self.layers.iter().map(|layer| layer.unwrap_diff_layer())
+    }
+
+    /// Reattach a sibling view at its durable checkpoint without replaying
+    /// the layer that has already reached disk. Existing read views retain
+    /// their immutable layer slices.
+    pub(crate) fn head_above_checkpoint(&self, hash: H256) -> Arc<LinkedDiffLayer> {
+        let position = self
+            .diff_layers()
+            .position(|layer| layer.block_info.header.hash == hash);
+        match position {
+            Some(0) => self.terminal.clone(),
+            Some(i) => {
+                let child = self.layers[i - 1].unwrap_diff_layer();
+                *child.next.write().unwrap() = self.terminal.clone();
+                self.head().clone()
+            }
+            None => self.head().clone(),
+        }
     }
 
     #[cfg(test)]
@@ -419,8 +428,6 @@ impl FlattenedLayerView {
 pub struct HybridStateDB<DB> {
     pub(crate) flattened: Arc<FlattenedLayerView>,
     pub statedb: DB,
-    pub(crate) tempo: bool,
-    pub(crate) projection: Option<(Arc<crate::tempo_projection::Baseline>, H256)>,
     /// `Some(h)` enables cache refill on miss, tagging the insert with
     /// `h` and only overwriting strictly-lower-tagged entries. `None`
     /// disables refill (metadata-only handles).
@@ -445,8 +452,6 @@ impl<DB> HybridStateDB<DB> {
         Self {
             flattened,
             statedb,
-            tempo: false,
-            projection: None,
             cache_view_height,
         }
     }
@@ -517,22 +522,6 @@ impl<DB: StateDB> HybridStateDB<DB> {
 impl<DB: StateDB> StateDB for HybridStateDB<DB> {
     type Error = Error<DB::Error>;
 
-    fn check_public_key(&self, key: H256) -> Result<(), Self::Error> {
-        if self.tempo && key == crate::tempo_projection::NAMESPACE {
-            return Err(Error::TempoProjection(
-                crate::tempo_projection::COLLISION.into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn tempo_projection_covers(&self, chain_id: u64, block: &BlockInfo) -> bool {
-        self.projection.as_ref().is_some_and(|(baseline, _)| {
-            baseline.anchor.chain_id == chain_id
-                && (baseline.anchor.covers(block) || baseline.anchor.matches(block))
-        })
-    }
-
     /// The disk's slots and those the diff layers wrote, each read through
     /// the layers.
     fn storage_slots(&self, address: H256) -> Result<Option<Vec<(H256, U256)>>, Self::Error> {
@@ -588,18 +577,6 @@ impl<DB: StateDB> StateDB for HybridStateDB<DB> {
         for layer in self.flattened.layers.iter() {
             if let Some(value) = layer.unwrap_diff_layer().storage.get(&(address, index)) {
                 return Ok(*value);
-            }
-        }
-        if address == crate::tempo_projection::NAMESPACE {
-            if let Some((_, head)) = &self.projection {
-                return self
-                    .statedb
-                    .tempo_projection_disk_slot(*head, index)?
-                    .ok_or_else(|| {
-                        Error::TempoProjection(
-                            "TEMPO_PROJECTION_DATA_UNAVAILABLE: disk checkpoint advanced".into(),
-                        )
-                    });
             }
         }
         match self.flattened.terminal.as_ref() {

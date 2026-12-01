@@ -1,10 +1,12 @@
 //! Tempo's V1 projection stores a configurable account's extension in already-hashed storage.
 use crate::db::{StateDBRead, StateDBWrite};
-use crate::{BlockContext, StateDB};
+use crate::StorageError;
+mod live;
 use alloy::primitives::{b256, keccak256, Address, Bytes, B256};
 use alloy_trie::{proof::verify_proof, Nibbles};
 use anyhow::{bail, ensure, Context, Result};
 use leafage_evm_types::{BlockInfo, BlockStorageDiff, U256};
+pub use live::{TempoState, TempoStorage};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -127,13 +129,14 @@ impl Baseline {
         Ok(())
     }
 
-    pub fn check_seed<S: StateDB>(&self, state: &S, block: &BlockInfo) -> Result<()> {
+    pub fn check_seed(
+        &self,
+        db: &(impl StateDBRead + ProjectionSlots),
+        block: &BlockInfo,
+    ) -> Result<()> {
         self.check_block(block)?;
-        ensure!(state.basic(NAMESPACE)?.is_none(), "{COLLISION}");
-        let slots = state
-            .storage_slots(NAMESPACE)?
-            .context("cannot inspect Tempo projection snapshot slots")?;
-        self.check_slots(slots)
+        ensure!(db.read_account(NAMESPACE)?.is_none(), "{COLLISION}");
+        self.check_slots(db.projection_slots()?)
     }
 
     pub fn check_slots(&self, slots: Vec<(B256, U256)>) -> Result<()> {
@@ -154,11 +157,12 @@ impl Baseline {
 
     /// Validate every existing row before importing a trusted complete snapshot.
     /// A partial copy may be retried as long as all existing values agree.
-    pub(crate) fn check_import_namespace(&self, db: &impl StateDBRead) -> Result<()> {
+    pub(crate) fn check_import_namespace(
+        &self,
+        db: &(impl StateDBRead + ProjectionSlots),
+    ) -> Result<()> {
         ensure!(db.read_account(NAMESPACE)?.is_none(), "{COLLISION}");
-        let slots = db
-            .read_storage_slots(NAMESPACE)?
-            .context("cannot inspect Tempo projection snapshot slots")?;
+        let slots = db.projection_slots()?;
         for (key, value) in slots {
             ensure!(
                 self.commitments.as_ref().and_then(|m| m.get(&key))
@@ -289,32 +293,30 @@ pub fn copy_coverage(stored: &BlockInfo, block: &mut BlockInfo) {
     }
 }
 
-pub fn config_commitment<S>(state: &S, chain_id: u64, account: Address) -> Result<B256>
-where
-    S: StateDB + BlockContext<Error = <S as StateDB>::Error>,
-{
-    let fork = activation(chain_id).context("unsupported Tempo chain ID")?;
-    let block = state.block_info_arc()?;
-    if block.header.timestamp < fork {
-        return Ok(B256::ZERO);
-    }
-    ensure!(
-        state.tempo_projection_covers(chain_id, &block),
-        "TEMPO_PROJECTION_DATA_UNAVAILABLE: block {} {}",
-        block.header.number,
-        block.header.hash
-    );
-    check_public_address(chain_id, account)?;
-    let value = state.storage(NAMESPACE, keccak256(account))?;
-    Ok(B256::from(value.to_be_bytes::<32>()))
+/// Read only the reserved raw-storage prefix when validating a snapshot.
+pub trait ProjectionSlots {
+    fn projection_slots(&self) -> Result<Vec<(B256, U256)>, StorageError>;
+}
+
+/// Private extension of a Tempo view, separate from public account and storage reads.
+pub trait ProjectionState {
+    fn config_commitment(&self, chain_id: u64, account: Address) -> Result<B256>;
+}
+
+pub fn config_commitment(
+    state: &impl ProjectionState,
+    chain_id: u64,
+    account: Address,
+) -> Result<B256> {
+    state.config_commitment(chain_id, account)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        EvmStorageRead, EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree,
-        StateTreeConfig, StorageKind,
+        BlockContext, EvmStorageRead, EvmStorageWrite, MultiStorage, StateDB, StateDBProvider,
+        StateDBWrapper, StateTree, StateTreeConfig, StorageKind,
     };
     use alloy::primitives::address;
     use leafage_evm_types::{AccountStorageDiff, BlockId, BlockNumberOrTag, IndexValuePair};
@@ -342,6 +344,33 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    fn tempo_storage<D: StateDBProvider>(
+        db: D,
+        config: StateTreeConfig,
+        baseline: Option<Arc<Baseline>>,
+    ) -> TempoStorage<D>
+    where
+        D::StateDBReadWrite: ProjectionSlots,
+    {
+        TempoStorage::attach(Arc::new(StateTree::new(db, config).unwrap()), baseline).unwrap()
+    }
+
+    fn pre_fork_baseline(base: &BlockInfo) -> Arc<Baseline> {
+        Arc::new(Baseline {
+            anchor: Anchor {
+                chain_id: 42431,
+                block_number: 0,
+                block_hash: base.header.hash,
+                state_root: base.header.state_root,
+                stream_version: "projection-test-v1".into(),
+            },
+            namespace: NAMESPACE,
+            projection_version: 1,
+            proof: Some(vec![]),
+            commitments: None,
+        })
     }
 
     #[test]
@@ -423,14 +452,14 @@ mod tests {
                 MultiStorage::open(&src, 16, StorageKind::Rocksdb, false, false, false).unwrap();
             let db = s.state_at(latest).unwrap().unwrap();
             db.update_block(at.clone(), Default::default()).unwrap();
-            assert!(baseline.check_seed(&db, &at).is_err());
+            assert!(baseline.check_seed(&db.0, &at).is_err());
         }
         for kind in [StorageKind::Rocksdb, StorageKind::MDBX] {
             let dst = root.join(format!("dst-{kind:?}"));
             let migrate = || {
                 DBSource::new(&src, StorageKind::Rocksdb, false, &dst, kind, 16)
                     .unwrap()
-                    .migrate_with_baseline(Some(&baseline))
+                    .migrate_tempo(&baseline)
             };
             std::fs::create_dir_all(&dst).unwrap();
             // Simulate an interrupted or unrelated import containing a collision.
@@ -464,9 +493,137 @@ mod tests {
             assert!(baseline.anchor.covers(&head));
             assert_eq!(db.basic(NAMESPACE).unwrap(), None);
             assert_eq!(db.storage(NAMESPACE, key).unwrap(), U256::from(9));
-            baseline.check_seed(&db, &head).unwrap();
+            baseline.check_seed(&db.0, &head).unwrap();
+            assert_eq!(db.storage_slots(B256::with_last_byte(42)).unwrap(), None);
+            assert_eq!(db.0.projection_slots().unwrap(), vec![(key, U256::from(9))]);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mdbx_archive_keeps_projected_history_private_and_respects_the_snapshot_floor() {
+        use crate::{MDBXArchiveOptions, MDBXArchiveStorage};
+        let _guard = crate::db_impl::ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let path =
+            std::env::temp_dir().join(format!("leafage-tempo-mdbx-history-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let storage = Arc::new(MDBXArchiveStorage::open_with_options(
+            &path,
+            MDBXArchiveOptions {
+                initial_size: 16 << 20,
+                max_size: 64 << 20,
+                growth_step: 4 << 20,
+                ..Default::default()
+            },
+        ));
+        let account = Address::with_last_byte(55);
+        let key = keccak256(account);
+        let fork = activation(42431).unwrap();
+        let h4 = block(4, 4, 3, fork + 4);
+        let h5 = block(5, 5, 4, fork + 5);
+        for (info, val) in [(&h4, 7), (&h5, 9)] {
+            let state = storage
+                .state_at(BlockId::Number(BlockNumberOrTag::Latest))
+                .unwrap()
+                .unwrap();
+            state.update_block(info.clone(), row(key, val)).unwrap();
+        }
+        let id4 = BlockId::Hash(h4.hash().into());
+        let id5 = BlockId::Hash(h5.hash().into());
+        let raw4 = storage.db_at(id4).unwrap().unwrap();
+        assert_eq!(raw4.read_storage_slots(keccak256(account)).unwrap(), None);
+        assert_eq!(raw4.projection_slots().unwrap(), vec![(key, U256::from(7))]);
+        drop(raw4);
+        let baseline = Baseline {
+            anchor: Anchor {
+                chain_id: 42431,
+                block_number: 5,
+                block_hash: h5.hash(),
+                state_root: h5.header.state_root,
+                stream_version: "test-v1".into(),
+            },
+            namespace: NAMESPACE,
+            projection_version: 1,
+            proof: None,
+            commitments: Some(BTreeMap::from([(key, B256::with_last_byte(9))])),
+        };
+        let tree = tempo_storage(
+            storage,
+            StateTreeConfig::default(),
+            Some(Arc::new(baseline)),
+        );
+        let old = tree.state_at(id4).unwrap().unwrap();
+        let base = tree.state_at(id5).unwrap().unwrap();
+        assert!(config_commitment(&old, 42431, account)
+            .unwrap_err()
+            .to_string()
+            .contains("DATA_UNAVAILABLE"));
+        assert_eq!(
+            config_commitment(&base, 42431, account).unwrap(),
+            B256::with_last_byte(9)
+        );
+        drop((old, base, tree));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_retained_overlay_cannot_bind_to_a_flushed_sibling_before_its_index_is_published() {
+        let path = std::env::temp_dir().join(format!(
+            "leafage-tempo-checkpoint-race-{}",
+            std::process::id()
+        ));
+        let storage =
+            MultiStorage::open(&path, 16, StorageKind::Rocksdb, false, false, false).unwrap();
+        let disk = storage
+            .state_at(BlockId::Number(BlockNumberOrTag::Latest))
+            .unwrap()
+            .unwrap();
+        let fork = activation(42431).unwrap();
+        let base = block(0, 1, 0, fork - 1);
+        let baseline = pre_fork_baseline(&base);
+        disk.update_block(base, Default::default()).unwrap();
+        let tree = tempo_storage(
+            storage,
+            StateTreeConfig::new(5, 10, 10, 10, true),
+            Some(baseline),
+        );
+        for n in 1..=2 {
+            let info = block(n, n as u8 + 1, n as u8, fork + n);
+            let diff = BlockStorageDiff {
+                hash: info.header.state_root,
+                parent_hash: B256::with_last_byte(n as u8),
+                ..Default::default()
+            };
+            tree.update_block(info, diff).unwrap();
+        }
+
+        let account = Address::with_last_byte(42);
+        let old_tip = BlockId::Hash(B256::with_last_byte(3).into());
+        let pinned = tree.state_at(old_tip).unwrap().unwrap();
+        assert_eq!(
+            config_commitment(&pinned, 42431, account).unwrap(),
+            B256::ZERO
+        );
+        // Model the exact gap between StateTree's durable commit and ArcSwap publish.
+        // Disk now holds the sibling of the old overlay's block 1.
+        disk.update_block(block(1, 4, 1, fork + 1), row(keccak256(account), 99))
+            .unwrap();
+        assert_eq!(
+            disk.storage(NAMESPACE, keccak256(account)).unwrap(),
+            U256::from(99)
+        );
+        let during_publish = tree.state_at(old_tip).unwrap().unwrap();
+        for view in [pinned, during_publish] {
+            assert!(config_commitment(&view, 42431, account)
+                .unwrap_err()
+                .to_string()
+                .contains("DATA_UNAVAILABLE"));
+        }
+        drop(disk);
+        drop(tree);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -480,22 +637,8 @@ mod tests {
         let base = block(0, 1, 0, t14 - 1);
         let a = Address::with_last_byte(0xa1);
         let key = keccak256(a);
-        let baseline = Arc::new(Baseline {
-            anchor: Anchor {
-                chain_id: 42431,
-                block_number: 0,
-                block_hash: base.header.hash,
-                state_root: base.header.state_root,
-                stream_version: "projection-test-v1".into(),
-            },
-            namespace: NAMESPACE,
-            projection_version: 1,
-            proof: Some(vec![]),
-            commitments: None,
-        });
-        let mut cfg = StateTreeConfig::new(1, 10, 10, 10, true);
-        cfg.tempo = true;
-        cfg.tempo_projection = Some(baseline);
+        let baseline = pre_fork_baseline(&base);
+        let cfg = StateTreeConfig::new(1, 10, 10, 10, true);
         {
             let db = open();
             let genesis = db
@@ -505,7 +648,7 @@ mod tests {
             StateDBWrapper(genesis)
                 .update_block(base.clone(), Default::default())
                 .unwrap();
-            let tree = StateTree::new(db, cfg.clone()).unwrap();
+            let tree = tempo_storage(db, cfg.clone(), Some(baseline.clone()));
             let first = block(1, 2, 1, t14);
             let mut first_diff = row(key, 7);
             assert!(tree
@@ -526,7 +669,17 @@ mod tests {
                 config_commitment(&at, 42431, Address::ZERO).unwrap(),
                 B256::ZERO
             );
-            assert!(at.check_public_key(NAMESPACE).is_err());
+            assert!(at
+                .basic(NAMESPACE)
+                .unwrap_err()
+                .to_string()
+                .contains(COLLISION));
+            assert!(at.basic_many(&[B256::ZERO, NAMESPACE]).is_err());
+            assert!(at.storage(NAMESPACE, key).is_err());
+            assert!(at
+                .storage_many(&[(B256::ZERO, key), (NAMESPACE, key)])
+                .is_err());
+            assert!(at.storage_slots(NAMESPACE).is_err());
             // A competing block at this height wins. Only the new canonical
             // hash may serve a commitment and the detached value cannot leak.
             let sibling = block(1, 3, 1, t14);
@@ -566,16 +719,15 @@ mod tests {
             );
         }
         {
-            let tree = StateTree::new(open(), cfg.clone()).unwrap();
+            let tree = tempo_storage(open(), cfg.clone(), Some(baseline.clone()));
             let at = tree.state_at(id(3)).unwrap().unwrap();
             assert_eq!(
                 config_commitment(&at, 42431, a).unwrap(),
                 B256::with_last_byte(8)
             );
         }
-        cfg.tempo_projection = None;
         {
-            let tree = StateTree::new(open(), cfg).unwrap();
+            let tree = tempo_storage(open(), cfg, None);
             let at = tree.state_at(id(3)).unwrap().unwrap();
             assert!(config_commitment(&at, 42431, a)
                 .unwrap_err()

@@ -2,7 +2,7 @@ use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
 use super::mainnet::trace::EthPipeline;
-use super::tempo::api::TempoEvmCustomConfig;
+use super::tempo::Projection;
 use super::token_collector::TokenCollector;
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
@@ -25,12 +25,16 @@ use jsonrpsee::{
 use leafage_evm_chains::arc::ARC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::bsc::mainnet::BSC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
-use leafage_evm_storage::{ApeYieldStorage, BlockIndex, EvmStorageRead};
+use leafage_evm_storage::{
+    tempo_projection::{self, TempoStorage},
+    ApeYieldStorage, BlockIndex, EvmStorageRead, MultiStorage,
+};
 use leafage_evm_types::{Address, DebankBlock, DebankErrorCode, DebankTransaction, PreErrorCode};
 use std::time::Duration;
 use tracing::{error, warn};
 
 pub struct ApiBuilder<DB> {
+    tempo_storage: Option<std::sync::Arc<TempoStorage<MultiStorage>>>,
     db: DB,
     cfg: MultiChainCfgEnv,
     ovm_address: Option<Address>,
@@ -64,6 +68,7 @@ where
         Self {
             db,
             cfg,
+            tempo_storage: None,
             ovm_address: None,
             #[cfg(target_os = "linux")]
             interceptor_cfg: None,
@@ -84,6 +89,14 @@ where
             state_read_concurrency: 0,
             multicall_parallelism: 0,
         }
+    }
+
+    pub fn with_tempo_storage(
+        mut self,
+        storage: std::sync::Arc<TempoStorage<MultiStorage>>,
+    ) -> Self {
+        self.tempo_storage = Some(storage);
+        self
     }
 
     pub fn with_ovm_address(mut self, ovm_address: Option<Address>) -> Self {
@@ -467,37 +480,13 @@ where
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
             MultiChainCfgEnv::Tempo(env) => {
-                // Tempo: set virtual balance placeholder (no native token).
-                // Writer returns this for all eth_getBalance calls.
-                let mut api_impl = ApiImpl::new(
-                    self.db,
-                    env,
-                    Some(TempoEvmCustomConfig),
-                    self.ovm_address.clone(),
-                    self.historical_client.clone(),
-                    self.historical_height,
-                    is_archive,
-                    normalize_state_key,
-                    version.clone(),
-                    estimate_gas_buffer,
-                    self.token_collector.clone(),
-                    exec_limiter.clone(),
-                    state_read_limiter.clone(),
-                );
-                api_impl.evm_cfg.zksync = self.cfg.is_zksync();
-                api_impl.upstream_client = self.upstream_client.clone();
-                api_impl.forward_simulate = self.forward_simulate;
-                api_impl.forward_estimategas = self.forward_estimategas;
-                api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
-                api_impl.rpc_block_zero = self.rpc_block_zero;
-                let api = Api::new(api_impl);
-                warmup_api(
-                    &api,
-                    self.replay_blocks.take(),
-                    self.warmup_erc20_addresses.take(),
-                )
-                .await;
-                register_api(&mut rpc_module, api)?;
+                if let Some(storage) = self.tempo_storage {
+                    let projection = Projection::for_chain(env.chain_id, tempo_projection::config_commitment);
+                    run_chain_setup!(storage, env, projection, |_api| {})
+                } else {
+                    let projection = Projection::for_chain(env.chain_id, super::tempo::uncovered_commitment);
+                    run_chain_setup!(env, projection)
+                }
             }
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)

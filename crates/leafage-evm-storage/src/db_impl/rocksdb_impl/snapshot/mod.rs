@@ -177,6 +177,32 @@ pub struct DataBase {
 unsafe impl Send for DataBase {}
 unsafe impl Sync for DataBase {}
 
+impl crate::tempo_projection::ProjectionSlots for DataBase {
+    fn projection_slots(&self) -> Result<Vec<(H256, U256)>, Error> {
+        let address = crate::tempo_projection::NAMESPACE;
+        let cf = self
+            .db
+            .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
+            .unwrap();
+        let mode = rocksdb::IteratorMode::From(address.as_slice(), rocksdb::Direction::Forward);
+        let mut slots = Vec::new();
+        for row in self.db.iterator_cf_opt(cf, rocksdb_read_options(), mode) {
+            let (key, value) = row?;
+            if !key.starts_with(address.as_slice()) {
+                break;
+            }
+            if key.len() != 64 || value.len() != 32 {
+                return Err(Error::UnSupported("invalid snapshot storage row".into()));
+            }
+            let value = U256::from_be_slice(&value);
+            if !value.is_zero() {
+                slots.push((H256::from_slice(&key[32..]), value));
+            }
+        }
+        Ok(slots)
+    }
+}
+
 impl StateDBRead for DataBase {
     fn read_block_hash(&self, block_num: u64) -> Result<H256, Error> {
         let start = std::time::Instant::now();
@@ -270,29 +296,6 @@ impl StateDBRead for DataBase {
             address,
             raw_account_bytes.as_ref(),
         )))
-    }
-
-    fn read_storage_slots(&self, address: H256) -> Result<Option<Vec<(H256, U256)>>, Error> {
-        let cf = self
-            .db
-            .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
-            .unwrap();
-        let mode = rocksdb::IteratorMode::From(address.as_slice(), rocksdb::Direction::Forward);
-        let mut slots = Vec::new();
-        for row in self.db.iterator_cf_opt(cf, rocksdb_read_options(), mode) {
-            let (key, value) = row?;
-            if !key.starts_with(address.as_slice()) {
-                break;
-            }
-            if key.len() != 64 || value.len() != 32 {
-                return Err(Error::UnSupported("invalid snapshot storage row".into()));
-            }
-            let value = U256::from_be_slice(&value);
-            if !value.is_zero() {
-                slots.push((H256::from_slice(&key[32..]), value));
-            }
-        }
-        Ok(Some(slots))
     }
 
     fn read_storage(&self, address: H256, key: H256) -> Result<U256, Error> {

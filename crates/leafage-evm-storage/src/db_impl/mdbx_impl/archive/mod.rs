@@ -747,6 +747,44 @@ impl StateDBProvider for Arc<DataBase> {
 
 // ===== StateDBRead Implementation =====
 
+impl crate::tempo_projection::ProjectionSlots for StateDB {
+    fn projection_slots(&self) -> Result<Vec<(H256, U256)>, Error> {
+        let address = crate::tempo_projection::NAMESPACE;
+        let map_error = |e: libmdbx::Error| Error::UnSupported(e.to_string());
+        let txn = self.db.env.begin_ro_txn().map_err(map_error)?;
+        let table = txn
+            .open_db(Some(StorageTable::AddressToStorage.to_str()))
+            .map_err(map_error)?;
+        let mut cursor = txn.cursor(&table).map_err(map_error)?;
+        let mut slots = std::collections::BTreeMap::<H256, (u64, U256)>::new();
+        let mut row = cursor
+            .set_range::<Vec<u8>, Vec<u8>>(address.as_slice())
+            .map_err(map_error)?;
+        while let Some((key, value)) = row {
+            if !key.starts_with(address.as_slice()) {
+                break;
+            }
+            if key.len() != 96 || value.len() > 32 {
+                return Err(Error::UnSupported("invalid archive storage row".into()));
+            }
+            let height = decode_version_tail(&key[64..]);
+            let slot = H256::from_slice(&key[32..64]);
+            if height <= self.block_num
+                && slots
+                    .get(&slot)
+                    .is_none_or(|(previous, _)| height > *previous)
+            {
+                slots.insert(slot, (height, U256::from_be_slice(&value)));
+            }
+            row = cursor.next().map_err(map_error)?;
+        }
+        Ok(slots
+            .into_iter()
+            .filter_map(|(k, (_, v))| (!v.is_zero()).then_some((k, v)))
+            .collect())
+    }
+}
+
 impl StateDBRead for StateDB {
     fn read_latest_block_hash(&self) -> Result<H256, Error> {
         match &self.cached_block_info {
@@ -827,43 +865,6 @@ impl StateDBRead for StateDB {
             .record(start.elapsed().as_secs_f64());
 
         result
-    }
-
-    fn read_storage_slots(&self, address: H256) -> Result<Option<Vec<(H256, U256)>>, Error> {
-        let map_error = |e: libmdbx::Error| Error::UnSupported(e.to_string());
-        let txn = self.db.env.begin_ro_txn().map_err(map_error)?;
-        let table = txn
-            .open_db(Some(StorageTable::AddressToStorage.to_str()))
-            .map_err(map_error)?;
-        let mut cursor = txn.cursor(&table).map_err(map_error)?;
-        let mut slots = std::collections::BTreeMap::<H256, (u64, U256)>::new();
-        let mut row = cursor
-            .set_range::<Vec<u8>, Vec<u8>>(address.as_slice())
-            .map_err(map_error)?;
-        while let Some((key, value)) = row {
-            if !key.starts_with(address.as_slice()) {
-                break;
-            }
-            if key.len() != 96 || value.len() > 32 {
-                return Err(Error::UnSupported("invalid archive storage row".into()));
-            }
-            let height = decode_version_tail(&key[64..]);
-            let slot = H256::from_slice(&key[32..64]);
-            if height <= self.block_num
-                && slots
-                    .get(&slot)
-                    .is_none_or(|(previous, _)| height > *previous)
-            {
-                slots.insert(slot, (height, U256::from_be_slice(&value)));
-            }
-            row = cursor.next().map_err(map_error)?;
-        }
-        Ok(Some(
-            slots
-                .into_iter()
-                .filter_map(|(k, (_, v))| (!v.is_zero()).then_some((k, v)))
-                .collect(),
-        ))
     }
 
     fn read_storage(&self, address: H256, key: H256) -> Result<U256, Error> {

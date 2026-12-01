@@ -1,20 +1,21 @@
 use crate::api_impl::core::{
     ApiCore, EvmExecutor, GasFeeHandler, GetTransactionError, ToJsonRpcError, TxSetter,
 };
-use crate::error::{database_rpc_err, invalid_params_rpc_err, rpc_error_with_code};
-use revm::context::Transaction as TransactionTrait;
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::ApiImpl;
+use crate::error::{database_rpc_err, invalid_params_rpc_err, rpc_error_with_code};
 use alloy_evm::EvmEnv;
 use jsonrpsee::core::RpcResult;
+use leafage_evm_chains::tempo::hardfork::TempoHardfork;
 use leafage_evm_chains::tempo::tx::TempoTxEnv;
 use leafage_evm_chains::tempo::{TempoEvm, TempoInvalidTransaction};
-use leafage_evm_chains::tempo::hardfork::TempoHardfork;
+use leafage_evm_storage::EvmStorageRead;
 use leafage_evm_types::{
     BlockEnv, BlockInfo, CallRequest, DebankErrorCode, TempoCallExtension, TempoKeyAuthGasInfo,
     TempoPrimitiveSignatureInfo,
 };
 use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
+use revm::context::Transaction as TransactionTrait;
 use revm::database::WrapDatabaseRef;
 use revm::inspector::NoOpInspector;
 use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
@@ -92,14 +93,10 @@ impl<DB: DatabaseRef> DatabaseRef for Vcv2CodeInjector<DB> {
     }
 }
 
-/// Marker type to differentiate `TempoApiImpl` from `MainnetApiImpl`.
-///
-#[derive(Debug, Clone)]
-pub struct TempoEvmCustomConfig;
+type TempoApiImpl<DB> =
+    ApiImpl<DB, TempoHardfork, super::Projection<<DB as EvmStorageRead>::StateDB>>;
 
-type TempoApiImpl<DB> = ApiImpl<DB, TempoHardfork, TempoEvmCustomConfig>;
-
-impl<DB> TempoApiImpl<DB> {
+impl<DB: EvmStorageRead> TempoApiImpl<DB> {
     fn cfg_for_call(&self, block_env: &BlockEnv) -> revm::context::CfgEnv<TempoHardfork> {
         let mut cfg = self.evm_cfg.cfg.clone();
         // RPC zero means unlimited, not a literal zero REVM validation cap.
@@ -491,7 +488,7 @@ fn resolve_fee_payer(
 
 impl<DB> EvmExecutor for TempoApiImpl<DB>
 where
-    DB: Sync + Send + 'static,
+    DB: EvmStorageRead + Sync + Send + 'static,
 {
     type Tx = TempoTxEnv;
     type TransactionError = TempoInvalidTransaction;
@@ -904,7 +901,7 @@ where
 
 impl<DB> GasFeeHandler for TempoApiImpl<DB>
 where
-    DB: Sync + Send + 'static,
+    DB: EvmStorageRead + Sync + Send + 'static,
 {
     type Tx = TempoTxEnv;
 
@@ -967,7 +964,14 @@ impl TxSetter for TempoTxEnv {
     }
 }
 
-impl<DB> ApiCore for TempoApiImpl<DB> where DB: Sync + Send + 'static {}
+impl<DB> ApiCore for TempoApiImpl<DB>
+where
+    DB: EvmStorageRead + Sync + Send + 'static,
+{
+    fn state_projection(&self) -> Option<&super::Projection<DB::StateDB>> {
+        self.evm_cfg.custom_cfg.as_ref()
+    }
+}
 
 /// Parse WebAuthn data size from `key_data`.
 /// Mirrors Tempo writer: `create_mock_primitive_signature` in compat.rs.
@@ -1004,15 +1008,15 @@ mod tests {
     use leafage_evm_chains::tempo::precompile::VALIDATOR_CONFIG_V2_ADDRESS;
     use revm::database::EmptyDB;
 
-    pub(super) fn review_api() -> TempoApiImpl<()> {
+    pub(super) fn review_api() -> TempoApiImpl<estimate_request_tests::EstimateState> {
         let mut cfg = revm::context::CfgEnv::new_with_spec(TempoHardfork::T10);
         cfg.chain_id = 4217;
         cfg.disable_balance_check = true;
         cfg.disable_base_fee = true;
         ApiImpl::new(
-            (),
+            estimate_request_tests::EstimateState::default(),
             cfg,
-            None,
+            super::super::Projection::for_chain(4217, leafage_evm_storage::tempo_projection::config_commitment),
             None,
             None,
             None,

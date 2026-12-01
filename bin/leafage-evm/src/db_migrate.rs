@@ -126,7 +126,10 @@ impl Command {
             self.dst_kind,
             self.cache_size,
         )?;
-        db_source.migrate_with_baseline(baseline.as_ref())?;
+        match baseline {
+            Some(baseline) => db_source.migrate_tempo(&baseline)?,
+            None => db_source.migrate()?,
+        }
         Ok(())
     }
 }

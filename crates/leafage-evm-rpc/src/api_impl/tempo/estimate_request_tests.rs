@@ -15,18 +15,29 @@ use std::{
 };
 
 #[derive(Clone, Debug, Default)]
-struct EstimateState {
+pub(super) struct EstimateState {
     block: BlockInfo,
     covered_t14: bool,
     accounts: HashMap<B256, revm::state::AccountInfo>,
     storage: HashMap<(B256, B256), U256>,
 }
 
+impl leafage_evm_storage::tempo_projection::ProjectionState for EstimateState {
+    fn config_commitment(&self, chain_id: u64, account: Address) -> anyhow::Result<B256> {
+        use leafage_evm_storage::tempo_projection::{activation, NAMESPACE};
+        if activation(chain_id).is_some_and(|time| self.block.header.timestamp < time) {
+            return Ok(B256::ZERO);
+        }
+        anyhow::ensure!(
+            self.covered_t14 && chain_id == 4217,
+            "Tempo projection coverage unavailable"
+        );
+        Ok(self.storage(NAMESPACE, keccak256(account))?.into())
+    }
+}
+
 impl StateDB for EstimateState {
     type Error = Infallible;
-    fn tempo_projection_covers(&self, chain_id: u64, block: &BlockInfo) -> bool {
-        self.covered_t14 && chain_id == 4217 && block.header.hash == self.block.header.hash
-    }
     fn basic(&self, address: B256) -> Result<Option<revm::state::AccountInfo>, Self::Error> {
         Ok(self.accounts.get(&address).cloned())
     }
@@ -513,4 +524,104 @@ async fn t14_simulation_rpc_orders_handler_and_frame_events() {
             }
         }
     }
+}
+
+#[test]
+fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
+    use crate::api_impl::tempo::{uncovered_commitment, Projection};
+    use leafage_evm_chains::tempo::commitment;
+    use leafage_evm_storage::tempo_projection::{activation, NAMESPACE};
+
+    let account = Address::repeat_byte(0x11);
+    let fork = activation(4217).unwrap();
+    let projection = Projection::for_chain(4217, uncovered_commitment).unwrap();
+    let mut state = EstimateState::default();
+    state
+        .storage
+        .insert((NAMESPACE, keccak256(account)), U256::from(91));
+    state.block.header.timestamp = fork - 1;
+    {
+        let _scope = projection.scope(&state);
+        assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
+    }
+    state.block.header.timestamp = fork;
+    let _scope = projection.scope(&state);
+    assert!(commitment::read(account)
+        .unwrap_err()
+        .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
+}
+
+#[tokio::test]
+async fn ethereum_rpc_with_tempo_chain_id_preserves_estimate_events_and_block_fields() {
+    use crate::api_impl::api_impl::NoneEvmCustomConfig;
+    use alloy::primitives::bytes;
+    use leafage_evm_storage::tempo_projection::COVERAGE_FIELD;
+    use leafage_evm_types::MainnetSpecId;
+    use revm::state::AccountInfo;
+
+    let sender = Address::repeat_byte(0x11);
+    let target = Address::repeat_byte(0x22);
+    let mut db = EstimateState::default();
+    db.block.header.number = 100;
+    db.block.header.timestamp = 1_796_742_000;
+    db.block.header.gas_limit = 100_000_000;
+    db.block
+        .other
+        .insert(COVERAGE_FIELD.into(), json!("upstream extension"));
+    db.accounts.insert(
+        keccak256(sender),
+        AccountInfo::default().with_balance(U256::MAX),
+    );
+    let code = Bytecode::new_legacy(bytes!("60006000a000"));
+    db.accounts.insert(
+        keccak256(target),
+        AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+    );
+
+    let mut cfg = revm::context::CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+    cfg.chain_id = 4217;
+    cfg.disable_base_fee = true;
+    let api = Api::new(ApiImpl::<_, _, NoneEvmCustomConfig>::new(
+        db,
+        cfg,
+        None,
+        None,
+        None,
+        None,
+        true,
+        false,
+        String::new(),
+        0,
+        None,
+        None,
+        None,
+    ));
+    let mut module = crate::EthApiServer::into_rpc(api.clone());
+    module.merge(DebankApiServer::into_rpc(api)).unwrap();
+    let call = |method: &'static str, params: serde_json::Value| {
+        let module = &module;
+        async move {
+            let raw =
+                json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}).to_string();
+            let (response, _) = module.raw_json_request(&raw, 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert!(response.get("error").is_none(), "{method}: {response}");
+            response["result"].clone()
+        }
+    };
+    let header = call("eth_getBlockByNumber", json!(["0x64", false])).await;
+    assert_eq!(header[COVERAGE_FIELD], "upstream extension");
+    let req = json!({"from":sender, "to":target, "gas":"0xf4240"});
+    let mut marked = req.clone();
+    marked["feePayerSignature"] = json!(Signature::new(U256::ZERO, U256::ZERO, false));
+    let ctx = json!({"block_id":"0x64", "type":"Equals"});
+    assert_eq!(
+        call("estimateGas", json!([req, ctx])).await,
+        call("estimateGas", json!([marked, ctx])).await
+    );
+    let simulation = call("simulateTransactions", json!([[req], ctx])).await;
+    let tx = &simulation["results"][0];
+    assert_eq!(tx["code"], 0, "{tx}");
+    assert_eq!(tx["events"].as_array().unwrap().len(), 1);
+    assert!(tx.get("error_events").is_none());
 }

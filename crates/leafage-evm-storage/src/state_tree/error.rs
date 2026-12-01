@@ -4,8 +4,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error<DBError> {
-    #[error("{0}")]
-    TempoProjection(String),
     #[error("DB error: {0}")]
     DBError(DBError),
     #[error("Parent block hash not found: {0:?} at block number {1}, expected parent hash {2}")]

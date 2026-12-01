@@ -514,8 +514,7 @@ where
             }
         };
 
-        super::tempo::check_addresses(
-            self.inner.evm_cfg().cfg.chain_id,
+        self.inner.check_public_addresses(
             batch.reads.iter().map(|read| match read {
                 BsrbRead::AddressCode { address }
                 | BsrbRead::StorageAt { address, .. }

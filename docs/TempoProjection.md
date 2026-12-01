@@ -29,4 +29,6 @@ Supply the usual source mode and storage engine flags when migrating an archive 
 
 Within the writer's existing six-field RLP diff, the storage group address is the 32-byte namespace. Each row contains the already-hashed account key and the commitment as a big-endian U256. The writer emits at most one nonempty group per block and one nonzero value per changed account. Account and code rows for the marker belong to the real account. Snapshot copying must preserve storage rows whose group has no corresponding account row.
 
+`standalone --evm-type tempo` attaches a `TempoStorage` view to the existing state tree. Its RPC handler reads the commitment from the block selected by the request. The live updater checks the parent before publishing the block, and `archive-init` performs the same check during ordered import. Snapshot seeding enumerates just the reserved namespace through a Tempo-specific reader.
+
 The projected commitment supports execution and historical queries. Native trie proofs and their account extensions come from the writer. This adapter serves Tempo L1. Independent Zone execution and native Nitro attestation verification are outside its supported scope.

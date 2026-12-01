@@ -1,3 +1,5 @@
+mod tempo;
+
 use crate::bundle::{bundle_end, bundle_id, s3_read_bundle, s3_read_header_bundle, BundleReadArgs};
 use crate::utils::{
     s3_get_block_info_and_diff_by_number, s3_get_block_info_and_diff_by_number_for_genesis,
@@ -9,17 +11,17 @@ use aws_sdk_s3::{config::timeout::TimeoutConfig, Client};
 use clap::Parser;
 use futures::{stream, StreamExt, TryStreamExt};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use leafage_evm_storage::tempo_projection::{self, Baseline};
 use leafage_evm_storage::{
     encode_account_key, encode_slim_account, encode_storage_key, ArchiveRocksDBStorage,
     ArchiveSchema, MDBXArchiveOptions, MDBXArchiveStorage, MDBXArchiveWriteBatch, MDBXSyncMode,
-    StateDB, StateDBProvider, StateDBWrite, StorageKind,
+    StateDBWrite, StorageKind,
 };
-use leafage_evm_types::{BlockId, BlockInfo, BlockStorageDiff, NewCode, H256};
+use leafage_evm_types::{BlockInfo, BlockStorageDiff, NewCode, H256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tempo::ProjectionCursor;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -219,117 +221,7 @@ enum ArchiveWriteBatch {
     MDBX(MDBXArchiveWriteBatch),
 }
 
-/// Advances only while the writer consumes blocks in height order. Its
-/// attestation is part of the ordinary block-info commit and rewind.
-struct ProjectionCursor {
-    baseline: Arc<Baseline>,
-    parent: Option<BlockInfo>,
-}
-
-impl ProjectionCursor {
-    fn new(db: &ArchiveStorage, baseline: Arc<Baseline>) -> Result<Self> {
-        let hash = db.read_latest_block_hash()?;
-        let mut parent = if hash == H256::ZERO {
-            None
-        } else {
-            Some(
-                db.read_block_info(hash)?
-                    .ok_or_else(|| anyhow::anyhow!("missing Tempo archive head {hash}"))?,
-            )
-        };
-        if let Some(block) = &mut parent {
-            if block.header.number <= baseline.anchor.block_number {
-                let id = BlockId::Hash(hash.into());
-                let (acct, slots) = match db {
-                    ArchiveStorage::RocksDB(d) => {
-                        let s = d
-                            .state_at(id)?
-                            .ok_or_else(|| anyhow::anyhow!("missing archive head"))?;
-                        (
-                            s.basic(tempo_projection::NAMESPACE)?,
-                            s.storage_slots(tempo_projection::NAMESPACE)?,
-                        )
-                    }
-                    ArchiveStorage::MDBX(d) => {
-                        let s = d
-                            .state_at(id)?
-                            .ok_or_else(|| anyhow::anyhow!("missing archive head"))?;
-                        (
-                            s.basic(tempo_projection::NAMESPACE)?,
-                            s.storage_slots(tempo_projection::NAMESPACE)?,
-                        )
-                    }
-                };
-                anyhow::ensure!(acct.is_none(), "{}", tempo_projection::COLLISION);
-                let slots =
-                    slots.ok_or_else(|| anyhow::anyhow!("cannot inspect projection baseline"))?;
-                if block.header.number == baseline.anchor.block_number {
-                    baseline.check_block(block)?;
-                    baseline.check_slots(slots)?;
-                    baseline.anchor.stamp(block)?;
-                } else {
-                    anyhow::ensure!(slots.is_empty(), "{}", tempo_projection::COLLISION);
-                }
-            } else {
-                anyhow::ensure!(
-                    baseline.anchor.covers(block),
-                    "Tempo archive has an uncovered head"
-                );
-            }
-        }
-        Ok(Self { baseline, parent })
-    }
-
-    fn accept(&mut self, block: &mut BlockInfo, diff_parent_root: H256) -> Result<()> {
-        tempo_projection::clear_coverage(block);
-        if let Some(parent) = &self.parent {
-            anyhow::ensure!(
-                diff_parent_root == parent.header.state_root,
-                "Tempo archive diff parent root mismatch"
-            );
-            anyhow::ensure!(
-                parent.header.hash == block.header.parent_hash
-                    && parent.header.number.checked_add(1) == Some(block.header.number),
-                "disconnected Tempo projection import at {}",
-                block.header.number
-            );
-        } else {
-            anyhow::ensure!(block.header.number == 0, "missing Tempo archive parent");
-        }
-        if block.header.number == self.baseline.anchor.block_number {
-            anyhow::ensure!(
-                self.baseline.is_pre_fork(),
-                "start from a complete post-T14 snapshot"
-            );
-            self.baseline.check_block(block)?;
-            self.baseline.anchor.stamp(block)?;
-        } else if block.header.number > self.baseline.anchor.block_number {
-            self.baseline.advance(
-                self.parent
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("missing Tempo projection parent"))?,
-                block,
-            )?;
-        }
-        self.parent = Some(block.clone());
-        Ok(())
-    }
-}
-
 impl ArchiveStorage {
-    /// Header repair must neither accept a remote coverage claim nor erase a
-    /// record already committed locally with the matching block's state.
-    fn preserve_coverage(&self, info: &mut BlockInfo, tempo: bool) -> Result<()> {
-        tempo_projection::clear_coverage(info);
-        if !tempo {
-            return Ok(());
-        }
-        if let Some(stored) = self.read_block_info(info.header.hash)? {
-            tempo_projection::copy_coverage(&stored, info);
-        }
-        Ok(())
-    }
-
     fn read_latest_block_hash(&self) -> Result<H256, anyhow::Error> {
         match self {
             ArchiveStorage::RocksDB(db) => Ok(db.read_latest_block_hash()?),
@@ -1123,16 +1015,8 @@ impl Command {
         // Determine start block (support resume)
         let (start_block, parent_state_root) = self.get_start_block(&db)?;
 
-        let projection = self
-            .tempo_projection_baseline
-            .as_ref()
-            .map(|path| -> Result<_> {
-                let chain_id = self.s3_chain_id.parse::<u64>()?;
-                let baseline = Arc::new(Baseline::load(path, chain_id, &self.s3_version)?);
-                ProjectionCursor::new(&db, baseline)
-            })
-            .transpose()?;
-        let projection_chain = projection.as_ref().map(|p| p.baseline.anchor.chain_id);
+        let projection = ProjectionCursor::open(self, &db)?;
+        let feed = tempo::Feed::new(&self.s3_chain_id, projection.as_ref());
         if start_block > self.end_block {
             info!(target: "archive_init", "Database already contains blocks up to {}, nothing to do", start_block - 1);
             return Ok(());
@@ -1214,7 +1098,7 @@ impl Command {
                     parent_state_root,
                     self.end_block,
                     max_tasks,
-                    projection_chain,
+                    feed,
                 )
                 .await;
 
@@ -1261,7 +1145,7 @@ impl Command {
                     parent_state_root,
                     self.end_block,
                     max_tasks,
-                    projection_chain,
+                    feed,
                 )
                 .await;
 
@@ -1519,12 +1403,7 @@ impl Command {
         s3_client: Client,
         rpc_client: Option<HttpClient>,
     ) -> Result<()> {
-        let tempo = self
-            .s3_chain_id
-            .parse::<u64>()
-            .ok()
-            .and_then(tempo_projection::activation)
-            .is_some();
+        let tempo = tempo::is_tempo(&self.s3_chain_id);
         if self.start_block > self.end_block {
             anyhow::bail!(
                 "--start-block ({}) must not be greater than --end-block ({})",
@@ -1598,7 +1477,9 @@ impl Command {
                             );
                         }
                     }
-                    db.preserve_coverage(&mut info, tempo)?;
+                    if tempo {
+                        tempo::refresh_header(db, &mut info)?;
+                    }
                     db.write_block_hash(&mut batch, number, info.header.hash)?;
                     db.write_block_info(&mut batch, info)?;
                     last = number;
@@ -1684,7 +1565,9 @@ impl Command {
                             );
                         }
                     }
-                    db.preserve_coverage(&mut info, tempo)?;
+                    if tempo {
+                        tempo::refresh_header(db, &mut info)?;
+                    }
                     db.write_block_hash(&mut batch, number, info.header.hash)?;
                     db.write_block_info(&mut batch, info)?;
                     written += 1;
@@ -1759,7 +1642,7 @@ impl Command {
         mut parent_state_root: Option<H256>,
         end_block: u64,
         max_tasks: usize,
-        projection_chain: Option<u64>,
+        feed: tempo::Feed,
     ) -> Result<()> {
         let mut next_block = start_block;
         let read_bundle = !bundle_bucket.is_empty();
@@ -1778,8 +1661,7 @@ impl Command {
                 |block_info, block_diff| {
                     let tx = tx.clone();
                     async move {
-                        let block_data =
-                            Self::encode_block(block_info, block_diff, projection_chain)?;
+                        let block_data = Self::encode_block(block_info, block_diff, feed)?;
                         tx.send(block_data)
                             .await
                             .map_err(|_| anyhow::anyhow!("archive block writer channel closed"))
@@ -1825,7 +1707,7 @@ impl Command {
                 state_diff_key,
                 next_block,
                 Some(parent_state_root),
-                projection_chain,
+                feed,
             )
             .await?;
             tx.send(block_data)
@@ -1857,7 +1739,7 @@ impl Command {
                             state_diff_key,
                             block_num,
                             None,
-                            projection_chain,
+                            feed,
                         )
                         .await
                     }
@@ -1889,7 +1771,7 @@ impl Command {
         state_diff_key: StateDiffKey,
         block_num: u64,
         parent_state_root: Option<H256>,
-        projection_chain: Option<u64>,
+        feed: tempo::Feed,
     ) -> Result<EncodedBlockData> {
         let mut last_error = String::new();
 
@@ -1904,7 +1786,7 @@ impl Command {
                 state_diff_key,
                 block_num,
                 parent_state_root,
-                projection_chain,
+                feed,
             )
             .await
             {
@@ -1946,7 +1828,7 @@ impl Command {
         state_diff_key: StateDiffKey,
         block_num: u64,
         parent_state_root: Option<H256>,
-        projection_chain: Option<u64>,
+        feed: tempo::Feed,
     ) -> Result<EncodedBlockData> {
         let (block_info, block_diff) = if block_num == 0 {
             // Genesis block has no parent
@@ -1988,19 +1870,16 @@ impl Command {
             .await?
         };
 
-        Self::encode_block(block_info, block_diff, projection_chain)
+        Self::encode_block(block_info, block_diff, feed)
     }
 
     /// Pre-encode a fetched block for either archive writer backend.
     fn encode_block(
         mut block_info: BlockInfo,
         block_diff: BlockStorageDiff,
-        projection_chain: Option<u64>,
+        feed: tempo::Feed,
     ) -> Result<EncodedBlockData> {
-        tempo_projection::clear_coverage(&mut block_info);
-        if let Some(chain) = projection_chain {
-            tempo_projection::validate_diff(chain, &block_info, &block_diff)?;
-        }
+        feed.prepare(&mut block_info, &block_diff)?;
         let block_num = block_info.header.number;
         let block_hash = block_info.header.hash;
 
