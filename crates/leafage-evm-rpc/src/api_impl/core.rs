@@ -1,5 +1,6 @@
 use crate::api_impl::token_collector::TokenCollector;
 use alloy::consensus::BlockHeader;
+use alloy::rpc::types::state::StateOverride;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::http_client::HttpClient;
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
@@ -83,12 +84,18 @@ pub(crate) trait ApiCore:
         &self,
         _state: &<Self::DB as EvmStorageRead>::StateDB,
         _block: &Arc<BlockInfo>,
-        _requests: &[CallRequest],
-        _is_multicall: bool,
-    ) -> RpcResult<impl RequestScope>
+    ) -> impl RequestScope
     where
         Self::DB: EvmStorageRead,
     {
+    }
+
+    fn check_call_addresses(
+        &self,
+        _requests: &[CallRequest],
+        _is_multicall: bool,
+        _overrides: Option<&StateOverride>,
+    ) -> RpcResult<()> {
         Ok(())
     }
 

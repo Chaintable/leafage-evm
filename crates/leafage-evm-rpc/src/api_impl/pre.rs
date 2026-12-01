@@ -58,10 +58,7 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let block_env = block_env_from_block(&block);
-        let _guard = self
-            .inner
-            .request_scope(&state, &block, std::slice::from_ref(&request), false)?
-            .enter();
+        let _guard = self.inner.request_scope(&state, &block).enter();
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
 
         // Use geth config to enable step recording for struct logs
@@ -135,10 +132,7 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let block_env = block_env_from_block(&block);
-        let _guard = self
-            .inner
-            .request_scope(&state, &block, &txs, false)?
-            .enter();
+        let _guard = self.inner.request_scope(&state, &block).enter();
         let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
         let mut tx_index: u64 = 0;
         let mut log_index = 0;
@@ -219,6 +213,7 @@ where
         tx_hash: Vec<CallRequest>,
         block_id: Option<BlockId>,
     ) -> RpcResult<Vec<PreResult>> {
+        self.inner.check_call_addresses(&tx_hash, false, None)?;
         self.pre_trace_many_impl(tx_hash, block_id).await
     }
 
@@ -227,6 +222,8 @@ where
         request: CallRequest,
         block_id: Option<BlockId>,
     ) -> RpcResult<DefaultFrame> {
+        self.inner
+            .check_call_addresses(std::slice::from_ref(&request), false, None)?;
         self.pre_trace_call_impl(request, block_id).await
     }
 }

@@ -672,7 +672,7 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let scope = self.inner.request_scope(&state, &block, &requests, true)?;
+        let scope = self.inner.request_scope(&state, &block);
         let _guard = scope.enter();
         let mut stats = DebankMultiCallStats {
             block_num: block.header.number,
@@ -695,7 +695,6 @@ where
             );
         }
         if let Some(state_override) = state_override {
-            self.inner.check_public_addresses(state_override.keys().copied())?;
             super::utils::apply_state_overrides(state_override, &mut cache_db)?;
         }
         // Prefetch only on backends that opt in: archive supports explicit
@@ -1010,6 +1009,8 @@ where
         use_parallel: Option<bool>,
         _disable_cache: Option<bool>,
     ) -> RpcResult<DebankMultiCallResp> {
+        self.inner
+            .check_call_addresses(&requests, true, state_override.as_ref())?;
         let evm_cfg = self.inner.evm_cfg();
         let limiter = evm_cfg.exec_limiter.clone();
         // Parallel execution needs the server knob on and the client
@@ -1074,10 +1075,7 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let _guard = self
-            .inner
-            .request_scope(&state, &block, &txs, false)?
-            .enter();
+        let _guard = self.inner.request_scope(&state, &block).enter();
         let mut block_env = block_env_from_block(&block);
         let mut stats = DebankSimulateStats {
             block_num: block.header.number,
@@ -1408,10 +1406,7 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let _guard = self
-            .inner
-            .request_scope(&state, &block, std::slice::from_ref(&request), false)?
-            .enter();
+        let _guard = self.inner.request_scope(&state, &block).enter();
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
         let mut block_env = block_env_from_block(&block);
@@ -1992,6 +1987,8 @@ where
             Ok(result) => Ok(result),
             Err(err) => {
                 if let Some(historical_client) = self.should_try_historical(&block_ctx) {
+                    self.inner
+                        .check_call_addresses(&requests, true, state_override.as_ref())?;
                     match historical_client
                         .contract_multi_call(
                             requests,
@@ -2020,6 +2017,7 @@ where
         block_ctx: Option<DebankBlockContext>,
         block_overrides: Option<BlockOverrides>,
     ) -> RpcResult<DebankSimulateResp> {
+        self.inner.check_call_addresses(&requests, false, None)?;
         if self.inner.forward_simulate() {
             if let Some(upstream_client) = self.inner.upstream_client() {
                 return upstream_client
@@ -2131,6 +2129,8 @@ where
         block_ctx: Option<DebankBlockContext>,
         block_overrides: Option<BlockOverrides>,
     ) -> RpcResult<U256> {
+        self.inner
+            .check_call_addresses(std::slice::from_ref(&request), false, None)?;
         if self.inner.forward_estimategas() {
             if let Some(upstream_client) = self.inner.upstream_client() {
                 return upstream_client

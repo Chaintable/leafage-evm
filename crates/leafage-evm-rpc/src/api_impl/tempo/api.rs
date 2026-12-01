@@ -5,6 +5,7 @@ use crate::api_impl::core::{
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::ApiImpl;
 use crate::error::{database_rpc_err, invalid_params_rpc_err, rpc_error_with_code};
+use alloy::rpc::types::state::StateOverride;
 use alloy_evm::EvmEnv;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::tempo::hardfork::TempoHardfork;
@@ -1033,18 +1034,31 @@ where
         &self,
         state: &DB::StateDB,
         block: &std::sync::Arc<BlockInfo>,
+    ) -> impl crate::api_impl::core::RequestScope {
+        self.evm_cfg
+            .custom_cfg
+            .as_ref()
+            .map(|config| config.pin(state, block))
+    }
+
+    fn check_call_addresses(
+        &self,
         requests: &[CallRequest],
         is_multicall: bool,
-    ) -> RpcResult<impl crate::api_impl::core::RequestScope> {
+        overrides: Option<&StateOverride>,
+    ) -> RpcResult<()> {
         let Some(config) = &self.evm_cfg.custom_cfg else {
-            return Ok(None);
+            return Ok(());
         };
         if is_multicall {
             config.check_multicall_requests(requests)?;
         } else {
             config.check_addresses(requests.iter().flat_map(super::request_addresses))?;
         }
-        Ok(Some(config.pin(state, block)))
+        if let Some(overrides) = overrides {
+            config.check_addresses(overrides.keys().copied())?;
+        }
+        Ok(())
     }
 }
 

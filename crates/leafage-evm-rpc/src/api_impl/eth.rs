@@ -76,10 +76,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let _guard = self
-            .inner
-            .request_scope(&state, &block, std::slice::from_ref(&request), false)?
-            .enter();
+        let _guard = self.inner.request_scope(&state, &block).enter();
         let mut block_env = block_env_from_block(&block);
         let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
         if let Some(overrides) = block_overrides {
@@ -91,7 +88,6 @@ where
             );
         }
         if let Some(state_override) = state_override {
-            self.inner.check_public_addresses(state_override.keys().copied())?;
             super::utils::apply_state_overrides(state_override, &mut db)?;
         }
         let tx = self.inner.create_txn_env(
@@ -279,10 +275,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let _guard = self
-            .inner
-            .request_scope(&state, &block, &requests, true)?
-            .enter();
+        let _guard = self.inner.request_scope(&state, &block).enter();
         let state = self.inner.wrap_storage(state.clone());
         let block_env = block_env_from_block(&block);
         let mut stats = MultiCallStats {
@@ -549,6 +542,11 @@ where
         state_override: Option<StateOverride>,
         block_overrides: Option<BlockOverrides>,
     ) -> RpcResult<Bytes> {
+        self.inner.check_call_addresses(
+            std::slice::from_ref(&request),
+            false,
+            state_override.as_ref(),
+        )?;
         self.call_impl(request, block_id, state_override, block_overrides)
             .await
     }
@@ -561,6 +559,7 @@ where
         use_parallel: Option<bool>,
         disable_cache: Option<bool>,
     ) -> RpcResult<MultiCallResp> {
+        self.inner.check_call_addresses(&requests, true, None)?;
         self.multi_call_impl(requests, block_id, fast_fail, use_parallel, disable_cache)
             .await
     }
