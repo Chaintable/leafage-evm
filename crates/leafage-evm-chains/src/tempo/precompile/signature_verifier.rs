@@ -504,6 +504,152 @@ mod tests {
     }
 
     #[test]
+    fn t14_quorum_verification_checks_current_commitment_and_prices_first_use() -> Result<()> {
+        use crate::tempo::commitment;
+        use tempo_primitives::transaction::{
+            configurable_account_digest, ConfigurableAccountConfig, ConfigurableAccountOwner,
+            KeychainSignature as OfficialKeychain, PrimitiveSignature as Primitive,
+        };
+        let owner = k256::ecdsa::SigningKey::from_slice(&[0x23; 32]).unwrap();
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x42),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: Address::from_public_key(owner.verifying_key()),
+                weight: 1,
+            }],
+        };
+        let account = config.derive_account().unwrap();
+        let hash = B256::repeat_byte(7);
+        let sign = |inner| {
+            let digest = configurable_account_digest(inner, account, 0);
+            let sig = owner
+                .sign_prehash_recoverable(digest.as_slice())
+                .unwrap()
+                .into();
+            ConfigurableAccountSignature::try_new(
+                account,
+                config.clone(),
+                vec![Primitive::Secp256k1(sig)],
+            )
+            .unwrap()
+        };
+        let witness = sign(hash);
+        let raw = OfficialSignature::ConfigurableAccount(witness.clone()).to_bytes();
+        let parent = Address::repeat_byte(0x51);
+        let delegate = sign(KeychainSignature::signing_hash(hash, parent));
+        let grant_use =
+            OfficialSignature::Keychain(OfficialKeychain::new(parent, delegate)).to_bytes();
+        let mut provider = TestStorageProvider::new(TempoHardfork::T14);
+        let _scope = commitment::enter(|_| Ok(B256::ZERO));
+        StorageCtx::enter(&mut provider, || {
+            let mut verifier = SignatureVerifier::new();
+            let start = StorageCtx.gas_used();
+            assert!(verifier.verify_configurable_account(account, hash, &raw)?);
+            assert_eq!(
+                StorageCtx.gas_used() - start,
+                witness.verification_gas().unwrap() + config.derivation_gas().unwrap()
+            );
+            assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
+            let mut keychain = AccountKeychain::new();
+            keychain.keys[parent][account].write(AuthorizedKey {
+                signature_type: 0,
+                expiry: u64::MAX,
+                ..Default::default()
+            })?;
+            assert!(!verifier.verify_keychain(parent, hash, grant_use.clone())?);
+            // A migrated delegate can spend its old primitive grant with its new quorum.
+            commitment::write(account, witness.config_commitment()).unwrap();
+            StorageCtx.set_code(
+                account,
+                revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef])),
+            )?;
+            let start = StorageCtx.gas_used();
+            assert!(verifier.verify_configurable_account(account, hash, &raw)?);
+            assert_eq!(
+                StorageCtx.gas_used() - start,
+                witness.verification_gas().unwrap()
+            );
+            assert!(verifier.verify_keychain(parent, hash, grant_use.clone())?);
+            assert_eq!(
+                verifier.verify_keychain_admin(parent, hash, grant_use),
+                Err(invalid_format())
+            );
+            assert_eq!(
+                verifier.verify_configurable_account(account, B256::ZERO, &raw),
+                Err(TempoPrecompileError::Revert(
+                    ISignatureVerifier::InvalidSignature {}.abi_encode().into()
+                ))
+            );
+            commitment::write(account, B256::repeat_byte(1)).unwrap();
+            assert!(!verifier.verify_configurable_account(account, hash, &raw)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn t14_old_admin_can_spend_but_cannot_manage_keys() -> Result<()> {
+        use super::super::account_keychain::IAccountKeychain as Keys;
+        let account = Address::repeat_byte(0x56);
+        let key = Address::repeat_byte(0x57);
+        let mut provider = TestStorageProvider::new(TempoHardfork::T13);
+        StorageCtx::enter(&mut provider, || {
+            let mut keychain = AccountKeychain::new();
+            keychain.set_tx_origin(account)?;
+            keychain.authorize_admin_key_authorization(
+                account,
+                key,
+                Keys::SignatureType::Secp256k1,
+                None,
+            )?;
+            assert!(keychain.is_admin_key(account, key)?);
+            keychain.set_transaction_key(key)
+        })?;
+        provider.set_spec(TempoHardfork::T14);
+        let _scope = crate::tempo::commitment::enter(|_| Ok(B256::ZERO));
+        StorageCtx::enter(&mut provider, || {
+            let mut keychain = AccountKeychain::new();
+            assert!(!keychain.is_admin_key(account, key)?);
+            assert!(keychain.is_active_key(account, key)?);
+            let burn = Keys::burnKeyAuthorizationWitnessCall {
+                witness: B256::repeat_byte(1),
+            }
+            .abi_encode();
+            assert_eq!(
+                keychain.call(&burn, account).unwrap().bytes,
+                Keys::UnauthorizedCaller {}.abi_encode()
+            );
+            let admin = Keys::authorizeAdminKeyCall {
+                keyId: Address::repeat_byte(0x58),
+                signatureType: Keys::SignatureType::Secp256k1,
+                witness: B256::ZERO,
+            }
+            .abi_encode();
+            assert!(keychain
+                .call(&admin, account)
+                .unwrap()
+                .bytes
+                .starts_with(&UnknownFunctionSelector::SELECTOR));
+            assert_eq!(
+                keychain.authorize_admin_key_authorization(
+                    account,
+                    key,
+                    Keys::SignatureType::Secp256k1,
+                    None
+                ),
+                Err(TempoPrecompileError::Revert(
+                    Keys::InvalidKeyId {}.abi_encode().into()
+                ))
+            );
+            assert!(keychain.is_admin_key(account, account)?);
+            crate::tempo::commitment::write(account, B256::repeat_byte(1)).unwrap();
+            assert!(!keychain.is_admin_key(account, account)?);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn t6_verifies_active_and_admin_keychain_signatures() {
         use p256::ecdsa::{
             signature::hazmat::PrehashSigner, Signature as P256Signature, SigningKey,

@@ -14,11 +14,30 @@ use std::{
     },
 };
 
+// The writer's reserved storage group is already hashed.
+const NAMESPACE: B256 =
+    alloy::primitives::b256!("de7e27a0a8132a7c551124b7eaf55fb0f35392f3b4bdfbd5f93d218b207e38e8");
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct EstimateState {
     block: BlockInfo,
+    covered_t14: bool,
     accounts: HashMap<B256, revm::state::AccountInfo>,
     storage: HashMap<(B256, B256), U256>,
+}
+
+impl leafage_evm_storage::tempo_projection::ProjectionState for EstimateState {
+    fn config_commitment(&self, chain_id: u64, account: Address) -> anyhow::Result<B256> {
+        use leafage_evm_storage::tempo_projection::activation;
+        if activation(chain_id).is_some_and(|time| self.block.header.timestamp < time) {
+            return Ok(B256::ZERO);
+        }
+        anyhow::ensure!(
+            self.covered_t14 && chain_id == 4217,
+            "Tempo projection coverage unavailable"
+        );
+        Ok(self.storage(NAMESPACE, keccak256(account))?.into())
+    }
 }
 
 impl StateDB for EstimateState {
@@ -391,4 +410,278 @@ async fn upstream_forwarding_simulate_and_estimate_gas() {
 
     handle.stop().unwrap();
     handle.stopped().await;
+}
+
+#[tokio::test]
+async fn t14_simulation_rpc_orders_handler_and_frame_events() {
+    use super::signed_request_tests::{t14_registered_request, t14_rotation};
+    use leafage_evm_chains::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS;
+    use revm::database::InMemoryDB;
+    let mut db = EstimateState::default();
+    db.block.header.number = 100;
+    db.block.header.timestamp = 1_796_742_000;
+    db.block.header.gas_limit = 100_000_000;
+    db.covered_t14 = true;
+    let event_contract = Address::repeat_byte(0x84);
+    // Emit LOG0 and revert if calldata is nonempty.
+    let emit = Bytecode::new_legacy(alloy::primitives::bytes!("5f5fa03615600b575f5ffd5b00"));
+    let catcher = Address::repeat_byte(0x85);
+    let quiet_revert = Address::repeat_byte(0x86);
+    let mut calls = Vec::new();
+    for size in [1u8, 0] {
+        calls.extend_from_slice(&[0x5f, 0x5f, 0x60, size, 0x5f, 0x5f, 0x73]);
+        calls.extend_from_slice(event_contract.as_slice());
+        calls.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+    }
+    calls.push(0);
+    for (address, code) in [
+        (event_contract, emit),
+        (catcher, Bytecode::new_legacy(calls.into())),
+        (
+            quiet_revert,
+            Bytecode::new_legacy(alloy::primitives::bytes!("5f5ffd")),
+        ),
+    ] {
+        db.accounts.insert(
+            keccak256(address),
+            revm::state::AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+        );
+    }
+    let module = DebankApiServer::into_rpc(Api::new(ApiImpl {
+        db,
+        evm_cfg: tests::review_api().evm_cfg,
+        historical_client: None,
+        historical_height: None,
+        rpc_block_zero: None,
+        upstream_client: None,
+        forward_simulate: false,
+        forward_estimategas: false,
+        token_collector: None,
+    }));
+    let (_, _, args) = t14_registered_request(&InMemoryDB::default());
+    let mut rotate = args.clone();
+    rotate["to"] = json!(CONFIGURABLE_ACCOUNT_ADDRESS);
+    rotate["data"] = json!(t14_rotation(Address::repeat_byte(0x42)));
+    let mut reverted = args.clone();
+    reverted["to"] = json!(event_contract);
+    reverted["data"] = json!("0x01");
+    let mut no_log = args.clone();
+    no_log["to"] = json!(quiet_revert);
+    let mut caught = args.clone();
+    caught["to"] = json!(catcher);
+    let topic = keccak256(
+        "ConfigurableAccountConfigUpdated(address,bytes32,uint64,uint8,(address,uint8)[])",
+    );
+    for (request, count, fails) in [
+        (args, 1, false),
+        (rotate, 2, false),
+        (reverted, 2, true),
+        (no_log, 1, true),
+        (caught, 2, false),
+    ] {
+        let raw =
+            json!({"jsonrpc":"2.0","id":1,"method":"simulateTransactions","params":[[request]]})
+                .to_string();
+        let (response, _) = module.raw_json_request(&raw, 1).await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        let result = &response["result"]["results"][0];
+        if fails {
+            assert_ne!(result["code"], 0, "{response}");
+            assert!(result["events"].as_array().unwrap().is_empty());
+            let events = result["error_events"].as_array().unwrap();
+            assert_eq!(events.len(), count, "{response}");
+            let root = &result["error_traces"][0]["id"];
+            if count == 1 {
+                assert_eq!(events[0]["selector"], json!(topic));
+                assert_eq!(&events[0]["parent_trace_id"], root);
+                continue;
+            }
+            assert_eq!(events[0]["contract_id"], json!(event_contract));
+            assert_ne!(&events[0]["parent_trace_id"], root);
+            assert_eq!(events[1]["selector"], json!(topic));
+            assert_eq!(&events[1]["parent_trace_id"], root);
+            assert_eq!(events[0]["idx"], 0);
+            assert_eq!(events[1]["idx"], 0);
+        } else {
+            assert_eq!(result["code"], 0, "{response}");
+            let events = result["events"].as_array().unwrap();
+            assert_eq!(events.len(), count, "{response}");
+            let root = &result["traces"][0]["id"];
+            assert_eq!(events[0]["selector"], json!(topic));
+            assert_eq!(events[0]["idx"], 0);
+            assert_eq!(&events[0]["parent_trace_id"], root);
+            if count == 2 {
+                if events[1]["contract_id"] == json!(event_contract) {
+                    let errors = result["error_events"].as_array().unwrap();
+                    assert_eq!(errors.len(), 1);
+                    assert_eq!(errors[0]["contract_id"], events[1]["contract_id"]);
+                    assert_eq!(errors[0]["selector"], events[1]["selector"]);
+                    assert_ne!(errors[0]["parent_trace_id"], events[1]["parent_trace_id"]);
+                    assert_eq!(errors[0]["idx"], 1);
+                } else {
+                    assert_eq!(events[1]["selector"], json!(topic));
+                }
+                assert_eq!(events[1]["idx"], 1);
+                assert_ne!(&events[1]["parent_trace_id"], root);
+                assert_ne!(events[0]["id"], events[1]["id"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
+    use crate::api_impl::tempo::{uncovered_commitment, Projection};
+    use leafage_evm_chains::tempo::commitment;
+    use leafage_evm_storage::tempo_projection::activation;
+
+    let account = Address::repeat_byte(0x11);
+    let fork = activation(4217).unwrap();
+    let projection = Projection::for_chain(4217, uncovered_commitment).unwrap();
+    let mut state = EstimateState::default();
+    state
+        .storage
+        .insert((NAMESPACE, keccak256(account)), U256::from(91));
+    state.block.header.timestamp = fork - 1;
+    {
+        let _scope = projection.scope(&state);
+        assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
+    }
+    state.block.header.timestamp = fork;
+    let _scope = projection.scope(&state);
+    assert!(commitment::read(account)
+        .unwrap_err()
+        .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
+}
+
+#[tokio::test]
+async fn ethereum_rpc_with_tempo_chain_id_preserves_estimate_events_and_block_fields() {
+    use crate::api_impl::api_impl::NoneEvmCustomConfig;
+    use alloy::primitives::bytes;
+    use leafage_evm_storage::tempo_projection::COVERAGE_FIELD;
+    use leafage_evm_types::MainnetSpecId;
+    use revm::state::AccountInfo;
+
+    let sender = Address::repeat_byte(0x11);
+    let target = Address::repeat_byte(0x22);
+    let mut db = EstimateState::default();
+    db.block.header.number = 100;
+    db.block.header.timestamp = 1_796_742_000;
+    db.block.header.gas_limit = 100_000_000;
+    db.block
+        .other
+        .insert(COVERAGE_FIELD.into(), json!("upstream extension"));
+    db.accounts.insert(
+        keccak256(sender),
+        AccountInfo::default().with_balance(U256::MAX),
+    );
+    let code = Bytecode::new_legacy(bytes!("60006000a000"));
+    db.accounts.insert(
+        keccak256(target),
+        AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+    );
+
+    let mut cfg = revm::context::CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+    cfg.chain_id = 4217;
+    cfg.disable_base_fee = true;
+    let api = Api::new(ApiImpl::<_, _, NoneEvmCustomConfig>::new(
+        db,
+        cfg,
+        None,
+        None,
+        None,
+        None,
+        true,
+        false,
+        String::new(),
+        0,
+        None,
+        None,
+        None,
+    ));
+    let mut module = crate::EthApiServer::into_rpc(api.clone());
+    module.merge(DebankApiServer::into_rpc(api)).unwrap();
+    let call = |method: &'static str, params: serde_json::Value| {
+        let module = &module;
+        async move {
+            let raw =
+                json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}).to_string();
+            let (response, _) = module.raw_json_request(&raw, 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert!(response.get("error").is_none(), "{method}: {response}");
+            response["result"].clone()
+        }
+    };
+    let header = call("eth_getBlockByNumber", json!(["0x64", false])).await;
+    assert_eq!(header[COVERAGE_FIELD], "upstream extension");
+    let req = json!({"from":sender, "to":target, "gas":"0xf4240"});
+    let mut marked = req.clone();
+    marked["feePayerSignature"] = json!(Signature::new(U256::ZERO, U256::ZERO, false));
+    let ctx = json!({"block_id":"0x64", "type":"Equals"});
+    assert_eq!(
+        call("estimateGas", json!([req, ctx])).await,
+        call("estimateGas", json!([marked, ctx])).await
+    );
+    let simulation = call("simulateTransactions", json!([[req], ctx])).await;
+    let tx = &simulation["results"][0];
+    assert_eq!(tx["code"], 0, "{tx}");
+    assert_eq!(tx["events"].as_array().unwrap().len(), 1);
+    assert!(tx.get("error_events").is_none());
+}
+
+#[tokio::test]
+async fn t14_pre_trace_reads_selected_state_and_shares_commitments_only_within_a_batch() {
+    use alloy::sol_types::SolCall;
+    use leafage_evm_chains::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS;
+    use revm::database::InMemoryDB;
+
+    alloy::sol! { function getConfigCommitment(address account) external view returns (bytes32); }
+    let mut db = EstimateState::default();
+    db.block.header.number = 100;
+    db.block.header.timestamp = 1_796_742_000;
+    db.block.header.gas_limit = 100_000_000;
+    db.covered_t14 = true;
+    let existing = Address::repeat_byte(0x88);
+    let stored = B256::repeat_byte(0x65);
+    db.storage.insert(
+        (NAMESPACE, keccak256(existing)),
+        U256::from_be_bytes(stored.0),
+    );
+    let mut core = tests::review_api();
+    core.db = db;
+    let module = crate::api::PreApiServer::into_rpc(Api::new(core));
+    let call = |method: &'static str, request: serde_json::Value| {
+        let module = &module;
+        async move {
+            let raw = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[request, "0x64"]})
+                .to_string();
+            let (response, _) = module.raw_json_request(&raw, 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert!(response.get("error").is_none(), "{method}: {response}");
+            response["result"].clone()
+        }
+    };
+    let get = |account| {
+        json!({"from":Address::repeat_byte(0x11), "to":CONFIGURABLE_ACCOUNT_ADDRESS,
+        "gas":"0x1e8480","data":alloy::hex::encode_prefixed(getConfigCommitmentCall {account}.abi_encode())})
+    };
+    let single = call("pre_traceCall", get(existing)).await;
+    assert_eq!(single["returnValue"], json!(stored), "{single}");
+
+    let (account, expected, register) =
+        super::signed_request_tests::t14_registered_request(&InMemoryDB::default());
+    let batch = call("pre_traceMany", json!([register, get(account)])).await;
+    let results = batch.as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["error"]["code"], 0, "{batch}");
+    assert_eq!(results[0]["logs"].as_array().unwrap().len(), 1, "{batch}");
+    assert_eq!(results[1]["error"]["code"], 0, "{batch}");
+    assert_eq!(
+        results[1]["trace"][0]["result"]["output"],
+        json!(expected),
+        "{batch}"
+    );
+    let fresh = call("pre_traceCall", get(account)).await;
+    assert_eq!(fresh["returnValue"], json!(B256::ZERO), "{fresh}");
 }

@@ -1016,7 +1016,10 @@ mod tests {
         ApiImpl::new(
             estimate_request_tests::EstimateState::default(),
             cfg,
-            super::super::Projection::for_chain(4217, super::super::uncovered_commitment),
+            super::super::Projection::for_chain(
+                4217,
+                leafage_evm_storage::tempo_projection::ProjectionState::config_commitment,
+            ),
             None,
             None,
             None,
