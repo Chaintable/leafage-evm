@@ -20,12 +20,6 @@ impl CommitmentReader {
     }
 }
 
-impl super::core::RequestScope for Option<CommitmentReader> {
-    fn enter(&self) -> impl Sized + 'static {
-        self.as_ref().map(CommitmentReader::scope)
-    }
-}
-
 type Pin<S> = Arc<dyn Fn(&S, &Arc<BlockInfo>) -> CommitmentReader + Send + Sync>;
 
 impl<S> fmt::Debug for TempoEvmCustomConfig<S> {
@@ -58,6 +52,7 @@ where
         let source = projection::Source::open(path, chain_id, db);
         Some(Self {
             chain_id,
+            reader: None,
             pin: Arc::new(move |state, block| {
                 CommitmentReader(Arc::new(source.pin(state.clone(), block.clone())))
             }),

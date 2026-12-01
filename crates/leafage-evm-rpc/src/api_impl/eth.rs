@@ -1,6 +1,6 @@
 use crate::api::EthApiServer;
 use crate::api_impl::core::{
-    Api, ApiCore, GetHaltReason, GetTransactionError, RequestScope, ToJsonRpcError,
+    Api, ApiCore, GetHaltReason, GetTransactionError, ToJsonRpcError,
 };
 use crate::api_impl::utils;
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err, rpc_error_with_code};
@@ -76,7 +76,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let _guard = self.inner.request_scope(&state, &block).enter();
+        let _guard = self.inner.enter_block(&state, &block);
         let mut block_env = block_env_from_block(&block);
         let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
         if let Some(overrides) = block_overrides {
@@ -275,7 +275,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let _guard = self.inner.request_scope(&state, &block).enter();
+        let _guard = self.inner.enter_block(&state, &block);
         let state = self.inner.wrap_storage(state.clone());
         let block_env = block_env_from_block(&block);
         let mut stats = MultiCallStats {

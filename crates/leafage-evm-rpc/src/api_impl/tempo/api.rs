@@ -100,6 +100,7 @@ impl<DB: DatabaseRef> DatabaseRef for Vcv2CodeInjector<DB> {
 pub struct TempoEvmCustomConfig<S> {
     pub(super) chain_id: u64,
     pub(super) pin: super::Pin<S>,
+    pub(super) reader: Option<super::CommitmentReader>,
 }
 
 type TempoApiImpl<DB> =
@@ -880,6 +881,22 @@ where
         evm.transact(tx).map(|res| res.result.into())
     }
 
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut crate::api_impl::core::CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let _guard = self.evm_cfg.custom_cfg.as_ref()
+            .and_then(|cfg| cfg.reader.as_ref())
+            .map(super::CommitmentReader::scope);
+        f(&mut |tx| self.transact(block_env, state.clone(), tx))
+    }
+
     fn simulation_formatter(&self, block: &BlockEnv) -> Option<SimulationFormatter<HaltReason>> {
         self.is_t14(block)
             .then_some(super::events::simulation_result)
@@ -1018,7 +1035,7 @@ impl TxSetter for TempoTxEnv {
 
 impl<DB> ApiCore for TempoApiImpl<DB>
 where
-    DB: EvmStorageRead + Sync + Send + 'static,
+    DB: EvmStorageRead + Clone + Sync + Send + 'static,
 {
     fn check_public_addresses(
         &self,
@@ -1030,15 +1047,27 @@ where
         Ok(())
     }
 
-    fn request_scope(
+    fn enter_block(
         &self,
         state: &DB::StateDB,
         block: &std::sync::Arc<BlockInfo>,
-    ) -> impl crate::api_impl::core::RequestScope {
+    ) -> impl Sized + 'static {
         self.evm_cfg
             .custom_cfg
             .as_ref()
-            .map(|config| config.pin(state, block))
+            .map(|cfg| cfg.pin(state, block).scope())
+    }
+
+    fn for_multicall(
+        self: &std::sync::Arc<Self>,
+        state: &DB::StateDB,
+        block: &std::sync::Arc<BlockInfo>,
+    ) -> std::sync::Arc<Self> {
+        let mut api = self.as_ref().clone();
+        if let Some(cfg) = &mut api.evm_cfg.custom_cfg {
+            cfg.reader = Some(cfg.pin(state, block));
+        }
+        std::sync::Arc::new(api)
     }
 
     fn check_call_addresses(
