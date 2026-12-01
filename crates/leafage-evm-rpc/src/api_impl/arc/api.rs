@@ -22,6 +22,13 @@ impl<DB> ArcApiImpl<DB>
 where
     DB: Sync + Send + 'static,
 {
+    fn rpc_env(&self, block_env: &BlockEnv) -> EvmEnv<MainnetSpecId> {
+        let mut cfg = self.evm_cfg.cfg.clone();
+        // Arc RPC calls spend native USDC from the same balance used for gas.
+        cfg.disable_fee_charge = true;
+        EvmEnv::new(cfg, block_env.clone())
+    }
+
     fn arc_factory(&self) -> Result<ArcEvmFactory, String> {
         self.evm_cfg
             .custom_cfg
@@ -70,7 +77,7 @@ where
         StateDB::Error: Sync + Send + 'static,
     {
         let factory = self.arc_factory().map_err(EVMError::Custom)?;
-        let env = EvmEnv::new(self.evm_cfg.cfg.clone(), block_env.clone());
+        let env = self.rpc_env(block_env);
         let mut evm = factory
             .create(env, WrapDatabaseRef(state), NoOpInspector {})
             .map_err(|err| EVMError::Custom(err.to_string()))?;
@@ -120,7 +127,7 @@ where
         F: FnOnce(TracingInspector) -> R,
     {
         let factory = self.arc_factory().map_err(EVMError::Custom)?;
-        let env = EvmEnv::new(self.evm_cfg.cfg.clone(), block_env.clone());
+        let env = self.rpc_env(block_env);
         let mut inspectors = (
             TracingInspector::new(inspector_cfg),
             ArcSubcallTraceSidecar::new(),
