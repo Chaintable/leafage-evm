@@ -6,23 +6,31 @@ use crate::api_impl::core::Api;
 use alloy::primitives::{Address, B256};
 use leafage_evm_chains::tempo::commitment;
 use leafage_evm_storage::{BlockIndex, EvmStorageRead};
-use leafage_evm_types::{BlockId, BlockInfo};
+use leafage_evm_types::{BlockId, BlockInfo, Header};
 use std::sync::{Arc, OnceLock};
 use std::{collections::HashMap, sync::Mutex};
 
 /// The selected block supplies the base field. Only committed sequential simulations
 /// add to the overlay; a read-only multicall drops its transaction session.
 pub(super) struct AccountStorage {
-    read: Box<dyn Fn(Address) -> Result<B256, String> + Send + Sync>,
+    header: OnceLock<Header>,
+    read: Box<dyn Fn(&Header, Address) -> Result<B256, String> + Send + Sync>,
     writes: Mutex<HashMap<Address, B256>>,
 }
 
 impl AccountStorage {
-    fn new(read: impl Fn(Address) -> Result<B256, String> + Send + Sync + 'static) -> Arc<Self> {
+    fn new(
+        read: impl Fn(&Header, Address) -> Result<B256, String> + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            header: OnceLock::new(),
             read: Box::new(read),
             writes: Default::default(),
         })
+    }
+
+    pub(super) fn select_block(&self, header: &Header) -> bool {
+        self.header.get_or_init(|| header.clone()).hash == header.hash
     }
 
     pub(super) fn enter(self: &Arc<Self>) -> commitment::Scope {
@@ -31,7 +39,11 @@ impl AccountStorage {
             if let Some(value) = storage.writes.lock().unwrap().get(&address).copied() {
                 return Ok(value);
             }
-            (storage.read)(address)
+            let header = storage
+                .header
+                .get()
+                .ok_or("TEMPO_PROJECTION_DATA_UNAVAILABLE: missing selected block")?;
+            (storage.read)(header, address)
         })
     }
 
@@ -90,7 +102,9 @@ impl<D: EvmStorageRead + BlockIndex + Send + Sync + 'static> EvmStorageRead for 
         if let (Some(view), Some(cell)) = (&state, &self.accounts) {
             cell.get_or_init(|| {
                 let read = self.source.read_account(view.clone());
-                AccountStorage::new(move |address| read(address).map_err(|err| err.to_string()))
+                AccountStorage::new(move |header, address| {
+                    read(header, address).map_err(|err| err.to_string())
+                })
             });
         }
         Ok(state)

@@ -491,7 +491,13 @@ where
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
                 let api = Api::new(api_impl);
-                super::tempo::warmup(&api, self.replay_blocks.take(), self.warmup_erc20_addresses.take()).await;
+                let blocks = self.replay_blocks.take();
+                let tokens = self.warmup_erc20_addresses.take();
+                if api.inner.evm_cfg.custom_cfg.is_some() {
+                    super::tempo::warmup(&api, blocks, tokens).await;
+                } else {
+                    warmup_api(&api, blocks, tokens).await;
+                }
                 register_api(&mut rpc_module, api.clone())?;
                 if api.inner.evm_cfg.custom_cfg.is_some() {
                     super::tempo::guard::register(&mut rpc_module, api)?;
