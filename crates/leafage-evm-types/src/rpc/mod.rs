@@ -5,7 +5,7 @@ mod tempo;
 pub use tempo::{
     CallScope, SelectorRule, TempoAuthGasInfo, TempoCallExtension,
     TempoKeyAuthGasInfo, TempoP256SignatureInfo, TempoPrimitiveSignatureInfo, TempoTokenLimitInfo,
-    TempoWebAuthnSignatureInfo,
+    TempoWebAuthnSignatureInfo, TempoQuorumWitness, TempoOwnerApproval, TempoOwnerKeyType,
 };
 
 mod key;

@@ -1,3 +1,6 @@
+pub mod configurable;
+pub use tempo_primitives::transaction::ConfigurableAccountSignature as QuorumSignature;
+
 use alloy::primitives::keccak256;
 use revm::{
     context::TxEnv,
@@ -27,6 +30,7 @@ pub enum TempoSigType {
     Secp256k1,
     P256,
     WebAuthn,
+    ConfigurableAccount,
 }
 
 impl TempoSigType {
@@ -36,6 +40,7 @@ impl TempoSigType {
             "secp256k1" => Ok(Self::Secp256k1),
             "p256" => Ok(Self::P256),
             "webauthn" => Ok(Self::WebAuthn),
+            "configurableaccount" => Ok(Self::ConfigurableAccount),
             _ => Err(format!("unsupported signature type: {s}")),
         }
     }
@@ -117,9 +122,12 @@ pub struct TempoTxFields {
     pub nonce_key: U256,
 
     // --- Gas estimation fields ---
-
     /// Signature type of the transaction signer.
     pub sig_type: TempoSigType,
+    /// Checked stateless quorum for the outer sender or the delegated key.
+    pub configurable_signature: Option<QuorumSignature>,
+    /// Distinguishes a signed sponsor from the historical feePayer-only call hint.
+    pub has_fee_payer_signature: bool,
     /// Whether this is a Keychain (access key) signature.
     pub is_keychain: bool,
     /// WebAuthn data size (for calldata gas). 0 = no WebAuthn data.
@@ -130,7 +138,6 @@ pub struct TempoTxFields {
     pub auth_list: Vec<TempoAuthGas>,
 
     // --- Transaction-level fields ---
-
     /// Access key ID for keychain transactions. When present, sets transaction_key
     /// in AccountKeychain transient storage (slot 2) for spending limit enforcement.
     pub key_id: Option<Address>,

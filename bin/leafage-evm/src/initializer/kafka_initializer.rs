@@ -91,8 +91,22 @@ where
         }
     }
 
-    pub async fn init(&mut self) -> Result<()> {
-        let (first_block_info, first_block_diff) = self.load_genesis().await?;
+    pub async fn init(
+        &mut self,
+        projection: Option<&leafage_evm_storage::tempo_projection::Baseline>,
+    ) -> Result<()> {
+        let (mut first_block_info, first_block_diff) = self.load_genesis().await?;
+        leafage_evm_storage::tempo_projection::clear_coverage(&mut first_block_info);
+        if let Some(baseline) = projection {
+            anyhow::ensure!(
+                first_block_info.header.number == 0,
+                "initialize a non-genesis Tempo baseline from a complete snapshot"
+            );
+            baseline.validate_diff(&first_block_info, &first_block_diff)?;
+            if baseline.anchor.block_number == 0 {
+                baseline.check_block(&first_block_info)?;
+            }
+        }
         self.db
             .update_block(first_block_info.clone(), first_block_diff)?;
         info!(target: "initializer", "initialized genesis block, num {}, hash {}", first_block_info.header.number,first_block_info.header.hash);

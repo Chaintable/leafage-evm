@@ -25,6 +25,9 @@ use super::storage::{ContractStorage, StorageCtx};
 use super::{dispatch_call, input_cost, unknown_selector, view, Precompile, SIGNATURE_VERIFIER_ADDRESS};
 use crate::tempo::fee_payer::{KeychainSignature, PrimitiveSignature, TempoSignature};
 use crate::tempo::hardfork::TempoHardfork;
+use tempo_primitives::transaction::{
+    ConfigurableAccountSignature, TempoSignature as OfficialSignature,
+};
 
 // ===========================================================================
 // Gas constants
@@ -106,11 +109,41 @@ impl SignatureVerifier {
         hash: B256,
         signature: Bytes,
     ) -> Result<bool> {
-        let (embedded_account, key_id) = self.recover_keychain_key(hash, signature)?;
-        if embedded_account != account {
+        if self.storage.spec().is_t14() {
+            let sig = OfficialSignature::from_bytes(&signature).map_err(|_| invalid_format())?;
+            if let Some((keychain, delegate)) = sig.as_keychain().and_then(|keychain| {
+                keychain
+                    .signature
+                    .as_configurable_account()
+                    .map(|delegate| (keychain, delegate))
+            }) {
+                if keychain.user_address != account {
+                    return Ok(false);
+                }
+                let digest = KeychainSignature::signing_hash(hash, account);
+                let Some(commitment) =
+                    self.verify_configurable_signature(delegate.account(), digest, delegate)?
+                else {
+                    return Ok(false);
+                };
+                return Ok(self
+                    .active_key(account, delegate.account(), None)?
+                    .is_some_and(|key| {
+                        key.signature_type == 3 || (key.signature_type < 3 && !commitment.is_zero())
+                    }));
+            }
+        }
+        let (embedded_account, key_id, kind) = self.recover_keychain_key(hash, signature)?;
+        if embedded_account != account || self.storage.is_retired_root(key_id)? {
             return Ok(false);
         }
-        AccountKeychain::new().is_active_key(account, key_id)
+        Ok(self
+            .active_key(
+                account,
+                key_id,
+                self.storage.spec().is_t14().then_some(kind),
+            )?
+            .is_some())
     }
 
     pub fn verify_keychain_admin(
@@ -119,18 +152,103 @@ impl SignatureVerifier {
         hash: B256,
         signature: Bytes,
     ) -> Result<bool> {
-        let (embedded_account, key_id) = self.recover_keychain_key(hash, signature)?;
-        if embedded_account != account {
+        let (embedded_account, key_id, kind) = self.recover_keychain_key(hash, signature)?;
+        if embedded_account != account || self.storage.is_retired_root(key_id)? {
             return Ok(false);
         }
-        AccountKeychain::new().is_admin_key(account, key_id)
+        if key_id == account {
+            return Ok(true);
+        }
+        Ok(self
+            .active_key(
+                account,
+                key_id,
+                self.storage.spec().is_t14().then_some(kind),
+            )?
+            .is_some_and(|key| key.is_admin))
     }
 
-    fn recover_keychain_key(&mut self, hash: B256, signature: Bytes) -> Result<(Address, Address)> {
-        let signature = TempoSignature::from_bytes(&signature).map_err(|_| {
+    fn active_key(
+        &self,
+        account: Address,
+        key_id: Address,
+        expected: Option<u8>,
+    ) -> Result<Option<super::account_keychain::AuthorizedKey>> {
+        match AccountKeychain::new().validate_keychain_authorization(
+            account,
+            key_id,
+            self.storage.timestamp().saturating_to::<u64>(),
+            expected,
+        ) {
+            Ok(key) => Ok(Some(key)),
+            Err(e) if e.is_system_error() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn verify_configurable_account(
+        &mut self,
+        account: Address,
+        hash: B256,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let signature = OfficialSignature::from_bytes(bytes).map_err(|_| invalid_format())?;
+        let signature = signature
+            .as_configurable_account()
+            .ok_or_else(invalid_format)?;
+        Ok(self
+            .verify_configurable_signature(account, hash, signature)?
+            .is_some())
+    }
+
+    fn verify_configurable_signature(
+        &mut self,
+        account: Address,
+        hash: B256,
+        signature: &ConfigurableAccountSignature,
+    ) -> Result<Option<B256>> {
+        let (commitment, code_hash) = self.storage.with_account_info(account, |info| {
+            Ok((
+                crate::tempo::commitment::read(account).map_err(TempoPrecompileError::Fatal)?,
+                info.code_hash,
+            ))
+        })?;
+        let derivation = if commitment.is_zero() {
+            signature
+                .config()
+                .derivation_gas()
+                .ok_or(TempoPrecompileError::OutOfGas)?
+        } else {
+            0
+        };
+        self.storage.deduct_gas(
+            signature
+                .verification_gas()
+                .and_then(|v| v.checked_add(derivation))
+                .ok_or(TempoPrecompileError::OutOfGas)?,
+        )?;
+        if signature.account() != account
+            || !super::configurable_account::valid_account(account, self.storage.spec())
+            || !super::configurable_account::valid_account_code(code_hash, commitment)
+            || signature.validate_account_commitment(commitment).is_err()
+        {
+            return Ok(None);
+        }
+        signature.verify_approvals(hash).map_err(|_| {
             TempoPrecompileError::Revert(
-                ISignatureVerifier::InvalidFormat {}.abi_encode().into(),
+                ISignatureVerifier::InvalidSignature {}.abi_encode().into(),
             )
+        })?;
+        Ok(Some(commitment))
+    }
+
+    fn recover_keychain_key(
+        &mut self,
+        hash: B256,
+        signature: Bytes,
+    ) -> Result<(Address, Address, u8)> {
+        let signature = TempoSignature::from_bytes(&signature).map_err(|_| {
+            TempoPrecompileError::Revert(ISignatureVerifier::InvalidFormat {}.abi_encode().into())
         })?;
         let keychain = signature.as_keychain().ok_or_else(|| {
             TempoPrecompileError::Revert(
@@ -145,8 +263,16 @@ impl SignatureVerifier {
 
         let signing_hash = KeychainSignature::signing_hash(hash, keychain.user_address);
         let key_id = self.recover(signing_hash, keychain.signature.to_bytes())?;
-        Ok((keychain.user_address, key_id))
+        Ok((
+            keychain.user_address,
+            key_id,
+            keychain.signature.signature_type() as u8,
+        ))
     }
+}
+
+fn invalid_format() -> TempoPrecompileError {
+    TempoPrecompileError::Revert(ISignatureVerifier::InvalidFormat {}.abi_encode().into())
 }
 
 impl ContractStorage for SignatureVerifier {
@@ -173,6 +299,10 @@ impl ContractStorage for SignatureVerifier {
 /// Selectors gated by `#[schedule(since = ...)]` in official `signature_verifier/dispatch.rs`.
 /// Checked before ABI decode, so they return `UnknownFunctionSelector` before activation.
 const SCHEDULED_SELECTORS: &[([u8; 4], TempoHardfork)] = &[
+    (
+        ISignatureVerifier::verifyConfigurableAccountCall::SELECTOR,
+        TempoHardfork::T14,
+    ),
     (
         ISignatureVerifier::verifyKeychainCall::SELECTOR,
         TempoHardfork::T6,
@@ -202,7 +332,15 @@ impl Precompile for SignatureVerifier {
             return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
         }
 
-        if calldata.len() > MAX_CALLDATA_LEN {
+        if calldata.len() > MAX_CALLDATA_LEN
+            && !(self.storage.spec().is_t14()
+                && [
+                    ISignatureVerifier::verifyConfigurableAccountCall::SELECTOR,
+                    ISignatureVerifier::verifyKeychainCall::SELECTOR,
+                ]
+                .iter()
+                .any(|selector| calldata.starts_with(selector)))
+        {
             return Ok(revm::precompile::PrecompileOutput::revert(
                 self.storage.gas_used(),
                 ISignatureVerifier::InvalidFormat {}.abi_encode().into(),
@@ -225,6 +363,11 @@ impl Precompile for SignatureVerifier {
                 >(data, StorageCtx.spec())
             },
             |call| match call {
+                ISignatureVerifier::ISignatureVerifierCalls::verifyConfigurableAccount(c) => {
+                    view(c, |c| {
+                        self.verify_configurable_account(c.account, c.hash, &c.signature)
+                    })
+                }
                 ISignatureVerifier::ISignatureVerifierCalls::recover(c) => {
                     view(c, |c| self.recover(c.hash, c.signature))
                 }
@@ -358,6 +501,152 @@ mod tests {
             error.selector,
             FixedBytes::new(ISignatureVerifier::verifyKeychainCall::SELECTOR)
         );
+    }
+
+    #[test]
+    fn t14_quorum_verification_checks_current_commitment_and_prices_first_use() -> Result<()> {
+        use crate::tempo::commitment;
+        use tempo_primitives::transaction::{
+            configurable_account_digest, ConfigurableAccountConfig, ConfigurableAccountOwner,
+            KeychainSignature as OfficialKeychain, PrimitiveSignature as Primitive,
+        };
+        let owner = k256::ecdsa::SigningKey::from_slice(&[0x23; 32]).unwrap();
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x42),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: Address::from_public_key(owner.verifying_key()),
+                weight: 1,
+            }],
+        };
+        let account = config.derive_account().unwrap();
+        let hash = B256::repeat_byte(7);
+        let sign = |inner| {
+            let digest = configurable_account_digest(inner, account, 0);
+            let sig = owner
+                .sign_prehash_recoverable(digest.as_slice())
+                .unwrap()
+                .into();
+            ConfigurableAccountSignature::try_new(
+                account,
+                config.clone(),
+                vec![Primitive::Secp256k1(sig)],
+            )
+            .unwrap()
+        };
+        let witness = sign(hash);
+        let raw = OfficialSignature::ConfigurableAccount(witness.clone()).to_bytes();
+        let parent = Address::repeat_byte(0x51);
+        let delegate = sign(KeychainSignature::signing_hash(hash, parent));
+        let grant_use =
+            OfficialSignature::Keychain(OfficialKeychain::new(parent, delegate)).to_bytes();
+        let mut provider = TestStorageProvider::new(TempoHardfork::T14);
+        let _scope = commitment::enter(|_| Ok(B256::ZERO));
+        StorageCtx::enter(&mut provider, || {
+            let mut verifier = SignatureVerifier::new();
+            let start = StorageCtx.gas_used();
+            assert!(verifier.verify_configurable_account(account, hash, &raw)?);
+            assert_eq!(
+                StorageCtx.gas_used() - start,
+                witness.verification_gas().unwrap() + config.derivation_gas().unwrap()
+            );
+            assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
+            let mut keychain = AccountKeychain::new();
+            keychain.keys[parent][account].write(AuthorizedKey {
+                signature_type: 0,
+                expiry: u64::MAX,
+                ..Default::default()
+            })?;
+            assert!(!verifier.verify_keychain(parent, hash, grant_use.clone())?);
+            // A migrated delegate can spend its old primitive grant with its new quorum.
+            commitment::write(account, witness.config_commitment()).unwrap();
+            StorageCtx.set_code(
+                account,
+                revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef])),
+            )?;
+            let start = StorageCtx.gas_used();
+            assert!(verifier.verify_configurable_account(account, hash, &raw)?);
+            assert_eq!(
+                StorageCtx.gas_used() - start,
+                witness.verification_gas().unwrap()
+            );
+            assert!(verifier.verify_keychain(parent, hash, grant_use.clone())?);
+            assert_eq!(
+                verifier.verify_keychain_admin(parent, hash, grant_use),
+                Err(invalid_format())
+            );
+            assert_eq!(
+                verifier.verify_configurable_account(account, B256::ZERO, &raw),
+                Err(TempoPrecompileError::Revert(
+                    ISignatureVerifier::InvalidSignature {}.abi_encode().into()
+                ))
+            );
+            commitment::write(account, B256::repeat_byte(1)).unwrap();
+            assert!(!verifier.verify_configurable_account(account, hash, &raw)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn t14_old_admin_can_spend_but_cannot_manage_keys() -> Result<()> {
+        use super::super::account_keychain::IAccountKeychain as Keys;
+        let account = Address::repeat_byte(0x56);
+        let key = Address::repeat_byte(0x57);
+        let mut provider = TestStorageProvider::new(TempoHardfork::T13);
+        StorageCtx::enter(&mut provider, || {
+            let mut keychain = AccountKeychain::new();
+            keychain.set_tx_origin(account)?;
+            keychain.authorize_admin_key_authorization(
+                account,
+                key,
+                Keys::SignatureType::Secp256k1,
+                None,
+            )?;
+            assert!(keychain.is_admin_key(account, key)?);
+            keychain.set_transaction_key(key)
+        })?;
+        provider.set_spec(TempoHardfork::T14);
+        let _scope = crate::tempo::commitment::enter(|_| Ok(B256::ZERO));
+        StorageCtx::enter(&mut provider, || {
+            let mut keychain = AccountKeychain::new();
+            assert!(!keychain.is_admin_key(account, key)?);
+            assert!(keychain.is_active_key(account, key)?);
+            let burn = Keys::burnKeyAuthorizationWitnessCall {
+                witness: B256::repeat_byte(1),
+            }
+            .abi_encode();
+            assert_eq!(
+                keychain.call(&burn, account).unwrap().bytes,
+                Keys::UnauthorizedCaller {}.abi_encode()
+            );
+            let admin = Keys::authorizeAdminKeyCall {
+                keyId: Address::repeat_byte(0x58),
+                signatureType: Keys::SignatureType::Secp256k1,
+                witness: B256::ZERO,
+            }
+            .abi_encode();
+            assert!(keychain
+                .call(&admin, account)
+                .unwrap()
+                .bytes
+                .starts_with(&UnknownFunctionSelector::SELECTOR));
+            assert_eq!(
+                keychain.authorize_admin_key_authorization(
+                    account,
+                    key,
+                    Keys::SignatureType::Secp256k1,
+                    None
+                ),
+                Err(TempoPrecompileError::Revert(
+                    Keys::InvalidKeyId {}.abi_encode().into()
+                ))
+            );
+            assert!(keychain.is_admin_key(account, account)?);
+            crate::tempo::commitment::write(account, B256::repeat_byte(1)).unwrap();
+            assert!(!keychain.is_admin_key(account, account)?);
+            Ok(())
+        })
     }
 
     #[test]

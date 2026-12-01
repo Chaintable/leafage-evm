@@ -74,6 +74,10 @@ pub struct Command {
     )]
     evm_type: String,
 
+    /// Verified Tempo projection baseline or complete pinned snapshot manifest.
+    #[arg(long)]
+    tempo_projection_baseline: Option<PathBuf>,
+
     /// Chain-specific EVM parameters as JSON, including Arbitrum execution_mode
     /// and Celo execution_mode ("l1" for historical mainnet, "l2" by default).
     /// OP supports op_spec_id (an OP fork name such as "Jovian"; omitted keeps Karst (Osaka rules);
@@ -1123,6 +1127,41 @@ impl Command {
             }
         }
 
+        // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
+        // would blur those boundaries, so disable it for MDBX backends.
+        let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
+        let mut tree_config = StateTreeConfig::new(
+            self.diff_depth_limit,
+            self.account_cache_size,
+            self.storage_cache_size,
+            self.code_cache_size,
+            enable_cache,
+        );
+        tree_config.tempo = self.evm_type == "tempo";
+        if let Some(path) = &self.tempo_projection_baseline {
+            anyhow::ensure!(
+                tree_config.tempo,
+                "Tempo baseline requires --evm-type tempo"
+            );
+            use leafage_evm_storage::tempo_projection::Baseline;
+            let baseline = match self.kafka_s3_config.as_ref() {
+                Some(feed) => {
+                    anyhow::ensure!(
+                        feed.s3_chain_id == self.chain_cfg.to_string(),
+                        "Tempo S3 feed chain mismatch"
+                    );
+                    Baseline::load(path, self.chain_cfg, &feed.version)?
+                }
+                None => {
+                    anyhow::ensure!(
+                        self.rpc_addr.is_none(),
+                        "the HTTP updater cannot attest a Tempo projection stream"
+                    );
+                    Baseline::open(path, self.chain_cfg)?
+                }
+            };
+            tree_config.tempo_projection = Some(Arc::new(baseline));
+        }
         // check if db shoud be initialized
         initialize_check(
             StateDBWrapper(
@@ -1133,22 +1172,11 @@ impl Command {
             self.kafka_s3_config.clone(),
             state_diff_key,
             self.genesis_number,
+            tree_config.tempo_projection.as_deref(),
         )
         .await?;
 
-        // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
-        // would blur those boundaries, so disable it for MDBX backends.
-        let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
-        let tree = Arc::new(StateTree::new(
-            db,
-            StateTreeConfig::new(
-                self.diff_depth_limit,
-                self.account_cache_size,
-                self.storage_cache_size,
-                self.code_cache_size,
-                enable_cache,
-            ),
-        )?);
+        let tree = Arc::new(StateTree::new(db, tree_config)?);
 
         if (self.forward_simulate || self.forward_estimategas || self.forward_read_precompiles)
             && self.upstream_url.is_none()

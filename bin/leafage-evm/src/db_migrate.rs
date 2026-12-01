@@ -42,6 +42,10 @@ pub struct Command {
     #[arg(long, value_name = "KIND", default_value = "rocksdb")]
     dst_kind: StorageKind,
 
+    /// Trusted Tempo projection baseline pinned to the source tip.
+    #[arg(long, value_name = "PATH", conflicts_with = "reencode_inverted")]
+    tempo_projection_baseline: Option<PathBuf>,
+
     /// Cache size in MB
     ///
     #[arg(long, default_value = "1024")]
@@ -109,6 +113,11 @@ impl Command {
         // the latest-state iterators (the only place db-migrate decodes
         // archive keys).
         leafage_evm_storage::set_inverted_block_encoding(self.inverted_block_encoding);
+        let baseline = self
+            .tempo_projection_baseline
+            .as_deref()
+            .map(leafage_evm_storage::tempo_projection::Baseline::read)
+            .transpose()?;
         let db_source = DBSource::new(
             &self.src,
             self.src_kind,
@@ -117,7 +126,7 @@ impl Command {
             self.dst_kind,
             self.cache_size,
         )?;
-        db_source.migrate()?;
+        db_source.migrate_with_baseline(baseline.as_ref())?;
         Ok(())
     }
 }

@@ -1,9 +1,10 @@
-use crate::db::{BlockIterator, LatestStateDBIterator, StateDBProvider, StateDBWrite};
+use crate::db::{BlockIterator, LatestStateDBIterator, StateDBProvider, StateDBRead, StateDBWrite};
 use crate::db_impl::BulkColumn;
 use crate::db_impl::{
     state_account_value, state_block_num_key, state_sst_writer_options, state_storage_key,
     MultiStorage, RocksDBStorage, SstSink, StorageError, StorageKind,
 };
+use crate::tempo_projection::Baseline;
 use crate::BlockContext;
 use leafage_evm_types::{BlockId, BlockNumberOrTag};
 use std::path::Path;
@@ -125,7 +126,7 @@ impl DBSource {
 
     /// The head pointer and the block info behind it: two records, written
     /// through the batch path by both migration paths.
-    fn migrate_latest_block(&self) -> anyhow::Result<()> {
+    fn migrate_latest_block(&self, baseline: Option<&Baseline>) -> anyhow::Result<()> {
         let dst_db = self
             .dst
             .db_at(BlockId::Number(BlockNumberOrTag::Latest))?
@@ -135,7 +136,11 @@ impl DBSource {
             .src
             .state_at(BlockId::Number(BlockNumberOrTag::Latest))?
             .ok_or(anyhow::anyhow!("failed to get source latest state db"))?;
-        let latest_block_info = src_statedb.block_info()?;
+        let mut latest_block_info = src_statedb.block_info()?;
+        if let Some(baseline) = baseline {
+            baseline.check_import_namespace(&dst_db)?;
+            baseline.write_seed(&dst_db, &mut batch, &mut latest_block_info)?;
+        }
         dst_db.write_latest_block_hash(&mut batch, latest_block_info.hash())?;
         dst_db.write_block_info(&mut batch, latest_block_info)?;
         dst_db.commit(batch)?;
@@ -143,7 +148,6 @@ impl DBSource {
     }
 
     fn migrate_block_info(&self) -> anyhow::Result<()> {
-        self.migrate_latest_block()?;
         let dst_db = self
             .dst
             .db_at(BlockId::Number(BlockNumberOrTag::Latest))?
@@ -278,12 +282,41 @@ impl DBSource {
             "migrated block hash done, count: {}", count
         );
 
-        self.migrate_latest_block()?;
         std::fs::remove_dir_all(&staging)?;
         Ok(())
     }
 
     pub fn migrate(&self) -> anyhow::Result<()> {
+        self.migrate_with_baseline(None)
+    }
+
+    /// Seed the projection only at the pinned source tip. Importing data and
+    /// publishing the head use separate phases so a failure is safe to retry.
+    pub fn migrate_with_baseline(&self, baseline: Option<&Baseline>) -> anyhow::Result<()> {
+        if let Some(baseline) = baseline {
+            let latest = BlockId::Number(BlockNumberOrTag::Latest);
+            let src = self
+                .src
+                .db_at(latest)?
+                .ok_or_else(|| anyhow::anyhow!("missing source database"))?;
+            let head = src
+                .read_block_info(src.read_latest_block_hash()?)?
+                .ok_or_else(|| anyhow::anyhow!("missing source head"))?;
+            baseline.check_block(&head)?;
+            baseline.check_import_namespace(&src)?;
+            let dst = self
+                .dst
+                .db_at(latest)?
+                .ok_or_else(|| anyhow::anyhow!("missing destination database"))?;
+            baseline.check_import_namespace(&dst)?;
+            let head = dst.read_latest_block_hash()?;
+            if !head.is_zero() {
+                let block = dst
+                    .read_block_info(head)?
+                    .ok_or_else(|| anyhow::anyhow!("missing destination head"))?;
+                baseline.check_block(&block)?;
+            }
+        }
         info!(target = "migrate", "migrating all data...");
         match &self.dst {
             MultiStorage::RocksDBState(dst) => self.migrate_bulk(dst)?,
@@ -295,6 +328,7 @@ impl DBSource {
                 self.migrate_block_info()?;
             }
         }
+        self.migrate_latest_block(baseline)?;
         info!(target = "migrate", "migrated all data done");
         Ok(())
     }

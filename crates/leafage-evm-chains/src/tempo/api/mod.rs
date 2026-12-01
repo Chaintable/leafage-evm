@@ -75,6 +75,7 @@ impl<DB: Database> PrecompileProvider<TempoContext<DB>> for TempoPrecompiles {
     }
 }
 
+mod configurable_account;
 mod exec;
 mod storage_credits;
 
@@ -108,6 +109,10 @@ pub enum TempoInvalidTransaction {
     KeyAuthorizationChainIdMismatch { expected: u64, got: u64 },
     /// Tempo transaction call-list validation failed.
     CallsValidation(&'static str),
+    /// Stateful validation failed for a configurable signing role.
+    ConfigurableAccount(String),
+    /// An inline grant was rejected by the keychain precompile.
+    KeychainPrecompileError(String),
 }
 
 impl From<revm::context::result::InvalidTransaction> for TempoInvalidTransaction {
@@ -119,6 +124,8 @@ impl From<revm::context::result::InvalidTransaction> for TempoInvalidTransaction
 impl core::fmt::Display for TempoInvalidTransaction {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::ConfigurableAccount(reason) => f.write_str(reason),
+            Self::KeychainPrecompileError(reason) => write!(f, "keychain precompile error: {reason}"),
             Self::EthInvalidTransaction(error) => error.fmt(f),
             Self::FeeTokenNotTip20 { address } => write!(
                 f,
@@ -182,6 +189,7 @@ pub struct TempoEvm<DB: revm::database::Database, I> {
         EthFrame,
     >,
     pub inspect: bool,
+    commitment_frames: Vec<usize>,
 }
 
 impl<DB: Database, I> TempoEvm<DB, I> {
@@ -195,7 +203,7 @@ impl<DB: Database, I> TempoEvm<DB, I> {
         // Derive the active hardfork from block timestamp first so precompile
         // registration can hardfork-gate T3+ precompiles correctly.
         let timestamp = env.block_env.timestamp.saturating_to::<u64>();
-        let hardfork = TempoHardfork::from_timestamp(timestamp);
+        let hardfork = TempoHardfork::for_chain(env.cfg_env.chain_id, timestamp);
 
         let mut precompiles =
             PrecompilesMap::from_static(Precompiles::new(ethereum_precompile_spec(hardfork)));
@@ -233,6 +241,13 @@ impl<DB: Database, I> TempoEvm<DB, I> {
 
         // Build instruction table with MILLIS_TIMESTAMP opcode for pre-T1C archive mode.
         let mut instructions = EthInstructions::new_mainnet_with_spec(spec);
+        if hardfork.is_t14() {
+            instructions.insert_instruction(
+                0xef,
+                Instruction::new(configurable_account::marker::<DB>),
+                0,
+            );
+        }
         if hardfork.is_t7() {
             // SSTORE keeps its zero static gas; the hook charges it dynamically.
             instructions.insert_instruction(
@@ -285,6 +300,7 @@ impl<DB: Database, I> TempoEvm<DB, I> {
                 frame_stack: Default::default(),
             },
             inspect,
+            commitment_frames: Vec::new(),
         }
     }
 }
@@ -364,7 +380,18 @@ where
         &mut self,
         frame_input: FrameInit,
     ) -> Result<FrameInitResult<'_, Self::Frame>, ContextDbError<Self::Context>> {
-        self.inner.frame_init(frame_input)
+        use revm::handler::ItemOrResult;
+        if !self.inner.ctx.cfg.spec.is_t14() {
+            return self.inner.frame_init(frame_input);
+        }
+        let checkpoint = crate::tempo::commitment::checkpoint();
+        let init = self.inner.frame_init(frame_input);
+        match &init {
+            Ok(ItemOrResult::Item(_)) => self.commitment_frames.push(checkpoint),
+            Ok(ItemOrResult::Result(result)) if result.instruction_result().is_ok() => {}
+            _ => crate::tempo::commitment::revert(checkpoint),
+        }
+        init
     }
 
     fn frame_run(
@@ -377,6 +404,13 @@ where
         &mut self,
         result: FrameResult,
     ) -> Result<Option<FrameResult>, ContextDbError<Self::Context>> {
+        if self.inner.ctx.cfg.spec.is_t14() && self.inner.frame_stack.get().is_finished() {
+            if let Some(checkpoint) = self.commitment_frames.pop() {
+                if !result.instruction_result().is_ok() {
+                    crate::tempo::commitment::revert(checkpoint);
+                }
+            }
+        }
         self.inner.frame_return_result(result)
     }
 }
@@ -443,6 +477,236 @@ mod tests {
         block_env.timestamp = revm::primitives::U256::from(timestamp);
         block_env.gas_limit = 100_000_000;
         EvmEnv::new(cfg, block_env)
+    }
+
+    #[test]
+    fn t14_marker_dispatch_requires_live_commitment() {
+        use alloy::{
+            primitives::{Bytes, TxKind, B256},
+            sol_types::SolCall,
+        };
+        use revm::{
+            database::in_memory_db::CacheDB,
+            state::{AccountInfo, Bytecode},
+        };
+        use tempo_contracts::precompiles::configurable_account::IConfigurableAccountShim as Shim;
+        let account = Address::repeat_byte(0x45);
+        let code = Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            account,
+            AccountInfo {
+                code_hash: code.hash_slow(),
+                code: Some(code),
+                ..Default::default()
+            },
+        );
+        let data = Shim::onERC721ReceivedCall {
+            operator: Address::ZERO,
+            from: Address::ZERO,
+            tokenId: Default::default(),
+            data: Bytes::new(),
+        }
+        .abi_encode();
+        let tx = TempoTxEnv {
+            base: revm::context::TxEnv {
+                caller: Address::repeat_byte(0xc1),
+                kind: TxKind::Call(account),
+                gas_limit: 10_000_000,
+                chain_id: Some(4217),
+                data: data.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let magic = Shim::onERC721ReceivedCall::abi_encode_returns(
+            &Shim::onERC721ReceivedCall::SELECTOR.into(),
+        );
+        for (timestamp, value, active) in [
+            (1796741999, B256::repeat_byte(1), false),
+            (1796742000, B256::ZERO, false),
+            (1796742000, B256::repeat_byte(1), true),
+        ] {
+            let _scope = crate::tempo::commitment::enter(move |address| {
+                Ok(if address == account {
+                    value
+                } else {
+                    B256::ZERO
+                })
+            });
+            let mut evm = TempoEvm::new(make_env(timestamp), db.clone(), NoOpInspector, false);
+            let result = evm.transact(tx.clone()).unwrap().result;
+            assert_eq!(result.is_success(), active, "{result:?}");
+            if active {
+                assert_eq!(result.into_output().unwrap().as_ref(), magic);
+            }
+        }
+    }
+
+    #[test]
+    fn t14_migration_rolls_back_with_the_batch() {
+        use crate::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS, tx::TempoCall};
+        use alloy::primitives::{Bytes, TxKind, B256, U256};
+        use alloy::sol_types::SolCall;
+        use revm::{
+            database::in_memory_db::CacheDB,
+            state::{AccountInfo, Bytecode},
+        };
+        use tempo_contracts::precompiles::IConfigurableAccount;
+
+        let caller = Address::repeat_byte(0x61);
+        let reject = Address::repeat_byte(0x72);
+        let mut db = CacheDB::new(EmptyDB::default());
+        let reject_code = Bytecode::new_legacy(Bytes::from_static(&[0x5f, 0x5f, 0xfd]));
+        db.insert_account_info(
+            reject,
+            AccountInfo {
+                code_hash: reject_code.hash_slow(),
+                code: Some(reject_code),
+                ..Default::default()
+            },
+        );
+        let upgrade = TempoCall {
+            to: TxKind::Call(CONFIGURABLE_ACCOUNT_ADDRESS),
+            value: U256::ZERO,
+            input: IConfigurableAccount::upgradeAccountCall {
+                threshold: 1,
+                owners: vec![IConfigurableAccount::ConfigurableAccountOwner {
+                    owner: Address::repeat_byte(0x81),
+                    weight: 1,
+                }],
+            }
+            .abi_encode()
+            .into(),
+        };
+        for should_revert in [false, true] {
+            let _scope = commitment::enter(|_| Ok(B256::ZERO));
+            let mut calls = vec![upgrade.clone()];
+            if should_revert {
+                calls.push(TempoCall {
+                    to: TxKind::Call(reject),
+                    value: U256::ZERO,
+                    input: Bytes::new(),
+                });
+            }
+            let mut tx = make_aa_tx(calls, 0, U256::ZERO, 10_000_000);
+            tx.base.caller = caller;
+            let mut evm = TempoEvm::new(make_env_aa(1796742000), db.clone(), NoOpInspector, false);
+            let result = evm.transact(tx).unwrap().result;
+            assert_eq!(result.is_success(), !should_revert, "{result:?}");
+            assert_eq!(commitment::read(caller).unwrap().is_zero(), should_revert);
+        }
+    }
+
+    #[test]
+    fn t14_portal_refunds_use_the_upgraded_shared_runtime() {
+        use crate::tempo::precompile::{
+            zone_factory::{portal_address, ZONE_PORTAL_PROXY_RUNTIME},
+            ZONE_PORTAL_IMPL_ADDRESS,
+        };
+        use alloy::{
+            primitives::{b256, keccak256, Bytes, TxKind, B256, U256},
+            sol_types::{SolCall, SolError},
+        };
+        use revm::{
+            database::in_memory_db::CacheDB,
+            state::{AccountInfo, Bytecode},
+        };
+        use tempo_contracts::zones::{
+            submitBatchCall, ZonePortal as Portal, T13_ZONE_PORTAL_RUNTIME, T14_ZONE_PORTAL_RUNTIME,
+        };
+        let portal = portal_address(7);
+        let claim = Portal::claimRefundCall {
+            token: Address::repeat_byte(0x31),
+        }
+        .abi_encode();
+        // Unauthorised settlement still reaches the independent sequencer check on a paused portal.
+        let submit = submitBatchCall {
+            tempoBlockNumber: 0,
+            recentTempoBlockNumber: 0,
+            blockTransition: Portal::BlockTransition {
+                prevBlockHash: B256::ZERO,
+                nextBlockHash: B256::ZERO,
+            },
+            depositQueueTransition: Portal::DepositQueueTransition {
+                prevProcessedHash: B256::ZERO,
+                nextProcessedHash: B256::ZERO,
+                prevDepositNumber: 0,
+                nextDepositNumber: 0,
+            },
+            tokenEnablementTransition: Portal::TokenEnablementTransition {
+                prevProcessedTokenCount: 0,
+                nextProcessedTokenCount: 0,
+            },
+            withdrawalQueueHash: B256::ZERO,
+            verifierConfig: Bytes::new(),
+            proof: Bytes::new(),
+            nextZoneHeight: U256::ONE,
+            signatures: vec![],
+        }
+        .abi_encode();
+        // Code hash from Moderato block 45,746,782, state_diff.new_codes.
+        assert_eq!(
+            keccak256(&T14_ZONE_PORTAL_RUNTIME),
+            b256!("044c134910e8ecbf1132c0b50e3b124888f389918f59e6764af7baba697642e6")
+        );
+        for (time, code, claim_error) in [
+            (
+                1795532399,
+                T13_ZONE_PORTAL_RUNTIME,
+                Portal::AccountNotAllowed { account: Address::repeat_byte(0x51) }.abi_encode(),
+            ),
+            (
+                1795532400,
+                T14_ZONE_PORTAL_RUNTIME,
+                Portal::PortalIsPaused {}.abi_encode(),
+            ),
+        ] {
+            let mut db = CacheDB::new(EmptyDB::default());
+            for (address, code) in [
+                (portal, Bytes::copy_from_slice(&ZONE_PORTAL_PROXY_RUNTIME)),
+                (ZONE_PORTAL_IMPL_ADDRESS, code),
+            ] {
+                let bytecode = Bytecode::new_legacy(code);
+                db.insert_account_info(
+                    address,
+                    AccountInfo {
+                        code_hash: bytecode.hash_slow(),
+                        code: Some(bytecode),
+                        ..Default::default()
+                    },
+                );
+            }
+            // The T13 runtime reaches its ordinary account-policy check while paused.
+            db.insert_account_storage(portal,U256::from(21),U256::ONE).unwrap();
+            db.insert_account_storage(portal, U256::from(25), U256::from(u64::MAX) << 64)
+                .unwrap();
+            let _scope = crate::tempo::commitment::enter(|_| Ok(B256::ZERO));
+            for (input, selector) in [
+                (&claim, claim_error),
+                (&submit, Portal::NotSequencer {}.abi_encode()),
+            ] {
+                let mut env = make_env(time);
+                env.cfg_env.chain_id = 42431;
+                let mut evm = TempoEvm::new(env, db.clone(), NoOpInspector, false);
+                let result = evm
+                    .transact(TempoTxEnv {
+                        base: revm::context::TxEnv {
+                            caller: Address::repeat_byte(0x51),
+                            kind: TxKind::Call(portal),
+                            gas_limit: 10_000_000,
+                            chain_id: Some(42431),
+                            data: Bytes::copy_from_slice(input),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .result;
+                assert!(!result.is_success(), "{result:?}");
+                assert_eq!(result.into_output().unwrap().as_ref(), selector);
+            }
+        }
     }
 
     // ==================== TIP-1000 Gas Parameter Tests ====================

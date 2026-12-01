@@ -13,6 +13,21 @@ use std::sync::Arc;
 #[auto_impl(&, Box, Arc)]
 pub trait StateDB {
     type Error: std::error::Error + DBErrorMarker + Send + Sync + 'static;
+    /// A flat DB may move while a historical request is in flight. None means
+    /// this backend cannot read the requested disk checkpoint any longer.
+    fn tempo_projection_disk_slot(
+        &self,
+        _head: H256,
+        _slot: H256,
+    ) -> Result<Option<U256>, Self::Error> {
+        Ok(None)
+    }
+    fn tempo_projection_covers(&self, _chain_id: u64, _block: &BlockInfo) -> bool {
+        false
+    }
+    fn check_public_key(&self, _key: H256) -> Result<(), Self::Error> {
+        Ok(())
+    }
     /// Get basic account information.
     fn basic(&self, address: H256) -> Result<Option<AccountInfo>, Self::Error>;
     /// Get account code by its hash
@@ -202,7 +217,9 @@ fn hash_address(address: &Address) -> B256 {
 impl<T: StateDB> DatabaseRef for EvmStorageWrapper<T> {
     type Error = T::Error;
     fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        let account = self.db.basic(hash_address(&address))?;
+        let key = hash_address(&address);
+        self.db.check_public_key(key)?;
+        let account = self.db.basic(key)?;
         if let Some(ovm_address) = self.ovm_address {
             let balance = self
                 .db
@@ -259,6 +276,7 @@ impl<T: StateDB> DatabaseRef for EvmStorageWrapper<T> {
     }
     fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
         let address = hash_address(&address);
+        self.db.check_public_key(address)?;
         let index = keccak256::<[u8; 32]>(if self.normalize_state_key {
             to_normalize_state_key(index)
         } else {
@@ -282,6 +300,7 @@ impl<T: StateDB> EvmStorageWrapper<T> {
         &self,
         address: Address,
     ) -> Result<Option<Vec<(H256, U256)>>, T::Error> {
+        self.db.check_public_key(hash_address(&address))?;
         if self.normalize_state_key {
             return Ok(None);
         }
@@ -307,6 +326,9 @@ impl<T: StateDB> EvmStorageWrapper<T> {
             .iter()
             .map(|address| keccak256(address.as_slice()))
             .collect();
+        for key in &hashed {
+            self.db.check_public_key(*key)?;
+        }
         self.db.basic_many(&hashed)
     }
 
@@ -326,6 +348,9 @@ impl<T: StateDB> EvmStorageWrapper<T> {
                 (address, index)
             })
             .collect();
+        for (key, _) in &hashed {
+            self.db.check_public_key(*key)?;
+        }
         self.db.storage_many(&hashed)
     }
 

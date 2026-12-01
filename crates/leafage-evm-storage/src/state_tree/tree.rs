@@ -1,6 +1,6 @@
 use crate::db::{StateDBProvider, StateDBWrapper};
 use crate::db_impl::StorageError;
-use crate::interface::{BlockContext, BlockIndex, EvmStorageRead, EvmStorageWrite};
+use crate::interface::{BlockContext, BlockIndex, EvmStorageRead, EvmStorageWrite, StateDB};
 use crate::metrics::BLOCK_METRICS;
 use crate::state_tree::error::Error;
 use crate::state_tree::layer::{
@@ -25,6 +25,8 @@ pub struct StateTreeConfig {
     /// each handle reads directly from its own ro_txn — the shared
     /// cache would otherwise blur snapshot boundaries.
     pub enable_cache: bool,
+    pub tempo: bool,
+    pub tempo_projection: Option<Arc<crate::tempo_projection::Baseline>>,
 }
 
 impl StateTreeConfig {
@@ -41,6 +43,8 @@ impl StateTreeConfig {
             storage_cache_size,
             code_cache_size,
             enable_cache,
+            tempo: false,
+            tempo_projection: None,
         }
     }
 }
@@ -53,6 +57,8 @@ impl Default for StateTreeConfig {
             storage_cache_size: 5000000,
             code_cache_size: 100000,
             enable_cache: true,
+            tempo: false,
+            tempo_projection: None,
         }
     }
 }
@@ -72,6 +78,31 @@ struct StateIndex {
 }
 
 impl StateIndex {
+    fn view_at(
+        &self,
+        id: BlockId,
+        canonical_numbers: bool,
+    ) -> Result<Option<Arc<FlattenedLayerView>>, Error<StorageError>> {
+        let view = match id {
+            BlockId::Hash(hash) => self.hash_diff_map.get(&hash.block_hash),
+            BlockId::Number(BlockNumberOrTag::Latest | BlockNumberOrTag::Pending) => {
+                Some(&self.latest)
+            }
+            BlockId::Number(BlockNumberOrTag::Number(number)) => {
+                let canonical = if canonical_numbers {
+                    self.latest
+                        .hash_at(number)
+                        .and_then(|hash| self.hash_diff_map.get(&hash))
+                } else {
+                    None
+                };
+                canonical.or_else(|| self.num_diff_map.get(&number))
+            }
+            _ => return Err(Error::UnsupportedBlockId(id)),
+        };
+        Ok(view.cloned())
+    }
+
     /// Remove diff heads lower than bottom_height from the next published
     /// snapshot. Readers continue using the previous immutable snapshot until
     /// the complete update is atomically published.
@@ -118,6 +149,20 @@ where
             .state_at(BlockId::Number(BlockNumberOrTag::Latest))?
             .ok_or(Error::NoLatestBlockInDB)?;
         let info = latest_state.block_info()?;
+        if let Some(baseline) = &config.tempo_projection {
+            if info.header.number == baseline.anchor.block_number {
+                baseline
+                    .check_seed(&latest_state, &info)
+                    .map_err(|e| Error::TempoProjection(e.to_string()))?;
+            } else if info.header.number > baseline.anchor.block_number
+                && !baseline.anchor.covers(&info)
+            {
+                return Err(Error::TempoProjection(
+                    "Tempo projection head lacks continuous coverage from the configured baseline"
+                        .into(),
+                ));
+            }
+        }
         let cache_layer = Arc::new(LinkedDiffLayer::CacheDiskLayer(CacheDiskLayer::new(
             config.account_cache_size,
             config.storage_cache_size,
@@ -131,7 +176,11 @@ where
             cache_layer.clone(),
         )));
         let bottom_view = FlattenedLayerView::build(bottom_layer);
-        let latest_view = FlattenedLayerView::build(cache_layer.clone());
+        let latest_view = if config.tempo_projection.is_some() {
+            bottom_view.clone()
+        } else {
+            FlattenedLayerView::build(cache_layer.clone())
+        };
         info!(target:"storage", "init block info: {:?}", info);
         hash_diffs.insert(info.header.hash, bottom_view.clone());
         num_diffs.insert(info.header.number, bottom_view);
@@ -157,7 +206,7 @@ where
     /// update_block updates the state of the StateTree.
     fn update_block(
         &self,
-        block_info: BlockInfo,
+        mut block_info: BlockInfo,
         block_diff: BlockStorageDiff,
     ) -> Result<(), Self::Error> {
         let _update_guard = self.update_lock.lock().unwrap();
@@ -180,6 +229,44 @@ where
             .ok_or(Error::NoLatestBlockInDB)?;
 
         if let Some(parent_view) = res {
+            if self.config.tempo {
+                crate::tempo_projection::clear_coverage(&mut block_info);
+            }
+            if let Some(baseline) = &self.config.tempo_projection {
+                let disk_head = latest_statedb.block_info_arc()?;
+                if block_info.header.number <= disk_head.header.number
+                    || parent_view
+                        .hash_at(disk_head.header.number)
+                        .is_some_and(|hash| hash != disk_head.header.hash)
+                {
+                    return Err(Error::TempoProjection(
+                        "Tempo reorg crosses the durable projection head; rewind required".into(),
+                    ));
+                }
+                let parent =
+                    HybridStateDB::from_flattened(parent_view.clone(), &latest_statedb, None);
+                let result = (|| -> anyhow::Result<()> {
+                    let parent_info = parent.block_info_arc()?;
+                    anyhow::ensure!(
+                        block_diff.parent_hash == parent_info.header.state_root,
+                        "Tempo projection diff does not match the parent state root"
+                    );
+                    baseline.validate_diff(&block_info, &block_diff)?;
+                    if block_info.header.number == baseline.anchor.block_number {
+                        // A complete post-fork snapshot is installed offline at its pinned head.
+                        anyhow::ensure!(
+                            baseline.is_pre_fork(),
+                            "start at the complete Tempo commitment snapshot"
+                        );
+                        baseline.check_seed(&parent, &block_info)?;
+                        baseline.anchor.stamp(&mut block_info)?;
+                    } else if block_info.header.number > baseline.anchor.block_number {
+                        baseline.advance(&parent_info, &mut block_info)?;
+                    }
+                    Ok(())
+                })();
+                result.map_err(|e| Error::TempoProjection(e.to_string()))?;
+            }
             let new_diff_layer = Arc::new(LinkedDiffLayer::DiffLayer(DiffLayer::new(
                 block_info.clone(),
                 block_diff,
@@ -267,28 +354,7 @@ where
         block_id: BlockId,
     ) -> Result<Option<Arc<BlockInfo>>, Self::Error> {
         let index = self.index.load();
-        let view = match block_id {
-            BlockId::Hash(hash) => {
-                if let Some(view) = index.hash_diff_map.get(&hash.block_hash).cloned() {
-                    Ok(Some(view))
-                } else {
-                    Ok(None)
-                }
-            }
-            BlockId::Number(number) => match number {
-                BlockNumberOrTag::Latest | BlockNumberOrTag::Pending => {
-                    Ok(Some(index.latest.clone()))
-                }
-                BlockNumberOrTag::Number(num) => {
-                    if let Some(view) = index.num_diff_map.get(&num).cloned() {
-                        Ok(Some(view))
-                    } else {
-                        Ok(None)
-                    }
-                }
-                _ => Err(Error::UnsupportedBlockId(BlockId::Number(number))),
-            },
-        };
+        let view = index.view_at(block_id, self.config.tempo_projection.is_some());
         match view {
             Ok(None) => {
                 let statedb = self.db.state_at(block_id)?;
@@ -323,29 +389,8 @@ where
 
     fn state_at(&self, block_arg: BlockId) -> Result<Option<Self::StateDB>, Self::Error> {
         let index = self.index.load();
-        let view = match block_arg {
-            BlockId::Hash(hash) => {
-                if let Some(view) = index.hash_diff_map.get(&hash.block_hash).cloned() {
-                    Ok(Some(view))
-                } else {
-                    Ok(None)
-                }
-            }
-            BlockId::Number(number) => match number {
-                BlockNumberOrTag::Latest | BlockNumberOrTag::Pending => {
-                    Ok(Some(index.latest.clone()))
-                }
-                BlockNumberOrTag::Number(num) => {
-                    if let Some(view) = index.num_diff_map.get(&num).cloned() {
-                        Ok(Some(view))
-                    } else {
-                        Ok(None)
-                    }
-                }
-                _ => Err(Error::UnsupportedBlockId(BlockId::Number(number))),
-            },
-        };
-        match view {
+        let view = index.view_at(block_arg, self.config.tempo_projection.is_some());
+        let mut result = match view {
             Ok(None) => {
                 let statedb = self.db.state_at(block_arg)?;
                 match statedb {
@@ -373,7 +418,37 @@ where
                 )))
             }
             Err(e) => Err(e),
+        }?;
+        if let Some(view) = result.as_mut() {
+            view.tempo = self.config.tempo;
+            if let Some(baseline) = &self.config.tempo_projection {
+                let block = view.block_info_arc()?;
+                // StateTree retains side-branch views by hash; only a canonical view
+                // may claim to carry a complete canonical projection.
+                let canonical = match index.latest.hash_at(block.header.number) {
+                    Some(hash) => Some(hash),
+                    None => {
+                        let durable = self
+                            .db
+                            .state_at(BlockId::Number(BlockNumberOrTag::Latest))?
+                            .ok_or(Error::NoLatestBlockInDB)?;
+                        let head = durable.block_info_arc()?;
+                        if block.header.number <= head.header.number {
+                            Some(durable.block_hash(block.header.number)?)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if canonical == Some(block.header.hash) {
+                    let base = view.statedb.block_info_arc()?;
+                    if base.header.number <= block.header.number {
+                        view.projection = Some((baseline.clone(), base.header.hash));
+                    }
+                }
+            }
         }
+        Ok(result)
     }
 }
 

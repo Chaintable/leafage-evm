@@ -514,6 +514,16 @@ where
             }
         };
 
+        super::tempo::check_addresses(
+            self.inner.evm_cfg().cfg.chain_id,
+            batch.reads.iter().map(|read| match read {
+                BsrbRead::AddressCode { address }
+                | BsrbRead::StorageAt { address, .. }
+                | BsrbRead::Balance { address }
+                | BsrbRead::Nonce { address } => *address,
+            }),
+        )?;
+
         let results = match self.inner.virtual_balance() {
             Some(vb) => self.blockx_resolve_with_virtual_balance(&batch, vb).await,
             None => match self.blockx_resolve_batch(&batch).await {

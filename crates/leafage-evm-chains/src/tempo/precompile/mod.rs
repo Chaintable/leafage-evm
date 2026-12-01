@@ -11,6 +11,7 @@
 
 pub mod account_keychain;
 pub mod address_registry;
+pub mod configurable_account;
 pub mod current_committee;
 pub mod error;
 pub mod fee_manager;
@@ -53,28 +54,14 @@ use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
 
 // Official address/error definitions only; activation and dispatch remain local.
 pub use tempo_contracts::precompiles::{
-    UnknownFunctionSelector,
-    TIP_FEE_MANAGER_ADDRESS,
-    PATH_USD_ADDRESS,
-    DEFAULT_FEE_TOKEN,
-    TIP403_REGISTRY_ADDRESS,
-    TIP20_FACTORY_ADDRESS,
-    STABLECOIN_DEX_ADDRESS,
-    TIP20_CHANNEL_RESERVE_ADDRESS,
-    NONCE_PRECOMPILE_ADDRESS,
-    VALIDATOR_CONFIG_ADDRESS,
-    ACCOUNT_KEYCHAIN_ADDRESS,
-    VALIDATOR_CONFIG_V2_ADDRESS,
-    SIGNATURE_VERIFIER_ADDRESS,
-    ADDRESS_REGISTRY_ADDRESS,
-    RECEIVE_POLICY_GUARD_ADDRESS,
-    STORAGE_CREDITS_ADDRESS,
-    CURRENT_COMMITTEE_ADDRESS,
-    ZONE_FACTORY_ADDRESS,
-    INITIAL_FACTORY_OWNER as INITIAL_ZONE_FACTORY_OWNER,
-    ZONE_PORTAL_IMPL_ADDRESS,
-    ZONE_VERIFIER_ADDRESS,
-    ZONE_MESSENGER_ADDRESS,
+    UnknownFunctionSelector, ACCOUNT_KEYCHAIN_ADDRESS, ADDRESS_REGISTRY_ADDRESS,
+    CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS, DEFAULT_FEE_TOKEN,
+    INITIAL_FACTORY_OWNER as INITIAL_ZONE_FACTORY_OWNER, NONCE_PRECOMPILE_ADDRESS,
+    PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
+    STABLECOIN_DEX_ADDRESS, STORAGE_CREDITS_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
+    TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, ZONE_FACTORY_ADDRESS,
+    ZONE_MESSENGER_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS, ZONE_VERIFIER_ADDRESS,
 };
 
 // ===========================================================================
@@ -404,6 +391,12 @@ pub fn extend_tempo_precompiles(
     precompiles.set_precompile_lookup(move |address: &Address| {
         if tip20::is_tip20_prefix(*address) {
             Some(create_tip20_precompile(*address, chain_id))
+        } else if *address == CONFIGURABLE_ACCOUNT_ADDRESS && spec.is_t14() {
+            Some(tempo_precompile!(
+                "ConfigurableAccount",
+                chain_id,
+                |_input| configurable_account::ConfigurableAccount::new()
+            ))
         } else if *address == TIP20_FACTORY_ADDRESS {
             Some(create_tip20_factory_precompile(chain_id))
         } else if *address == TIP403_REGISTRY_ADDRESS {
@@ -575,7 +568,7 @@ where
         return None;
     }
 
-    let spec = TempoHardfork::from_timestamp(timestamp);
+    let spec = TempoHardfork::for_chain(chain_id, timestamp);
 
     let candidates = FeeTokenCandidates::from_tx(tx, payer, spec);
     let max_fee = max_fee_in_token_units(tx.base.gas_limit, gas_price);

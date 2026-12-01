@@ -27,10 +27,11 @@ where
             .debank_block(BlockId::Number(BlockNumberOrTag::Number(0)))
             .await?;
         let HeaderInfo { inner: header, other } = debank_output.header;
-        let block_info = BlockInfo {
+        let mut block_info = BlockInfo {
             inner: Block::empty(header),
             other,
         };
+        leafage_evm_storage::tempo_projection::clear_coverage(&mut block_info);
         let block_diff: BlockStorageDiff =
             BlockStorageDiff::decode(&mut debank_output.state_diff.as_ref())?;
         self.db.update_block(block_info.clone(), block_diff)?;

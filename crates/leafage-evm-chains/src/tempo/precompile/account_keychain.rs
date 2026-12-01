@@ -172,6 +172,7 @@ fn is_configurable_account_authorization(
     calldata: &[u8],
 ) -> bool {
     spec.is_t11()
+        && !spec.is_t14()
         && calldata.first_chunk::<4>().is_some_and(|selector| {
             matches!(
                 *selector,
@@ -189,10 +190,9 @@ fn is_configurable_account_authorization(
 
 fn selector_is_disabled(spec: crate::tempo::hardfork::TempoHardfork, selector: [u8; 4]) -> bool {
     (selector == IAccountKeychain::authorizeKey_1Call::SELECTOR && !spec.is_t3())
-        || (selector == IAccountKeychain::authorizeKey_2Call::SELECTOR
-            && !spec.is_t5())
+        || (selector == IAccountKeychain::authorizeKey_2Call::SELECTOR && !spec.is_t5())
         || (selector == IAccountKeychain::authorizeAdminKeyCall::SELECTOR
-            && !spec.is_t6())
+            && (!spec.is_t6() || spec.is_t14()))
         || (selector == IAccountKeychain::burnKeyAuthorizationWitnessCall::SELECTOR
             && !spec.is_t5())
         || (selector == IAccountKeychain::setAllowedCallsCall::SELECTOR
@@ -756,10 +756,39 @@ impl AccountKeychain {
     ) -> Result<()> {
         self.ensure_admin_caller(msg_sender)?;
 
+        let spec = self.storage.spec();
+        if spec.is_t14() {
+            let commitment =
+                crate::tempo::commitment::read(msg_sender).map_err(TempoPrecompileError::Fatal)?;
+            if !commitment.is_zero()
+                && !self.storage.warm_caller_code_matches(
+                    msg_sender,
+                    super::configurable_account::CONFIGURABLE_ACCOUNT_CODE_HASH,
+                )?
+            {
+                return Err(err_invalid_key_id());
+            }
+        }
         if key_id.is_zero() {
             return Err(err_zero_public_key());
         }
-        if is_admin && key_id == msg_sender {
+        let configurable =
+            spec.is_t14() && signature_type == IAccountKeychain::SignatureType::ConfigurableAccount;
+        if (is_admin || configurable) && key_id == msg_sender {
+            return Err(err_invalid_key_id());
+        }
+
+        if configurable
+            && (!super::configurable_account::valid_account(key_id, spec)
+                || !self.storage.with_account_info(key_id, |info| {
+                    let commitment = crate::tempo::commitment::read(key_id)
+                        .map_err(TempoPrecompileError::Fatal)?;
+                    Ok(super::configurable_account::valid_account_code(
+                        info.code_hash,
+                        commitment,
+                    ))
+                })?)
+        {
             return Err(err_invalid_key_id());
         }
 
@@ -776,10 +805,14 @@ impl AccountKeychain {
             return Err(err_key_already_revoked());
         }
 
+        if !configurable && self.storage.is_retired_root(key_id)? {
+            return Err(err_invalid_signature_type());
+        }
         let signature_type = match signature_type {
             IAccountKeychain::SignatureType::Secp256k1 => 0u8,
             IAccountKeychain::SignatureType::P256 => 1u8,
             IAccountKeychain::SignatureType::WebAuthn => 2u8,
+            IAccountKeychain::SignatureType::ConfigurableAccount if configurable => 3u8,
             _ => return Err(err_invalid_signature_type()),
         };
 
@@ -869,6 +902,9 @@ impl AccountKeychain {
         signature_type: IAccountKeychain::SignatureType,
         witness: Option<B256>,
     ) -> Result<()> {
+        if self.storage.spec().is_t14() {
+            return Err(err_invalid_key_id());
+        }
         self.authorize_key_with_restrictions_internal(
             msg_sender,
             key_id,
@@ -1010,6 +1046,9 @@ impl AccountKeychain {
             0 => IAccountKeychain::SignatureType::Secp256k1,
             1 => IAccountKeychain::SignatureType::P256,
             2 => IAccountKeychain::SignatureType::WebAuthn,
+            3 if self.storage.spec().is_t14() => {
+                IAccountKeychain::SignatureType::ConfigurableAccount
+            }
             _ => IAccountKeychain::SignatureType::Secp256k1,
         };
 
@@ -1127,7 +1166,10 @@ impl AccountKeychain {
         key_id: Address,
         current_timestamp: u64,
     ) -> Result<AuthorizedKey> {
-        let key = self.keys[account][key_id].read()?;
+        let mut key = self.keys[account][key_id].read()?;
+        if self.storage.spec().is_t14() {
+            key.is_admin = false;
+        }
 
         if key.is_revoked {
             return Err(err_key_already_revoked());
@@ -1157,7 +1199,11 @@ impl AccountKeychain {
         let key = self.load_active_key(account, key_id, current_timestamp)?;
 
         if let Some(sig_type) = expected_sig_type {
-            if key.signature_type != sig_type {
+            if key.signature_type != sig_type
+                && !(sig_type == 3
+                    && key.signature_type < 3
+                    && self.storage.is_retired_root(key_id)?)
+            {
                 return Err(err_signature_type_mismatch(key.signature_type, sig_type));
             }
         }
@@ -1222,7 +1268,7 @@ impl AccountKeychain {
 
     /// Returns true for the account's implicit root key or an active T6 admin access key.
     pub fn is_admin_key(&self, account: Address, key_id: Address) -> Result<bool> {
-        if key_id == account {
+        if key_id == account && !self.storage.is_retired_root(account)? {
             return Ok(true);
         }
 

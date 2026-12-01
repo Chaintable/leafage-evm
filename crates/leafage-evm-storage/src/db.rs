@@ -188,8 +188,7 @@ pub trait StateDBRead {
     }
 
     /// The slots of `address` holding a non-zero value, with the value, or
-    /// `None` if the backend cannot list them (only the RocksDB archive
-    /// can). For writing out the storage an account lost when destroyed.
+    /// `None` if the backend cannot list them. For writing out the storage an account lost when destroyed.
     fn read_storage_slots(
         &self,
         _address: H256,
@@ -341,6 +340,20 @@ where
     /// Get storage value of address at index.
     fn storage(&self, address: H256, index: H256) -> Result<U256, Self::Error> {
         self.0.read_storage(address.into(), index)
+    }
+
+    fn tempo_projection_disk_slot(
+        &self,
+        head: H256,
+        slot: H256,
+    ) -> Result<Option<U256>, Self::Error> {
+        if self.0.read_latest_block_hash()? != head {
+            return Ok(None);
+        }
+        let value = self
+            .0
+            .read_storage(crate::tempo_projection::NAMESPACE, slot)?;
+        Ok((self.0.read_latest_block_hash()? == head).then_some(value))
     }
 
     // History related

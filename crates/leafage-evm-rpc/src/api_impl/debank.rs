@@ -526,6 +526,7 @@ where
         exec: &mut CallExecutor<'_, C, &MulticallDb<C>>,
         request: CallRequest,
     ) -> RpcResult<DebankSingleCallResult> {
+        let _commitments = super::tempo::scope(self.inner.evm_cfg().cfg.chain_id, state);
         let start = std::time::Instant::now();
 
         // Collect ERC20 token address if token_collector is enabled
@@ -673,6 +674,10 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
+        let chain_id = self.inner.evm_cfg().cfg.chain_id;
+        for request in &requests {
+            super::tempo::check_request(chain_id, request)?;
+        }
         let mut stats = DebankMultiCallStats {
             block_num: block.header.number,
             block_time: block.header.timestamp,
@@ -694,6 +699,7 @@ where
             );
         }
         if let Some(state_override) = state_override {
+            super::tempo::check_addresses(chain_id, state_override.keys().copied())?;
             super::utils::apply_state_overrides(state_override, &mut cache_db)?;
         }
         // Prefetch only on backends that opt in: archive supports explicit
@@ -1065,6 +1071,9 @@ where
         cancel_token: CancellationToken,
     ) -> RpcResult<DebankSimulateResp> {
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
+        let chain_id = self.inner.evm_cfg().cfg.chain_id;
+        for tx in &txs { super::tempo::check_request(chain_id, tx)?; }
+        let _commitments = super::tempo::scope(chain_id, &state);
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
@@ -1386,6 +1395,9 @@ where
         cancel_token: CancellationToken,
     ) -> RpcResult<U256> {
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
+        let chain_id = self.inner.evm_cfg().cfg.chain_id;
+        super::tempo::check_request(chain_id, &request)?;
+        let _commitments = super::tempo::scope(chain_id, &state);
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
@@ -1440,6 +1452,9 @@ where
             return Ok(U256::from(gas));
         }
 
+        let sponsor_access = super::tempo::reserve_sponsor_access(
+            chain_id, block_env.timestamp.saturating_to(), &mut request,
+        );
         // Keep a copy of gas related request values
         let tx_request_gas_limit = request.gas;
         // the gas limit of the corresponding block
@@ -1623,7 +1638,7 @@ where
             self.inner
                 .estimate_l1_overhead(&block, &block_env, tx.clone(), &memory_db);
 
-        Ok(U256::from(final_gas.saturating_add(l1_overhead)))
+        Ok(U256::from(final_gas.saturating_add(l1_overhead).saturating_add(sponsor_access)))
     }
 
     async fn debank_estimate_gas_impl(
@@ -1837,6 +1852,7 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<U256> {
+        super::tempo::check_addresses(self.inner.evm_cfg().cfg.chain_id, [address])?;
         match self
             .debank_get_address_nonce_impl(address, block_ctx.clone())
             .await
@@ -1863,6 +1879,7 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<U256> {
+        super::tempo::check_addresses(self.inner.evm_cfg().cfg.chain_id, [address])?;
         match self
             .debank_get_address_balance_impl(address, block_ctx.clone())
             .await
@@ -1889,6 +1906,7 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<Bytes> {
+        super::tempo::check_addresses(self.inner.evm_cfg().cfg.chain_id, [address])?;
         match self.debank_get_code_impl(address, block_ctx.clone()).await {
             Ok(result) => Ok(result),
             Err(err) => {
@@ -1910,6 +1928,7 @@ where
         position: JsonStorageKey,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<H256> {
+        super::tempo::check_addresses(self.inner.evm_cfg().cfg.chain_id, [address])?;
         match self
             .debank_get_storage_at_impl(address, position.as_b256(), block_ctx.clone())
             .await

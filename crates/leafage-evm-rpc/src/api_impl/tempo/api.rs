@@ -33,8 +33,9 @@ struct Vcv2CodeInjector<DB> {
 }
 
 impl<DB> Vcv2CodeInjector<DB> {
-    fn new(inner: DB, block_timestamp: u64) -> Self {
-        let is_t2 = leafage_evm_chains::tempo::hardfork::TempoHardfork::from_timestamp(
+    fn new(inner: DB, chain_id: u64, block_timestamp: u64) -> Self {
+        let is_t2 = leafage_evm_chains::tempo::hardfork::TempoHardfork::for_chain(
+            chain_id,
             block_timestamp,
         )
         .is_t2();
@@ -106,7 +107,7 @@ impl<DB> TempoApiImpl<DB> {
         cfg.tx_gas_limit_cap = Some(match cfg.tx_gas_limit_cap {
             Some(0) => u64::MAX,
             Some(cap) => cap,
-            None => TempoHardfork::from_timestamp(block_env.timestamp.saturating_to())
+            None => TempoHardfork::for_chain(self.evm_cfg.cfg.chain_id, block_env.timestamp.saturating_to())
                 .as_official()
                 .tx_gas_limit_cap()
                 .unwrap_or(u64::MAX),
@@ -156,6 +157,9 @@ impl ToJsonRpcError for TempoInvalidTransaction {
                 DebankErrorCode::NonceError as i32,
                 self.to_string(),
             ),
+            TempoInvalidTransaction::ConfigurableAccount(_) | TempoInvalidTransaction::KeychainPrecompileError(_) => {
+                rpc_error_with_code(-32003, self.to_string())
+            }
             // The official node maps these through reth EthApiError::EvmCustom.
             TempoInvalidTransaction::AccessKeyCannotAuthorizeOtherKeys
             | TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed
@@ -230,6 +234,7 @@ fn parse_key_authorization_signature_type(
         Some("secp256k1") => Ok(SignatureType::Secp256k1),
         Some("p256") => Ok(SignatureType::P256),
         Some("webauthn") => Ok(SignatureType::WebAuthn),
+        Some("configurableaccount") => Ok(SignatureType::ConfigurableAccount),
         Some(value) => Err(format!("unsupported key authorization keyType: {value}")),
         None => Err("full key authorization requires keyType".into()),
     }
@@ -244,6 +249,7 @@ const fn tempo_sig_type_from_authorization(
         SignatureType::Secp256k1 => TempoSigType::Secp256k1,
         SignatureType::P256 => TempoSigType::P256,
         SignatureType::WebAuthn => TempoSigType::WebAuthn,
+        SignatureType::ConfigurableAccount => TempoSigType::ConfigurableAccount,
     }
 }
 
@@ -252,15 +258,16 @@ const fn tempo_sig_type_from_authorization(
 /// gas-only behavior and therefore returns `None`.
 fn parse_signed_key_authorization(
     value: &TempoKeyAuthGasInfo,
+    mock: Option<leafage_evm_chains::tempo::tx::QuorumSignature>,
 ) -> Result<Option<leafage_evm_chains::tempo::fee_payer::SignedKeyAuthorization>, String> {
     use leafage_evm_chains::tempo::fee_payer::{
         KeyAuthorization, P256SignatureWithPreHash, PrimitiveSignature,
         SignedKeyAuthorization, TokenLimit, WebAuthnSignature,
     };
 
-    let Some(signature) = value.signature.clone() else {
+    if value.signature.is_none() && mock.is_none() {
         return Ok(None);
-    };
+    }
     let chain_id = value
         .chain_id
         .ok_or_else(|| "full key authorization requires chainId".to_string())?;
@@ -271,9 +278,22 @@ fn parse_signed_key_authorization(
         return Err("key authorization expiry must be non-zero".into());
     }
 
-    let signature = match signature {
+    use leafage_evm_chains::tempo::{
+        fee_payer::GrantSignature, tx::configurable::decode_grant_signature,
+    };
+    let signature = if let Some(mock) = mock {
+        // Typed writer requests decode the supplied RLP even when a simulation
+        // witness subsequently replaces this attached signature.
+        if let Some(TempoPrimitiveSignatureInfo::ConfigurableAccount(bytes)) = &value.signature {
+            decode_grant_signature(bytes)?;
+        }
+        GrantSignature::Simulated(mock)
+    } else {
+        match value.signature.clone().expect("checked above") {
+        TempoPrimitiveSignatureInfo::ConfigurableAccount(bytes) =>
+            GrantSignature::Configurable(decode_grant_signature(&bytes)?),
         TempoPrimitiveSignatureInfo::Secp256k1(signature) => {
-            PrimitiveSignature::Secp256k1(signature)
+            PrimitiveSignature::Secp256k1(signature).into()
         }
         TempoPrimitiveSignatureInfo::P256(signature) => {
             PrimitiveSignature::P256(P256SignatureWithPreHash {
@@ -282,7 +302,7 @@ fn parse_signed_key_authorization(
                 pub_key_x: signature.pub_key_x,
                 pub_key_y: signature.pub_key_y,
                 pre_hash: signature.pre_hash,
-            })
+            }).into()
         }
         TempoPrimitiveSignatureInfo::WebAuthn(signature) => {
             PrimitiveSignature::WebAuthn(WebAuthnSignature {
@@ -291,11 +311,12 @@ fn parse_signed_key_authorization(
                 pub_key_x: signature.pub_key_x,
                 pub_key_y: signature.pub_key_y,
                 webauthn_data: signature.webauthn_data,
-            })
+            }).into()
         }
+    }
     };
 
-    Ok(Some(SignedKeyAuthorization {
+    let signed = SignedKeyAuthorization {
         authorization: KeyAuthorization {
             chain_id,
             key_type: parse_key_authorization_signature_type(value.sig_type.as_deref())?,
@@ -317,7 +338,12 @@ fn parse_signed_key_authorization(
             account: value.account,
         },
         signature,
-    }))
+    };
+    if let GrantSignature::Configurable(sig) = &signed.signature {
+        sig.verify_approvals(signed.authorization.signature_hash())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Some(signed))
 }
 
 fn parse_tempo_authorization(
@@ -327,6 +353,20 @@ fn parse_tempo_authorization(
         fee_payer::TempoSignedAuthorization,
         tx::{TempoAuthGas, TempoSigType},
     };
+    if value
+        .signature
+        .as_ref()
+        .is_some_and(leafage_evm_chains::tempo::tx::configurable::forbidden_auth_list_signature)
+        || value
+            .sig_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("configurableAccount"))
+    {
+        return Err(rpc_error_with_code(
+            -32003,
+            "configurable account signature is forbidden in this transaction role",
+        ));
+    }
     if value.signature.is_some() {
         let signed: TempoSignedAuthorization = serde_json::from_value(
             serde_json::to_value(value)
@@ -369,9 +409,11 @@ fn parse_tempo_authorization(
 /// its nonce, gas or fees. The resulting payer is reused by every execution path.
 /// The caller fills a missing nonce from state first, as the official node does.
 fn resolve_fee_payer(
+    chain_id: u64,
     request: &CallRequest,
     te: &TempoCallExtension,
     auth_list: &[leafage_evm_chains::tempo::tx::TempoAuthGas],
+    key_authorization: Option<&leafage_evm_chains::tempo::fee_payer::SignedKeyAuthorization>,
     hardfork: TempoHardfork,
 ) -> RpcResult<Option<alloy::primitives::Address>> {
     use leafage_evm_chains::tempo::fee_payer::{self as fp, Call};
@@ -416,20 +458,13 @@ fn resolve_fee_payer(
                 .ok_or_else(invalid_signature)
         })
         .collect::<RpcResult<_>>()?;
-    let key_authorization = te
-        .key_authorization
-        .as_ref()
-        .map(parse_signed_key_authorization)
-        .transpose()
-        .map_err(invalid_params_rpc_err)?
-        .flatten();
     if te.key_authorization.is_some() && key_authorization.is_none() {
         return Err(invalid_signature());
     }
     let caller = request.from.unwrap_or_default();
     let payer = fp::recover_fee_payer(
         signature,
-        request.chain_id.unwrap_or(4217),
+        request.chain_id.unwrap_or(chain_id),
         priority_fee,
         max_fee,
         gas,
@@ -442,7 +477,7 @@ fn resolve_fee_payer(
         te.fee_token,
         caller,
         &signed_auths,
-        key_authorization.as_ref(),
+        key_authorization,
     )
     .ok_or_else(invalid_signature)?;
     if hardfork.is_t2() && payer == caller {
@@ -490,7 +525,10 @@ where
             .map_err(|error| invalid_params_rpc_err(error.to_string()))?;
 
         // Extract Tempo-specific fields before consuming the request.
-        let hardfork = TempoHardfork::from_timestamp(block_env.timestamp.saturating_to());
+        let hardfork = TempoHardfork::for_chain(
+            self.evm_cfg.cfg.chain_id,
+            block_env.timestamp.saturating_to(),
+        );
         let auth_list = te
             .tempo_authorization_list
             .as_deref()
@@ -539,7 +577,71 @@ where
                 .unwrap_or_default();
             request.inner.nonce = Some(nonce);
         }
-        let fee_payer = resolve_fee_payer(&request, &te, &auth_list, hardfork)?;
+        let require_from = || {
+            request
+                .inner
+                .from
+                .filter(|from| !from.is_zero())
+                .ok_or_else(|| {
+                    invalid_params_rpc_err("configurable account simulation requires `from`")
+                })
+        };
+        use leafage_evm_chains::tempo::tx::configurable::{decode_config, mock_quorum};
+        let grant_mock = match (&te.key_authorization_simulation, &te.key_authorization) {
+            (Some(witness), Some(_)) => Some(
+                mock_quorum(witness, witness.signer.unwrap_or(require_from()?))
+                    .map_err(invalid_params_rpc_err)?,
+            ),
+            (Some(witness), None) => {
+                // The writer decodes this field on input but does not validate
+                // the claimed approvals without an attached grant.
+                decode_config(&witness.config).map_err(invalid_params_rpc_err)?;
+                None
+            }
+            _ => None,
+        };
+        let signed_grant = te
+            .key_authorization
+            .as_ref()
+            .map(|grant| parse_signed_key_authorization(grant, grant_mock))
+            .transpose()
+            .map_err(invalid_params_rpc_err)?
+            .flatten();
+        let configurable_signature = match &te.configurable_account_simulation {
+            Some(witness) => {
+                let parent = require_from()?;
+                if te.key_id == Some(parent) {
+                    return Err(invalid_params_rpc_err(
+                        "a configurable delegate cannot be its own parent",
+                    ));
+                }
+                let role = te.key_id.unwrap_or(parent);
+                if witness.signer.is_some_and(|a| a != role) {
+                    return Err(invalid_params_rpc_err(
+                        "configurable account simulation signer does not match the role account",
+                    ));
+                }
+                Some(mock_quorum(witness, role).map_err(invalid_params_rpc_err)?)
+            }
+            None if te
+                .key_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("configurableAccount")) =>
+            {
+                return Err(invalid_params_rpc_err(
+                    "configurable account simulation requires a configuration witness",
+                ));
+            }
+            None => None,
+        };
+        let fee_payer = resolve_fee_payer(
+            chain_id,
+            &request,
+            &te,
+            &auth_list,
+            signed_grant.as_ref(),
+            hardfork,
+        )?;
 
         let tempo_calls = te.tempo_calls;
         let nonce_key = te.nonce_key;
@@ -577,6 +679,8 @@ where
                 .is_some_and(|l| !l.is_empty())
             || nonce_key.is_some()
             || key_authorization.is_some()
+            || te.key_authorization_simulation.is_some()
+            || configurable_signature.is_some()
             || key_id.is_some()
             || key_type.is_some()
             || key_data.is_some()
@@ -608,8 +712,7 @@ where
             // formula's pre-T3 branch fires.
             let key_auth = key_authorization
                 .map(|ka| {
-                    let signed_authorization = parse_signed_key_authorization(&ka)
-                        .map_err(invalid_params_rpc_err)?;
+                    let signed_authorization = signed_grant;
                     let legacy_sig_type = ka
                         .sig_type
                         .as_deref()
@@ -662,7 +765,9 @@ where
             Some(TempoTxFields {
                 aa_calls,
                 nonce_key: nonce_key.unwrap_or_default(),
-                sig_type,
+                sig_type: if configurable_signature.is_some() { TempoSigType::ConfigurableAccount } else { sig_type },
+                configurable_signature,
+                has_fee_payer_signature: te.fee_payer_signature.is_some(),
                 is_keychain: key_id.is_some(),
                 webauthn_data_size,
                 key_auth,
@@ -707,7 +812,7 @@ where
         // Writer does this in apply_pre_execution_changes at T2 activation.
         // Pipeline may not sync this code change, so we inject it on every T2+ call.
         let ts: u64 = block_env.timestamp.saturating_to();
-        if TempoHardfork::from_timestamp(ts).is_t2() {
+        if TempoHardfork::for_chain(self.evm_cfg.cfg.chain_id, ts).is_t2() {
             let info = state
                 .basic_ref(VALIDATOR_CONFIG_V2_ADDRESS)
                 .map_err(|error| database_rpc_err(error.to_string()))?
@@ -747,10 +852,13 @@ where
             Self::block_env_for_call(block_env, &tx),
         );
         let ts: u64 = block_env.timestamp.saturating_to();
-        let db = Vcv2CodeInjector::new(state, ts);
+        let db = Vcv2CodeInjector::new(state, self.evm_cfg.cfg.chain_id, ts);
         let wrap_database_ref = WrapDatabaseRef(db);
         let mut evm = TempoEvm::new(evm_env, wrap_database_ref, NoOpInspector {}, false);
-        evm.transact(tx).map(|res| res.result.into())
+        let checkpoint = leafage_evm_chains::tempo::commitment::checkpoint();
+        let result = evm.transact(tx).map(|res| res.result.into());
+        leafage_evm_chains::tempo::commitment::revert(checkpoint);
+        result
     }
 
     fn inspect_tx_commit<StateDB, R, F>(
@@ -774,14 +882,16 @@ where
             Self::block_env_for_call(block_env, &tx),
         );
         let ts: u64 = block_env.timestamp.saturating_to();
-        let db = Vcv2CodeInjector::new(state, ts);
+        let db = Vcv2CodeInjector::new(state, self.evm_cfg.cfg.chain_id, ts);
         let wrap_database_ref = WrapDatabaseRef(db);
         let mut inspector = TracingInspector::new(inspector_cfg);
         let is_aa = tx.tempo_fields.is_some();
         let caller = tx.base.caller;
         let res = {
             let mut evm = TempoEvm::new(evm_env, wrap_database_ref, &mut inspector, true);
-            evm.inspect_tx_commit(tx)?
+            let checkpoint = leafage_evm_chains::tempo::commitment::checkpoint();
+            evm.inspect_tx_commit(tx)
+                .inspect_err(|_| leafage_evm_chains::tempo::commitment::revert(checkpoint))?
         };
         if is_aa {
             // AA subcalls start below the batch checkpoint, leaving a synthetic
@@ -790,14 +900,12 @@ where
         }
         Ok((res.into(), inspector_collect(inspector)))
     }
-
 }
 
 impl<DB> GasFeeHandler for TempoApiImpl<DB>
 where
     DB: Sync + Send + 'static,
 {
-
     type Tx = TempoTxEnv;
 
     fn consensus_tx_gas_limit_cap(
@@ -805,7 +913,7 @@ where
         _spec: revm::primitives::hardfork::SpecId,
         block_env: &BlockEnv,
     ) -> u64 {
-        TempoHardfork::from_timestamp(block_env.timestamp.saturating_to())
+        TempoHardfork::for_chain(self.evm_cfg.cfg.chain_id, block_env.timestamp.saturating_to())
             .as_official()
             .tx_gas_limit_cap()
             .unwrap_or(u64::MAX)
@@ -1262,7 +1370,7 @@ mod tests {
     fn test_vcv2_injector_t2_injects_code_for_missing_account() {
         // EmptyDB returns None for all accounts
         let db = EmptyDB::default();
-        let injector = Vcv2CodeInjector::new(db, 1_774_965_700); // T2+
+        let injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_700); // T2+
 
         let info = injector.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
         assert!(info.is_some(), "VCV2 should have info at T2");
@@ -1318,7 +1426,7 @@ mod tests {
     #[test]
     fn test_vcv2_injector_pre_t2_no_injection() {
         let db = EmptyDB::default();
-        let injector = Vcv2CodeInjector::new(db, 1_774_965_599); // pre-T2
+        let injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_599); // pre-T2
 
         let info = injector.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
         assert!(info.is_none(), "VCV2 should be None pre-T2 on EmptyDB");
@@ -1327,7 +1435,7 @@ mod tests {
     #[test]
     fn test_vcv2_injector_other_address_passthrough() {
         let db = EmptyDB::default();
-        let injector = Vcv2CodeInjector::new(db, 1_774_965_700); // T2+
+        let injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_700); // T2+
         let other = revm::primitives::Address::with_last_byte(0x42);
 
         let info = injector.basic_ref(other).unwrap();
@@ -1353,7 +1461,7 @@ mod tests {
             },
         );
 
-        let injector = Vcv2CodeInjector::new(&db, 1_774_965_700); // T2+
+        let injector = Vcv2CodeInjector::new(&db, 4217, 1_774_965_700); // T2+
         let info = injector.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
         let acc = info.unwrap();
         assert_eq!(acc.nonce, 5, "nonce should be preserved");
@@ -1465,7 +1573,7 @@ mod tests {
             },
         );
 
-        let injector = Vcv2CodeInjector::new(&db, 1_774_965_700); // T2+
+        let injector = Vcv2CodeInjector::new(&db, 4217, 1_774_965_700); // T2+
         let info = injector.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
         let acc = info.unwrap();
         assert_eq!(acc.nonce, 1, "nonce should be preserved");

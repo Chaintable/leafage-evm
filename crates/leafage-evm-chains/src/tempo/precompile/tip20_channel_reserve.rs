@@ -193,6 +193,11 @@ impl TIP20ChannelReserve {
             return Err(revert(ITIP20ChannelReserve::ZeroDeposit {}));
         }
 
+        self.ensure_voucher_signer_active(if call.authorizedSigner.is_zero() {
+            msg_sender
+        } else {
+            call.authorizedSigner
+        })?;
         let context_hash = self.enclosing_channel_open_context_hash()?;
         let channel_id = self.compute_channel_id_inner(
             msg_sender,
@@ -321,6 +326,7 @@ impl TIP20ChannelReserve {
             return Ok(());
         }
         if !call.additionalDeposit.is_zero() {
+            self.ensure_voucher_signer_active(self.expected_signer(&call.descriptor))?;
             state.deposit = state
                 .deposit
                 .checked_add(call.additionalDeposit)
@@ -717,6 +723,13 @@ impl TIP20ChannelReserve {
             return Err(revert(ITIP20ChannelReserve::ChannelNotFound {}));
         }
         Ok(state)
+    }
+
+    fn ensure_voucher_signer_active(&self, account: Address) -> Result<()> {
+        if self.storage.is_retired_root(account)? {
+            return Err(revert(ITIP20ChannelReserve::RootKeyRetired { account }));
+        }
+        Ok(())
     }
 
     fn expected_signer(&self, descriptor: &ITIP20ChannelReserve::ChannelDescriptor) -> Address {
@@ -1784,6 +1797,69 @@ mod tests {
                 B256::repeat_byte(2),
             );
             assert_eq!(result.unwrap_err(), policy_forbids());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn t14_retired_voucher_signer_cannot_increase_deposits_but_can_settle() -> Result<()> {
+        use crate::tempo::commitment;
+        let signer = k256::ecdsa::SigningKey::from_slice(&[0x12; 32]).unwrap();
+        let payer = Address::from_public_key(signer.verifying_key());
+        let payee = Address::repeat_byte(0x33);
+        let mut provider = TestStorageProvider::new(TempoHardfork::T13);
+        let (channel_id, descriptor, signature) = StorageCtx::enter(&mut provider, || {
+            setup_path_usd(payer, 500, &[])?;
+            let mut reserve = TIP20ChannelReserve::new();
+            reserve.initialize()?;
+            let (id, desc) = open_channel(
+                &mut reserve,
+                payer,
+                payee,
+                100,
+                B256::repeat_byte(1),
+                B256::repeat_byte(2),
+            )?;
+            let voucher = sign_voucher(&reserve, &signer, id, U96::from(40))?;
+            Ok::<_, TempoPrecompileError>((id, desc, voucher))
+        })?;
+        provider.set_spec(TempoHardfork::T14);
+        let _scope = commitment::enter(move |who| {
+            Ok(if who == payer {
+                B256::repeat_byte(1)
+            } else {
+                B256::ZERO
+            })
+        });
+        StorageCtx::enter(&mut provider, || {
+            let mut reserve = TIP20ChannelReserve::new();
+            let retired = revert(ITIP20ChannelReserve::RootKeyRetired { account: payer });
+            let opened = open_channel(
+                &mut reserve,
+                payer,
+                payee,
+                10,
+                B256::repeat_byte(3),
+                B256::repeat_byte(4),
+            );
+            assert_eq!(opened.unwrap_err(), retired);
+            let top = |n: u64| ITIP20ChannelReserve::topUpCall {
+                descriptor: descriptor.clone(),
+                additionalDeposit: U96::from(n),
+            };
+            assert_eq!(reserve.top_up(payer, top(1)), Err(retired));
+            reserve.top_up(payer, top(0))?;
+            reserve.settle(
+                payee,
+                ITIP20ChannelReserve::settleCall {
+                    descriptor,
+                    cumulativeAmount: U96::from(40),
+                    signature,
+                },
+            )?;
+            let state = channel_state(&reserve, channel_id)?;
+            assert_eq!(state.deposit, U96::from(100));
+            assert_eq!(state.settled, U96::from(40));
             Ok(())
         })
     }

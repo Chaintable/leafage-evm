@@ -24,12 +24,19 @@ pub enum TempoHardfork {
     T11,
     T12,
     T13,
+    T14,
 }
 
 impl TempoHardfork {
     /// Uses the official mainnet schedule, never latest() or the process clock.
     pub fn from_timestamp(timestamp: u64) -> Self {
-        let fork = OfficialHardfork::from_chain_and_timestamp(4217, timestamp)
+        Self::for_chain(4217, timestamp)
+    }
+
+    pub fn for_chain(chain_id: u64, timestamp: u64) -> Self {
+        // Custom Tempo deployments historically followed the mainnet schedule.
+        let fork = OfficialHardfork::from_chain_and_timestamp(chain_id, timestamp)
+            .or_else(|| OfficialHardfork::from_chain_and_timestamp(4217, timestamp))
             .expect("official Tempo mainnet schedule exists");
         Self::try_from(fork).expect("scheduled fork must be supported by the pinned adapter")
     }
@@ -53,6 +60,7 @@ impl TempoHardfork {
             Self::T11 => OfficialHardfork::T11,
             Self::T12 => OfficialHardfork::T12,
             Self::T13 => OfficialHardfork::T13,
+            Self::T14 => OfficialHardfork::T14,
         }
     }
 
@@ -108,6 +116,10 @@ impl TempoHardfork {
         self.as_official().is_t13()
     }
 
+    pub const fn is_t14(&self) -> bool {
+        self.as_official().is_t14()
+    }
+
     /// TIP-1115 fallback fee tokens, in the order they are tried.
     pub const fn fallback_fee_tokens(&self) -> &'static [alloy::primitives::Address] {
         self.as_official().fallback_fee_tokens()
@@ -149,6 +161,7 @@ impl TryFrom<OfficialHardfork> for TempoHardfork {
             OfficialHardfork::T11 => Self::T11,
             OfficialHardfork::T12 => Self::T12,
             OfficialHardfork::T13 => Self::T13,
+            OfficialHardfork::T14 => Self::T14,
             _ => return Err(fork),
         })
     }
@@ -212,7 +225,7 @@ mod tests {
         );
         assert_eq!(
             OfficialHardfork::from_chain_and_timestamp(4217, u64::MAX),
-            Some(OfficialHardfork::T13)
+            Some(OfficialHardfork::T14)
         );
         assert_eq!(
             OfficialHardfork::from_chain_and_timestamp(999, u64::MAX),
@@ -228,9 +241,9 @@ mod tests {
                         *fork
                     }
                 ),
-                // Forks after T13 are not implemented and must stay unscheduled on mainnet.
+                // Forks after T14 are not implemented and must stay unscheduled on mainnet.
                 Err(unsupported) => {
-                    assert!(unsupported.is_t14(), "{unsupported:?}");
+                    assert!(unsupported > OfficialHardfork::T14, "{unsupported:?}");
                     assert_eq!(unsupported.mainnet_activation_timestamp(), None);
                 }
             }
@@ -345,6 +358,7 @@ mod tests {
             (MAINNET_T11_TIME, TempoHardfork::T10, TempoHardfork::T11),
             (MAINNET_T12_TIME, TempoHardfork::T11, TempoHardfork::T12),
             (MAINNET_T13_TIME, TempoHardfork::T12, TempoHardfork::T13),
+            (1_796_742_000, TempoHardfork::T13, TempoHardfork::T14),
         ];
 
         for (timestamp, before, active) in boundaries {
@@ -354,7 +368,9 @@ mod tests {
         }
 
         // Future timestamps select the latest scheduled fork, never an unscheduled one.
-        assert_eq!(TempoHardfork::from_timestamp(u64::MAX), TempoHardfork::T13);
+        assert_eq!(TempoHardfork::from_timestamp(u64::MAX), TempoHardfork::T14);
+        assert_eq!(TempoHardfork::for_chain(42431, 1_795_532_399), TempoHardfork::T13);
+        assert_eq!(TempoHardfork::for_chain(42431, 1_795_532_400), TempoHardfork::T14);
     }
 
     #[test]
@@ -541,6 +557,7 @@ mod tests {
             TempoHardfork::T11,
             TempoHardfork::T12,
             TempoHardfork::T13,
+            TempoHardfork::T14,
         ] {
             assert_eq!(SpecId::from(hardfork), SpecId::OSAKA);
         }

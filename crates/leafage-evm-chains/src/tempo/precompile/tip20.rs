@@ -1069,6 +1069,16 @@ impl TIP20Token {
             ));
         }
 
+        if self.storage.is_retired_root(call.owner)? {
+            return Err(TempoPrecompileError::Revert(
+                ITIP20::RootKeyRetired {
+                    account: call.owner,
+                }
+                .abi_encode()
+                .into(),
+            ));
+        }
+
         // 5. Increment nonce
         self.permit_nonces[call.owner].write(
             nonce
@@ -3007,6 +3017,16 @@ mod tests {
             assert_eq!(token.permit_nonces[owner].read()?, U256::ZERO);
             assert_eq!(token.get_allowance(owner, spender)?, U256::ZERO);
 
+            // A valid root signature must fail once this owner has migrated.
+            let mut t14_provider=TestStorageProvider::new(TempoHardfork::T14);
+            let _scope=crate::tempo::commitment::enter(move |account|Ok(if account==owner { B256::repeat_byte(1) }else{B256::ZERO}));
+            StorageCtx::enter(&mut t14_provider,|| -> Result<()> {
+                let mut t14_token=TIP20Token::from_address_unchecked(PATH_USD_ADDRESS);
+                assert_eq!(t14_token.permit(permit(v,s)),Err(TempoPrecompileError::Revert(ITIP20::RootKeyRetired{account:owner}.abi_encode().into())));
+                assert_eq!(t14_token.permit_nonces[owner].read()?,U256::ZERO);
+                assert_eq!(t14_token.get_allowance(owner,spender)?,U256::ZERO);
+                Ok(())
+            })?;
             token.permit(permit(v, s))?;
             assert_eq!(token.permit_nonces[owner].read()?, U256::ONE);
             assert_eq!(token.get_allowance(owner, spender)?, value);

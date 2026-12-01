@@ -66,6 +66,7 @@ pub enum SignatureType {
     Secp256k1 = 0,
     P256 = 1,
     WebAuthn = 2,
+    ConfigurableAccount = 3,
 }
 
 impl From<SignatureType> for u8 {
@@ -800,6 +801,49 @@ impl KeyAuthorization {
 // SignedKeyAuthorization
 // ---------------------------------------------------------------------------
 
+/// Quorum witnesses and primitive signatures have distinct wire encodings. An RPC
+/// witness has already had its claimed quorum checked during request conversion.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GrantSignature {
+    Primitive(PrimitiveSignature),
+    Configurable(super::tx::QuorumSignature),
+    #[serde(skip)]
+    Simulated(super::tx::QuorumSignature),
+}
+
+impl From<PrimitiveSignature> for GrantSignature {
+    fn from(value: PrimitiveSignature) -> Self {
+        Self::Primitive(value)
+    }
+}
+
+impl GrantSignature {
+    pub fn configurable(&self) -> Option<&super::tx::QuorumSignature> {
+        match self {
+            Self::Configurable(sig) | Self::Simulated(sig) => Some(sig),
+            Self::Primitive(_) => None,
+        }
+    }
+
+    pub fn signature_type(&self) -> SignatureType {
+        match self {
+            Self::Primitive(signature) => signature.signature_type(),
+            Self::Configurable(_) | Self::Simulated(_) => SignatureType::ConfigurableAccount,
+        }
+    }
+
+    fn to_bytes(&self) -> Bytes {
+        match self {
+            Self::Primitive(signature) => signature.to_bytes(),
+            Self::Configurable(sig) | Self::Simulated(sig) => {
+                tempo_primitives::transaction::TempoSignature::ConfigurableAccount(sig.clone())
+                    .to_bytes()
+            }
+        }
+    }
+}
+
 /// Signed key authorization (key authorization + root key signature).
 ///
 /// RLP: `[authorization, signature]`, where `authorization` is its own nested
@@ -809,7 +853,7 @@ impl KeyAuthorization {
 pub struct SignedKeyAuthorization {
     #[serde(flatten)]
     pub authorization: KeyAuthorization,
-    pub signature: PrimitiveSignature,
+    pub signature: GrantSignature,
 }
 
 impl Encodable for SignedKeyAuthorization {
@@ -817,7 +861,7 @@ impl Encodable for SignedKeyAuthorization {
         let payload = self.fields_len();
         Header { list: true, payload_length: payload }.encode(out);
         self.authorization.encode(out);
-        self.signature.encode(out);
+        self.signature.to_bytes().encode(out);
     }
 
     fn length(&self) -> usize {
@@ -828,12 +872,19 @@ impl Encodable for SignedKeyAuthorization {
 
 impl SignedKeyAuthorization {
     pub fn recover_signer(&self) -> Result<Address, &'static str> {
-        self.signature
-            .recover_signer(&self.authorization.signature_hash())
+        match &self.signature {
+            GrantSignature::Primitive(signature) => {
+                signature.recover_signer(&self.authorization.signature_hash())
+            }
+            GrantSignature::Configurable(signature) => signature
+                .recover_account(self.authorization.signature_hash())
+                .map_err(|_| "invalid configurable account owner signature"),
+            GrantSignature::Simulated(signature) => Ok(signature.account()),
+        }
     }
 
     fn fields_len(&self) -> usize {
-        self.authorization.length() + self.signature.length()
+        self.authorization.length() + self.signature.to_bytes().length()
     }
 }
 
@@ -1305,7 +1356,7 @@ mod tests {
                 U256::from(1u64),
                 U256::from(2u64),
                 false,
-            )),
+            )).into(),
         };
         let mut buf = Vec::new();
         signed.encode(&mut buf);
@@ -1688,7 +1739,7 @@ mod tests {
                 is_admin: false,
                 account: None,
             },
-            signature: PrimitiveSignature::Secp256k1(Signature::test_signature()),
+            signature: PrimitiveSignature::Secp256k1(Signature::test_signature()).into(),
         };
         let mut buf = Vec::new();
         signed.encode(&mut buf);

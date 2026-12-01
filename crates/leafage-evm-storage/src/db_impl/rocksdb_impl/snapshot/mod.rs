@@ -272,6 +272,29 @@ impl StateDBRead for DataBase {
         )))
     }
 
+    fn read_storage_slots(&self, address: H256) -> Result<Option<Vec<(H256, U256)>>, Error> {
+        let cf = self
+            .db
+            .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
+            .unwrap();
+        let mode = rocksdb::IteratorMode::From(address.as_slice(), rocksdb::Direction::Forward);
+        let mut slots = Vec::new();
+        for row in self.db.iterator_cf_opt(cf, rocksdb_read_options(), mode) {
+            let (key, value) = row?;
+            if !key.starts_with(address.as_slice()) {
+                break;
+            }
+            if key.len() != 64 || value.len() != 32 {
+                return Err(Error::UnSupported("invalid snapshot storage row".into()));
+            }
+            let value = U256::from_be_slice(&value);
+            if !value.is_zero() {
+                slots.push((H256::from_slice(&key[32..]), value));
+            }
+        }
+        Ok(Some(slots))
+    }
+
     fn read_storage(&self, address: H256, key: H256) -> Result<U256, Error> {
         let start = std::time::Instant::now();
         let address_to_storage_cf = self
