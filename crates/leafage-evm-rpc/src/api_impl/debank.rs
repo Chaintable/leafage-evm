@@ -2,7 +2,7 @@ use super::utils;
 use crate::api::{DebankApiClient, DebankApiServer};
 use crate::api_impl::core::{
     Api, ApiBase, ApiCore, CallExecutor, EvmExecutor, GetHaltReason, GetTransactionError,
-    ToJsonRpcError, TxSetter,
+    RequestScope, ToJsonRpcError, TxSetter,
 };
 use crate::api_impl::historical_overload::{
     historical_rpc_overloaded_error, is_historical_rpc_overloaded,
@@ -65,12 +65,6 @@ pub const ESTIMATE_GAS_ERROR_RATIO: f64 = 0.015;
 /// The request-scoped read cache every call of one multicall reads through.
 type MulticallDb<C> =
     utils::RequestCacheDB<EvmStorageWrapper<<<C as ApiBase>::DB as EvmStorageRead>::StateDB>>;
-
-#[derive(Clone)]
-struct MulticallState<S> {
-    db: S,
-    commitments: Option<super::tempo::CommitmentReader>,
-}
 
 impl<C> Api<C> {
     pub fn new(core: C) -> Self {
@@ -524,14 +518,13 @@ where
 
     fn debank_single_call_from_state_impl_inner(
         &self,
-        state: &MulticallState<<C::DB as EvmStorageRead>::StateDB>,
+        state: &<C::DB as EvmStorageRead>::StateDB,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
         exec: &mut CallExecutor<'_, C, &MulticallDb<C>>,
         request: CallRequest,
     ) -> RpcResult<DebankSingleCallResult> {
-        let _commitments = state.commitments.as_ref().map(|reader| reader.scope());
         let start = std::time::Instant::now();
 
         // Collect ERC20 token address if token_collector is enabled
@@ -546,7 +539,7 @@ where
                 if *address == *utils::NATIVE_TOKEN_SENTINEL {
                     let mut res = Self::debank_eth_erc20_handle(
                         &block.header,
-                        self.inner.wrap_storage(state.db.clone()),
+                        self.inner.wrap_storage(state.clone()),
                         request,
                     );
                     res.time_cost = start.elapsed().as_secs_f64();
@@ -679,12 +672,8 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let commitments = if let Some(tempo) = self.inner.tempo_config() {
-            tempo.check_multicall_requests(&requests)?;
-            Some(tempo.pin(&state, &block))
-        } else {
-            None
-        };
+        let scope = self.inner.request_scope(&state, &block, &requests, true)?;
+        let _guard = scope.enter();
         let mut stats = DebankMultiCallStats {
             block_num: block.header.number,
             block_time: block.header.timestamp,
@@ -716,12 +705,9 @@ where
         if cache_db.db.supports_batched_reads() {
             Self::prefetch_multi_call_accounts(&requests, &mut cache_db, &cancel_token);
         }
-        let state = MulticallState {
-            db: state,
-            commitments,
-        };
         if workers > 1 {
             let results = self.debank_multi_call_parallel(
+                scope,
                 &handle,
                 &state,
                 &block,
@@ -770,7 +756,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn multicall_worker_loop(
         &self,
-        state: &MulticallState<<C::DB as EvmStorageRead>::StateDB>,
+        state: &<C::DB as EvmStorageRead>::StateDB,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
@@ -820,7 +806,7 @@ where
     /// failure mask this call exactly as the serial loop does.
     fn multicall_run_call_catching_panic(
         &self,
-        state: &MulticallState<<C::DB as EvmStorageRead>::StateDB>,
+        state: &<C::DB as EvmStorageRead>::StateDB,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
@@ -862,8 +848,9 @@ where
     #[allow(clippy::too_many_arguments)]
     fn debank_multi_call_parallel(
         &self,
+        scope: impl RequestScope,
         handle: &tokio::runtime::Handle,
-        state: &MulticallState<<C::DB as EvmStorageRead>::StateDB>,
+        state: &<C::DB as EvmStorageRead>::StateDB,
         block: &Arc<BlockInfo>,
         block_env: &BlockEnv,
         base_db: CacheDB<EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>>,
@@ -893,6 +880,7 @@ where
             .iter()
             .map(|gate| {
                 let gate = gate.clone();
+                let scope = scope.clone();
                 let this = self.clone();
                 let state = state.clone();
                 let block = block.clone();
@@ -910,6 +898,7 @@ where
                     {
                         return;
                     }
+                    let _guard = scope.enter();
                     this.multicall_worker_loop(
                         &state,
                         &block,
@@ -1085,10 +1074,10 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let tempo = self.inner.tempo_config();
-        let _commitments = tempo
-            .map(|cfg| cfg.call_scope(&state, &block, &txs))
-            .transpose()?;
+        let _guard = self
+            .inner
+            .request_scope(&state, &block, &txs, false)?
+            .enter();
         let mut block_env = block_env_from_block(&block);
         let mut stats = DebankSimulateStats {
             block_num: block.header.number,
@@ -1345,7 +1334,16 @@ where
             return Ok(DebankSimulateResp { stats, results });
         }
 
-        let tempo_t14 = tempo.filter(|cfg| cfg.is_t14(block_env.timestamp.saturating_to()));
+        let format = self.inner.simulation_formatter(&block_env).unwrap_or(
+            |tx_hash, arena, execution, _| {
+                let (traces, events) = super::utils::build_debank_traces(tx_hash, arena);
+                DebankSingleSimulateResult {
+                    traces,
+                    events,
+                    ..execution.into()
+                }
+            },
+        );
         let mut next_log_index = 0;
         for tx in txs {
             if cancel_token.is_cancelled() {
@@ -1390,16 +1388,7 @@ where
                     tx,
                 )
                 .map_err(|e| e.to_rpc_error())?;
-            let tx_hash = tx_info.hash.unwrap();
-            let pre_res = if let Some(cfg) = tempo_t14 {
-                cfg.simulation_result(tx_hash, arena, exec_res, &mut next_log_index)
-            } else {
-                let (traces, events) = super::utils::build_debank_traces(tx_hash, arena);
-                let mut result: DebankSingleSimulateResult = exec_res.into();
-                result.traces = traces;
-                result.events = events;
-                result
-            };
+            let pre_res = format(tx_info.hash.unwrap(), arena, exec_res, &mut next_log_index);
             if pre_res.code != 0 {
                 stats.success = false;
             }
@@ -1419,10 +1408,10 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let tempo = self.inner.tempo_config();
-        let _commitments = tempo
-            .map(|cfg| cfg.call_scope(&state, &block, std::slice::from_ref(&request)))
-            .transpose()?;
+        let _guard = self
+            .inner
+            .request_scope(&state, &block, std::slice::from_ref(&request), false)?
+            .enter();
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
         let mut block_env = block_env_from_block(&block);
@@ -1474,9 +1463,9 @@ where
             return Ok(U256::from(gas));
         }
 
-        let sponsor_access = tempo.map_or(0, |cfg| {
-            cfg.reserve_sponsor_access(block_env.timestamp.saturating_to(), &mut request)
-        });
+        let reserved_gas = self
+            .inner
+            .prepare_estimate_request(&block_env, &mut request);
         // Keep a copy of gas related request values
         let tx_request_gas_limit = request.gas;
         // the gas limit of the corresponding block
@@ -1527,7 +1516,9 @@ where
                                     .inner
                                     .estimate_l1_overhead(&block, &block_env, tx, &memory_db);
                                 return Ok(U256::from(
-                                    MIN_TRANSACTION_GAS.saturating_add(l1_overhead),
+                                    MIN_TRANSACTION_GAS
+                                        .saturating_add(l1_overhead)
+                                        .saturating_add(reserved_gas),
                                 ));
                             }
                         }
@@ -1660,7 +1651,11 @@ where
             self.inner
                 .estimate_l1_overhead(&block, &block_env, tx.clone(), &memory_db);
 
-        Ok(U256::from(final_gas.saturating_add(l1_overhead).saturating_add(sponsor_access)))
+        Ok(U256::from(
+            final_gas
+                .saturating_add(l1_overhead)
+                .saturating_add(reserved_gas),
+        ))
     }
 
     async fn debank_estimate_gas_impl(

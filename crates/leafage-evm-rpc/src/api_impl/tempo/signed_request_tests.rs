@@ -848,6 +848,45 @@ pub(super) fn t14_registered_request(db: &InMemoryDB) -> (Address, B256, Value) 
     (caller, sig.config_commitment(), args)
 }
 
+#[test]
+fn t14_independent_call_rolls_back_registration_on_panic() {
+    use alloy::sol_types::SolCall;
+    use leafage_evm_chains::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    alloy::sol! { function getConfigCommitment(address account) external view returns (bytes32); }
+
+    let db = InMemoryDB::default();
+    let (caller, registered, mut request) = t14_registered_request(&db);
+    let target = Address::repeat_byte(0x83);
+    request["to"] = json!(CONFIGURABLE_ACCOUNT_ADDRESS);
+    request["data"] = json!(alloy::hex::encode_prefixed(
+        getConfigCommitmentCall { account: target }.abi_encode()
+    ));
+    let tx = t14_tx(request, &db).unwrap();
+    let _scope = commitment::enter(move |account| {
+        if account == target {
+            // Check that the panic happens after the EVM installed the registration.
+            assert_eq!(commitment::read(caller).unwrap(), registered);
+            panic!("injected commitment read panic");
+        }
+        Ok(B256::ZERO)
+    });
+    let prior = Address::repeat_byte(0x85);
+    let prior_value = B256::with_last_byte(0x41);
+    commitment::write(prior, prior_value).unwrap();
+    let error = catch_unwind(AssertUnwindSafe(|| {
+        tests::review_api().transact(&t14_block(), &db, tx)
+    }))
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<&str>(),
+        Some(&"injected commitment read panic")
+    );
+    assert_eq!(commitment::read(caller).unwrap(), B256::ZERO);
+    assert_eq!(commitment::read(prior).unwrap(), prior_value);
+}
+
 fn t14_commit(
     db: &mut InMemoryDB,
     args: Value,

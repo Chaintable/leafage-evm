@@ -1,5 +1,8 @@
 use super::*;
-use crate::{api_impl::core::Api, DebankApiServer};
+use crate::{
+    api_impl::core::{Api, RequestScope},
+    DebankApiServer,
+};
 use alloy::primitives::{address, keccak256, Address, Signature, B256, U256};
 use leafage_evm_chains::tempo::{fee_payer as fp, precompile::storage_types::StorageKey};
 use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
@@ -542,18 +545,25 @@ fn plain_tempo_builder_state_cannot_supply_postfork_commitments() {
 
     let account = Address::repeat_byte(0x11);
     let fork = 1_796_742_000;
-    let config = TempoEvmCustomConfig::new(4217, EstimateState::default(), None).unwrap();
+    let mut api = tests::review_api();
+    api.evm_cfg.custom_cfg = TempoEvmCustomConfig::new(4217, EstimateState::default(), None);
     let mut state = EstimateState::default();
     state
         .storage
         .insert((NAMESPACE, keccak256(account)), U256::from(91));
     state.block.header.timestamp = fork - 1;
     {
-        let _scope = config.scope(&state, &state.block_info_arc().unwrap());
+        let _scope = api
+            .request_scope(&state, &state.block_info_arc().unwrap(), &[], false)
+            .unwrap()
+            .enter();
         assert_eq!(commitment::read(account).unwrap(), B256::ZERO);
     }
     state.block.header.timestamp = fork;
-    let _scope = config.scope(&state, &state.block_info_arc().unwrap());
+    let _scope = api
+        .request_scope(&state, &state.block_info_arc().unwrap(), &[], false)
+        .unwrap()
+        .enter();
     assert!(commitment::read(account)
         .unwrap_err()
         .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
@@ -580,30 +590,75 @@ fn projection_version_is_pinned_across_workers_on_each_request() -> anyhow::Resu
         "commitments":{(keccak256(owner).to_string()):value}
     });
     std::fs::write(&path, serde_json::to_vec(&anchor)?)?;
-    let config = TempoEvmCustomConfig::new(4217, state.clone(), Some(path.clone())).unwrap();
+    let mut api = tests::review_api();
+    api.evm_cfg.custom_cfg = TempoEvmCustomConfig::new(4217, state.clone(), Some(path.clone()));
     let block = state.block_info_arc()?;
-    let request = config.pin(&state, &block);
-    {
-        let _scope = request.scope();
-        assert_eq!(commitment::read(owner).unwrap(), value);
-    }
+    let request = api.request_scope(&state, &block, &[], true).unwrap();
+    let _parent = request.enter();
+    assert_eq!(commitment::read(owner).unwrap(), value);
+    let simulated = B256::with_last_byte(92);
+    commitment::write(owner, simulated).unwrap();
     anchor["commitments"] = json!({});
     let next = dir.path().join("next");
     std::fs::write(&next, serde_json::to_vec(&anchor)?)?;
     std::fs::rename(next, path)?;
     std::thread::scope(|threads| {
-        threads.spawn(|| {
-            let _scope = request.scope();
+        let worker = request.clone();
+        threads.spawn(move || {
+            let _scope = worker.enter();
             assert_eq!(commitment::read(owner).unwrap(), value);
+            commitment::write(owner, B256::ZERO).unwrap();
         });
         threads.spawn(|| {
-            let _scope = config.scope(&state, &block);
+            let _scope = api
+                .request_scope(&state, &block, &[], true)
+                .unwrap()
+                .enter();
             assert!(commitment::read(owner)
                 .unwrap_err()
                 .contains("TEMPO_PROJECTION_DATA_UNAVAILABLE"));
         });
     });
+    assert_eq!(commitment::read(owner).unwrap(), simulated);
     Ok(())
+}
+
+#[tokio::test]
+async fn t14_unspecified_fee_payer_reserves_cold_access_within_the_request_gas_limit() {
+    let caller = Address::repeat_byte(0x11);
+    let mut core = tests::review_api();
+    core.db.block.header.timestamp = 1_796_742_000;
+    core.db.block.header.gas_limit = 100_000_000;
+    core.db.covered_t14 = true;
+    core.db.accounts.insert(
+        keccak256(caller),
+        revm::state::AccountInfo {
+            nonce: 1,
+            ..Default::default()
+        },
+    );
+    let module = DebankApiServer::into_rpc(Api::new(core));
+    let estimate = |cap: u64, sponsored: bool| {
+        let module = &module;
+        async move {
+            let mut request = json!({
+                "from": caller, "to": Address::repeat_byte(0x44), "gas": format!("0x{cap:x}")
+            });
+            if sponsored {
+                request["feePayerSignature"] = json!(Signature::new(U256::ZERO, U256::ZERO, false));
+            }
+            let raw = json!({"jsonrpc":"2.0","id":1,"method":"estimateGas","params":[request]});
+            let (reply, _) = module.raw_json_request(&raw.to_string(), 1).await.unwrap();
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap()
+        }
+    };
+
+    let plain = estimate(21_000, false).await;
+    assert_eq!(plain["result"], json!("0x5208"), "{plain}");
+    let sponsored = estimate(23_600, true).await;
+    assert_eq!(sponsored["result"], json!("0x5c30"), "{sponsored}");
+    let insufficient = estimate(23_599, true).await;
+    assert!(insufficient.get("error").is_some(), "{insufficient}");
 }
 
 #[tokio::test]

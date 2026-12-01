@@ -467,8 +467,38 @@ where
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
             MultiChainCfgEnv::Tempo(env) => {
+                // Tempo: set virtual balance placeholder (no native token).
+                // Writer returns this for all eth_getBalance calls.
                 let custom_cfg = TempoEvmCustomConfig::from_env(env.chain_id, self.db.clone());
-                run_chain_setup!(env, custom_cfg)
+                let mut api_impl = ApiImpl::new(
+                    self.db,
+                    env,
+                    custom_cfg,
+                    self.ovm_address.clone(),
+                    self.historical_client.clone(),
+                    self.historical_height,
+                    is_archive,
+                    normalize_state_key,
+                    version.clone(),
+                    estimate_gas_buffer,
+                    self.token_collector.clone(),
+                    exec_limiter.clone(),
+                    state_read_limiter.clone(),
+                );
+                api_impl.evm_cfg.zksync = self.cfg.is_zksync();
+                api_impl.upstream_client = self.upstream_client.clone();
+                api_impl.forward_simulate = self.forward_simulate;
+                api_impl.forward_estimategas = self.forward_estimategas;
+                api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
+                api_impl.rpc_block_zero = self.rpc_block_zero;
+                let api = Api::new(api_impl);
+                warmup_api(
+                    &api,
+                    self.replay_blocks.take(),
+                    self.warmup_erc20_addresses.take(),
+                )
+                .await;
+                register_api(&mut rpc_module, api)?;
             }
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
