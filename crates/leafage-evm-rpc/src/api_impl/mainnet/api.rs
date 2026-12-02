@@ -8,6 +8,7 @@ use crate::api_impl::ApiImpl;
 use crate::error::rpc_error_with_code;
 use alloy::consensus::BlockHeader;
 use alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS;
+use alloy::primitives::U256;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, MainnetSpecId, H256};
 use revm::context::result::{EVMError, HaltReason, InvalidTransaction};
@@ -22,6 +23,26 @@ use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
 type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, NoneEvmCustomConfig>;
+
+const APERTUM_CHAIN_ID: u64 = 2786;
+const APERTUM_SHANGHAI_TIMESTAMP: u64 = 1_709_740_800;
+const APERTUM_CANCUN_TIMESTAMP: u64 = 1_734_368_400;
+
+fn cfg_for_block(cfg: &CfgEnv<MainnetSpecId>, block_env: &BlockEnv) -> CfgEnv<MainnetSpecId> {
+    if cfg.chain_id != APERTUM_CHAIN_ID {
+        return cfg.clone();
+    }
+
+    let mut cfg = cfg.clone();
+    cfg.spec = if block_env.timestamp >= U256::from(APERTUM_CANCUN_TIMESTAMP) {
+        MainnetSpecId::CANCUN
+    } else if block_env.timestamp >= U256::from(APERTUM_SHANGHAI_TIMESTAMP) {
+        MainnetSpecId::SHANGHAI
+    } else {
+        MainnetSpecId::LONDON
+    };
+    cfg
+}
 
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
 ///
@@ -87,7 +108,13 @@ where
         db: StateDB,
         chain_id: u64,
     ) -> RpcResult<Self::Tx> {
-        create_mainnet_txn_env(block_env, self.evm_cfg.cfg.clone(), request, db, chain_id)
+        create_mainnet_txn_env(
+            block_env,
+            cfg_for_block(&self.evm_cfg.cfg, block_env),
+            request,
+            db,
+            chain_id,
+        )
     }
 
     fn transact<StateDB: DatabaseRef>(
@@ -115,7 +142,7 @@ where
 
         let mut evm = create_main_evm_from_state(
             block_env.clone(),
-            self.evm_cfg.cfg.clone(),
+            cfg_for_block(&self.evm_cfg.cfg, block_env),
             state,
             NoOpInspector {},
         );
@@ -142,7 +169,7 @@ where
         }
         let mut evm = create_main_evm_from_state(
             block_env.clone(),
-            self.evm_cfg.cfg.clone(),
+            cfg_for_block(&self.evm_cfg.cfg, block_env),
             state,
             NoOpInspector {},
         );
@@ -163,7 +190,12 @@ where
         StateDB: DatabaseCommit + DatabaseRef + Debug,
         StateDB::Error: Sync + Send + 'static,
     {
-        apply_blockhashes_contract_call(&self.evm_cfg.cfg, header.parent_hash(), block_env, state)
+        apply_blockhashes_contract_call(
+            &cfg_for_block(&self.evm_cfg.cfg, block_env),
+            header.parent_hash(),
+            block_env,
+            state,
+        )
     }
 
     fn inspect_tx_commit<
@@ -184,7 +216,7 @@ where
         let mut inspector = TracingInspector::new(inspector_cfg);
         let mut evm = create_main_evm_from_state(
             block_env.clone(),
-            self.evm_cfg.cfg.clone(),
+            cfg_for_block(&self.evm_cfg.cfg, block_env),
             state,
             &mut inspector,
         );
@@ -235,6 +267,29 @@ impl GetTransactionError for InvalidTransaction {
 impl TxSetter for TxEnv {
     fn set_gas_limit(&mut self, gas_limit: u64) {
         self.gas_limit = gas_limit;
+    }
+}
+
+#[cfg(test)]
+mod apertum_tests {
+    use super::*;
+
+    #[test]
+    fn uses_apertum_fork_schedule_for_historical_blocks() {
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+        cfg.chain_id = APERTUM_CHAIN_ID;
+        let mut block = BlockEnv::default();
+
+        block.timestamp = U256::from(1_709_740_799u64);
+        assert_eq!(cfg_for_block(&cfg, &block).spec, MainnetSpecId::LONDON);
+        block.timestamp = U256::from(APERTUM_SHANGHAI_TIMESTAMP);
+        assert_eq!(cfg_for_block(&cfg, &block).spec, MainnetSpecId::SHANGHAI);
+        block.timestamp = U256::from(APERTUM_CANCUN_TIMESTAMP);
+        assert_eq!(cfg_for_block(&cfg, &block).spec, MainnetSpecId::CANCUN);
+
+        cfg.chain_id = 1;
+        block.timestamp = U256::ZERO;
+        assert_eq!(cfg_for_block(&cfg, &block).spec, MainnetSpecId::CANCUN);
     }
 }
 
