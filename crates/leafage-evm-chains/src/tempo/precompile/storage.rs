@@ -41,11 +41,42 @@ pub use revm::context_interface::journaled_state::JournalCheckpoint;
 // PrecompileStorageProvider trait
 // ---------------------------------------------------------------------------
 
+/// Registration pays for the write in intrinsic gas; updates and migrations charge here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigCommitmentWriteGas {
+    Intrinsic,
+    Precompile,
+}
+
 /// Low-level storage provider for interacting with the EVM.
 ///
 /// Mirrors the Tempo `PrecompileStorageProvider` trait with identical method
 /// signatures so that downstream precompile code can be ported with minimal changes.
 pub trait PrecompileStorageProvider {
+    fn warm_caller_code_matches(&mut self, address: Address, hash: B256) -> Result<bool> {
+        let mut matches = false;
+        self.with_account_info(address, &mut |info| matches = info.code_hash == hash)?;
+        Ok(matches)
+    }
+
+    /// The T14 configuration commitment of `address`, without gas.
+    fn config_commitment(&mut self, _: Address) -> Result<B256> {
+        Err(TempoPrecompileError::Fatal(
+            "commitment read requires an execution journal".into(),
+        ))
+    }
+
+    fn set_config_commitment(
+        &mut self,
+        _: Address,
+        _: B256,
+        _: ConfigCommitmentWriteGas,
+    ) -> Result<()> {
+        Err(TempoPrecompileError::Fatal(
+            "commitment write requires an execution journal".into(),
+        ))
+    }
+
     /// Returns the chain ID.
     fn chain_id(&self) -> u64;
 
@@ -258,7 +289,7 @@ impl<'a> LeafageStorageProvider<'a> {
     ) -> Self {
         // Derive hardfork from block timestamp for archive mode support.
         let timestamp: u64 = internals.block_timestamp().saturating_to();
-        let spec = TempoHardfork::from_timestamp(timestamp);
+        let spec = TempoHardfork::for_chain(chain_id, timestamp);
         Self::new_with_spec(internals, gas_limit, chain_id, is_static, spec)
     }
 
@@ -341,6 +372,71 @@ impl<'a> LeafageStorageProvider<'a> {
 }
 
 impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
+    fn warm_caller_code_matches(&mut self, address: Address, hash: B256) -> Result<bool> {
+        Ok(self
+            .internals
+            .load_account_code(address)?
+            .data
+            .account()
+            .info
+            .code_hash
+            == hash)
+    }
+
+    fn config_commitment(&mut self, address: Address) -> Result<B256> {
+        Ok(crate::tempo::commitment::read(
+            &mut self.internals,
+            address,
+        )?)
+    }
+
+    fn set_config_commitment(
+        &mut self,
+        address: Address,
+        value: B256,
+        gas: ConfigCommitmentWriteGas,
+    ) -> Result<()> {
+        if !self.spec.is_t14() || self.is_static || value.is_zero() {
+            return Err(TempoPrecompileError::Fatal(
+                "invalid commitment write".into(),
+            ));
+        }
+        const UPDATE_GAS: u64 = 5_000;
+        if gas == ConfigCommitmentWriteGas::Precompile {
+            self.deduct_gas(UPDATE_GAS)?;
+        }
+        let previous = self.config_commitment(address)?;
+        if previous.is_zero() {
+            if gas == ConfigCommitmentWriteGas::Precompile {
+                let empty = self
+                    .internals
+                    .load_account_code(address)?
+                    .data
+                    .account()
+                    .info
+                    .is_empty();
+                let creation = self.gas_params.get(revm::context_interface::cfg::gas_params::GasId::new_account_cost());
+                self.deduct_gas(creation.saturating_sub(UPDATE_GAS))?;
+                if empty {
+                    self.deduct_gas(creation)?;
+                }
+            }
+            self.internals.set_code(
+                address,
+                Bytecode::new_legacy(super::configurable_account::CONFIGURABLE_ACCOUNT_CODE),
+            )?;
+        } else if gas == ConfigCommitmentWriteGas::Intrinsic {
+            return Err(TempoPrecompileError::Fatal(
+                "commitment already registered".into(),
+            ));
+        }
+        Ok(crate::tempo::commitment::write(
+            &mut self.internals,
+            address,
+            value,
+        )?)
+    }
+
     fn chain_id(&self) -> u64 {
         self.chain_id
     }
@@ -615,6 +711,36 @@ pub fn take_last_precompile_refund() -> i64 {
 pub struct StorageCtx;
 
 impl StorageCtx {
+    pub fn warm_caller_code_matches(&self, address: Address, hash: B256) -> Result<bool> {
+        Self::try_with_storage(|s| s.warm_caller_code_matches(address, hash))
+    }
+    pub fn config_commitment(&self, address: Address) -> Result<B256> {
+        if !self.spec().is_t14() {
+            return Ok(B256::ZERO);
+        }
+        // Reading the field is an account access.
+        self.with_account_info(address, |_| Ok(()))?;
+        self.loaded_config_commitment(address)
+    }
+    /// The commitment of an account whose access the caller has already charged.
+    pub fn loaded_config_commitment(&self, address: Address) -> Result<B256> {
+        if !self.spec().is_t14() {
+            return Ok(B256::ZERO);
+        }
+        Self::try_with_storage(|s| s.config_commitment(address))
+    }
+    pub fn is_retired_root(&self, address: Address) -> Result<bool> {
+        Ok(!self.config_commitment(address)?.is_zero())
+    }
+    pub fn set_config_commitment(
+        &self,
+        address: Address,
+        value: B256,
+        gas: ConfigCommitmentWriteGas,
+    ) -> Result<()> {
+        Self::try_with_storage(|s| s.set_config_commitment(address, value, gas))
+    }
+
     /// Enter storage context. All storage operations must happen within the closure.
     ///
     /// # Safety (logical)

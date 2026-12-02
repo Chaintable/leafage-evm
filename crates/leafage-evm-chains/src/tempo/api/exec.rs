@@ -1,6 +1,6 @@
-use crate::tempo::api::{
-    TempoContext, TempoEvm, TempoEvmError, TempoInvalidTransaction,
-};
+mod configurable;
+
+use crate::tempo::api::{TempoContext, TempoEvm, TempoEvmError, TempoInvalidTransaction};
 use crate::tempo::hardfork::TempoHardfork;
 use crate::tempo::tx::{ScopeCounts, TempoCall, TempoSigType, TempoTxEnv, TempoTxFields};
 use alloy_evm::Database;
@@ -132,11 +132,20 @@ impl<DB: Database, INSP> TempoHandler<DB, INSP> {
         // Committed by `execution`; kept for revm's pre-execution/execution contract.
         let checkpoint = evm.ctx_mut().journal_mut().checkpoint();
         // EIP-2780 stays disabled, so applying the authorization list charges no gas.
-        let eip7702_refund = self
-            .apply_eip7702_auth_list(evm, &mut GasTracker::new(0, 0, 0))?
-            .ok_or_else(|| {
-                EVMError::Custom("authorization list ran out of gas with EIP-2780 disabled".into())
-            })?;
+        let apply_authorizations = |evm: &mut TempoEvm<DB, INSP>| {
+            self.apply_eip7702_auth_list(evm, &mut GasTracker::new(0, 0, 0))?
+                .ok_or_else(|| {
+                    EVMError::Custom(
+                        "authorization list ran out of gas with EIP-2780 disabled".into(),
+                    )
+                })
+        };
+        let t14_aa = evm.ctx().cfg.spec.is_t14() && evm.ctx().tx.tempo_fields.is_some();
+        let mut eip7702_refund = if t14_aa {
+            0
+        } else {
+            apply_authorizations(evm)?
+        };
 
         validate_existing_keychain_transaction(evm)?;
 
@@ -175,6 +184,16 @@ impl<DB: Database, INSP> TempoHandler<DB, INSP> {
             .unwrap_or(false);
 
         apply_signed_key_authorization(evm, init_gas)?;
+
+        if t14_aa {
+            eip7702_refund = apply_authorizations(evm)?;
+        }
+        evm.registration_logs.clear();
+        if evm.ctx().cfg.spec.is_t14() {
+            let start = evm.ctx().journal().logs().len();
+            configurable::register_and_seed_authority(evm)?;
+            evm.registration_logs = evm.ctx().journal().logs()[start..].to_vec();
+        }
 
         if let Some(key_id) = transaction_key.filter(|_| same_tx_key_authorization_use) {
             set_keychain_transaction_key(evm, key_id);
@@ -503,6 +522,12 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
             .as_ref()
             .is_some_and(|fields| !fields.nonce_key.is_zero());
 
+        let registered_sender = if evm.ctx().cfg.spec.is_t14() {
+            let caller = evm.ctx().tx.base.caller;
+            !configurable::commitment(evm, caller)?.is_zero()
+        } else {
+            false
+        };
         let (_, tx, cfg, journal, _, _) = evm.ctx_mut().all_mut();
         let mut caller = journal.load_account_with_code_mut(tx.caller())?.data;
         // 2D and expiring nonces skip the protocol nonce check for this transaction
@@ -510,7 +535,9 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
         pre_execution::validate_account_nonce_and_code(
             &caller.account().info,
             tx.nonce(),
-            cfg.is_eip3607_disabled(),
+            cfg.is_eip3607_disabled()
+                || (registered_sender
+                    && caller.account().info.code_hash == alloy::primitives::keccak256([0xef])),
             cfg.is_nonce_check_disabled() || uses_2d_nonce,
         )?;
         caller.touch();
@@ -543,9 +570,8 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
             .unwrap_or(false);
 
         if !has_aa_authorizations {
-            // No AA authorization list — use the default path (handles type 0x04).
-            return MainnetHandler::<Self::Evm, Self::Error, EthFrame>::default()
-                .apply_eip7702_auth_list(evm, gas);
+            let handler = MainnetHandler::<Self::Evm, Self::Error, EthFrame>::default();
+            return handler.apply_eip7702_auth_list(evm, gas);
         }
 
         // Build delegation entries from auth_list items that have authority + delegate.
@@ -1153,6 +1179,13 @@ fn validate_signed_key_authorization<DB: Database, INSP>(
         })
     };
 
+    if authorization.key_type == crate::tempo::fee_payer::SignatureType::ConfigurableAccount
+        && !hardfork.is_t14()
+    {
+        return Err(configurable::invalid(
+            "configurable account is unavailable in this execution context",
+        ));
+    }
     let mut same_tx_auth_use = false;
     if fields.is_keychain {
         same_tx_auth_use = fields.key_id == Some(authorization.key_id);
@@ -1270,6 +1303,7 @@ const fn tempo_sig_type_u8(signature_type: TempoSigType) -> u8 {
         TempoSigType::Secp256k1 => 0,
         TempoSigType::P256 => 1,
         TempoSigType::WebAuthn => 2,
+        TempoSigType::ConfigurableAccount => 3,
     }
 }
 
@@ -1328,10 +1362,21 @@ fn apply_signed_key_authorization<DB: Database, INSP>(
     })?;
     let authorization_sig_type = signed.signature.signature_type();
 
+    // T14 strips legacy admin privileges. A non-root grant signer cannot pass
+    // the writer's active-admin check, including same-transaction auth-and-use.
+    if evm.ctx().cfg.spec.is_t14() && signer != caller {
+        return Err(EVMError::Transaction(
+            TempoInvalidTransaction::KeyAuthorizationNotSignedByRoot {
+                expected: caller,
+                actual: signer,
+            },
+        ));
+    }
     let signature_type = match authorization.key_type {
         SignatureType::Secp256k1 => IAccountKeychain::SignatureType::Secp256k1,
         SignatureType::P256 => IAccountKeychain::SignatureType::P256,
         SignatureType::WebAuthn => IAccountKeychain::SignatureType::WebAuthn,
+        SignatureType::ConfigurableAccount => IAccountKeychain::SignatureType::ConfigurableAccount,
     };
     let limits = authorization
         .limits
@@ -1494,6 +1539,26 @@ fn apply_signed_key_authorization<DB: Database, INSP>(
             if let Some(checkpoint) = checkpoint {
                 evm.ctx_mut().journal_mut().checkpoint_revert(checkpoint);
             }
+            if evm.ctx().cfg.spec.is_t14() {
+                return Err(match error {
+                    TempoPrecompileError::Fatal(reason) => EVMError::Custom(reason),
+                    error => {
+                        use alloy::sol_types::SolInterface;
+                        use tempo_contracts::precompiles::AccountKeychainError;
+                        let reason = match &error {
+                            TempoPrecompileError::Revert(data) => {
+                                AccountKeychainError::abi_decode(data)
+                                    .map(|decoded| format!("Account keychain error: {decoded:?}"))
+                                    .unwrap_or_else(|_| error.to_string())
+                            }
+                            _ => error.to_string(),
+                        };
+                        EVMError::Transaction(TempoInvalidTransaction::KeychainPrecompileError(
+                            reason,
+                        ))
+                    }
+                });
+            }
             Err(EVMError::Custom(format!(
                 "key authorization failed: {error}"
             )))
@@ -1508,6 +1573,9 @@ const fn signature_type_to_tempo(
         crate::tempo::fee_payer::SignatureType::Secp256k1 => TempoSigType::Secp256k1,
         crate::tempo::fee_payer::SignatureType::P256 => TempoSigType::P256,
         crate::tempo::fee_payer::SignatureType::WebAuthn => TempoSigType::WebAuthn,
+        crate::tempo::fee_payer::SignatureType::ConfigurableAccount => {
+            TempoSigType::ConfigurableAccount
+        }
     }
 }
 
@@ -1602,6 +1670,12 @@ fn execute_multi_call<DB: Database, INSP>(
     let mut final_result: Option<FrameResult> = None;
 
     for call in &calls {
+        // The v1.19 handler prewarms each target before entering its frame.
+        if evm.ctx().cfg.spec.is_t14() {
+            if let Some(target) = call.to.to() {
+                evm.ctx_mut().journal_mut().load_account(*target)?;
+            }
+        }
         {
             let tx = &mut evm.ctx_mut().tx;
             tx.base.kind = call.to;
@@ -1843,12 +1917,13 @@ fn validate_aa_initial_tx_gas<DB: Database, INSP>(
     // A CREATE using a non-zero nonce key does not consume the protocol nonce
     // until frame creation. A caller whose protocol nonce is still zero therefore
     // incurs the fresh-account surcharge in addition to the 2D nonce charge.
-    if !nonce_key.is_zero()
-        && tempo_fields
-            .aa_calls
-            .first()
-            .is_some_and(|call| call.to.is_create())
-    {
+    let first_create = tempo_fields
+        .aa_calls
+        .first()
+        .is_some_and(|c| c.to.is_create());
+    let extra = configurable::role_and_target_gas(evm)?;
+    batch_gas.initial_regular_gas = batch_gas.initial_regular_gas.saturating_add(extra);
+    if !nonce_key.is_zero() && first_create {
         let caller = evm.ctx().tx.base.caller;
         let protocol_nonce = evm
             .ctx_mut()
@@ -1887,38 +1962,21 @@ fn validate_aa_initial_tx_gas<DB: Database, INSP>(
 /// Additional gas for a primitive signature type (beyond base 21k).
 /// Ported from Tempo writer: `primitive_signature_verification_gas`.
 #[inline]
-fn primitive_sig_gas(sig_type: TempoSigType, webauthn_data_size: usize) -> u64 {
-    use revm::context_interface::cfg::gas::get_tokens_in_calldata_istanbul;
-
+fn primitive_sig_gas(
+    sig_type: TempoSigType,
+    webauthn_data_size: usize,
+    hardfork: TempoHardfork,
+) -> u64 {
     match sig_type {
-        TempoSigType::Secp256k1 => 0,
+        TempoSigType::Secp256k1 | TempoSigType::ConfigurableAccount => 0,
         TempoSigType::P256 => P256_VERIFY_GAS,
         TempoSigType::WebAuthn => {
-            // Construct mock WebAuthn data matching writer's create_mock_primitive_signature.
-            // Structure: 37 bytes authenticator data (mostly zeros) + clientDataJSON (ASCII text).
-            // This ensures token counting matches writer exactly.
-            const AUTH_DATA_SIZE: usize = 37;
-            const BASE_CLIENT_JSON: &str =
-                r#"{"type":"webauthn.get","challenge":"","origin":""}"#;
-            const MIN_SIZE: usize = AUTH_DATA_SIZE + BASE_CLIENT_JSON.len(); // 87
-
-            let size = webauthn_data_size.max(MIN_SIZE);
-            let mut mock_data = vec![0u8; AUTH_DATA_SIZE];
-            mock_data[32] = 0x01; // UP flag
-
-            let additional = size.saturating_sub(MIN_SIZE);
-            let client_json = if additional > 0 {
-                format!(
-                    r#"{{"type":"webauthn.get","challenge":"","origin":"{}"}}"#,
-                    "x".repeat(additional)
-                )
-            } else {
-                BASE_CLIENT_JSON.to_string()
-            };
-            mock_data.extend_from_slice(client_json.as_bytes());
-
-            let tokens = get_tokens_in_calldata_istanbul(&mock_data);
-            P256_VERIFY_GAS + tokens * gas_params_tx_token_cost()
+            // The RPC template contains 37 authenticator bytes and nonzero client JSON.
+            // v1.19 prices every authenticator byte as nonzero; older fixtures use 36 zeros.
+            const CLIENT_JSON: &str = r#"{"type":"webauthn.get","challenge":"","origin":""}"#;
+            let size = webauthn_data_size.max(37 + CLIENT_JSON.len()) as u64;
+            let zero_bytes = if hardfork.is_t14() { 0 } else { 36 };
+            P256_VERIFY_GAS + (4 * size - 3 * zero_bytes) * gas_params_tx_token_cost()
         }
     }
 }
@@ -1952,8 +2010,15 @@ fn gas_params_tx_token_cost() -> u64 {
 
 /// Gas for AA transaction signature (may include Keychain overhead).
 #[inline]
-fn tempo_sig_gas(fields: &TempoTxFields) -> u64 {
-    let base = primitive_sig_gas(fields.sig_type, fields.webauthn_data_size);
+fn tempo_sig_gas(fields: &TempoTxFields, hardfork: TempoHardfork) -> u64 {
+    let base = fields.configurable_signature.as_ref().map_or_else(
+        || primitive_sig_gas(fields.sig_type, fields.webauthn_data_size, hardfork),
+        |signature| {
+            signature
+                .intrinsic_verification_gas()
+                .expect("bounded quorum")
+        },
+    );
     if fields.is_keychain {
         base + KEYCHAIN_VALIDATION_GAS
     } else {
@@ -2126,12 +2191,14 @@ fn calculate_aa_batch_intrinsic_gas<DB: Database, INSP>(
     gas.initial_regular_gas += gas_params.tx_base_stipend();
 
     // 2. Signature verification gas.
-    gas.initial_regular_gas += tempo_sig_gas(fields);
+    gas.initial_regular_gas += tempo_sig_gas(fields, hardfork);
 
     // 3. Per-call cold account access.
     let cold_account_cost =
         gas_params.warm_storage_read_cost() + gas_params.cold_account_additional_cost();
-    gas.initial_regular_gas += cold_account_cost * calls.len().saturating_sub(1) as u64;
+    if !hardfork.is_t14() {
+        gas.initial_regular_gas += cold_account_cost * calls.len().saturating_sub(1) as u64;
+    }
 
     // 4. Authorization list costs (tempo_authorization_list only, same as writer).
     // Writer uses aa_env.tempo_authorization_list for ALL auth costs in AA path,
@@ -2148,7 +2215,7 @@ fn calculate_aa_batch_intrinsic_gas<DB: Database, INSP>(
                 TempoSignature::Keychain(signature) => &signature.signature,
             })
         } else {
-            primitive_sig_gas(auth.sig_type, 0)
+            primitive_sig_gas(auth.sig_type, 0, hardfork)
         };
         gas.initial_regular_gas += if auth.is_keychain {
             auth_sig_gas + KEYCHAIN_VALIDATION_GAS
@@ -2165,8 +2232,16 @@ fn calculate_aa_batch_intrinsic_gas<DB: Database, INSP>(
     // signature, so it keeps the mock WebAuthn size.
     if let Some(ka) = &fields.key_auth {
         let ka_sig_gas = ka.signed_authorization.as_ref().map_or_else(
-            || primitive_sig_gas(ka.sig_type, 0),
-            |signed| primitive_signature_gas(&signed.signature),
+            || primitive_sig_gas(ka.sig_type, 0, hardfork),
+            |signed| match &signed.signature {
+                crate::tempo::fee_payer::GrantSignature::Primitive(signature) => {
+                    primitive_signature_gas(signature)
+                }
+                crate::tempo::fee_payer::GrantSignature::Configurable(sig)
+                | crate::tempo::fee_payer::GrantSignature::Simulated(sig) => {
+                    sig.intrinsic_verification_gas().expect("bounded quorum")
+                }
+            },
         );
         gas.initial_regular_gas +=
             key_auth_gas(
@@ -2678,6 +2753,7 @@ mod tests {
                 stateful_simulation_replay_id: None,
                 unique_tx_identifier: None,
                 gas_estimation: false,
+                pending_sponsor: None,
             }
         };
         let spend_logs = |result: &revm::context::result::ExecutionResult| {
@@ -2760,6 +2836,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: Some(replay_hash),
             gas_estimation: false,
+            pending_sponsor: None,
         }
     }
 
@@ -2796,7 +2873,8 @@ mod tests {
                     encoded.y().expect("P256 public key has y"),
                 ),
                 pre_hash: false,
-            }),
+            })
+            .into(),
         }
     }
 
@@ -2861,7 +2939,8 @@ mod tests {
                             Signature::new(U256::ONE, high_s, true)
                         } else {
                             low
-                        }),
+                        })
+                        .into(),
                     }),
                     ..Default::default()
                 }),
@@ -4068,6 +4147,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         }
     }
 
@@ -4090,6 +4170,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
         let result = evm.transact(tx);
         let err = result.unwrap_err().to_string();
@@ -4170,6 +4251,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
         let result = evm.transact(tx);
         let err = result.unwrap_err().to_string();
@@ -4468,6 +4550,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
         let error = evm.transact(tx).unwrap_err();
         assert!(
@@ -4922,6 +5005,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
         // System tx should pass validate_env (though execution may fail later)
         // We only check it doesn't fail at the validate_env step.
@@ -5093,7 +5177,8 @@ mod tests {
                 pub_key_x: B256::ZERO,
                 pub_key_y: B256::ZERO,
                 webauthn_data: webauthn_data.into(),
-            }),
+            })
+            .into(),
         };
         let fields = |signed_authorization| TempoTxFields {
             aa_calls: vec![TempoCall {
@@ -5120,7 +5205,8 @@ mod tests {
             let real = intrinsic(&fields(Some(signed.clone())));
             assert_eq!(
                 real - legacy,
-                P256_VERIFY_GAS + tokens * 4 - primitive_sig_gas(TempoSigType::WebAuthn, 0),
+                P256_VERIFY_GAS + tokens * 4
+                    - primitive_sig_gas(TempoSigType::WebAuthn, 0, TempoHardfork::T13),
                 "{hardfork:?}"
             );
         }
@@ -5285,7 +5371,7 @@ mod tests {
     ) -> u64 {
         const BUFFER: u64 = 2_000;
         let gp = gas_params_for(hf);
-        let sig_gas = ECRECOVER_GAS + primitive_sig_gas(sig_type, 0);
+        let sig_gas = ECRECOVER_GAS + primitive_sig_gas(sig_type, 0, TempoHardfork::T13);
         let mut sstore_cost = gp.get(GasId::sstore_set_without_load_cost());
         if hf.is_t7() {
             sstore_cost += 245_000;
@@ -5298,7 +5384,7 @@ mod tests {
     fn key_auth_gas_pre_t1b_uses_heuristic() {
         let gp = gas_params_for(TempoHardfork::T1A);
         let g = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             2,
             &ScopeCounts::default(),
             false,
@@ -5314,7 +5400,7 @@ mod tests {
     #[test]
     fn key_auth_gas_t1b_uses_precise_sstore() {
         let g = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             2,
             &ScopeCounts::default(),
             false,
@@ -5329,7 +5415,7 @@ mod tests {
     #[test]
     fn key_auth_gas_t2_matches_t1b_formula() {
         let g = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             3,
             &ScopeCounts::default(),
             false,
@@ -5345,7 +5431,7 @@ mod tests {
     fn key_auth_gas_t3_doubles_limit_slots() {
         // T3 stores 2 slots per spending limit; no scopes -> scope_slots = 0.
         let g = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             2,
             &ScopeCounts::default(),
             false,
@@ -5361,7 +5447,7 @@ mod tests {
     fn key_auth_gas_t4_adds_base_scope_gas() {
         // T4, no scope tree -> scope_slots = 0, extra_gas = BASE_SCOPE_GAS.
         let g = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             2,
             &ScopeCounts::default(),
             false,
@@ -5382,7 +5468,7 @@ mod tests {
     fn key_auth_gas_t7_restores_creditable_sstore_cost() {
         let gas = |hardfork| {
             key_auth_gas(
-                primitive_sig_gas(TempoSigType::Secp256k1, 0),
+                primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
                 2,
                 &ScopeCounts::default(),
                 false,
@@ -5405,7 +5491,7 @@ mod tests {
             TempoHardfork::T4,
         ] {
             let g = key_auth_gas(
-                primitive_sig_gas(TempoSigType::Secp256k1, 0),
+                primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
                 0,
                 &ScopeCounts::default(),
                 false,
@@ -5533,7 +5619,7 @@ mod tests {
             recipients: 1,
         };
         let g = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             0,
             &s,
             false,
@@ -5544,7 +5630,8 @@ mod tests {
         // Expected = T4 baseline (limit_slots=0, scope_slots=10) + extra_gas.
         // = sig + sload + sstore*(1 + 0 + 10) + BUFFER + extra_gas
         let gp = gas_params_for(TempoHardfork::T4);
-        let sig_gas = ECRECOVER_GAS + primitive_sig_gas(TempoSigType::Secp256k1, 0);
+        let sig_gas =
+            ECRECOVER_GAS + primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13);
         let sstore = gp.get(GasId::sstore_set_without_load_cost());
         let sload = gp.warm_storage_read_cost() + gp.cold_storage_additional_cost();
         let extra = BASE_SCOPE_GAS + 1 * TARGET_SCOPE_GAS + 1 * SELECTOR_SCOPE_GAS + 1 * RECIPIENT_SCOPE_GAS;
@@ -5557,7 +5644,7 @@ mod tests {
         let hardfork = TempoHardfork::T5;
         let gas_params = gas_params_for(hardfork);
         let without = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             0,
             &ScopeCounts::default(),
             false,
@@ -5566,7 +5653,7 @@ mod tests {
             hardfork,
         );
         let with = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             0,
             &ScopeCounts::default(),
             true,
@@ -5584,7 +5671,7 @@ mod tests {
         let hardfork = TempoHardfork::T6;
         let gas_params = gas_params_for(hardfork);
         let regular = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             0,
             &ScopeCounts::default(),
             false,
@@ -5593,7 +5680,7 @@ mod tests {
             hardfork,
         );
         let admin = key_auth_gas(
-            primitive_sig_gas(TempoSigType::Secp256k1, 0),
+            primitive_sig_gas(TempoSigType::Secp256k1, 0, TempoHardfork::T13),
             0,
             &ScopeCounts::default(),
             false,

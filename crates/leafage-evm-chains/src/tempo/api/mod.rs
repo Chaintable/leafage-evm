@@ -75,6 +75,7 @@ impl<DB: Database> PrecompileProvider<TempoContext<DB>> for TempoPrecompiles {
     }
 }
 
+mod configurable_account;
 mod exec;
 mod storage_credits;
 
@@ -108,6 +109,12 @@ pub enum TempoInvalidTransaction {
     KeyAuthorizationChainIdMismatch { expected: u64, got: u64 },
     /// Tempo transaction call-list validation failed.
     CallsValidation(&'static str),
+    /// Stateful validation failed for a configurable signing role.
+    ConfigurableAccount(String),
+    /// An inline grant was rejected by the keychain precompile.
+    KeychainPrecompileError(String),
+    /// The fee payer of a sponsored request cannot be recovered.
+    FeePayerSignatureRecoveryFailed,
 }
 
 impl From<revm::context::result::InvalidTransaction> for TempoInvalidTransaction {
@@ -119,6 +126,9 @@ impl From<revm::context::result::InvalidTransaction> for TempoInvalidTransaction
 impl core::fmt::Display for TempoInvalidTransaction {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::ConfigurableAccount(reason) => f.write_str(reason),
+            Self::KeychainPrecompileError(reason) => write!(f, "keychain precompile error: {reason}"),
+            Self::FeePayerSignatureRecoveryFailed => f.write_str("fee payer signature recovery failed"),
             Self::EthInvalidTransaction(error) => error.fmt(f),
             Self::FeeTokenNotTip20 { address } => write!(
                 f,
@@ -182,6 +192,16 @@ pub struct TempoEvm<DB: revm::database::Database, I> {
         EthFrame,
     >,
     pub inspect: bool,
+    /// Events of accounts registered by the handler before the first call frame.
+    registration_logs: Vec<alloy::primitives::Log>,
+}
+
+impl<DB: revm::database::Database, I> TempoEvm<DB, I> {
+    /// Registration events of the last transaction. The handler emits them outside
+    /// any call frame, so an inspector does not observe them.
+    pub fn registration_logs(&self) -> &[alloy::primitives::Log] {
+        &self.registration_logs
+    }
 }
 
 impl<DB: Database, I> TempoEvm<DB, I> {
@@ -195,7 +215,7 @@ impl<DB: Database, I> TempoEvm<DB, I> {
         // Derive the active hardfork from block timestamp first so precompile
         // registration can hardfork-gate T3+ precompiles correctly.
         let timestamp = env.block_env.timestamp.saturating_to::<u64>();
-        let hardfork = TempoHardfork::from_timestamp(timestamp);
+        let hardfork = TempoHardfork::for_chain(env.cfg_env.chain_id, timestamp);
 
         let mut precompiles =
             PrecompilesMap::from_static(Precompiles::new(ethereum_precompile_spec(hardfork)));
@@ -233,6 +253,13 @@ impl<DB: Database, I> TempoEvm<DB, I> {
 
         // Build instruction table with MILLIS_TIMESTAMP opcode for pre-T1C archive mode.
         let mut instructions = EthInstructions::new_mainnet_with_spec(spec);
+        if hardfork.is_t14() {
+            instructions.insert_instruction(
+                0xef,
+                Instruction::new(configurable_account::marker::<DB>),
+                0,
+            );
+        }
         if hardfork.is_t7() {
             // SSTORE keeps its zero static gas; the hook charges it dynamically.
             instructions.insert_instruction(
@@ -285,6 +312,7 @@ impl<DB: Database, I> TempoEvm<DB, I> {
                 frame_stack: Default::default(),
             },
             inspect,
+            registration_logs: Vec::new(),
         }
     }
 }
@@ -443,6 +471,138 @@ mod tests {
         block_env.timestamp = revm::primitives::U256::from(timestamp);
         block_env.gas_limit = 100_000_000;
         EvmEnv::new(cfg, block_env)
+    }
+
+    #[test]
+    fn t14_marker_dispatch_requires_live_commitment() {
+        use crate::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
+        use alloy::{
+            primitives::{Bytes, TxKind, B256},
+            sol_types::SolCall,
+        };
+        use revm::{
+            database::in_memory_db::CacheDB,
+            state::{AccountInfo, Bytecode},
+        };
+        use tempo_contracts::precompiles::configurable_account::IConfigurableAccountShim as Shim;
+        let account = Address::repeat_byte(0x45);
+        let code = Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            account,
+            AccountInfo {
+                code_hash: code.hash_slow(),
+                code: Some(code),
+                ..Default::default()
+            },
+        );
+        let data = Shim::onERC721ReceivedCall {
+            operator: Address::ZERO,
+            from: Address::ZERO,
+            tokenId: Default::default(),
+            data: Bytes::new(),
+        }
+        .abi_encode();
+        let tx = TempoTxEnv {
+            base: revm::context::TxEnv {
+                caller: Address::repeat_byte(0xc1),
+                kind: TxKind::Call(account),
+                gas_limit: 10_000_000,
+                chain_id: Some(4217),
+                data: data.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let magic = Shim::onERC721ReceivedCall::abi_encode_returns(
+            &Shim::onERC721ReceivedCall::SELECTOR.into(),
+        );
+        for (timestamp, value, active) in [
+            (1796741999, B256::repeat_byte(1), false),
+            (1796742000, B256::ZERO, false),
+            (1796742000, B256::repeat_byte(1), true),
+        ] {
+            let mut db = db.clone();
+            db.insert_account_storage(
+                CONFIGURABLE_ACCOUNT_ADDRESS,
+                commitment::slot(account),
+                value.into(),
+            )
+            .unwrap();
+            let mut evm = TempoEvm::new(make_env(timestamp), db, NoOpInspector, false);
+            let result = evm.transact(tx.clone()).unwrap().result;
+            assert_eq!(result.is_success(), active, "{result:?}");
+            if active {
+                assert_eq!(result.into_output().unwrap().as_ref(), magic);
+            }
+        }
+    }
+
+    /// A migration is part of the batch: a later failing call reverts it, and a
+    /// committed one is visible to the next transaction.
+    #[test]
+    fn t14_migration_follows_the_batch_and_later_transactions() {
+        use crate::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS, tx::TempoCall};
+        use alloy::primitives::{Bytes, TxKind, U256};
+        use alloy::sol_types::SolCall;
+        use revm::{
+            database::in_memory_db::CacheDB,
+            state::{AccountInfo, Bytecode},
+            DatabaseCommit, DatabaseRef,
+        };
+        use tempo_contracts::precompiles::IConfigurableAccount;
+
+        let caller = Address::repeat_byte(0x61);
+        let reject = Address::repeat_byte(0x72);
+        let mut db = CacheDB::new(EmptyDB::default());
+        let reject_code = Bytecode::new_legacy(Bytes::from_static(&[0x5f, 0x5f, 0xfd]));
+        db.insert_account_info(
+            reject,
+            AccountInfo {
+                code_hash: reject_code.hash_slow(),
+                code: Some(reject_code),
+                ..Default::default()
+            },
+        );
+        let upgrade = TempoCall {
+            to: TxKind::Call(CONFIGURABLE_ACCOUNT_ADDRESS),
+            value: U256::ZERO,
+            input: IConfigurableAccount::upgradeAccountCall {
+                threshold: 1,
+                owners: vec![IConfigurableAccount::ConfigurableAccountOwner {
+                    owner: Address::repeat_byte(0x81),
+                    weight: 1,
+                }],
+            }
+            .abi_encode()
+            .into(),
+        };
+        let stored = |db: &CacheDB<EmptyDB>| {
+            db.storage_ref(CONFIGURABLE_ACCOUNT_ADDRESS, commitment::slot(caller))
+                .unwrap()
+        };
+        let mut run = |db: &mut CacheDB<EmptyDB>, calls: Vec<TempoCall>| {
+            let nonce = db.load_account(caller).unwrap().info.nonce;
+            let mut tx = make_aa_tx(calls, nonce, U256::ZERO, 10_000_000);
+            tx.base.caller = caller;
+            let mut evm = TempoEvm::new(make_env_aa(1796742000), db.clone(), NoOpInspector, false);
+            let outcome = evm.transact(tx).unwrap();
+            db.commit(outcome.state);
+            outcome.result
+        };
+
+        let reverted = TempoCall {
+            to: TxKind::Call(reject),
+            value: U256::ZERO,
+            input: Bytes::new(),
+        };
+        assert!(!run(&mut db, vec![upgrade.clone(), reverted]).is_success());
+        assert!(stored(&db).is_zero());
+
+        assert!(run(&mut db, vec![upgrade.clone()]).is_success());
+        assert!(!stored(&db).is_zero());
+        // The committed migration installed the marker, so a second one fails.
+        assert!(!run(&mut db, vec![upgrade]).is_success());
     }
 
     // ==================== TIP-1000 Gas Parameter Tests ====================
@@ -704,6 +864,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
 
         // Pre-T1A
@@ -773,6 +934,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         }
     }
 
@@ -1364,6 +1526,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
 
         let mut pre_t4_evm = TempoEvm::new(
@@ -1834,6 +1997,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
 
         let mut evm = TempoEvm::new(
@@ -1921,6 +2085,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
 
         let mut evm_1 = TempoEvm::new(
@@ -1982,6 +2147,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
 
         // WITHOUT pre-warm: normal T2 execution

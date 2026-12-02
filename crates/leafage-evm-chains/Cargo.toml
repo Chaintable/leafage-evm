@@ -8,6 +8,7 @@ license.workspace = true
 exclude.workspace = true
 
 [dependencies]
+tempo-primitives.workspace = true
 alloy = { workspace = true, features = ["rpc-types-trace", "getrandom"] }
 alloy-rlp.workspace = true
 alloy-rlp-derive.workspace = true

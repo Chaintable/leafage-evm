@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.96"
 authors = ["leafage-evm Contributors"]
 license = "MIT OR Apache-2.0"
 exclude = ["benches/", "tests/"]
@@ -100,9 +100,10 @@ alloy-sol-types = "1.7.3"
 # alloy-contract 的 Rust 代码没直接 use，但 `sol!` 宏展开会生成 alloy_contract::* 的引用。
 alloy-contract = "2.5.0"
 
-# Protocol definitions from the official tempo/v1.17.0 (T13) release; crates.io only has 1.11.0.
-tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "55a96bad10cb3e171f1b28dfd6e21bea957df0e4", default-features = false, features = ["std"] }
-tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "55a96bad10cb3e171f1b28dfd6e21bea957df0e4", default-features = false, features = ["std"] }
+# Protocol definitions from the official tempo/v1.19.0 (T14) release; crates.io only has 1.11.0.
+tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "697ea978e6a1914b2740365b293b890f865b9f57", default-features = false, features = ["std", "serde"] }
+tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "697ea978e6a1914b2740365b293b890f865b9f57", default-features = false, features = ["std"] }
+tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "697ea978e6a1914b2740365b293b890f865b9f57", default-features = false, features = ["std"] }
 
 # op（仅供 vendored op-revm 使用）
 op-alloy-consensus = { version = "2.0.0", default-features = false }
