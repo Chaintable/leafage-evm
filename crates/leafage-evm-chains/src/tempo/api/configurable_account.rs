@@ -67,7 +67,20 @@ pub(super) fn marker<DB: Database>(
         .input
         .bytecode_address
         .ok_or(InstructionResult::OpcodeNotFound)?;
-    let stored = commitment::read(&mut alloy_evm::EvmInternals::from_context(ctx.host), source);
+    let stored = {
+        let mut internals = alloy_evm::EvmInternals::from_context(ctx.host);
+        // revm keeps the delegating account as the bytecode address; the code runs from its delegate.
+        internals
+            .load_account_code(source)
+            .map(|account| {
+                account
+                    .data
+                    .code()
+                    .and_then(|code| code.eip7702_address())
+                    .unwrap_or(source)
+            })
+            .and_then(|source| commitment::read(&mut internals, source))
+    };
     match stored {
         Ok(value) if value.is_zero() => return Err(InstructionResult::OpcodeNotFound),
         Err(error) => {

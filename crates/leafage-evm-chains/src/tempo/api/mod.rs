@@ -538,6 +538,143 @@ mod tests {
         }
     }
 
+    /// The marker checks the account whose code runs, which for an EIP-7702
+    /// delegation is the delegate.
+    #[test]
+    fn t14_marker_dispatch_follows_delegation() {
+        use crate::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
+        use alloy::{
+            primitives::{Bytes, TxKind, B256},
+            sol_types::SolCall,
+        };
+        use revm::{
+            database::in_memory_db::CacheDB,
+            state::{AccountInfo, Bytecode},
+        };
+        use tempo_contracts::precompiles::configurable_account::IConfigurableAccountShim as Shim;
+        let delegate = Address::repeat_byte(0x45);
+        let delegator = Address::repeat_byte(0x46);
+        let mut db = CacheDB::new(EmptyDB::default());
+        for (address, code) in [
+            (delegate, Bytecode::new_legacy(Bytes::from_static(&[0xef]))),
+            (delegator, Bytecode::new_eip7702(delegate)),
+        ] {
+            db.insert_account_info(
+                address,
+                AccountInfo {
+                    code_hash: code.hash_slow(),
+                    code: Some(code),
+                    ..Default::default()
+                },
+            );
+        }
+        db.insert_account_storage(
+            CONFIGURABLE_ACCOUNT_ADDRESS,
+            commitment::slot(delegate),
+            B256::repeat_byte(1).into(),
+        )
+        .unwrap();
+        let tx = TempoTxEnv {
+            base: revm::context::TxEnv {
+                caller: Address::repeat_byte(0xc1),
+                kind: TxKind::Call(delegator),
+                gas_limit: 10_000_000,
+                chain_id: Some(4217),
+                data: Shim::onERC721ReceivedCall {
+                    operator: Address::ZERO,
+                    from: Address::ZERO,
+                    tokenId: Default::default(),
+                    data: Bytes::new(),
+                }
+                .abi_encode()
+                .into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut evm = TempoEvm::new(make_env(1796742000), db, NoOpInspector, false);
+        let result = evm.transact(tx).unwrap().result;
+        assert_eq!(
+            result.into_output().unwrap().as_ref(),
+            Shim::onERC721ReceivedCall::abi_encode_returns(
+                &Shim::onERC721ReceivedCall::SELECTOR.into(),
+            )
+        );
+    }
+
+    /// Reading the sender's commitment during validation leaves the precompile
+    /// account cold, as it is natively.
+    #[test]
+    fn t14_commitment_read_keeps_precompile_cold() {
+        use crate::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS;
+        use alloy::primitives::{Bytes, TxKind, U256};
+        use revm::{
+            database::in_memory_db::CacheDB,
+            state::{AccountInfo, Bytecode},
+        };
+        let probe = Address::repeat_byte(0x47);
+        // Returns the gas spent by PUSH20 0xAACC.., EXTCODESIZE, POP and GAS.
+        let mut code = vec![0x5a, 0x73];
+        code.extend_from_slice(CONFIGURABLE_ACCOUNT_ADDRESS.as_slice());
+        code.extend_from_slice(&[
+            0x3b, 0x50, 0x5a, 0x90, 0x03, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        ]);
+        let mut db = CacheDB::new(EmptyDB::default());
+        for (address, code) in [
+            (probe, Bytecode::new_legacy(Bytes::from(code))),
+            (
+                CONFIGURABLE_ACCOUNT_ADDRESS,
+                Bytecode::new_legacy(Bytes::from_static(&[0xef])),
+            ),
+        ] {
+            db.insert_account_info(
+                address,
+                AccountInfo {
+                    code_hash: code.hash_slow(),
+                    code: Some(code),
+                    ..Default::default()
+                },
+            );
+        }
+        let tx = TempoTxEnv {
+            base: revm::context::TxEnv {
+                caller: Address::repeat_byte(0xc1),
+                kind: TxKind::Call(probe),
+                gas_limit: 10_000_000,
+                chain_id: Some(4217),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut evm = TempoEvm::new(make_env(1796742000), db, NoOpInspector, false);
+        let output = evm.transact(tx).unwrap().result.into_output().unwrap();
+        assert_eq!(U256::from_be_slice(&output), U256::from(3 + 2_600 + 2 + 2));
+    }
+
+    /// An estimate shaped like a system transaction is still validated.
+    #[test]
+    fn t14_zero_gas_estimate_is_not_a_system_transaction() {
+        use alloy::primitives::TxKind;
+        let mut tx = TempoTxEnv {
+            base: revm::context::TxEnv {
+                kind: TxKind::Call(Address::repeat_byte(0x47)),
+                gas_limit: 0,
+                chain_id: Some(4217),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut evm = TempoEvm::new(
+            make_env(1796742000),
+            EmptyDB::default(),
+            NoOpInspector,
+            false,
+        );
+        assert!(evm.transact(tx.clone()).is_ok());
+        tx.gas_estimation = true;
+        assert!(evm.transact(tx).is_err());
+    }
+
     /// A migration is part of the batch: a later failing call reverts it, and a
     /// committed one is visible to the next transaction.
     #[test]

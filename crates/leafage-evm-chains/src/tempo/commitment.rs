@@ -32,11 +32,9 @@ pub fn slot(account: Address) -> U256 {
 }
 
 pub fn read(internals: &mut EvmInternals<'_>, account: Address) -> Result<B256, EvmInternalsError> {
-    internals.load_account(ADDRESS)?;
-    LOADING.set(Some(account));
-    let value = internals.sload(ADDRESS, slot(account));
-    LOADING.set(None);
-    Ok(value?.data.into())
+    access(internals, account, |internals| {
+        Ok(internals.sload(ADDRESS, slot(account))?.data.into())
+    })
 }
 
 pub fn write(
@@ -44,10 +42,45 @@ pub fn write(
     account: Address,
     value: B256,
 ) -> Result<(), EvmInternalsError> {
-    // A touched account is committed with its storage.
-    internals.touch_account(ADDRESS)?;
-    internals.sstore(ADDRESS, slot(account), value.into())?;
-    Ok(())
+    access(internals, account, |internals| {
+        // A touched account is committed with its storage.
+        internals.touch_account(ADDRESS)?;
+        internals.sstore(ADDRESS, slot(account), value.into())?;
+        Ok(())
+    })
+}
+
+/// Runs `f` with `account`'s slot loadable. Natively the commitment is an account
+/// field, so the access leaves the precompile account cold if it was.
+fn access<T>(
+    internals: &mut EvmInternals<'_>,
+    account: Address,
+    f: impl FnOnce(&mut EvmInternals<'_>) -> Result<T, EvmInternalsError>,
+) -> Result<T, EvmInternalsError> {
+    let was_cold = internals.load_account_mut(ADDRESS)?.is_cold;
+    let result = {
+        let _loading = Loading::new(account);
+        f(internals)
+    };
+    if was_cold {
+        internals.load_account_mut(ADDRESS)?.data.unsafe_mark_cold();
+    }
+    result
+}
+
+struct Loading;
+
+impl Loading {
+    fn new(account: Address) -> Self {
+        LOADING.set(Some(account));
+        Self
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        LOADING.set(None);
+    }
 }
 
 /// The writer's slot key for a state read of `(address_hash, _)` issued by [`read`].
@@ -55,7 +88,7 @@ pub fn projected_key(address_hash: B256) -> Option<B256> {
     if address_hash != ADDRESS_HASH {
         return None;
     }
-    LOADING.take().map(keccak256)
+    LOADING.get().map(keccak256)
 }
 
 #[cfg(test)]

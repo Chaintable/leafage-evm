@@ -272,7 +272,7 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
         }
 
         // Tempo system transactions (from=0x0, gas_limit=0) skip all validation.
-        if evm.ctx().tx.base.caller.is_zero() && evm.ctx().tx.base.gas_limit == 0 {
+        if is_system_tx(&evm.ctx().tx) {
             return Ok(());
         }
 
@@ -396,7 +396,7 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
         // Tempo system transactions (from=0x0, gas_limit=0) skip intrinsic gas validation.
         // Writer handles these in apply_pre_execution_changes with unlimited gas.
         // Leafage may encounter them in simulateTransactions when replaying block traces.
-        if evm.ctx().tx.base.caller.is_zero() && evm.ctx().tx.base.gas_limit == 0 {
+        if is_system_tx(&evm.ctx().tx) {
             return Ok(InitialAndFloorGas::default());
         }
 
@@ -1577,6 +1577,12 @@ const fn signature_type_to_tempo(
             TempoSigType::ConfigurableAccount
         }
     }
+}
+
+/// Tempo system transactions (from=0x0, gas_limit=0). An estimate can reach that shape
+/// after its reserved sponsor access is deducted, and is still validated.
+fn is_system_tx(tx: &TempoTxEnv) -> bool {
+    tx.base.caller.is_zero() && tx.base.gas_limit == 0 && !tx.gas_estimation
 }
 
 /// Builds the out-of-gas result for a transaction whose intrinsic gas ended up
