@@ -4142,6 +4142,149 @@ mod tests {
     // ==================== apply_eip7702_auth_list test ====================
 
     #[test]
+    fn t14_7702_warms_authority_before_checking_effective_code() {
+        use crate::tempo::{commitment, tx::TempoAuthGas};
+        use alloy::primitives::B256;
+        use revm::context::either::Either;
+        use revm::context::transaction::{
+            Authorization, RecoveredAuthority, RecoveredAuthorization,
+        };
+        use revm::state::{AccountInfo, Bytecode};
+
+        let authority = Address::repeat_byte(0xaa);
+        let delegate = Address::repeat_byte(0xdd);
+        let _scope = commitment::enter(move |addr| {
+            Ok(if addr == authority {
+                B256::with_last_byte(1)
+            } else {
+                B256::ZERO
+            })
+        });
+        for aa in [false, true] {
+            // Empty effective code also covers a code override on a registered account.
+            for (chain, marker, warm, delegated) in [
+                (4217, true, true, false),
+                (4218, true, false, false),
+                (4217, false, true, true),
+            ] {
+                let mut evm = make_cached_evm_with_spec(TempoHardfork::T14);
+                let mut info = AccountInfo::default();
+                if marker {
+                    info = info.with_code(Bytecode::new_legacy(alloy::primitives::bytes!("ef")));
+                }
+                evm.inner.ctx.db_mut().insert_account_info(authority, info);
+                if aa {
+                    evm.inner.ctx.tx.tempo_fields = Some(TempoTxFields {
+                        auth_list: vec![TempoAuthGas {
+                            authority: Some(authority),
+                            delegate: Some(delegate),
+                            chain_id: Some(U256::from(chain)),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                } else {
+                    evm.inner.ctx.tx.base.tx_type = 4;
+                    let auth = RecoveredAuthorization::new_unchecked(
+                        Authorization {
+                            chain_id: U256::from(chain),
+                            address: delegate,
+                            nonce: 0,
+                        },
+                        RecoveredAuthority::Valid(authority),
+                    );
+                    evm.inner.ctx.tx.base.authorization_list = vec![Either::Right(auth)];
+                }
+                TempoHandler::new()
+                    .apply_eip7702_auth_list(&mut evm, &mut GasTracker::new(0, 0, 0))
+                    .unwrap();
+                let account = evm.inner.ctx.journal_mut().load_account(authority).unwrap();
+                assert_eq!(
+                    !account.is_cold, warm,
+                    "aa={aa}, chain={chain}, marker={marker}"
+                );
+                assert_eq!(
+                    account.data.info.code.as_ref().unwrap().is_eip7702(),
+                    delegated
+                );
+                assert_eq!(account.data.info.nonce, u64::from(delegated));
+            }
+        }
+    }
+
+    #[test]
+    fn t14_grant_gas_is_checked_before_first_registration() {
+        use crate::tempo::{
+            commitment,
+            fee_payer::{GrantSignature, SignedKeyAuthorization},
+            tx::{configurable::mock_quorum, TempoCall, TempoKeyAuthGas},
+        };
+        use alloy::primitives::B256;
+        use revm::context::result::InvalidTransaction;
+        let owner = Address::repeat_byte(0x11);
+        let witness: crate::tempo::tx::configurable::TempoQuorumWitness = serde_json::from_value(serde_json::json!({
+            "config": format!("0xf83ba0{}8001d7d694{}01", "00".repeat(32), alloy::hex::encode(owner)),
+            "approvals": [{"owner":owner, "keyType":"secp256k1"}]
+        })).unwrap();
+        let caller = crate::tempo::tx::configurable::decode_config(&witness.config)
+            .unwrap()
+            .derive_account()
+            .unwrap();
+        let sig = mock_quorum(&witness, caller).unwrap();
+        let _scope = commitment::enter(|_| Ok(B256::ZERO));
+        let mut evm = make_cached_evm_with_spec(TempoHardfork::T14);
+        let mut tx = TempoTxEnv::default();
+        tx.base.caller = caller;
+        tx.base.chain_id = Some(4217);
+        tx.base.kind = owner.into();
+        tx.base.gas_limit = 10_000_000;
+        tx.tempo_fields = Some(TempoTxFields {
+            aa_calls: vec![TempoCall {
+                to: owner.into(),
+                ..Default::default()
+            }],
+            configurable_signature: Some(sig.clone()),
+            ..Default::default()
+        });
+        evm.inner.ctx.tx = tx.clone();
+        let without_grant = validate_aa_initial_tx_gas(&mut evm)
+            .unwrap()
+            .initial_regular_gas;
+        tx.tempo_fields.as_mut().unwrap().key_auth = Some(TempoKeyAuthGas {
+            signed_authorization: Some(SignedKeyAuthorization {
+                authorization: serde_json::from_value(serde_json::json!({
+                    "chainId":"0x1079", "keyType":"secp256k1", "keyId":Address::repeat_byte(0x44)
+                }))
+                .unwrap(),
+                signature: GrantSignature::Simulated(sig.clone()),
+            }),
+            ..Default::default()
+        });
+        evm.inner.ctx.tx = tx.clone();
+        let intrinsic = validate_aa_initial_tx_gas(&mut evm)
+            .unwrap()
+            .initial_regular_gas;
+        assert!(intrinsic > without_grant);
+        tx.base.gas_limit = intrinsic - 1;
+        let mut evm = make_cached_evm_with_spec(TempoHardfork::T14);
+        let error = evm.transact(tx.clone()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EVMError::Transaction(TempoInvalidTransaction::EthInvalidTransaction(
+                    InvalidTransaction::CallGasCostMoreThanGasLimit { .. }
+                ))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(commitment::read(caller).unwrap(), B256::ZERO);
+        tx.base.gas_limit = 10_000_000;
+        let result = evm.transact(tx).unwrap();
+        assert!(result.result.is_success(), "{:?}", result.result);
+        assert_eq!(commitment::read(caller).unwrap(), sig.config_commitment());
+    }
+
+    #[test]
     fn test_apply_eip7702_auth_list_sets_delegation_code() {
         use crate::tempo::tx::{TempoAuthGas, TempoTxFields};
         use revm::database::in_memory_db::CacheDB;
