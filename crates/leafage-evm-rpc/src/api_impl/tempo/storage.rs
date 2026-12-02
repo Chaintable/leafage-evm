@@ -153,15 +153,3 @@ impl<D: BlockIndex + EvmStorageRead> BlockIndex for TempoStorage<D> {
         self.db.get_block_by_id_arc(id)
     }
 }
-
-#[cfg(test)]
-impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> TempoStorage<D> {
-    pub(in crate::api_impl::tempo) fn fixture(db: D, path: Option<std::path::PathBuf>) -> Self {
-        Self {
-            source: Source::open(path, 4217, db.clone()),
-            db,
-            accounts: None,
-            selected: None,
-        }
-    }
-}
