@@ -570,27 +570,11 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
 
         if !has_aa_authorizations {
             let handler = MainnetHandler::<Self::Evm, Self::Error, EthFrame>::default();
-            if !evm.ctx().cfg.spec.is_t14() || evm.ctx().tx.base.authorization_list.is_empty() {
-                return handler.apply_eip7702_auth_list(evm, gas);
-            }
-            use revm::context_interface::transaction::eip7702::AuthorizationTr;
-            let mut eligible = Vec::new();
-            for entry in &evm.ctx().tx.base.authorization_list {
-                if let Some(address) = entry.authority() {
-                    if !crate::tempo::commitment::read(address).map_err(EVMError::Custom)?.is_zero() {
-                        continue;
-                    }
-                }
-                eligible.push(entry.clone());
-            }
-            let original = std::mem::replace(&mut evm.ctx_mut().tx.base.authorization_list, eligible);
-            let result = handler.apply_eip7702_auth_list(evm, gas);
-            evm.ctx_mut().tx.base.authorization_list = original;
-            return result;
+            return handler.apply_eip7702_auth_list(evm, gas);
         }
 
         // Build delegation entries from auth_list items that have authority + delegate.
-        let mut delegations: Vec<TempoAuthDelegation> = evm
+        let delegations: Vec<TempoAuthDelegation> = evm
             .ctx()
             .tx
             .tempo_fields
@@ -617,18 +601,6 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
             .collect();
 
         let chain_id = evm.ctx().cfg.chain_id;
-        if evm.ctx().cfg.spec.is_t14() {
-            let mut eligible = Vec::with_capacity(delegations.len());
-            for entry in delegations {
-                if crate::tempo::commitment::read(entry.authority)
-                    .map_err(EVMError::Custom)?
-                    .is_zero()
-                {
-                    eligible.push(entry);
-                }
-            }
-            delegations = eligible;
-        }
         let refund_per_auth = evm.ctx().cfg.gas_params.tx_eip7702_auth_refund_regular();
 
         let refunded_accounts = revm::handler::pre_execution::apply_auth_list::<_, Self::Error>(
