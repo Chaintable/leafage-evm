@@ -1,6 +1,6 @@
 use super::{
     api::{TempoApiImpl, TempoEvmCustomConfig},
-    projection::Source,
+    projection,
 };
 use crate::api_impl::{core::Api, ApiImpl};
 use alloy::primitives::{Address, B256};
@@ -60,7 +60,7 @@ impl AccountStorage {
 pub(crate) struct TempoStorage<D: EvmStorageRead> {
     selected: Option<Arc<(Header, D::StateDB)>>,
     db: D,
-    source: Arc<Source<D>>,
+    chain_id: u64,
     // Present only on an execution request. state_at supplies the same view returned to the EVM.
     accounts: Option<Arc<OnceLock<Arc<AccountStorage>>>>,
 }
@@ -77,9 +77,8 @@ impl<D: EvmStorageRead> TempoStorage<D> {
 
 impl<D: EvmStorageRead + BlockIndex + Clone + Send + Sync + 'static> TempoStorage<D> {
     pub(super) fn open(chain_id: u64, db: D) -> Self {
-        let path = std::env::var_os("LEAFAGE_TEMPO_PROJECTION_MANIFEST").map(Into::into);
         Self {
-            source: Source::open(path, chain_id, db.clone()),
+            chain_id,
             db,
             accounts: None,
             selected: None,
@@ -130,9 +129,13 @@ impl<D: EvmStorageRead + BlockIndex + Send + Sync + 'static> EvmStorageRead for 
         };
         if let (Some(view), Some(cell)) = (&state, &self.accounts) {
             cell.get_or_init(|| {
-                let read = self.source.read_account(view.clone());
+                let state = view.clone();
+                let chain_id = self.chain_id;
                 let accounts = AccountStorage::new(move |header, address| {
-                    read(header, address).map_err(|err| err.to_string())
+                    if !TempoHardfork::for_chain(chain_id, header.timestamp).is_t14() {
+                        return Ok(B256::ZERO);
+                    }
+                    projection::read_account(&state, address).map_err(|err| format!("{err:#}"))
                 });
                 if let Some((header, _)) = self.selected.as_deref() {
                     accounts.select_block(header);
