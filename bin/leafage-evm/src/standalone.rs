@@ -49,6 +49,7 @@ pub struct Command {
         long,
         value_parser = [
             "mainnet",
+            "apertum",
             "hyper",
             "zksync",
             "arc",
@@ -656,6 +657,27 @@ impl Command {
             bail!("--forward-read-precompiles is only supported with --evm-type=hyper");
         }
         match evm_type.as_str() {
+            "apertum" => {
+                const APERTUM_CHAIN_ID: u64 = 2786;
+                if chain_id != APERTUM_CHAIN_ID {
+                    bail!(
+                        "apertum evm-type only supports --chain-cfg {APERTUM_CHAIN_ID}, got {chain_id}"
+                    );
+                }
+                if self.spec_id != u8::MAX {
+                    bail!(
+                        "apertum follows its on-chain hardfork schedule; --spec-id is not supported"
+                    );
+                }
+                let mut chain_cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+                chain_cfg.disable_balance_check = true;
+                chain_cfg.disable_eip3607 = true;
+                chain_cfg.disable_block_gas_limit = true;
+                chain_cfg.disable_base_fee = true;
+                chain_cfg.chain_id = chain_id;
+                chain_cfg.tx_gas_limit_cap = Some(gas_cap);
+                Ok(MultiChainCfgEnv::Mainnet(chain_cfg))
+            }
             "mainnet" => {
                 let spec = resolve_mainnet_spec(self.spec_id, MainnetSpecId::OSAKA, "mainnet")?;
                 let mut chain_cfg = CfgEnv::new_with_spec(spec);
@@ -1334,6 +1356,26 @@ mod chain_config_tests {
             panic!("expected OP configuration")
         };
         cfg
+    }
+
+    #[test]
+    fn apertum_selects_chain_scheduled_evm_rules() {
+        let parse = |args: &[&str]| {
+            Command::try_parse_from(
+                ["standalone", "--db-path=/unused", "--evm-type=apertum"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap()
+            .build_chain_cfg_env()
+        };
+        let MultiChainCfgEnv::Mainnet(cfg) = parse(&["--chain-cfg=2786"]).unwrap() else {
+            panic!("expected mainnet-compatible EVM configuration");
+        };
+        assert_eq!(cfg.chain_id, 2786);
+        assert_eq!(cfg.spec, MainnetSpecId::CANCUN);
+        assert!(parse(&["--chain-cfg=1"]).is_err());
+        assert!(parse(&["--chain-cfg=2786", "--spec-id=17"]).is_err());
     }
 
     #[test]
