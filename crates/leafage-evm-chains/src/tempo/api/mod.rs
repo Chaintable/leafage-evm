@@ -718,7 +718,7 @@ mod tests {
             db.storage_ref(CONFIGURABLE_ACCOUNT_ADDRESS, commitment::slot(caller))
                 .unwrap()
         };
-        let mut run = |db: &mut CacheDB<EmptyDB>, calls: Vec<TempoCall>| {
+        let run = |db: &mut CacheDB<EmptyDB>, calls: Vec<TempoCall>| {
             let nonce = db.load_account(caller).unwrap().info.nonce;
             let mut tx = make_aa_tx(calls, nonce, U256::ZERO, 10_000_000);
             tx.base.caller = caller;
@@ -1590,7 +1590,7 @@ mod tests {
         use crate::tempo::precompile::storage_types::StorageKey;
         use revm::bytecode::Bytecode;
         use revm::database::in_memory_db::CacheDB;
-        use revm::primitives::{keccak256, Address, Bytes, TxKind, U256};
+        use revm::primitives::{Address, Bytes, TxKind, U256};
         use revm::state::AccountInfo;
 
         // TIP20 pathUSD precompile address (token 0): 0x20c0...0000
@@ -1725,7 +1725,7 @@ mod tests {
         use crate::tempo::precompile::tip20::TIP20Token;
         use crate::tempo::precompile::TIP403_REGISTRY_ADDRESS;
         use revm::database::in_memory_db::CacheDB;
-        use revm::primitives::{keccak256, Address, U256};
+        use revm::primitives::{Address, U256};
 
         let tip20_addr = Address::new({
             let mut a = [0u8; 20];
@@ -1787,7 +1787,7 @@ mod tests {
         // policy_set[2][sender] = false (NOT whitelisted → denied)
         // Slot: keccak256(abi.encode(sender, keccak256(abi.encode(2, 2))))
         let policy_set_outer = U256::from(policy_id).mapping_slot(U256::from(2));
-        let policy_set_sender = sender.mapping_slot(policy_set_outer);
+        let _policy_set_sender = sender.mapping_slot(policy_set_outer);
         // Don't insert → default 0 = false = not in whitelist
 
         // policy_set[2][recipient] = true (whitelisted → authorized)
@@ -2259,10 +2259,8 @@ mod tests {
     #[test]
     fn test_t2_vcv2_warm_account_effect() {
         use crate::tempo::precompile::VALIDATOR_CONFIG_V2_ADDRESS;
-        use revm::bytecode::Bytecode;
         use revm::database::in_memory_db::CacheDB;
         use revm::primitives::{Address, Bytes, TxKind};
-        use revm::state::AccountInfo;
 
         let vcv2 = VALIDATOR_CONFIG_V2_ADDRESS;
         // owner() selector

@@ -16,7 +16,7 @@ use leafage_evm_chains::celo::l1::{
     estimate::{estimate, EstimateError},
     GINGERBREAD_BLOCK,
 };
-use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, EvmStorageWrapper};
+use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead};
 use leafage_evm_types::{
     block_env_from_block, BlockId, BlockNumberOrTag, BlockOverrides, Bytes, CallRequest,
     DebankBlockContext, DebankErrorCode, H256, U256,

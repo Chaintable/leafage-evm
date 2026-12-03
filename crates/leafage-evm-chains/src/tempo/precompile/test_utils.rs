@@ -125,10 +125,6 @@ impl TestStorageProvider {
         self.timestamp = timestamp;
     }
 
-    pub(crate) fn set_beneficiary(&mut self, beneficiary: Address) {
-        self.beneficiary = beneficiary;
-    }
-
     pub(crate) fn set_block_number(&mut self, block_number: u64) {
         self.block_number = block_number;
     }
