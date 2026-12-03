@@ -193,6 +193,11 @@ impl TIP20ChannelReserve {
             return Err(revert(ITIP20ChannelReserve::ZeroDeposit {}));
         }
 
+        self.ensure_voucher_signer_active(if call.authorizedSigner.is_zero() {
+            msg_sender
+        } else {
+            call.authorizedSigner
+        })?;
         let context_hash = self.enclosing_channel_open_context_hash()?;
         let channel_id = self.compute_channel_id_inner(
             msg_sender,
@@ -321,6 +326,7 @@ impl TIP20ChannelReserve {
             return Ok(());
         }
         if !call.additionalDeposit.is_zero() {
+            self.ensure_voucher_signer_active(self.expected_signer(&call.descriptor))?;
             state.deposit = state
                 .deposit
                 .checked_add(call.additionalDeposit)
@@ -717,6 +723,13 @@ impl TIP20ChannelReserve {
             return Err(revert(ITIP20ChannelReserve::ChannelNotFound {}));
         }
         Ok(state)
+    }
+
+    fn ensure_voucher_signer_active(&self, account: Address) -> Result<()> {
+        if self.storage.is_retired_root(account)? {
+            return Err(revert(ITIP20ChannelReserve::RootKeyRetired { account }));
+        }
+        Ok(())
     }
 
     fn expected_signer(&self, descriptor: &ITIP20ChannelReserve::ChannelDescriptor) -> Address {

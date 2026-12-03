@@ -470,7 +470,7 @@ where
                 // Tempo: set virtual balance placeholder (no native token).
                 // Writer returns this for all eth_getBalance calls.
                 let mut api_impl = ApiImpl::new(
-                    self.db,
+                    super::tempo::storage::TempoStorage(self.db),
                     env,
                     Some(TempoEvmCustomConfig),
                     self.ovm_address.clone(),

@@ -1,3 +1,6 @@
+pub mod configurable;
+pub use tempo_primitives::transaction::ConfigurableAccountSignature as QuorumSignature;
+
 use alloy::primitives::keccak256;
 use revm::{
     context::TxEnv,
@@ -27,6 +30,7 @@ pub enum TempoSigType {
     Secp256k1,
     P256,
     WebAuthn,
+    ConfigurableAccount,
 }
 
 impl TempoSigType {
@@ -36,6 +40,7 @@ impl TempoSigType {
             "secp256k1" => Ok(Self::Secp256k1),
             "p256" => Ok(Self::P256),
             "webauthn" => Ok(Self::WebAuthn),
+            "configurableaccount" => Ok(Self::ConfigurableAccount),
             _ => Err(format!("unsupported signature type: {s}")),
         }
     }
@@ -120,6 +125,10 @@ pub struct TempoTxFields {
 
     /// Signature type of the transaction signer.
     pub sig_type: TempoSigType,
+    /// Checked stateless quorum for the outer sender or the delegated key.
+    pub configurable_signature: Option<QuorumSignature>,
+    /// Distinguishes a signed sponsor from the historical feePayer-only call hint.
+    pub has_fee_payer_signature: bool,
     /// Whether this is a Keychain (access key) signature.
     pub is_keychain: bool,
     /// WebAuthn data size (for calldata gas). 0 = no WebAuthn data.
@@ -169,6 +178,15 @@ pub struct TempoTxEnv {
     /// Set for gas-estimation runs, which keep the block basefee (reth's
     /// estimate path does not use `prepare_call_env`).
     pub gas_estimation: bool,
+    /// A T14 request carrying the all-zero `feePayerSignature` of a sponsor not chosen
+    /// yet. Only gas estimation accepts it.
+    pub pending_sponsor: Option<PendingSponsor>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PendingSponsor {
+    /// The request set a gas limit, which also bounds the reserved sponsor access.
+    pub explicit_gas: bool,
 }
 
 impl TempoTxEnv {
@@ -333,6 +351,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: Some(RPC_SIMULATION_UNIQUE_TX_IDENTIFIER),
             gas_estimation: false,
+            pending_sponsor: None,
         };
         assert_eq!(tx.tx_type(), 0x76);
         assert_eq!(tx.gas_limit(), 1_000_000);

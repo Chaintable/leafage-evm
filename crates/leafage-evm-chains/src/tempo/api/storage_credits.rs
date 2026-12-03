@@ -144,6 +144,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         }
     }
 
@@ -260,6 +261,7 @@ mod tests {
             stateful_simulation_replay_id: None,
             unique_tx_identifier: None,
             gas_estimation: false,
+            pending_sponsor: None,
         };
         TempoEvm::new(env(), db, NoOpInspector, false)
             .transact(tx)

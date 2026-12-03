@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use alloy::primitives::{Address, LogData, U256};
+use alloy::primitives::{Address, LogData, B256, U256};
 use revm::context_interface::cfg::{gas_params::GasId, GasParams};
 use revm::interpreter::{SStoreResult, StateLoad};
 use revm::state::{AccountInfo, Bytecode};
@@ -25,6 +25,7 @@ pub(crate) struct TestStorageProvider {
     storage: HashMap<(Address, U256), U256>,
     transient: HashMap<(Address, U256), U256>,
     accounts: HashMap<Address, AccountInfo>,
+    commitments: HashMap<Address, B256>,
     events: HashMap<Address, Vec<LogData>>,
     snapshots: Vec<Snapshot>,
     chain_id: u64,
@@ -48,6 +49,7 @@ impl TestStorageProvider {
             storage: HashMap::new(),
             transient: HashMap::new(),
             accounts: HashMap::new(),
+            commitments: HashMap::new(),
             events: HashMap::new(),
             snapshots: Vec::new(),
             chain_id: 1,
@@ -64,6 +66,10 @@ impl TestStorageProvider {
             sload_count: 0,
             sstore_count: 0,
         }
+    }
+
+    pub(crate) fn set_commitment(&mut self, address: Address, value: B256) {
+        self.commitments.insert(address, value);
     }
 
     /// Resets the persistent-storage access counters.
@@ -139,6 +145,10 @@ impl TestStorageProvider {
 }
 
 impl PrecompileStorageProvider for TestStorageProvider {
+    fn config_commitment(&mut self, address: Address) -> Result<B256> {
+        Ok(self.commitments.get(&address).copied().unwrap_or_default())
+    }
+
     fn chain_id(&self) -> u64 {
         self.chain_id
     }

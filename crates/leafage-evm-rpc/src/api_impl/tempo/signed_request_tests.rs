@@ -170,7 +170,7 @@ fn review_sponsor_hash_commits_to_original_complete_request() {
             is_admin: false,
             account: None,
         },
-        signature: fp::PrimitiveSignature::Secp256k1(serde_json::from_value(signature()).unwrap()),
+        signature: fp::PrimitiveSignature::Secp256k1(serde_json::from_value(signature()).unwrap()).into(),
     };
     let expected = fp::recover_fee_payer(
         &serde_json::from_value(signature()).unwrap(),
@@ -278,10 +278,10 @@ fn review_self_sponsorship_gate_and_incomplete_requests() {
     let request: CallRequest = serde_json::from_value(json.clone()).unwrap();
     let extension: TempoCallExtension = request.other.deserialize_as().unwrap();
     assert_eq!(
-        resolve_fee_payer(&request, &extension, &[], TempoHardfork::T1C).unwrap(),
+        resolve_fee_payer(4217, &request, &extension, &[], None, TempoHardfork::T1C).unwrap(),
         Some(caller)
     );
-    assert!(resolve_fee_payer(&request, &extension, &[], TempoHardfork::T2)
+    assert!(resolve_fee_payer(4217, &request, &extension, &[], None, TempoHardfork::T2)
         .unwrap_err()
         .message()
         .contains("cannot resolve to sender"));
@@ -291,13 +291,13 @@ fn review_self_sponsorship_gate_and_incomplete_requests() {
         incomplete.as_object_mut().unwrap().remove(field);
         let request = serde_json::from_value(incomplete).unwrap();
         assert!(
-            resolve_fee_payer(&request, &extension, &[], TempoHardfork::T1C).is_err(),
+            resolve_fee_payer(4217, &request, &extension, &[], None, TempoHardfork::T1C).is_err(),
             "{field}"
         );
     }
     let mut bad = extension;
     bad.fee_payer_signature = Some(Signature::new(U256::ZERO, U256::ZERO, false));
-    assert!(resolve_fee_payer(&request, &bad, &[], TempoHardfork::T1C).is_err());
+    assert!(resolve_fee_payer(4217, &request, &bad, &[], None, TempoHardfork::T1C).is_err());
 }
 
 #[test]
@@ -706,5 +706,253 @@ fn review_malformed_tempo_fields_rejected_only_by_tempo() {
         mainnet
             .create_txn_env(&Default::default(), &block(), request, &db, 4217)
             .unwrap();
+    }
+}
+
+fn t14_block() -> BlockEnv {
+    BlockEnv {
+        timestamp: U256::from(1_796_742_000u64),
+        ..block()
+    }
+}
+
+fn t14_witness(owner: Address) -> Value {
+    // RLP [salt=0,version=0,threshold=1,owners=[[owner,1]]].
+    let config = format!(
+        "0xf83ba0{}8001d7d694{}01",
+        "00".repeat(32),
+        alloy::hex::encode(owner)
+    );
+    json!({"config": config, "approvals":[{"owner":owner,"keyType":"secp256k1"}]})
+}
+
+fn t14_tx(request: Value, db: &InMemoryDB) -> RpcResult<TempoTxEnv> {
+    tests::review_api().create_txn_env(
+        &Default::default(),
+        &t14_block(),
+        serde_json::from_value(request).unwrap(),
+        db,
+        4217,
+    )
+}
+
+fn stored_commitment(db: &InMemoryDB, account: Address) -> B256 {
+    use leafage_evm_chains::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
+    use revm::DatabaseRef;
+    db.storage_ref(CONFIGURABLE_ACCOUNT_ADDRESS, commitment::slot(account))
+        .unwrap()
+        .into()
+}
+
+fn set_commitment(db: &mut InMemoryDB, account: Address, value: B256) {
+    use leafage_evm_chains::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
+    db.insert_account_storage(
+        CONFIGURABLE_ACCOUNT_ADDRESS,
+        commitment::slot(account),
+        value.into(),
+    )
+    .unwrap();
+}
+
+pub(super) fn t14_registered_request(db: &InMemoryDB) -> (Address, B256, Value) {
+    let mut args = json!({
+        "from":CALLER,"to":Address::repeat_byte(0x91),"gas":"0x1e8480",
+        "configurableAccountSimulation":t14_witness(DELEGATE)
+    });
+    let sig = t14_tx(args.clone(), db)
+        .unwrap()
+        .tempo_fields
+        .unwrap()
+        .configurable_signature
+        .unwrap();
+    let caller = sig.config().derive_account().unwrap();
+    args["from"] = json!(caller);
+    (caller, sig.config_commitment(), args)
+}
+
+fn t14_commit(
+    db: &mut InMemoryDB,
+    args: Value,
+) -> Result<ExecutionResult<revm::context_interface::result::HaltReason>, String> {
+    let tx = t14_tx(args, db).map_err(|err| err.to_string())?;
+    tests::review_api()
+        .inspect_tx_commit(
+            &t14_block(),
+            db,
+            TracingInspectorConfig::default(),
+            |_| (),
+            tx,
+        )
+        .map(|(result, ())| result)
+        .map_err(|err| err.to_string())
+}
+
+#[test]
+fn t14_estimation_probes_discard_initial_registration() {
+    let db = InMemoryDB::default();
+    let (caller, _, args) = t14_registered_request(&db);
+    let api = tests::review_api();
+    let mut tx = t14_tx(args, &db).unwrap();
+    tx.set_gas_estimation();
+    let first = api.transact(&t14_block(), &db, tx.clone()).unwrap();
+    assert!(first.is_success(), "{first:?}");
+    let second = api.transact(&t14_block(), &db, tx).unwrap();
+    assert_eq!(first.tx_gas_used(), second.tx_gas_used());
+    assert_eq!(stored_commitment(&db, caller), B256::ZERO);
+}
+
+#[test]
+fn t14_registration_and_log_survive_reverted_user_batch() {
+    use leafage_evm_chains::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS;
+    let mut db = InMemoryDB::default();
+    let (caller, expected, args) = t14_registered_request(&db);
+    let revert = Bytecode::new_legacy(bytes!("60006000fd"));
+    db.insert_account_info(
+        Address::repeat_byte(0x91),
+        AccountInfo::new(U256::ZERO, 1, revert.hash_slow(), revert),
+    );
+    let result = t14_commit(&mut db, args).unwrap();
+    assert!(
+        matches!(result, ExecutionResult::Revert { .. }),
+        "{result:?}"
+    );
+    assert_eq!(stored_commitment(&db, caller), expected);
+    assert_eq!(
+        revm::DatabaseRef::basic_ref(&db, caller)
+            .unwrap()
+            .unwrap()
+            .code_hash,
+        alloy::primitives::keccak256([0xef])
+    );
+    assert_eq!(result.logs().len(), 1);
+    let event = &result.logs()[0];
+    assert_eq!(event.address, CONFIGURABLE_ACCOUNT_ADDRESS);
+    assert_eq!(
+        event.topics(),
+        &[
+            alloy::primitives::keccak256(
+                "ConfigurableAccountConfigUpdated(address,bytes32,uint64,uint8,(address,uint8)[])"
+            ),
+            caller.into_word(),
+        ]
+    );
+}
+
+pub(super) fn t14_rotation(new_owner: Address) -> String {
+    use alloy::sol_types::SolCall;
+
+    alloy::sol! {
+        struct Owner { address owner; uint8 weight; }
+        struct Config { bytes32 salt; uint64 version; uint8 threshold; Owner[] owners; }
+        function updateConfig(Config current, uint8 threshold, Owner[] owners);
+    }
+    alloy::hex::encode_prefixed(
+        updateConfigCall {
+            current: Config {
+                salt: B256::ZERO,
+                version: 0,
+                threshold: 1,
+                owners: vec![Owner {
+                    owner: DELEGATE,
+                    weight: 1,
+                }],
+            },
+            threshold: 1,
+            owners: vec![Owner {
+                owner: new_owner,
+                weight: 1,
+            }],
+        }
+        .abi_encode(),
+    )
+}
+
+#[test]
+fn t14_committed_rotation_changes_the_next_transactions_witness() {
+    use leafage_evm_chains::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS;
+    let mut db = InMemoryDB::default();
+    let (caller, initial, args) = t14_registered_request(&db);
+    let new_owner = Address::repeat_byte(0x42);
+    let mut rotate = args.clone();
+    rotate["to"] = json!(CONFIGURABLE_ACCOUNT_ADDRESS);
+    rotate["data"] = json!(t14_rotation(new_owner));
+    let result = t14_commit(&mut db, rotate).unwrap();
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.logs().len(), 2);
+    let next = stored_commitment(&db, caller);
+    assert_ne!(next, initial);
+    let stale_error = t14_commit(&mut db, args.clone()).unwrap_err();
+    assert!(
+        stale_error.contains("configuration commitment mismatch"),
+        "{stale_error}"
+    );
+    assert_eq!(stored_commitment(&db, caller), next);
+    let mut refreshed = args;
+    let config = format!(
+        "0xf83ba0{}0101d7d694{}01",
+        "00".repeat(32),
+        alloy::hex::encode(new_owner)
+    );
+    refreshed["configurableAccountSimulation"] =
+        json!({"config":config,"approvals":[{"owner":new_owner,"keyType":"secp256k1"}]});
+    let result = t14_commit(&mut db, refreshed).unwrap();
+    assert!(result.is_success(), "{result:?}");
+    assert!(result.logs().is_empty());
+    assert_eq!(stored_commitment(&db, caller), next);
+}
+
+#[test]
+fn t14_unsigned_sender_skips_retirement_but_grant_sponsor_and_delegate_do_not() {
+    let base = request();
+    let probe = InMemoryDB::default();
+    let mut grant_request = base.clone();
+    let mut grant_signature = signature();
+    grant_signature["type"] = json!("secp256k1");
+    grant_request["keyAuthorization"] = json!({
+        "chainId":"0x1079","keyType":"secp256k1","keyId":DELEGATE,"signature":grant_signature
+    });
+    let signer = t14_tx(grant_request.clone(), &probe)
+        .unwrap()
+        .tempo_fields
+        .unwrap()
+        .key_auth
+        .unwrap()
+        .signed_authorization
+        .unwrap()
+        .recover_signer()
+        .unwrap();
+    grant_request["from"] = json!(signer);
+
+    let mut sponsor_request = base.clone();
+    sponsor_request["feePayerSignature"] = signature();
+    let payer = t14_tx(sponsor_request.clone(), &probe)
+        .unwrap()
+        .tempo_fields
+        .unwrap()
+        .fee_payer
+        .unwrap();
+    let mut delegated = base;
+    delegated["keyId"] = json!(DELEGATE);
+    for (addr, role, request) in [
+        (signer, "a key authorization signer", grant_request),
+        (payer, "the fee payer", sponsor_request),
+        (DELEGATE, "an access key", delegated),
+    ] {
+        let mut db = InMemoryDB::default();
+        set_commitment(&mut db, addr, B256::repeat_byte(1));
+        let marker = Bytecode::new_legacy(bytes!("ef"));
+        db.insert_account_info(
+            addr,
+            AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), marker),
+        );
+        let err = t14_commit(&mut db, request).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "root key of {addr} is retired and cannot act as {role}"
+            )),
+            "{err}"
+        );
+        let plain = json!({"from":addr, "to":Address::repeat_byte(0x93), "gas":"0x1e8480"});
+        assert!(t14_commit(&mut db, plain).unwrap().is_success());
     }
 }
