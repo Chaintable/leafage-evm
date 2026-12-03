@@ -4,12 +4,12 @@
 
 use super::super::block_index;
 use super::super::udt::{
-    self, encode_ts, hex, open_read_only, scan_options, write_schema_file, ArchiveSchema,
+    self, base_cf_options, encode_ts, hex, scan_options, write_schema_file, ArchiveSchema,
     SCHEMA_FILE,
 };
 use super::super::{
-    decode_archive_header, decode_cached_account, encode_block_num, fmt_hms, shard_bounds,
-    DataBaseRef, StorageTypeColumn, ENCODING_MARKER_KEY,
+    decode_archive_header, decode_cached_account, encode_block_num, existing_columns, fmt_hms,
+    shard_bounds, DataBaseRef, StorageTypeColumn, ENCODING_MARKER_KEY,
 };
 use super::codec::{key_len, Val};
 use super::file::{self, Dict, PageWriter, Rec};
@@ -17,8 +17,13 @@ use super::side::{self, BlockRec, Blocks, BlocksMeta, Codes, CodesMeta};
 use super::store::{NewBase, Options, Store};
 use super::STORE_DIR;
 use crate::db_impl::error::Error;
-use rocksdb::{DBRawIteratorWithThreadMode, IteratorMode, ReadOptions, DB};
-use std::path::Path;
+use rocksdb::{
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBRawIteratorWithThreadMode, IteratorMode,
+    Options as RocksOptions, ReadOptions, DB,
+};
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
@@ -203,17 +208,92 @@ fn tail_schema(db: &DB) -> Result<ArchiveSchema, Error> {
     })
 }
 
+/// Raise the soft open-file limit toward the hard limit (capped at 65,536,
+/// and `OPEN_MAX` on macOS) and return a safe `max_open_files` budget for
+/// the offline read-only source RocksDB.
+fn source_max_open_files() -> i32 {
+    if let Some(n) = std::env::var("ROCKSDB_MAX_OPEN_FILE")
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+    {
+        return n;
+    }
+    #[cfg(unix)]
+    {
+        let mut rlim = std::mem::MaybeUninit::<libc::rlimit>::zeroed();
+        // SAFETY: `rlim` is a valid pointer for `getrlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, rlim.as_mut_ptr()) } == 0 {
+            let mut rlim = unsafe { rlim.assume_init() };
+            let cap: libc::rlim_t = {
+                #[cfg(target_os = "macos")]
+                {
+                    10_240
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    65_536
+                }
+            };
+            let target = rlim.rlim_max.min(cap);
+            if rlim.rlim_cur < target {
+                let raised = libc::rlimit {
+                    rlim_cur: target,
+                    rlim_max: rlim.rlim_max,
+                };
+                // SAFETY: `raised` is valid and `rlim_cur <= rlim_max`.
+                if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+                    rlim.rlim_cur = target;
+                }
+            }
+            return (rlim.rlim_cur / 2).clamp(512, 65_536) as i32;
+        }
+    }
+    512
+}
+
+/// Open a source archive RocksDB read-only for offline conversion or
+/// verification, with cached SST indexes/filters and an open-file budget
+/// sized to the process limit so point/seek passes do not thrash FDs.
+fn open_source_db(path: &Path, udt: bool) -> Result<DB, Error> {
+    let mut opts = RocksOptions::default();
+    opts.set_max_open_files(source_max_open_files());
+    let cache = Cache::new_hyper_clock_cache(256 << 20, 8192);
+    let mut block_opts = BlockBasedOptions::default();
+    block_opts.set_block_cache(&cache);
+    block_opts.set_cache_index_and_filter_blocks(true);
+    let cols = existing_columns(path).unwrap_or_default();
+    let descriptors = cols.into_iter().map(|col| {
+        let versioned = matches!(
+            col,
+            StorageTypeColumn::AddressToAccount | StorageTypeColumn::AddressToStorage
+        );
+        let mut cf_opts = if udt && versioned {
+            base_cf_options()
+        } else {
+            RocksOptions::default()
+        };
+        cf_opts.set_block_based_table_factory(&block_opts);
+        ColumnFamilyDescriptor::new(col.to_str(), cf_opts)
+    });
+    Ok(DB::open_cf_descriptors_read_only(
+        &opts,
+        path,
+        descriptors,
+        false,
+    )?)
+}
+
 /// Open the RocksDB archive at `path` read-only: the database, and the
 /// schema its versioned column families are in.
 fn open_source(path: &Path) -> Result<(DB, ArchiveSchema), Error> {
     match udt::schema_file(path)? {
-        Some(3) => Ok((open_read_only(path, true)?, ArchiveSchema::V3)),
+        Some(3) => Ok((open_source_db(path, true)?, ArchiveSchema::V3)),
         Some(_) => Err(Error::UnSupported(format!(
             "{} is a schema v4 archive already",
             path.display()
         ))),
         None => {
-            let db = open_read_only(path, false)?;
+            let db = open_source_db(path, false)?;
             let schema = tail_schema(&db)?;
             Ok((db, schema))
         }
@@ -633,15 +713,23 @@ impl DataBaseRef {
             dicts.push(Dict::new(0, raw));
         }
 
-        // Block infos and code first, as each runs on one thread, then the
-        // storage shards: they are the bulk of the work.
-        let mut tasks = vec![Task::Blocks, Task::Codes];
+        // When block infos are keyed by hash (CF 2 + CF 3, no CF 7), convert
+        // them first across all worker threads by sequential scan + partition
+        // join rather than single-threaded random point reads.
+        let blocks_by_hash = src
+            .cf_handle(StorageTypeColumn::BlockNumToBlockInfo.to_str())
+            .is_none();
+        let mut tasks = Vec::new();
+        if !blocks_by_hash {
+            tasks.push(Task::Blocks);
+        }
+        tasks.push(Task::Codes);
         for storage in [true, false] {
             for (lo, hi) in shard_bounds(4 * jobs) {
                 tasks.push(Task::Versioned { storage, lo, hi });
             }
         }
-        let n_tasks = tasks.len();
+        let n_tasks = tasks.len() + usize::from(blocks_by_hash);
         let queue = Mutex::new(tasks.into_iter());
         let done_tasks = AtomicU64::new(0);
         // Storage versions, account versions, other records, above the head,
@@ -691,6 +779,23 @@ impl DataBaseRef {
                         fmt_hms(secs));
                 }
             });
+            if blocks_by_hash {
+                let tmp_dir = dst_path.join(".blocks_tmp");
+                if let Err(e) = convert_blocks_by_hash(
+                    &src,
+                    head,
+                    &tmp_dir,
+                    jobs,
+                    &blocks,
+                    &stop,
+                    &records[2],
+                    &bytes_read,
+                ) {
+                    stop.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+                done_tasks.fetch_add(1, Ordering::Relaxed);
+            }
             let workers: Vec<_> = (0..jobs)
                 .map(|_| {
                     scope.spawn(|| -> Result<(), Error> {
@@ -703,12 +808,13 @@ impl DataBaseRef {
                             }
                             match task {
                                 Task::Blocks => {
-                                    read_blocks(
+                                    read_blocks_by_number(
                                         &src,
                                         0,
                                         head,
                                         BLOCK_BATCH,
                                         &stop,
+                                        &bytes_read,
                                         &mut |first, recs| {
                                             records[2]
                                                 .fetch_add(recs.len() as u64, Ordering::Relaxed);
@@ -839,55 +945,163 @@ impl DataBaseRef {
     }
 }
 
-/// Blocks handed over at a time by [`read_blocks`] (each batch is written
-/// and synced by itself), and codes by [`read_codes`].
+/// Blocks handed over at a time by [`read_blocks_by_number`] (each batch is
+/// written and synced by itself), and codes by [`read_codes`].
 const BLOCK_BATCH: usize = 1 << 16;
 const CODE_BATCH: usize = 1 << 12;
 /// Places of the chain whose block infos train the dictionary of the block
 /// chunks, and blocks read at each.
 const BLOCK_SAMPLES: u64 = 4000;
 const BLOCK_SAMPLE_RUN: usize = 4;
+/// Canonical blocks grouped per temporary spill partition when converting
+/// block infos from `BlockHashToBlockInfo` (`CF 2`).
+#[cfg(not(test))]
+const BLOCK_PART_BLOCKS: u64 = 1 << 21;
+#[cfg(test)]
+const BLOCK_PART_BLOCKS: u64 = 19;
+/// Upper bound on temporary partition files held open at once.
+#[cfg(not(test))]
+const MAX_BLOCK_PARTS: u64 = 512;
 
 /// Block infos spread over the chain up to `head`.
 fn sample_blocks(src: &DB, head: u64) -> Result<Vec<Arc<[u8]>>, Error> {
-    let mut infos = Vec::new();
-    for i in 0..BLOCK_SAMPLES.min(head + 1) {
-        let stop = AtomicBool::new(false);
-        let from = (head as u128 * i as u128 / BLOCK_SAMPLES as u128) as u64;
-        read_blocks(src, from, head, BLOCK_SAMPLE_RUN, &stop, &mut |_, recs| {
-            infos.extend(
-                recs.into_iter()
-                    .map(|rec| rec.1)
-                    .filter(|info| !info.is_empty()),
-            );
-            stop.store(true, Ordering::Relaxed);
-            Ok(())
-        })?;
+    if let Some(cf) = src.cf_handle(StorageTypeColumn::BlockNumToBlockInfo.to_str()) {
+        let mut ro = ReadOptions::default();
+        ro.set_verify_checksums(false);
+        ro.set_total_order_seek(true);
+        ro.fill_cache(false);
+        let mut iter = src.raw_iterator_cf_opt(cf, ro);
+        let mut infos = Vec::new();
+        for i in 0..BLOCK_SAMPLES.min(head + 1) {
+            let from = (head as u128 * i as u128 / BLOCK_SAMPLES as u128) as u64;
+            iter.seek(block_index::key(from));
+            for _ in 0..BLOCK_SAMPLE_RUN {
+                let (Some(key), Some(value)) = (iter.key(), iter.value()) else {
+                    break;
+                };
+                if key.len() != 8 || value.len() < 32 {
+                    return Err(Error::UnSupported("malformed block info by number".into()));
+                }
+                let number = u64::from_be_bytes(key.try_into().unwrap());
+                if number > head {
+                    break;
+                }
+                if value.len() > 32 {
+                    infos.push(Arc::from(&value[32..]));
+                }
+                iter.next();
+            }
+            iter.status()?;
+        }
+        return Ok(infos);
     }
-    Ok(infos)
+
+    let numbers = src
+        .cf_handle(StorageTypeColumn::BlockNumToBlockHash.to_str())
+        .ok_or_else(|| Error::UnSupported("source archive has no block numbers".into()))?;
+    let infos_cf = src
+        .cf_handle(StorageTypeColumn::BlockHashToBlockInfo.to_str())
+        .ok_or_else(|| Error::UnSupported("source archive has no block infos".into()))?;
+    let mut ro = ReadOptions::default();
+    ro.set_verify_checksums(false);
+    ro.set_total_order_seek(true);
+    ro.fill_cache(false);
+    let mut iter = src.raw_iterator_cf_opt(numbers, ro);
+    let mut sampled: Vec<([u8; 32], usize)> = Vec::new();
+    for i in 0..BLOCK_SAMPLES.min(head + 1) {
+        let from = (head as u128 * i as u128 / BLOCK_SAMPLES as u128) as u64;
+        iter.seek(encode_block_num(from));
+        for _ in 0..BLOCK_SAMPLE_RUN {
+            let (Some(key), Some(hash)) = (iter.key(), iter.value()) else {
+                break;
+            };
+            if key.len() != 32 || hash.len() != 32 || key[..24] != [0u8; 24] {
+                return Err(Error::UnSupported("malformed block number record".into()));
+            }
+            let number = u64::from_be_bytes(key[24..].try_into().unwrap());
+            if number > head {
+                break;
+            }
+            let idx = sampled.len();
+            sampled.push((hash.try_into().unwrap(), idx));
+            iter.next();
+        }
+        iter.status()?;
+    }
+    if sampled.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Look up unique hashes in ascending key order so CF 2 SSTs are visited
+    // sequentially at most once instead of thrashing random point reads.
+    sampled.sort_unstable_by_key(|&(hash, _)| hash);
+    let mut unique: Vec<[u8; 32]> = sampled.iter().map(|&(hash, _)| hash).collect();
+    unique.dedup();
+    let mut get_ro = ReadOptions::default();
+    get_ro.set_verify_checksums(false);
+    get_ro.fill_cache(false);
+    let mut fetched: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(unique.len());
+    for chunk in unique.chunks(1024) {
+        let found = src.batched_multi_get_cf_opt(
+            infos_cf,
+            chunk.iter().map(|hash| hash.as_slice()),
+            true,
+            &get_ro,
+        );
+        for info in found {
+            let info = info?.and_then(|slice| (!slice.is_empty()).then(|| Arc::from(&slice[..])));
+            fetched.push(info);
+        }
+    }
+    let mut resolved: Vec<(usize, Arc<[u8]>)> = Vec::with_capacity(sampled.len());
+    let mut u = 0usize;
+    for (hash, idx) in sampled {
+        while unique[u] < hash {
+            u += 1;
+        }
+        if let Some(info) = &fetched[u] {
+            resolved.push((idx, info.clone()));
+        }
+    }
+    resolved.sort_unstable_by_key(|&(idx, _)| idx);
+    Ok(resolved.into_iter().map(|(_, info)| info).collect())
 }
 
-/// The block infos of a RocksDB archive from block `from` (or its first
-/// block, if that is later) up to `head`, in order and without gaps: a
-/// block the archive does not have is handed over with a zero hash. `sink`
-/// gets the number of the first block of each batch. Returns the blocks
-/// handed over.
-fn read_blocks(
+/// Read block infos of a source that already stores them by block number
+/// (`BlockNumToBlockInfo`, CF `7`) from `from` up to `head`, in order and
+/// without gaps: a block the archive does not have is handed over with a
+/// zero hash.
+fn read_blocks_by_number(
     src: &DB,
     from: u64,
     head: u64,
     batch_blocks: usize,
     stop: &AtomicBool,
+    bytes_read: &AtomicU64,
     sink: &mut dyn FnMut(u64, Vec<BlockRec>) -> Result<(), Error>,
 ) -> Result<u64, Error> {
+    let cf = src
+        .cf_handle(StorageTypeColumn::BlockNumToBlockInfo.to_str())
+        .ok_or_else(|| Error::UnSupported("source archive has no block infos by number".into()))?;
     let absent: BlockRec = ([0u8; 32], Arc::from(&[][..]));
     let mut batch: Vec<BlockRec> = Vec::with_capacity(batch_blocks);
-    // The number of the batch's first block, once a block was read.
     let mut first: Option<u64> = None;
     let mut total = 0u64;
-    let mut put = |number: u64, rec: BlockRec| -> Result<bool, Error> {
+    let mut seen_bytes = 0u64;
+    let mut ro = scan_options(None, None);
+    ro.set_iterate_lower_bound(block_index::key(from).to_vec());
+    for item in src.iterator_cf_opt(cf, ro, IteratorMode::Start) {
+        let (key, value) = item?;
+        if key.len() != 8 || value.len() < 32 {
+            return Err(Error::UnSupported("malformed block info by number".into()));
+        }
+        let number = u64::from_be_bytes(key[..].try_into().unwrap());
         if number > head {
-            return Ok(false);
+            break;
+        }
+        seen_bytes += (key.len() + value.len()) as u64;
+        if seen_bytes >= 64 << 20 {
+            bytes_read.fetch_add(seen_bytes, Ordering::Relaxed);
+            seen_bytes = 0;
         }
         let start = *first.get_or_insert(number);
         let next = start + batch.len() as u64;
@@ -900,7 +1114,8 @@ fn read_blocks(
         for _ in next..number {
             batch.push(absent.clone());
         }
-        batch.push(rec);
+        let hash: [u8; 32] = value[..32].try_into().unwrap();
+        batch.push((hash, Arc::from(&value[32..])));
         if batch.len() >= batch_blocks {
             total += batch.len() as u64;
             let len = batch.len() as u64;
@@ -909,66 +1124,463 @@ fn read_blocks(
                 std::mem::replace(&mut batch, Vec::with_capacity(batch_blocks)),
             )?;
             first = Some(start + len);
-        }
-        Ok(!stop.load(Ordering::Relaxed))
-    };
-    let mut ro = scan_options(None, None);
-    if let Some(cf) = src.cf_handle(StorageTypeColumn::BlockNumToBlockInfo.to_str()) {
-        // By number: the hash leads the value.
-        ro.set_iterate_lower_bound(block_index::key(from).to_vec());
-        for item in src.iterator_cf_opt(cf, ro, IteratorMode::Start) {
-            let (key, value) = item?;
-            if key.len() != 8 || value.len() < 32 {
-                return Err(Error::UnSupported("malformed block info by number".into()));
+            if stop.load(Ordering::Relaxed) {
+                bytes_read.fetch_add(seen_bytes, Ordering::Relaxed);
+                return Ok(total);
             }
-            let number = u64::from_be_bytes(key[..].try_into().unwrap());
-            let hash: [u8; 32] = value[..32].try_into().unwrap();
-            if !put(number, (hash, Arc::from(&value[32..])))? {
-                break;
-            }
-        }
-    } else {
-        // By hash: the numbers name the hashes, in order.
-        let numbers = src
-            .cf_handle(StorageTypeColumn::BlockNumToBlockHash.to_str())
-            .ok_or_else(|| Error::UnSupported("source archive has no block numbers".into()))?;
-        let infos = src
-            .cf_handle(StorageTypeColumn::BlockHashToBlockInfo.to_str())
-            .ok_or_else(|| Error::UnSupported("source archive has no block infos".into()))?;
-        ro.set_iterate_lower_bound(super::super::encode_block_num(from).to_vec());
-        let mut pending: Vec<(u64, [u8; 32])> = Vec::with_capacity(1024);
-        let mut flush = |pending: &mut Vec<(u64, [u8; 32])>| -> Result<bool, Error> {
-            let found = src.multi_get_cf(pending.iter().map(|(_, hash)| (infos, hash)));
-            for ((number, hash), info) in pending.drain(..).zip(found) {
-                let info = info?.unwrap_or_default();
-                if !put(number, (hash, Arc::from(info)))? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-        let mut more = true;
-        for item in src.iterator_cf_opt(numbers, ro, IteratorMode::Start) {
-            let (key, hash) = item?;
-            if key.len() != 32 || hash.len() != 32 {
-                return Err(Error::UnSupported("malformed block number record".into()));
-            }
-            let number = u64::from_be_bytes(key[24..].try_into().unwrap());
-            pending.push((number, hash[..].try_into().unwrap()));
-            if pending.len() == 1024 && !flush(&mut pending)? {
-                more = false;
-                break;
-            }
-        }
-        if more {
-            flush(&mut pending)?;
         }
     }
+    bytes_read.fetch_add(seen_bytes, Ordering::Relaxed);
     if let Some(start) = first.filter(|_| !batch.is_empty()) {
         total += batch.len() as u64;
         sink(start, batch)?;
     }
     Ok(total)
+}
+
+/// Removes a temporary directory when dropped.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One of 256 shards (by `hash[0]`) mapping 32-bit `hash[1..5]` prefixes to
+/// canonical block numbers (`<= u32::MAX`).
+struct HashPrefixShard {
+    /// Bucket boundaries in `entries`, indexed by `(fp >> 16)` (`65_537`
+    /// elements).
+    offsets: Vec<usize>,
+    /// `(fp32, block_number)` sorted by `fp32`.
+    entries: Vec<(u32, u32)>,
+}
+
+impl HashPrefixShard {
+    fn from_entries(mut entries: Vec<(u32, u32)>) -> Self {
+        entries.sort_unstable_by_key(|&(fp, _)| fp);
+        let mut offsets = Vec::with_capacity(65_537);
+        offsets.push(0);
+        for (idx, &(fp, _)) in entries.iter().enumerate() {
+            let bucket = (fp >> 16) as usize;
+            while offsets.len() <= bucket {
+                offsets.push(idx);
+            }
+        }
+        offsets.resize(65_537, entries.len());
+        Self { offsets, entries }
+    }
+}
+
+/// 40-bit hash prefix index of canonical blocks in `BlockNumToBlockHash` up
+/// to `head`, used to match `BlockHashToBlockInfo` records sequentially
+/// without random point lookups.
+struct HashPrefixIndex {
+    shards: Vec<HashPrefixShard>,
+    first: u64,
+    last: u64,
+}
+
+impl HashPrefixIndex {
+    fn build(
+        src: &DB,
+        head: u64,
+        jobs: usize,
+        stop: &AtomicBool,
+        bytes_read: &AtomicU64,
+    ) -> Result<Option<Self>, Error> {
+        let numbers = src
+            .cf_handle(StorageTypeColumn::BlockNumToBlockHash.to_str())
+            .ok_or_else(|| Error::UnSupported("source archive has no block numbers".into()))?;
+        let per = (head + 1).div_ceil(jobs as u64).max(1);
+        type ScanPart = (Option<(u64, u64)>, Vec<Vec<(u32, u32)>>);
+        let parts: Vec<Result<ScanPart, Error>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..jobs)
+                .map(|w| {
+                    scope.spawn(move || -> Result<ScanPart, Error> {
+                        let lo = w as u64 * per;
+                        let hi = ((w as u64 + 1) * per).min(head + 1);
+                        let mut shards = vec![Vec::new(); 256];
+                        if lo >= hi {
+                            return Ok((None, shards));
+                        }
+                        let mut ro = scan_options(None, None);
+                        ro.set_iterate_lower_bound(encode_block_num(lo).to_vec());
+                        ro.set_iterate_upper_bound(encode_block_num(hi).to_vec());
+                        let mut bounds: Option<(u64, u64)> = None;
+                        let mut seen_bytes = 0u64;
+                        for item in src.iterator_cf_opt(numbers, ro, IteratorMode::Start) {
+                            let (key, hash) = item?;
+                            if key.len() != 32 || hash.len() != 32 || key[..24] != [0u8; 24] {
+                                return Err(Error::UnSupported(
+                                    "malformed block number record".into(),
+                                ));
+                            }
+                            let number = u64::from_be_bytes(key[24..].try_into().unwrap());
+                            if number > head {
+                                break;
+                            }
+                            if let Some((_, prev)) = bounds {
+                                if number <= prev {
+                                    return Err(Error::UnSupported(format!(
+                                        "block {number} of the source follows block {prev}"
+                                    )));
+                                }
+                            }
+                            bounds = Some((bounds.map_or(number, |(first, _)| first), number));
+                            let fp = u32::from_be_bytes(hash[1..5].try_into().unwrap());
+                            shards[hash[0] as usize].push((fp, number as u32));
+                            seen_bytes += 64;
+                            if seen_bytes >= 64 << 20 {
+                                bytes_read.fetch_add(seen_bytes, Ordering::Relaxed);
+                                seen_bytes = 0;
+                                if stop.load(Ordering::Relaxed) {
+                                    return Ok((bounds, shards));
+                                }
+                            }
+                        }
+                        bytes_read.fetch_add(seen_bytes, Ordering::Relaxed);
+                        Ok((bounds, shards))
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| {
+                    w.join().unwrap_or_else(|_| {
+                        Err(Error::UnSupported("convert worker panicked".into()))
+                    })
+                })
+                .collect()
+        });
+
+        let mut by_shard: Vec<Vec<Vec<(u32, u32)>>> =
+            (0..256).map(|_| Vec::with_capacity(jobs)).collect();
+        let mut overall: Option<(u64, u64)> = None;
+        for part in parts {
+            let (bounds, shards) = part?;
+            if let Some((lo, hi)) = bounds {
+                if let Some((_, prev_hi)) = overall {
+                    if lo <= prev_hi {
+                        return Err(Error::UnSupported(format!(
+                            "block {lo} of the source follows block {prev_hi}"
+                        )));
+                    }
+                }
+                overall = Some((overall.map_or(lo, |(first, _)| first), hi));
+            }
+            for (s, entries) in shards.into_iter().enumerate() {
+                if !entries.is_empty() {
+                    by_shard[s].push(entries);
+                }
+            }
+        }
+        let Some((first, last)) = overall else {
+            return Ok(None);
+        };
+        let chunk_size = 256usize.div_ceil(jobs).max(1);
+        let shards: Vec<HashPrefixShard> = std::thread::scope(|scope| {
+            let workers: Vec<_> = by_shard
+                .chunks_mut(chunk_size)
+                .map(|group| {
+                    scope.spawn(|| {
+                        group
+                            .iter_mut()
+                            .map(|parts| {
+                                let total: usize = parts.iter().map(Vec::len).sum();
+                                let mut all = Vec::with_capacity(total);
+                                for mut p in std::mem::take(parts) {
+                                    all.append(&mut p);
+                                }
+                                HashPrefixShard::from_entries(all)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("prefix shard sort panicked"))
+                .collect()
+        });
+        Ok(Some(Self {
+            shards,
+            first,
+            last,
+        }))
+    }
+
+    #[inline]
+    fn for_each(&self, hash: &[u8; 32], mut f: impl FnMut(u64)) {
+        let shard = &self.shards[hash[0] as usize];
+        let fp = u32::from_be_bytes(hash[1..5].try_into().unwrap());
+        let bucket = (fp >> 16) as usize;
+        let slice = &shard.entries[shard.offsets[bucket]..shard.offsets[bucket + 1]];
+        let mut i = slice.partition_point(|&(cand, _)| cand < fp);
+        while i < slice.len() && slice[i].0 == fp {
+            f(slice[i].1 as u64);
+            i += 1;
+        }
+    }
+}
+
+fn flush_spill_buf(
+    buf: &mut Vec<u8>,
+    pkt: &mut Vec<u8>,
+    comp: &mut zstd::bulk::Compressor<'_>,
+    file: &Mutex<File>,
+    retain_cap: usize,
+) -> Result<(), Error> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let raw_len = u32::try_from(buf.len())
+        .map_err(|_| Error::UnSupported("oversized block info spill batch".into()))?;
+    let bound = zstd::zstd_safe::compress_bound(buf.len());
+    pkt.resize(8 + bound, 0);
+    let frame_len = comp.compress_to_buffer(buf, &mut pkt[8..])?;
+    let frame_len_u32 = u32::try_from(frame_len)
+        .map_err(|_| Error::UnSupported("oversized compressed block info spill batch".into()))?;
+    pkt.truncate(8 + frame_len);
+    pkt[..4].copy_from_slice(&raw_len.to_le_bytes());
+    pkt[4..8].copy_from_slice(&frame_len_u32.to_le_bytes());
+    file.lock().unwrap().write_all(pkt)?;
+    buf.clear();
+    if buf.capacity() > retain_cap.saturating_mul(4) {
+        buf.shrink_to(retain_cap);
+    }
+    Ok(())
+}
+
+/// Convert block infos from `BlockNumToBlockHash` (`CF 3`) and
+/// `BlockHashToBlockInfo` (`CF 2`) into `blocks` by scanning both column
+/// families sequentially across `jobs` threads, partitioning matched infos by
+/// block-number range on disk, and appending each range in order.
+#[allow(clippy::too_many_arguments)]
+fn convert_blocks_by_hash(
+    src: &DB,
+    head: u64,
+    tmp_dir: &Path,
+    jobs: usize,
+    blocks: &Blocks,
+    stop: &AtomicBool,
+    records_other: &AtomicU64,
+    bytes_read: &AtomicU64,
+) -> Result<(), Error> {
+    let infos_cf = src
+        .cf_handle(StorageTypeColumn::BlockHashToBlockInfo.to_str())
+        .ok_or_else(|| Error::UnSupported("source archive has no block infos".into()))?;
+    let numbers_cf = src
+        .cf_handle(StorageTypeColumn::BlockNumToBlockHash.to_str())
+        .ok_or_else(|| Error::UnSupported("source archive has no block numbers".into()))?;
+
+    let Some(index) = HashPrefixIndex::build(src, head, jobs, stop, bytes_read)? else {
+        return Ok(());
+    };
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let (first_num, last_num) = (index.first, index.last);
+    let total_blocks = last_num - first_num + 1;
+    #[cfg(not(test))]
+    let part_blocks = BLOCK_PART_BLOCKS.max(total_blocks.div_ceil(MAX_BLOCK_PARTS));
+    #[cfg(test)]
+    let part_blocks = BLOCK_PART_BLOCKS;
+    let n_parts = total_blocks.div_ceil(part_blocks) as usize;
+
+    let _ = std::fs::remove_dir_all(tmp_dir);
+    std::fs::create_dir_all(tmp_dir)?;
+    let _guard = TempDirGuard(tmp_dir.to_path_buf());
+
+    let mut part_files = Vec::with_capacity(n_parts);
+    for p in 0..n_parts {
+        part_files.push(Mutex::new(File::create(
+            tmp_dir.join(format!("part-{p:06}.tmp")),
+        )?));
+    }
+    let flush_bytes = ((256usize << 20) / (jobs * n_parts.max(1))).clamp(16 << 10, 256 << 10);
+    let shards = Mutex::new(shard_bounds(4 * jobs).into_iter());
+
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let workers: Vec<_> = (0..jobs)
+            .map(|_| {
+                let index = &index;
+                let part_files = &part_files;
+                let shards = &shards;
+                scope.spawn(move || -> Result<(), Error> {
+                    let mut comp = zstd::bulk::Compressor::new(1)?;
+                    let mut bufs: Vec<Vec<u8>> = (0..n_parts).map(|_| Vec::new()).collect();
+                    let mut pkt = Vec::new();
+                    loop {
+                        let Some((lo, hi)) = shards.lock().unwrap().next() else {
+                            break;
+                        };
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        let mut seen_bytes = 0u64;
+                        for item in src.iterator_cf_opt(
+                            infos_cf,
+                            scan_options(Some(lo), hi),
+                            IteratorMode::Start,
+                        ) {
+                            let (raw_hash, info) = item?;
+                            let hash: [u8; 32] = raw_hash[..].try_into().map_err(|_| {
+                                Error::UnSupported("malformed block info hash".into())
+                            })?;
+                            seen_bytes += (raw_hash.len() + info.len()) as u64;
+                            if seen_bytes >= 64 << 20 {
+                                bytes_read.fetch_add(seen_bytes, Ordering::Relaxed);
+                                seen_bytes = 0;
+                                if stop.load(Ordering::Relaxed) {
+                                    return Ok(());
+                                }
+                            }
+                            if info.is_empty() {
+                                continue;
+                            }
+                            let info_len = u32::try_from(info.len()).map_err(|_| {
+                                Error::UnSupported("oversized block info record".into())
+                            })?;
+                            let mut spill_err: Option<Error> = None;
+                            index.for_each(&hash, |num| {
+                                if spill_err.is_some() || num < first_num || num > last_num {
+                                    return;
+                                }
+                                let rel = num - first_num;
+                                let p = (rel / part_blocks) as usize;
+                                let idx_in_part = (rel % part_blocks) as u32;
+                                let buf = &mut bufs[p];
+                                buf.extend_from_slice(&idx_in_part.to_le_bytes());
+                                buf.extend_from_slice(&hash);
+                                buf.extend_from_slice(&info_len.to_le_bytes());
+                                buf.extend_from_slice(&info);
+                                if buf.len() >= flush_bytes {
+                                    if let Err(e) = flush_spill_buf(
+                                        buf,
+                                        &mut pkt,
+                                        &mut comp,
+                                        &part_files[p],
+                                        flush_bytes,
+                                    ) {
+                                        spill_err = Some(e);
+                                    }
+                                }
+                            });
+                            if let Some(e) = spill_err {
+                                return Err(e);
+                            }
+                        }
+                        bytes_read.fetch_add(seen_bytes, Ordering::Relaxed);
+                    }
+                    for (p, buf) in bufs.iter_mut().enumerate() {
+                        flush_spill_buf(buf, &mut pkt, &mut comp, &part_files[p], flush_bytes)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        let mut result = Ok(());
+        for w in workers {
+            let r = w
+                .join()
+                .unwrap_or_else(|_| Err(Error::UnSupported("convert worker panicked".into())));
+            if r.is_err() {
+                stop.store(true, Ordering::Relaxed);
+                if result.is_ok() {
+                    result = r;
+                }
+            }
+        }
+        result
+    })?;
+
+    drop(index);
+    drop(part_files);
+
+    let empty_info: Arc<[u8]> = Arc::from(&[][..]);
+    let mut decomp = zstd::bulk::Decompressor::new()?;
+    let mut frame_buf = Vec::new();
+    let mut raw_buf = Vec::new();
+
+    for p in 0..n_parts {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let p_lo = first_num + p as u64 * part_blocks;
+        let p_hi = (p_lo + part_blocks - 1).min(last_num);
+        let len = (p_hi - p_lo + 1) as usize;
+        let mut recs: Vec<BlockRec> = vec![([0u8; 32], empty_info.clone()); len];
+
+        let mut ro = scan_options(None, None);
+        ro.set_iterate_lower_bound(encode_block_num(p_lo).to_vec());
+        ro.set_iterate_upper_bound(encode_block_num(p_hi + 1).to_vec());
+        for item in src.iterator_cf_opt(numbers_cf, ro, IteratorMode::Start) {
+            let (key, hash) = item?;
+            if key.len() != 32 || hash.len() != 32 || key[..24] != [0u8; 24] {
+                return Err(Error::UnSupported("malformed block number record".into()));
+            }
+            let num = u64::from_be_bytes(key[24..].try_into().unwrap());
+            if num > p_hi {
+                break;
+            }
+            recs[(num - p_lo) as usize].0 = hash[..].try_into().unwrap();
+        }
+
+        let part_path = tmp_dir.join(format!("part-{p:06}.tmp"));
+        {
+            let mut reader = BufReader::with_capacity(4 << 20, File::open(&part_path)?);
+            let mut header = [0u8; 8];
+            loop {
+                match reader.read_exact(&mut header) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.into()),
+                }
+                let raw_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+                let frame_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+                frame_buf.resize(frame_len, 0);
+                reader.read_exact(&mut frame_buf)?;
+                raw_buf.resize(raw_len, 0);
+                let decoded = decomp.decompress_to_buffer(&frame_buf, &mut raw_buf)?;
+                if decoded != raw_len {
+                    return Err(Error::ArchiveV4(
+                        "corrupt temporary block info spill frame".into(),
+                    ));
+                }
+                let mut at = 0usize;
+                while at < raw_len {
+                    if at + 40 > raw_len {
+                        return Err(Error::ArchiveV4(
+                            "truncated temporary block info spill record".into(),
+                        ));
+                    }
+                    let idx = u32::from_le_bytes(raw_buf[at..at + 4].try_into().unwrap()) as usize;
+                    let hash: [u8; 32] = raw_buf[at + 4..at + 36].try_into().unwrap();
+                    let info_len =
+                        u32::from_le_bytes(raw_buf[at + 36..at + 40].try_into().unwrap()) as usize;
+                    at += 40;
+                    if at + info_len > raw_len || idx >= recs.len() {
+                        return Err(Error::ArchiveV4(
+                            "out-of-bounds temporary block info spill record".into(),
+                        ));
+                    }
+                    let slot = &mut recs[idx];
+                    if slot.0 == hash {
+                        slot.1 = Arc::from(&raw_buf[at..at + info_len]);
+                    }
+                    at += info_len;
+                }
+            }
+        }
+        // Free the temporary partition file before writing the final chunks.
+        let _ = std::fs::remove_file(&part_path);
+
+        blocks.publish(blocks.append_parallel(p_lo, &recs, side::LEVEL, jobs)?)?;
+        records_other.fetch_add(recs.len() as u64, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Places of the hash space whose codes train the dictionary of the code,
@@ -1035,8 +1647,8 @@ fn read_codes(
     Ok(total)
 }
 
-/// Block `number` of a RocksDB archive as [`read_blocks`] hands it over, if
-/// the archive has it.
+/// Block `number` of a RocksDB archive as [`read_blocks_by_number`] and
+/// [`convert_blocks_by_hash`] hand it over, if the archive has it.
 fn source_block(src: &DB, number: u64) -> Result<Option<BlockRec>, Error> {
     if let Some(cf) = src.cf_handle(StorageTypeColumn::BlockNumToBlockInfo.to_str()) {
         let Some(value) = src.get_cf(cf, block_index::key(number))? else {
@@ -1952,6 +2564,109 @@ mod tests {
         }
         let verify = verify_v4_against_source(&src, &dst, 300, 9).unwrap();
         assert_eq!(verify.mismatches, 0, "{verify:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Parallel sequential block-info conversion from CF 2 + CF 3 handles a
+    /// non-zero first block, gaps, canonical blocks whose info is absent in
+    /// CF 2, blocks above the head, and 40-bit hash-prefix collisions (both
+    /// between two canonical blocks and with an orphan fork block).
+    #[test]
+    fn blocks_by_hash_handles_gaps_forks_and_collisions() {
+        let _g = ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base =
+            std::env::temp_dir().join(format!("leafage-v4-hash-blocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("v2"), base.join("v4"));
+        set_inverted_block_encoding(true);
+        init_archive_schema(&src, ArchiveSchema::V2).unwrap();
+        {
+            let db = Arc::new(DataBaseRef::open(&src, 64, false, false));
+            db.write_encoding_marker(true).unwrap();
+            let numbers = db
+                .db
+                .cf_handle(StorageTypeColumn::BlockNumToBlockHash.to_str())
+                .unwrap();
+            let infos = db
+                .db
+                .cf_handle(StorageTypeColumn::BlockHashToBlockInfo.to_str())
+                .unwrap();
+            let meta = db
+                .db
+                .cf_handle(StorageTypeColumn::LatestBlockHash.to_str())
+                .unwrap();
+
+            let make_hash = |n: u64| -> H256 {
+                let mut h = word(50_000 + n);
+                // Two canonical blocks (21 and 68) in different partitions
+                // share their first 5 bytes (40-bit prefix).
+                if n == 21 || n == 68 {
+                    h.0[..5].copy_from_slice(&[0xab, 0xcd, 0xef, 0x12, 0x34]);
+                }
+                h
+            };
+
+            // Write canonical blocks 5..=105 with gaps at 12, 37, 60; set
+            // head back to 95 so 96..=105 are above head.
+            for n in 5..=105u64 {
+                if matches!(n, 12 | 37 | 60) {
+                    continue;
+                }
+                let h = make_hash(n);
+                let mut info = block_info(n);
+                info.header.hash = h;
+                let mut rlp_bytes = Vec::new();
+                info.header.inner.encode(&mut rlp_bytes);
+                db.db
+                    .put_cf(numbers, encode_block_num(n), h.as_slice())
+                    .unwrap();
+                // Block 50 has a canonical hash in CF 3, but no info in CF 2.
+                if n != 50 {
+                    db.db.put_cf(infos, h.as_slice(), &rlp_bytes).unwrap();
+                }
+            }
+            // An orphan fork block in CF 2 whose 40-bit hash prefix collides
+            // with canonical block 42's hash.
+            let mut fork_hash = make_hash(42);
+            fork_hash.0[31] ^= 0xff;
+            db.db
+                .put_cf(infos, fork_hash.as_slice(), b"orphan-fork-payload")
+                .unwrap();
+            // Point LatestBlockHash at block 95.
+            db.db.put_cf(meta, [1u8], make_hash(95).as_slice()).unwrap();
+        }
+
+        let report = DataBaseRef::convert_to_v4(&src, &dst, 4).unwrap();
+        assert_eq!(report.head, 95);
+        // 5..=95 inclusive (with gaps filled as absent blocks) = 91 blocks.
+        assert_eq!(report.other, 91);
+        assert!(!dst.join(".blocks_tmp").exists());
+
+        let verify = verify_v4_against_source(&src, &dst, 200, 11).unwrap();
+        assert_eq!(verify.mismatches, 0, "{verify:?}");
+
+        let (raw_src, _) = open_source(&src).unwrap();
+        let store = Store::open(
+            &dst.join(STORE_DIR),
+            super::super::store::Options::maintenance(16 << 20),
+        )
+        .unwrap();
+        for n in 0..=105u64 {
+            let want = if (5..=95).contains(&n) {
+                source_block(&raw_src, n).unwrap()
+            } else {
+                None
+            };
+            assert_eq!(store.block(n).unwrap(), want, "block {n}");
+            assert_eq!(
+                store.block_hash(n).unwrap(),
+                want.map(|rec| rec.0),
+                "block hash {n}"
+            );
+        }
+        set_inverted_block_encoding(false);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
