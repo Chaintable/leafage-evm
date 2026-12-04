@@ -15,6 +15,9 @@ env:
 
 jobs:
   build:
+    # Fork and Dependabot PRs get no secrets, so they cannot assume the image
+    # publish role. Skip the build for them.
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     name: build-${{ matrix.arch }}
     strategy:
       fail-fast: false
