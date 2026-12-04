@@ -135,7 +135,7 @@ bech32 = "0.11"
 ed25519-consensus = { version = "2.1", default-features = false }
 k256 = { version = "0.13", features = ["schnorr"] }
 
-pprof = { version = "0.11", features = ["flamegraph"] }
+pprof = { version = "0.14", features = ["flamegraph"] }
 
 libmdbx = { git = "https://github.com/Chaintable/libmdbx-rs.git", tag = "1.0.0" }
 page_size = "0.6.0"
