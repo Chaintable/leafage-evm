@@ -1,5 +1,6 @@
 [workspace]
 members = ["bin/leafage-bench","bin/leafage-evm", "crates/*"]
+exclude = ["vendor/ics23/rust", "vendor/prost-amino-derive"]
 resolver = "2"
 
 [workspace.package]
@@ -155,6 +156,11 @@ libc = "0.2"
 # for test
 metrics-util = "0.19"
 rstest = "0.26.1"
+
+[patch.crates-io]
+# The BSC Tendermint fork requires these versions. See vendor/README.md.
+ics23 = { path = "vendor/ics23/rust" }
+prost-amino-derive = { path = "vendor/prost-amino-derive" }
 
 [profile.release]
 opt-level = 3
