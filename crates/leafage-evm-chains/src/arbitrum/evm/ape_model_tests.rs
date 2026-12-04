@@ -340,11 +340,19 @@ fn check(
             .and_then(|acc| acc.storage.get(&ape_yield_slot(keccak256(a), i)).copied())
             .unwrap_or_default()
     };
-    for &a in accounts {
+    for (index, &a) in accounts.iter().enumerate() {
         let balance = db.get(&a).map(|acc| acc.info.balance).unwrap_or_default();
-        assert_eq!(balance, model.balance(a), "{step}: balance of {a}");
+        assert_eq!(
+            balance,
+            model.balance(a),
+            "{step}: balance of fixture account {index}"
+        );
         let fields = ApeYieldFields::from_slots(std::array::from_fn(|i| slot(a, i)));
-        assert_eq!(fields, model.get(a), "{step}: yield fields of {a}");
+        assert_eq!(
+            fields,
+            model.get(a),
+            "{step}: yield fields of fixture account {index}"
+        );
     }
     let count = db
         .get(&arbos_state::ARBOS_STATE_ADDRESS)

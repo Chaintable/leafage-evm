@@ -289,7 +289,10 @@ fn v4_answers_as_v3_across_restarts_and_rewrites() {
             assert_eq!(Some(v), want_80.slots.get(k), "slot {k:?}");
         }
         for (k, v) in &got.accounts {
-            assert_eq!(Some(v), want_80.accounts.get(k), "account {k:?}");
+            assert!(
+                Some(v) == want_80.accounts.get(k),
+                "v4 account state differs from v3"
+            );
         }
         for (k, v) in &got.listed {
             assert_eq!(Some(v), want_80.listed.get(k), "slots of {k:?}");
