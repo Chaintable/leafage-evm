@@ -6,12 +6,12 @@ use alloy::signers::Either;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockEnv, CallRequest, CfgEnv, MainnetSpecId, H256, U256};
 use revm::context::{Evm, TxEnv};
-use revm::context_interface::Block;
+use revm::context_interface::{cfg::gas_params::GasId, Block, Cfg, ContextTr};
 use revm::database::{DatabaseRef, WrapDatabaseRef};
-use revm::handler::{instructions::EthInstructions, EthPrecompiles};
-use revm::interpreter::interpreter::EthInterpreter;
+use revm::handler::{instructions::EthInstructions, EthPrecompiles, PrecompileProvider};
+use revm::interpreter::{interpreter::EthInterpreter, CallInputs, InterpreterResult};
 use revm::precompile::{secp256r1::P256VERIFY_OSAKA, Precompiles};
-use revm::primitives::TxKind;
+use revm::primitives::{Address, AddressSet, TxKind};
 use revm::{Context, MainBuilder, MainContext};
 use std::sync::OnceLock;
 
@@ -203,7 +203,7 @@ pub(crate) fn create_main_evm_from_state<StateDB, INSP>(
     cfg: CfgEnv<MainnetSpecId>,
     state: StateDB,
     inspector: INSP,
-) -> MainnetEvm<StateDB, INSP, EthPrecompiles>
+) -> MainnetEvm<StateDB, INSP, MainnetPrecompiles>
 where
     StateDB: DatabaseRef,
 {
@@ -221,6 +221,10 @@ where
             precompiles
         });
     }
+    let precompiles = MainnetPrecompiles {
+        inner: precompiles,
+        apertum: cfg.chain_id == APERTUM_CHAIN_ID,
+    };
     create_main_evm_from_state_with_precompiles(block_env, cfg, state, inspector, precompiles)
 }
 
@@ -230,7 +234,7 @@ where
 /// to the upstream instead of treating `0x800..=0x814` as empty accounts.
 pub(crate) fn create_main_evm_from_state_with_precompiles<StateDB, INSP, P>(
     block_env: BlockEnv,
-    cfg: CfgEnv<MainnetSpecId>,
+    mut cfg: CfgEnv<MainnetSpecId>,
     state: StateDB,
     inspector: INSP,
     precompiles: P,
@@ -238,10 +242,68 @@ pub(crate) fn create_main_evm_from_state_with_precompiles<StateDB, INSP, P>(
 where
     StateDB: DatabaseRef,
 {
+    if cfg.chain_id == APERTUM_CHAIN_ID {
+        // Subnet-EVM refundGas(true) ignores the refund counter, but still
+        // reimburses unused gas. Revm caps refunds to spent / quotient; the
+        // maximum quotient makes that zero for Apertum's bounded block gas
+        // limit (12M), without changing opcode costs or fee settlement.
+        cfg.gas_params
+            .override_gas([(GasId::max_refund_quotient(), u64::MAX)]);
+    }
     Context::mainnet()
         .with_block(block_env)
         .with_cfg(cfg)
         .with_ref_db(state)
         .build_mainnet_with_inspector(inspector)
         .with_precompiles(precompiles)
+}
+
+/// Preserve Ethereum execution while signalling Apertum's stateful precompiles
+/// to the proxy. EVM storage alone is insufficient to reproduce Warp predicates
+/// and chain context. Follow the existing Base/IoTeX -39008 fallback contract.
+/// Reject in the provider, not just at the transaction target: nested calls must
+/// abort the whole RPC rather than letting a contract swallow an empty result.
+#[derive(Clone, Debug)]
+pub(crate) struct MainnetPrecompiles {
+    inner: EthPrecompiles,
+    apertum: bool,
+}
+
+impl MainnetPrecompiles {
+    fn requires_apertum_writer(&self, address: &Address) -> bool {
+        self.apertum
+            && address.as_slice()[0] == 2
+            && address.as_slice()[1..19].iter().all(|&byte| byte == 0)
+            && matches!(address.as_slice()[19], 1 | 3 | 4 | 5)
+    }
+}
+
+impl<CTX: ContextTr> PrecompileProvider<CTX> for MainnetPrecompiles {
+    type Output = InterpreterResult;
+
+    fn set_spec(&mut self, spec: <CTX::Cfg as Cfg>::Spec) -> bool {
+        PrecompileProvider::<CTX>::set_spec(&mut self.inner, spec)
+    }
+
+    fn run(
+        &mut self,
+        context: &mut CTX,
+        inputs: &CallInputs,
+    ) -> Result<Option<InterpreterResult>, String> {
+        if self.requires_apertum_writer(&inputs.bytecode_address) {
+            return Err(format!(
+                "unsupported precompile address: {}",
+                inputs.bytecode_address
+            ));
+        }
+        PrecompileProvider::<CTX>::run(&mut self.inner, context, inputs)
+    }
+
+    fn warm_addresses(&self) -> &AddressSet {
+        self.inner.warm_addresses()
+    }
+
+    fn contains(&self, address: &Address) -> bool {
+        self.requires_apertum_writer(address) || self.inner.contains(address)
+    }
 }
