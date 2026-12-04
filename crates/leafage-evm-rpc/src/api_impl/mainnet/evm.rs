@@ -1,3 +1,4 @@
+use super::{APERTUM_CHAIN_ID, APERTUM_GRANITE_TIMESTAMP};
 use crate::error::{database_rpc_err, invalid_params_rpc_err};
 use alloy::consensus::TxType;
 use alloy::rpc::types::TransactionRequest;
@@ -9,8 +10,10 @@ use revm::context_interface::Block;
 use revm::database::{DatabaseRef, WrapDatabaseRef};
 use revm::handler::{instructions::EthInstructions, EthPrecompiles};
 use revm::interpreter::interpreter::EthInterpreter;
+use revm::precompile::{secp256r1::P256VERIFY_OSAKA, Precompiles};
 use revm::primitives::TxKind;
 use revm::{Context, MainBuilder, MainContext};
+use std::sync::OnceLock;
 
 /// Helper type for representing the fees of a [CallRequest]
 pub(crate) struct CallFees {
@@ -205,13 +208,20 @@ where
     StateDB: DatabaseRef,
 {
     let spec: revm::primitives::hardfork::SpecId = cfg.spec.into();
-    create_main_evm_from_state_with_precompiles(
-        block_env,
-        cfg,
-        state,
-        inspector,
-        EthPrecompiles::new(spec),
-    )
+    let mut precompiles = EthPrecompiles::new(spec);
+    if cfg.chain_id == APERTUM_CHAIN_ID
+        && block_env.timestamp >= U256::from(APERTUM_GRANITE_TIMESTAMP)
+    {
+        static GRANITE_PRECOMPILES: OnceLock<Precompiles> = OnceLock::new();
+        precompiles.precompiles = GRANITE_PRECOMPILES.get_or_init(|| {
+            let mut precompiles = Precompiles::cancun().clone();
+            // Subnet-EVM's P256Verify costs 6900 gas. Reuse this implementation
+            // without enabling Ethereum Osaka opcodes or transaction gas rules.
+            precompiles.extend([P256VERIFY_OSAKA]);
+            precompiles
+        });
+    }
+    create_main_evm_from_state_with_precompiles(block_env, cfg, state, inspector, precompiles)
 }
 
 /// Like [`create_main_evm_from_state`], but with the caller's precompile provider.

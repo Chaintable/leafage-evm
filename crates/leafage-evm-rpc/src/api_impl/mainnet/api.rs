@@ -1,3 +1,4 @@
+use super::APERTUM_CHAIN_ID;
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
 use crate::api_impl::core::{
     ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, GetHaltReason, GetTransactionError,
@@ -24,7 +25,6 @@ use std::fmt::Debug;
 
 type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, NoneEvmCustomConfig>;
 
-const APERTUM_CHAIN_ID: u64 = 2786;
 const APERTUM_SHANGHAI_TIMESTAMP: u64 = 1_709_740_800;
 const APERTUM_CANCUN_TIMESTAMP: u64 = 1_734_368_400;
 
@@ -332,5 +332,94 @@ mod tests {
             ..Default::default()
         };
         assert_matches_transact(&api, &block_env, |tx| tx);
+    }
+}
+
+#[cfg(test)]
+mod apertum_precompile_tests {
+    use super::*;
+    use alloy::rpc::types::{TransactionInput, TransactionRequest};
+    use leafage_evm_types::{Address, Bytes};
+    use revm::database::{CacheDB, EmptyDB};
+
+    #[test]
+    fn apertum_p256_follows_granite_in_calls_and_traces() {
+        // Valid RIP-7212 vector; official Apertum eth_call returns 1 after Granite.
+        let valid: Bytes = "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4da73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d604aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff37618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e".parse().unwrap();
+        for inspect in [false, true] {
+            for input in [valid.clone(), Bytes::from(vec![0u8; 160])] {
+                let mut gas = Vec::new();
+                for (chain_id, timestamp, active) in [
+                    (2786, 1_763_567_999, false),
+                    (2786, 1_763_568_000, true),
+                    (2786, 1_790_089_200, true),
+                    (1, 1_763_568_000, false),
+                ] {
+                    let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+                    cfg.chain_id = chain_id;
+                    cfg.disable_balance_check = true;
+                    cfg.disable_base_fee = true;
+                    let api: MainnetApiImpl<()> = ApiImpl::new(
+                        (),
+                        cfg,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                        String::new(),
+                        0,
+                        None,
+                        None,
+                        None,
+                    );
+                    let block = BlockEnv {
+                        timestamp: U256::from(timestamp),
+                        ..Default::default()
+                    };
+                    let mut db = CacheDB::new(EmptyDB::default());
+                    let request = CallRequest {
+                        inner: TransactionRequest::default()
+                            .to(Address::from_word(U256::from(256).into()))
+                            .from(Address::repeat_byte(0x11))
+                            .gas_limit(100_000)
+                            .input(TransactionInput::new(input.clone())),
+                        other: Default::default(),
+                    };
+                    let tx = api
+                        .create_txn_env(&BlockInfo::default(), &block, request, &db, chain_id)
+                        .unwrap();
+                    let result = if inspect {
+                        api.inspect_tx_commit(
+                            &block,
+                            &mut db,
+                            TracingInspectorConfig::default_parity(),
+                            |_| (),
+                            tx,
+                        )
+                        .unwrap()
+                        .0
+                    } else {
+                        api.transact(&block, &db, tx).unwrap()
+                    };
+                    assert!(result.is_success(), "{result:?}");
+                    let expected: Bytes = if active && input == valid {
+                        U256::from(1).to_be_bytes::<32>().to_vec().into()
+                    } else {
+                        Bytes::new()
+                    };
+                    assert_eq!(
+                        result.output().unwrap(),
+                        &expected,
+                        "chain {chain_id}, timestamp {timestamp}, inspect {inspect}"
+                    );
+                    gas.push(result.tx_gas_used());
+                }
+                assert_eq!(gas[1] - gas[0], 6900);
+                assert_eq!(gas[2], gas[1]);
+                assert_eq!(gas[3], gas[0]);
+            }
+        }
     }
 }
