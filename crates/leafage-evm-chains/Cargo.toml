@@ -32,7 +32,7 @@ ark-ff.workspace = true
 blst.workspace = true # Monad staking precompile addValidator BLS verify
 blake3.workspace = true # Monad staking precompile addValidator secp digest
 prost.workspace = true
-parity-bytes = { workspace = true, default-features = false }
+parity-bytes.workspace = true
 secp256k1 = { workspace = true, features = [
     "global-context",
     "std",

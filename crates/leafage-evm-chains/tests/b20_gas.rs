@@ -65,11 +65,6 @@ impl MockPort {
         port
     }
 
-    /// A port for `token` on Base Sepolia after Cobalt, calling as `caller`.
-    fn sepolia_cobalt(gas_limit: u64, token: Address, caller: Address) -> Self {
-        Self::sepolia_at(gas_limit, token, caller, 1_790_222_750)
-    }
-
     /// A port for `token` on Base Sepolia at block `timestamp`, calling as `caller`.
     fn sepolia_at(gas_limit: u64, token: Address, caller: Address, timestamp: u64) -> Self {
         let mut port = Self::new(gas_limit);

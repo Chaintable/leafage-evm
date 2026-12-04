@@ -1355,7 +1355,7 @@ impl DataBaseRef {
             })
             .collect();
         unsafe { DATA_BASE = Some(DataBaseInner { _cols: cols, db }) }
-        let db: &'static DB = unsafe { &DATA_BASE.as_ref().unwrap().db };
+        let db: &'static DB = unsafe { &(*(&raw const DATA_BASE)).as_ref().unwrap().db };
         let db_ref = Self {
             db: Rocks(Some(db)),
             code_cache: build_code_cache(),

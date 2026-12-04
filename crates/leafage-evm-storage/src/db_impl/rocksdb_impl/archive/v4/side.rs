@@ -404,6 +404,19 @@ impl Blocks {
         blocks: &[BlockRec],
         level: i32,
     ) -> Result<BlocksAppend, Error> {
+        self.append_parallel(first, blocks, level, 1)
+    }
+
+    /// As [`Self::append`], compressing chunks across up to `threads` worker
+    /// threads for offline bulk conversion. Online callers use
+    /// [`Self::append`] (`threads = 1`).
+    pub(crate) fn append_parallel(
+        &self,
+        first: u64,
+        blocks: &[BlockRec],
+        level: i32,
+        threads: usize,
+    ) -> Result<BlocksAppend, Error> {
         let (meta, keep, dict) = {
             let st = self.state.read().unwrap();
             (st.meta, st.offsets.len(), st.dict.clone())
@@ -433,24 +446,70 @@ impl Blocks {
             return Err(corrupt("archive v4 last block chunk has another length"));
         }
         pending.extend_from_slice(blocks);
-        let mut comp = compressor(level, &dict)?;
         let mut at = meta.dat_len;
         let mut out = Vec::new();
         let mut offsets = Vec::new();
         let mut tail = 0;
-        for chunk in pending.chunks(BLOCK_CHUNK as usize) {
-            let frame = comp.compress(&chunk_bytes(chunk))?;
-            let packed = pack(at + out.len() as u64, frame.len() as u64)?;
-            if chunk.len() as u64 == BLOCK_CHUNK {
-                offsets.push(packed);
-            } else {
-                tail = packed;
+        let threads = threads.clamp(1, 32);
+        if threads == 1 || pending.len() < (BLOCK_CHUNK as usize) * 64 {
+            let mut comp = compressor(level, &dict)?;
+            for chunk in pending.chunks(BLOCK_CHUNK as usize) {
+                let frame = comp.compress(&chunk_bytes(chunk))?;
+                let packed = pack(at + out.len() as u64, frame.len() as u64)?;
+                if chunk.len() as u64 == BLOCK_CHUNK {
+                    offsets.push(packed);
+                } else {
+                    tail = packed;
+                }
+                out.extend_from_slice(&frame);
+                if out.len() >= 8 << 20 {
+                    self.dat.write_all_at(&out, at)?;
+                    at += out.len() as u64;
+                    out.clear();
+                }
             }
-            out.extend_from_slice(&frame);
-            if out.len() >= 8 << 20 {
-                self.dat.write_all_at(&out, at)?;
-                at += out.len() as u64;
-                out.clear();
+        } else {
+            // Bounded windows keep compressed frame buffers small on large partitions.
+            for window in pending.chunks((BLOCK_CHUNK as usize) * 4096) {
+                let chunks: Vec<&[BlockRec]> = window.chunks(BLOCK_CHUNK as usize).collect();
+                let n_workers = threads.min(chunks.len()).max(1);
+                let per = chunks.len().div_ceil(n_workers).max(1);
+                let parts: Vec<Result<Vec<Vec<u8>>, Error>> = std::thread::scope(|scope| {
+                    let workers: Vec<_> = chunks
+                        .chunks(per)
+                        .map(|part| {
+                            let dict = &dict;
+                            scope.spawn(move || -> Result<Vec<Vec<u8>>, Error> {
+                                let mut comp = compressor(level, dict)?;
+                                part.iter()
+                                    .map(|chunk| Ok(comp.compress(&chunk_bytes(chunk))?))
+                                    .collect()
+                            })
+                        })
+                        .collect();
+                    workers
+                        .into_iter()
+                        .map(|w| w.join().expect("block chunk compressor panicked"))
+                        .collect()
+                });
+                let mut chunk_iter = chunks.into_iter();
+                for part in parts {
+                    for frame in part? {
+                        let chunk = chunk_iter.next().unwrap();
+                        let packed = pack(at + out.len() as u64, frame.len() as u64)?;
+                        if chunk.len() as u64 == BLOCK_CHUNK {
+                            offsets.push(packed);
+                        } else {
+                            tail = packed;
+                        }
+                        out.extend_from_slice(&frame);
+                        if out.len() >= 8 << 20 {
+                            self.dat.write_all_at(&out, at)?;
+                            at += out.len() as u64;
+                            out.clear();
+                        }
+                    }
+                }
             }
         }
         self.dat.write_all_at(&out, at)?;
@@ -1157,5 +1216,34 @@ mod tests {
             Some(sample_code(4).1)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocks_append_parallel_matches_serial() {
+        let (serial_dir, par_dir) = (dir("blocks-serial"), dir("blocks-par"));
+        let samples: Vec<BlockRec> = (0..2000u64).map(|n| block(50_000 + n)).collect();
+        let infos: Vec<&[u8]> = samples.iter().map(|rec| &rec.1[..]).collect();
+        for (d, threads) in [(&serial_dir, 1usize), (&par_dir, 4usize)] {
+            let blocks = Blocks::open(d, BlocksMeta::default(), 1 << 20).unwrap();
+            let dict = blocks.train(&infos).unwrap().unwrap();
+            blocks.publish(dict).unwrap();
+            let mut next = 100u64;
+            for count in [7u64, 1500, 1200, 19] {
+                let recs: Vec<BlockRec> = (next..next + count).map(block).collect();
+                let append = blocks.append_parallel(next, &recs, LEVEL, threads).unwrap();
+                blocks.publish(append).unwrap();
+                next += count;
+            }
+            check(&blocks, 100, next - 1);
+        }
+        for name in [BLOCKS_DAT, BLOCKS_OFF, BLOCKS_PFX] {
+            assert_eq!(
+                std::fs::read(serial_dir.join(name)).unwrap(),
+                std::fs::read(par_dir.join(name)).unwrap(),
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&serial_dir);
+        let _ = std::fs::remove_dir_all(&par_dir);
     }
 }
