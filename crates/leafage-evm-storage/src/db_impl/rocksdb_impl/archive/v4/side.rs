@@ -36,6 +36,7 @@
 //!   Contracts repeat each other: with it a code takes two thirds of what
 //!   it takes alone.
 
+use super::super::mmap::Mmap;
 use super::corrupt;
 use super::file::{decompress_frame, sync_dir, write_file_synced, Dict};
 use crate::db_impl::error::Error;
@@ -212,12 +213,38 @@ impl Weighter<u64, Arc<Vec<BlockRec>>> for ChunkWeighter {
     }
 }
 
+/// Newly appended chunk offsets remap `blocks.off` once this many accumulate
+/// (~512 KiB = 1,048,576 blocks), keeping anonymous heap memory near zero.
+const REMAP_CHUNKS: usize = if cfg!(test) { 4 } else { 1 << 16 };
+
 struct BlocksState {
     meta: BlocksMeta,
-    /// Of the full chunks.
-    offsets: Vec<u64>,
+    /// Read-only mapping of the first `mapped_chunks` entries (`mapped_chunks * 8`
+    /// bytes) of `blocks.off`.
+    mapped: Mmap,
+    mapped_chunks: usize,
+    /// Full chunks appended after `mapped_chunks`, not yet covered by `mapped`.
+    tail_offsets: Vec<u64>,
     /// Empty while the files have none.
     dict: Arc<Dict>,
+}
+
+impl BlocksState {
+    #[inline]
+    fn full_chunks(&self) -> usize {
+        self.mapped_chunks + self.tail_offsets.len()
+    }
+
+    #[inline]
+    fn offset(&self, chunk: usize) -> Option<u64> {
+        if chunk < self.mapped_chunks {
+            let at = chunk * 8;
+            let bytes = &self.mapped.as_slice()[at..at + 8];
+            Some(u64::from_le_bytes(bytes.try_into().unwrap()))
+        } else {
+            self.tail_offsets.get(chunk - self.mapped_chunks).copied()
+        }
+    }
 }
 
 /// An append to the block files that is written and synced, and not yet
@@ -249,12 +276,12 @@ impl Blocks {
         // volumes a few larger reads cost less than many page-sized ones.
         let off = open_rw(&dir.join(BLOCKS_OFF), meta.full_chunks() * 8)?;
         let pfx = open_rw(&dir.join(BLOCKS_PFX), meta.count * 8)?;
-        let mut bytes = vec![0u8; (meta.full_chunks() * 8) as usize];
-        off.read_exact_at(&mut bytes, 0)?;
-        let offsets = bytes
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-            .collect();
+        let mapped_chunks = usize::try_from(meta.full_chunks())
+            .map_err(|_| Error::UnSupported("archive v4 chunk count overflows usize".into()))?;
+        let off_bytes = mapped_chunks.checked_mul(8).ok_or_else(|| {
+            Error::UnSupported("archive v4 blocks.off size overflows usize".into())
+        })?;
+        let mapped = Mmap::open_file(&off, off_bytes, false)?;
         let dict = if meta.dict {
             std::fs::read(dir.join(BLOCKS_DICT))?
         } else {
@@ -267,7 +294,9 @@ impl Blocks {
             pfx,
             state: RwLock::new(BlocksState {
                 meta,
-                offsets,
+                mapped,
+                mapped_chunks,
+                tail_offsets: Vec::new(),
                 dict: Arc::new(Dict::new(0, dict)),
             }),
             cache: QuickCache::with_weighter(
@@ -282,9 +311,10 @@ impl Blocks {
         self.state.read().unwrap().meta
     }
 
-    /// Bytes of the table of chunk offsets.
+    /// Heap bytes of the unmapped tail of chunk offsets (`blocks.off` itself is
+    /// memory-mapped in the kernel page cache).
     pub(crate) fn mem_bytes(&self) -> u64 {
-        self.state.read().unwrap().offsets.len() as u64 * 8
+        self.state.read().unwrap().tail_offsets.capacity() as u64 * 8
     }
 
     fn read_chunk(&self, packed: u64, dict: &Dict) -> Result<Vec<BlockRec>, Error> {
@@ -311,8 +341,8 @@ impl Blocks {
                 return Ok(None);
             };
             let chunk = i / BLOCK_CHUNK;
-            match st.offsets.get(chunk as usize) {
-                Some(&packed) => (i % BLOCK_CHUNK, packed, Some(chunk), st.dict.clone()),
+            match st.offset(chunk as usize) {
+                Some(packed) => (i % BLOCK_CHUNK, packed, Some(chunk), st.dict.clone()),
                 // The last chunk changes with every append: not cached.
                 None => (i % BLOCK_CHUNK, st.meta.tail, None, st.dict.clone()),
             }
@@ -376,7 +406,7 @@ impl Blocks {
     pub(crate) fn train(&self, infos: &[&[u8]]) -> Result<Option<BlocksAppend>, Error> {
         let (meta, keep) = {
             let st = self.state.read().unwrap();
-            (st.meta, st.offsets.len())
+            (st.meta, st.full_chunks())
         };
         if meta.dict {
             return Ok(None);
@@ -419,7 +449,7 @@ impl Blocks {
     ) -> Result<BlocksAppend, Error> {
         let (meta, keep, dict) = {
             let st = self.state.read().unwrap();
-            (st.meta, st.offsets.len(), st.dict.clone())
+            (st.meta, st.full_chunks(), st.dict.clone())
         };
         if blocks.is_empty() {
             return Ok(BlocksAppend {
@@ -562,10 +592,7 @@ impl Blocks {
             // chunk after everything else.
             let (packed, dict) = {
                 let st = self.state.read().unwrap();
-                (
-                    st.offsets.get(keep).copied().unwrap_or(st.meta.tail),
-                    st.dict.clone(),
-                )
+                (st.offset(keep).unwrap_or(st.meta.tail), st.dict.clone())
             };
             let mut blocks = self.read_chunk(packed, &dict)?;
             blocks.truncate(rest);
@@ -588,18 +615,37 @@ impl Blocks {
     pub(crate) fn publish(&self, append: BlocksAppend) -> Result<(), Error> {
         let mut st = self.state.write().unwrap();
         let cut = append.meta.count < st.meta.count;
-        st.offsets.truncate(append.keep);
-        st.offsets.extend_from_slice(&append.offsets);
+        if cut {
+            // What the files held after it must not come back with a later
+            // append of other blocks. Unmap `blocks.off` BEFORE truncating so
+            // no live mapping ever extends past EOF.
+            st.mapped = Mmap::empty();
+            st.mapped_chunks = 0;
+            st.tail_offsets.clear();
+            st.tail_offsets.shrink_to_fit();
+            self.cache.clear();
+            self.off.set_len(append.keep as u64 * 8)?;
+            self.pfx.set_len(append.meta.count * 8)?;
+            st.mapped = Mmap::open_file(&self.off, append.keep * 8, false)?;
+            st.mapped_chunks = append.keep;
+        } else {
+            let mapped_chunks = st.mapped_chunks;
+            debug_assert!(append.keep >= mapped_chunks);
+            st.tail_offsets.truncate(append.keep - mapped_chunks);
+            st.tail_offsets.extend_from_slice(&append.offsets);
+            if st.tail_offsets.len() >= REMAP_CHUNKS {
+                let total = mapped_chunks + st.tail_offsets.len();
+                if let Ok(mapped) = Mmap::open_file(&self.off, total * 8, false) {
+                    st.mapped = mapped;
+                    st.mapped_chunks = total;
+                    st.tail_offsets.clear();
+                    st.tail_offsets.shrink_to_fit();
+                }
+            }
+        }
         st.meta = append.meta;
         if let Some(dict) = append.dict {
             st.dict = dict;
-        }
-        if cut {
-            // What the files held after it must not come back with a later
-            // append of other blocks.
-            self.cache.clear();
-            self.off.set_len(st.offsets.len() as u64 * 8)?;
-            self.pfx.set_len(st.meta.count * 8)?;
         }
         Ok(())
     }
@@ -1245,5 +1291,47 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&serial_dir);
         let _ = std::fs::remove_dir_all(&par_dir);
+    }
+
+    #[test]
+    fn blocks_offsets_mmap_remap_and_cut() {
+        let dir = dir("blocks-mmap");
+        let blocks = Blocks::open(&dir, BlocksMeta::default(), 1 << 20).unwrap();
+        assert_eq!(blocks.mem_bytes(), 0);
+
+        // Two full chunks (< REMAP_CHUNKS = 4): held in `tail_offsets`.
+        let recs1: Vec<BlockRec> = (10..42u64).map(block).collect();
+        let app1 = blocks.append(10, &recs1, LEVEL).unwrap();
+        blocks.publish(app1).unwrap();
+        assert!(blocks.mem_bytes() > 0);
+        check(&blocks, 10, 41);
+
+        // Two more full chunks + tail (>= REMAP_CHUNKS): remaps `blocks.off`
+        // and shrinks `tail_offsets` back to zero heap bytes.
+        let recs2: Vec<BlockRec> = (42..80u64).map(block).collect();
+        let app2 = blocks.append(42, &recs2, LEVEL).unwrap();
+        let meta = app2.meta;
+        blocks.publish(app2).unwrap();
+        assert_eq!(blocks.mem_bytes(), 0);
+        check(&blocks, 10, 79);
+
+        // Reopen maps all committed full chunks directly with zero heap bytes.
+        let reopened = Blocks::open(&dir, meta, 1 << 20).unwrap();
+        assert_eq!(reopened.mem_bytes(), 0);
+        check(&reopened, 10, 79);
+
+        // Cut across chunk boundaries unmaps before truncating and remaps cleanly.
+        let cut = reopened.cut(30).unwrap();
+        reopened.publish(cut).unwrap();
+        assert_eq!(reopened.mem_bytes(), 0);
+        check(&reopened, 10, 30);
+
+        // Cut down to zero full chunks (< 16 blocks).
+        let cut_tiny = reopened.cut(15).unwrap();
+        reopened.publish(cut_tiny).unwrap();
+        assert_eq!(reopened.mem_bytes(), 0);
+        check(&reopened, 10, 15);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

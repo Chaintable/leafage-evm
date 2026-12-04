@@ -263,7 +263,7 @@ half the time.
 `blocks.dat` holds the block infos by number in chunks of 16 consecutive
 blocks, each a zstd frame with a checksum; a block is `hash ‖ length ‖ info`
 with the info encoded as in v1 – v3. `blocks.off` has the place of every
-full chunk (8 bytes, all in memory: 66 MB on bsc). The last chunk is in it
+full chunk (8 bytes, read-only `mmap`: 66 MB on bsc, ~240 MB on arbitrum). The last chunk is in it
 once it is full; until then the manifest says where it is, and the next
 flush writes it again, longer, behind it. `blocks.pfx` is the first 8 bytes
 of the hash of every block, at `(number − first) × 8`: what the index from
@@ -273,8 +273,11 @@ hash and no info.
 A block is found by number with one read of about 10 KiB, which has its
 hash too; decoded chunks are cached (`ARCHIVE_V4_BLOCK_CACHE_MB`). Requests
 name blocks by hash: the index from hash to number of v3's
-`ARCHIVE_BLOCK_INDEX` is always on (0.7 GiB on bsc, outside `--db-cache`),
-built from `blocks.pfx` and saved to `LEAFAGE_BLOCK_INDEX` as on v3.
+`ARCHIVE_BLOCK_INDEX` is always on (0.7 GiB on bsc, ~2.6 GiB on arbitrum),
+built from `blocks.pfx`, saved to `LEAFAGE_BLOCK_INDEX` as on v3, and
+mapped read-only (`mmap`, `MADV_RANDOM`) so hot buckets stay in the kernel's
+page cache while cold pages remain reclaimable instead of occupying permanent
+process RSS.
 
 `code.dat` holds `hash ‖ zstd frame` per code in the order written;
 `code.idx` has hash, offset and length of each. An open reads the index
@@ -553,7 +556,7 @@ replicas from the snapshot, as for v2 → v3. `--db-cache` stays as it is.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `--db-cache` | | memory of the store: page index, filters, the tables of the block and code files, block chunk cache, and its cache of decompressed pages with the rest. As for v3 (8192 on bsc). The memtable and the one being flushed (up to `ARCHIVE_V4_FLUSH_MB` each), the state and code caches and the index from block hash to number are beside it |
+| `--db-cache` | | memory of the store: page index, filters, the code index table (`blocks.off` is `mmap`ped), block chunk cache, and its cache of decompressed pages with the rest. As for v3 (8192 on bsc). The memtable and the one being flushed (up to `ARCHIVE_V4_FLUSH_MB` each), the state and code caches and the `mmap`ped `LEAFAGE_BLOCK_INDEX` (in the kernel's reclaimable page cache, plus at most `2^20` recent blocks in RAM) are beside it |
 | `ARCHIVE_V4_FLUSH_MB` / `ARCHIVE_V4_FLUSH_BLOCKS` | 512 / 4800 | memtable size and age at which it becomes a segment |
 | `ARCHIVE_V4_TIERS` | 8 | segments of a level merged into one |
 | `ARCHIVE_V4_DELTA_PERCENT` / `ARCHIVE_V4_DELTA_MIN_MB` | 4 / 4096 | delta size, relative to the base and absolute, that starts a base rewrite |
