@@ -70,7 +70,7 @@ jobs:
   manifest:
     name: merge-manifest
     needs: build
-    runs-on: ubuntu2404-linux-x86-64-16c
+    runs-on: ubuntu-24.04
 
     permissions:
       contents: read
