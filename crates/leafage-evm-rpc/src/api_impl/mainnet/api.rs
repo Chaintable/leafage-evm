@@ -423,3 +423,212 @@ mod apertum_precompile_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod apertum_execution_tests {
+    use super::*;
+    use leafage_evm_types::{Address, Bytes};
+    use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
+
+    fn api(chain_id: u64) -> MainnetApiImpl<()> {
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+        cfg.chain_id = chain_id;
+        ApiImpl::new(
+            (),
+            cfg,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            0,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn block() -> BlockEnv {
+        BlockEnv {
+            timestamp: U256::from(1_763_568_000u64),
+            gas_limit: 12_000_000,
+            ..Default::default()
+        }
+    }
+
+    fn tx(target: Address) -> TxEnv {
+        TxEnv::builder()
+            .caller(Address::repeat_byte(0x11))
+            .to(target)
+            .gas_limit(100_000)
+            .gas_price(1)
+            .chain_id(None)
+            .build()
+            .unwrap()
+    }
+
+    fn state() -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            Address::repeat_byte(0x11),
+            AccountInfo {
+                balance: U256::from(1_000_000),
+                ..Default::default()
+            },
+        );
+        db
+    }
+
+    #[test]
+    fn apertum_stateful_precompiles_request_fallback_in_calls_and_traces() {
+        for suffix in [1, 3, 4, 5] {
+            let mut bytes = [0u8; 20];
+            bytes[0] = 2;
+            bytes[19] = suffix;
+            let target = Address::from(bytes);
+            // Test both direct calls and all four EVM call opcodes. A nested
+            // failure must abort the RPC, even if the contract ignores success.
+            for opcode in [None, Some(0xf1), Some(0xf2), Some(0xf4), Some(0xfa)] {
+                for inspect in [false, true] {
+                    for chain_id in [2786, 1] {
+                        let mut db = state();
+                        let to = if let Some(opcode) = opcode {
+                            let wrapper = Address::repeat_byte(0x22);
+                            let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0];
+                            if opcode == 0xf1 || opcode == 0xf2 {
+                                code.extend([0x60, 0]);
+                            }
+                            code.push(0x73);
+                            code.extend(target.as_slice());
+                            code.extend([0x61, 0xff, 0xff, opcode, 0x50, 0]);
+                            db.insert_account_info(
+                                wrapper,
+                                AccountInfo::from_bytecode(Bytecode::new_raw(code.into())),
+                            );
+                            wrapper
+                        } else {
+                            target
+                        };
+                        let api = api(chain_id);
+                        let result = if inspect {
+                            api.inspect_tx_commit(
+                                &block(),
+                                &mut db,
+                                TracingInspectorConfig::default_parity(),
+                                |_| (),
+                                tx(to),
+                            )
+                            .map(|(result, _)| result)
+                        } else {
+                            api.transact(&block(), &db, tx(to))
+                        };
+                        if chain_id == 2786 {
+                            let error = result.unwrap_err();
+                            assert_eq!(
+                                error.to_rpc_error().code(),
+                                -39008,
+                                "{target}, opcode={opcode:?}, inspect={inspect}: {error:?}"
+                            );
+                            assert!(error.to_string().contains(&target.to_string()));
+                        } else {
+                            assert!(result.unwrap().is_success());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apertum_fallback_does_not_leak_state_into_next_call() {
+        let api = api(2786);
+        let db = state();
+        let target: Address = "0200000000000000000000000000000000000005".parse().unwrap();
+        api.with_call_executor(&block(), &db, |execute| {
+            for _ in 0..2 {
+                assert_eq!(
+                    execute(tx(target)).unwrap_err().to_rpc_error().code(),
+                    -39008
+                );
+                assert!(execute(tx(Address::repeat_byte(0x33)))
+                    .unwrap()
+                    .is_success());
+            }
+        });
+    }
+
+    #[test]
+    fn apertum_disables_storage_refunds_but_returns_unused_gas() {
+        let target = Address::repeat_byte(0x22);
+        // Clear a nonzero slot; reset an initially zero slot; revert a clear.
+        for (code, original, expected_refund, success) in [
+            (vec![0x60, 0, 0x60, 0, 0x55, 0], 1, 4_800, true),
+            (
+                vec![0x60, 1, 0x60, 0, 0x55, 0x60, 0, 0x60, 0, 0x55, 0],
+                0,
+                19_900,
+                true,
+            ),
+            (
+                vec![0x60, 0, 0x60, 0, 0x55, 0x60, 0, 0x60, 0, 0xfd],
+                1,
+                0,
+                false,
+            ),
+        ] {
+            for inspect in [false, true] {
+                let mut results = Vec::new();
+                for chain_id in [2786, 1] {
+                    let mut db = state();
+                    db.insert_account_info(
+                        target,
+                        AccountInfo::from_bytecode(Bytecode::new_raw(Bytes::from(code.clone()))),
+                    );
+                    db.insert_account_storage(target, U256::ZERO, U256::from(original))
+                        .unwrap();
+                    let api = api(chain_id);
+                    let result = if inspect {
+                        api.inspect_tx_commit(
+                            &block(),
+                            &mut db,
+                            TracingInspectorConfig::default_parity(),
+                            |_| (),
+                            tx(target),
+                        )
+                        .unwrap()
+                        .0
+                    } else {
+                        api.transact(&block(), &db, tx(target)).unwrap()
+                    };
+                    assert_eq!(result.is_success(), success);
+                    let expected = if chain_id == 2786 {
+                        0
+                    } else {
+                        expected_refund.min(result.gas().total_gas_spent() / 5)
+                    };
+                    assert_eq!(
+                        result.gas().inner_refunded(),
+                        expected,
+                        "chain={chain_id}, inspect={inspect}, code={code:?}"
+                    );
+                    assert!(result.tx_gas_used() < 100_000);
+                    if inspect {
+                        // With gas_price=1 the sender pays only gas actually used,
+                        // not the entire gas limit. The RPC state is ephemeral.
+                        assert_eq!(
+                            db.cache.accounts[&Address::repeat_byte(0x11)].info.balance,
+                            U256::from(1_000_000 - result.tx_gas_used())
+                        );
+                    }
+                    results.push(result);
+                }
+                assert_eq!(
+                    results[0].gas().total_gas_spent(),
+                    results[1].gas().total_gas_spent()
+                );
+            }
+        }
+    }
+}
