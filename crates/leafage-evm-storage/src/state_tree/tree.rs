@@ -67,7 +67,7 @@ struct StateIndex {
     /// of `depth` heads costs O(depth^2) pointers; recent forks add O(depth)
     /// each until clear_diff_map prunes their height.
     hash_diff_map: HashMap<H256, Arc<FlattenedLayerView>>,
-    /// blocknum -> immutable read view for every in-memory block head.
+    /// blocknum -> immutable read view for every in-memory canonical block head.
     num_diff_map: HashMap<u64, Arc<FlattenedLayerView>>,
 }
 
@@ -162,82 +162,135 @@ where
     ) -> Result<(), Self::Error> {
         let _update_guard = self.update_lock.lock().unwrap();
         let current_index = self.index.load_full();
-        if current_index
-            .hash_diff_map
-            .contains_key(&block_info.header.hash)
-        {
-            info!(target:"storage", "block {:?} already exists", block_info.header.hash);
-            return Ok(());
-        }
-        let res = current_index
-            .hash_diff_map
-            .get(&block_info.header.parent_hash)
-            .cloned();
-
         let latest_statedb = self
             .db
             .state_at(BlockId::Number(BlockNumberOrTag::Latest))?
             .ok_or(Error::NoLatestBlockInDB)?;
 
-        if let Some(parent_view) = res {
+        // Metadata-only; None disables refill.
+        let latest_block_info =
+            HybridStateDB::from_flattened(current_index.latest.clone(), &latest_statedb, None)
+                .block_info()?;
+        let should_publish_as_latest = block_info.header.number >= latest_block_info.header.number;
+
+        let head_layer = if let Some(existing_view) =
+            current_index.hash_diff_map.get(&block_info.header.hash)
+        {
+            if !should_publish_as_latest || latest_block_info.header.hash == block_info.header.hash
+            {
+                info!(target:"storage", "block {:?} already exists", block_info.header.hash);
+                return Ok(());
+            }
+            existing_view.head().clone()
+        } else {
+            let parent_view = current_index
+                .hash_diff_map
+                .get(&block_info.header.parent_hash)
+                .ok_or(Error::ParentBlockHashNotFound(
+                    block_info.header.hash,
+                    block_info.header.number,
+                    block_info.header.parent_hash,
+                ))?;
+
             let new_diff_layer = Arc::new(LinkedDiffLayer::DiffLayer(DiffLayer::new(
                 block_info.clone(),
                 block_diff,
                 parent_view.head().clone(),
             )));
 
-            // Metadata-only; None disables refill.
-            let latest_view = current_index.latest.clone();
-            let latest_block_info =
-                HybridStateDB::from_flattened(latest_view, &latest_statedb, None).block_info()?;
-            let should_publish_as_latest =
-                block_info.header.number >= latest_block_info.header.number;
-
             if !should_publish_as_latest {
                 let new_view = FlattenedLayerView::build(new_diff_layer);
                 let mut next_index = (*current_index).clone();
                 next_index
                     .hash_diff_map
-                    .insert(block_info.header.hash, new_view.clone());
-                next_index
-                    .num_diff_map
-                    .insert(block_info.header.number, new_view);
+                    .insert(block_info.header.hash, new_view);
                 self.index.store(Arc::new(next_index));
                 info!(target:"storage", "import reorg block {:?} -> {:?}", block_info.header.number, latest_block_info.header.number);
                 return Ok(());
             }
+            new_diff_layer
+        };
 
-            BLOCK_METRICS.block_num.set(block_info.header.number as f64);
-            BLOCK_METRICS
-                .block_time
-                .set(block_info.header.timestamp as f64);
+        BLOCK_METRICS.block_num.set(block_info.header.number as f64);
+        BLOCK_METRICS
+            .block_time
+            .set(block_info.header.timestamp as f64);
 
-            let bottom_height = new_diff_layer
-                .clone()
-                .cap_diff_to_db(self.config.diff_tree_depth_limit, latest_statedb)?;
+        let bottom_height = head_layer
+            .clone()
+            .cap_diff_to_db(self.config.diff_tree_depth_limit, latest_statedb)?;
 
-            // cap_diff_to_db may retarget the linked chain. Build the view
-            // afterwards so indexes and latest publish the final topology.
-            let new_view = FlattenedLayerView::build(new_diff_layer);
-            let mut next_index = (*current_index).clone();
-            next_index
-                .hash_diff_map
-                .insert(block_info.header.hash, new_view.clone());
-            next_index
+        // cap_diff_to_db may retarget the linked chain. Build the view
+        // afterwards so indexes and latest publish the final topology.
+        let new_view = FlattenedLayerView::build(head_layer);
+        let mut next_index = (*current_index).clone();
+        next_index
+            .hash_diff_map
+            .insert(block_info.header.hash, new_view.clone());
+        next_index
+            .num_diff_map
+            .insert(block_info.header.number, new_view.clone());
+
+        // Re-point ancestor heights along the newly published chain until it
+        // meets the previous canonical chain (1 check in the sequential case).
+        let mut reached_common_ancestor = false;
+        for (idx, layer) in new_view.layers().iter().enumerate().skip(1) {
+            let info = &layer.unwrap_diff_layer().block_info;
+            let num = info.header.number;
+            let hash = info.header.hash;
+            let already_canonical = next_index
                 .num_diff_map
-                .insert(block_info.header.number, new_view.clone());
-            next_index.latest = new_view;
-            debug!(target:"storage", "clear diff map bottom_height: {:?}", bottom_height);
-            next_index.clear_diff_map(bottom_height);
-            self.index.store(Arc::new(next_index));
-            Ok(())
-        } else {
-            Err(Error::ParentBlockHashNotFound(
-                block_info.header.hash,
-                block_info.header.number,
-                block_info.header.parent_hash,
-            ))
+                .get(&num)
+                .and_then(|v| v.head().diff_layer())
+                .is_some_and(|d| d.block_info.header.hash == hash);
+            if already_canonical {
+                reached_common_ancestor = true;
+                break;
+            }
+            let ancestor_view = match next_index.hash_diff_map.get(&hash) {
+                Some(v) if v.layers().len() == new_view.layers().len() - idx => v.clone(),
+                _ => {
+                    let trimmed = new_view.suffix(idx);
+                    next_index.hash_diff_map.insert(hash, trimmed.clone());
+                    trimmed
+                }
+            };
+            next_index.num_diff_map.insert(num, ancestor_view);
         }
+
+        if !reached_common_ancestor {
+            if let Some(committed) = self
+                .cache_layer
+                .unwrap_cache_layer()
+                .last_committed_diff_layer()
+            {
+                let info = &committed.unwrap_diff_layer().block_info;
+                let num = info.header.number;
+                let hash = info.header.hash;
+                let already_canonical = next_index
+                    .num_diff_map
+                    .get(&num)
+                    .and_then(|v| v.head().diff_layer())
+                    .is_some_and(|d| d.block_info.header.hash == hash);
+                if !already_canonical {
+                    let committed_view = match next_index.hash_diff_map.get(&hash) {
+                        Some(v) if v.layers().len() == 1 => v.clone(),
+                        _ => {
+                            let view = FlattenedLayerView::build(committed);
+                            next_index.hash_diff_map.insert(hash, view.clone());
+                            view
+                        }
+                    };
+                    next_index.num_diff_map.insert(num, committed_view);
+                }
+            }
+        }
+
+        next_index.latest = new_view;
+        debug!(target:"storage", "clear diff map bottom_height: {:?}", bottom_height);
+        next_index.clear_diff_map(bottom_height);
+        self.index.store(Arc::new(next_index));
+        Ok(())
     }
 
     fn has_block(&self, hash: H256) -> bool {
@@ -381,6 +434,9 @@ where
 mod tests {
     use super::*;
     use crate::db_impl::{MultiStorage, StorageKind};
+    use crate::interface::StateDB;
+    use leafage_evm_types::{AccountStorageDiff, IndexValuePair, U256};
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn hash(byte: u8) -> H256 {
@@ -393,6 +449,70 @@ mod tests {
         info.inner.header.inner.number = number;
         info.inner.header.inner.parent_hash = parent_hash;
         info
+    }
+
+    fn single_slot_diff(addr: H256, slot: H256, value: u64) -> BlockStorageDiff {
+        BlockStorageDiff {
+            storage_diffs: vec![AccountStorageDiff {
+                address: addr,
+                diffs: vec![IndexValuePair {
+                    index: slot,
+                    value: U256::from(value),
+                }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn open_test_tree(label: &str, depth_limit: usize) -> (StateTree<MultiStorage>, PathBuf) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path =
+            std::env::temp_dir().join(format!("leafage-{label}-{}-{unique}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&db_path);
+
+        let db =
+            MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        StateDBWrapper(
+            db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
+                .unwrap()
+                .unwrap(),
+        )
+        .update_block(
+            block_info(0, hash(0xa0), H256::ZERO),
+            BlockStorageDiff::default(),
+        )
+        .unwrap();
+
+        let tree =
+            StateTree::new(db, StateTreeConfig::new(depth_limit, 100, 100, 100, true)).unwrap();
+        (tree, db_path)
+    }
+
+    fn hash_by_number(tree: &StateTree<MultiStorage>, number: u64) -> H256 {
+        tree.get_block_by_id_arc(BlockId::Number(BlockNumberOrTag::Number(number)))
+            .unwrap()
+            .unwrap()
+            .header
+            .hash
+    }
+
+    fn head_hash(tree: &StateTree<MultiStorage>) -> H256 {
+        tree.get_block_by_id_arc(BlockId::Number(BlockNumberOrTag::Latest))
+            .unwrap()
+            .unwrap()
+            .header
+            .hash
+    }
+
+    fn slot_at_number(tree: &StateTree<MultiStorage>, number: u64, addr: H256, slot: H256) -> U256 {
+        tree.state_at(BlockId::Number(BlockNumberOrTag::Number(number)))
+            .unwrap()
+            .unwrap()
+            .storage(addr, slot)
+            .unwrap()
     }
 
     #[test]
@@ -533,6 +653,295 @@ mod tests {
         apply(3, 0xa3, 0xa2).unwrap();
         assert_eq!(head(&tree), hash(0xa3));
         assert!(tree.has_block(hash(0xa3)) && tree.has_block(hash(0xb2)));
+
+        drop(tree);
+        let _ = std::fs::remove_dir_all(&db_path);
+    }
+
+    #[test]
+    fn lower_height_fork_keeps_canonical_height_index_intact() {
+        let (tree, db_path) = open_test_tree("side-fork", 16);
+        let (addr, slot) = (hash(0x11), hash(0x22));
+
+        tree.update_block(
+            block_info(1, hash(0xa1), hash(0xa0)),
+            single_slot_diff(addr, slot, 10),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(2, hash(0xa2), hash(0xa1)),
+            single_slot_diff(addr, slot, 20),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(3, hash(0xa3), hash(0xa2)),
+            single_slot_diff(addr, slot, 30),
+        )
+        .unwrap();
+
+        // Import side-branch blocks strictly below `latest` (height 3).
+        tree.update_block(
+            block_info(1, hash(0xb1), hash(0xa0)),
+            single_slot_diff(addr, slot, 100),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(2, hash(0xb2), hash(0xb1)),
+            single_slot_diff(addr, slot, 200),
+        )
+        .unwrap();
+
+        assert_eq!(head_hash(&tree), hash(0xa3));
+        assert_eq!(hash_by_number(&tree, 1), hash(0xa1));
+        assert_eq!(hash_by_number(&tree, 2), hash(0xa2));
+        assert_eq!(hash_by_number(&tree, 3), hash(0xa3));
+        assert_eq!(slot_at_number(&tree, 1, addr, slot), U256::from(10));
+        assert_eq!(slot_at_number(&tree, 2, addr, slot), U256::from(20));
+
+        // Side-branch blocks remain reachable by explicit block hash.
+        let fork_state = tree
+            .state_at(BlockId::Hash(hash(0xb2).into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fork_state.block_info().unwrap().header.hash, hash(0xb2));
+        assert_eq!(fork_state.storage(addr, slot).unwrap(), U256::from(200));
+
+        drop(fork_state);
+        drop(tree);
+        let _ = std::fs::remove_dir_all(&db_path);
+    }
+
+    #[test]
+    fn reorg_a_to_b_to_a_with_new_head_restores_height_and_state_views() {
+        for replay_cached_prefix in [true, false] {
+            let (tree, db_path) = open_test_tree("aba-new-head", 16);
+            let (addr, slot) = (hash(0x33), hash(0x44));
+
+            // 1. Chain A arrives first: A1(1) -> A2(2).
+            tree.update_block(
+                block_info(1, hash(0xa1), hash(0xa0)),
+                single_slot_diff(addr, slot, 11),
+            )
+            .unwrap();
+            tree.update_block(
+                block_info(2, hash(0xa2), hash(0xa1)),
+                single_slot_diff(addr, slot, 12),
+            )
+            .unwrap();
+            assert_eq!(head_hash(&tree), hash(0xa2));
+
+            // 2. Chain B overtakes A: B1(1) -> B2(2) -> B3(3).
+            tree.update_block(
+                block_info(1, hash(0xb1), hash(0xa0)),
+                single_slot_diff(addr, slot, 21),
+            )
+            .unwrap();
+            // B1 alone (< 2) must not flip height 1 before B catches up.
+            assert_eq!(hash_by_number(&tree, 1), hash(0xa1));
+
+            tree.update_block(
+                block_info(2, hash(0xb2), hash(0xb1)),
+                single_slot_diff(addr, slot, 22),
+            )
+            .unwrap();
+            tree.update_block(
+                block_info(3, hash(0xb3), hash(0xb2)),
+                single_slot_diff(addr, slot, 23),
+            )
+            .unwrap();
+            assert_eq!(head_hash(&tree), hash(0xb3));
+            assert_eq!(hash_by_number(&tree, 1), hash(0xb1));
+            assert_eq!(hash_by_number(&tree, 2), hash(0xb2));
+            assert_eq!(hash_by_number(&tree, 3), hash(0xb3));
+            assert_eq!(slot_at_number(&tree, 1, addr, slot), U256::from(21));
+            assert_eq!(slot_at_number(&tree, 2, addr, slot), U256::from(22));
+
+            // 3. Chain switches back to A: A1(1) -> A2(2) -> A3(3) -> A4(4).
+            if replay_cached_prefix {
+                tree.update_block(
+                    block_info(1, hash(0xa1), hash(0xa0)),
+                    single_slot_diff(addr, slot, 11),
+                )
+                .unwrap();
+                tree.update_block(
+                    block_info(2, hash(0xa2), hash(0xa1)),
+                    single_slot_diff(addr, slot, 12),
+                )
+                .unwrap();
+            }
+            tree.update_block(
+                block_info(3, hash(0xa3), hash(0xa2)),
+                single_slot_diff(addr, slot, 13),
+            )
+            .unwrap();
+            tree.update_block(
+                block_info(4, hash(0xa4), hash(0xa3)),
+                single_slot_diff(addr, slot, 14),
+            )
+            .unwrap();
+
+            assert_eq!(head_hash(&tree), hash(0xa4));
+            for (num, expected_hash, expected_val) in [
+                (1, hash(0xa1), 11u64),
+                (2, hash(0xa2), 12),
+                (3, hash(0xa3), 13),
+                (4, hash(0xa4), 14),
+            ] {
+                assert_eq!(
+                    hash_by_number(&tree, num),
+                    expected_hash,
+                    "replay_cached_prefix={replay_cached_prefix}, height={num}"
+                );
+                let state = tree
+                    .state_at(BlockId::Number(BlockNumberOrTag::Number(num)))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(state.block_info().unwrap().header.hash, expected_hash);
+                assert_eq!(state.storage(addr, slot).unwrap(), U256::from(expected_val));
+                assert_eq!(state.block_hash(1).unwrap(), hash(0xa1));
+            }
+
+            drop(tree);
+            let _ = std::fs::remove_dir_all(&db_path);
+        }
+    }
+
+    #[test]
+    fn reorg_a_to_b_to_a_equal_height_without_unseen_blocks_switches_head() {
+        let (tree, db_path) = open_test_tree("aba-equal-height", 16);
+        let (addr, slot) = (hash(0x55), hash(0x66));
+
+        // 1. Chain A: A1(1) -> A2(2).
+        tree.update_block(
+            block_info(1, hash(0xa1), hash(0xa0)),
+            single_slot_diff(addr, slot, 101),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(2, hash(0xa2), hash(0xa1)),
+            single_slot_diff(addr, slot, 102),
+        )
+        .unwrap();
+        assert_eq!(head_hash(&tree), hash(0xa2));
+
+        // 2. Equal-height reorg to B: B1(1) -> B2(2).
+        tree.update_block(
+            block_info(1, hash(0xb1), hash(0xa0)),
+            single_slot_diff(addr, slot, 201),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(2, hash(0xb2), hash(0xb1)),
+            single_slot_diff(addr, slot, 202),
+        )
+        .unwrap();
+        assert_eq!(head_hash(&tree), hash(0xb2));
+        assert_eq!(hash_by_number(&tree, 1), hash(0xb1));
+        assert_eq!(hash_by_number(&tree, 2), hash(0xb2));
+        assert_eq!(slot_at_number(&tree, 1, addr, slot), U256::from(201));
+        assert_eq!(slot_at_number(&tree, 2, addr, slot), U256::from(202));
+
+        // 3. Reorg back to A with NO unseen blocks: [A1(1), A2(2)] are both cached.
+        tree.update_block(
+            block_info(1, hash(0xa1), hash(0xa0)),
+            single_slot_diff(addr, slot, 101),
+        )
+        .unwrap();
+        // A1(1) < latest(2): head stays B2 until A2(2) arrives.
+        assert_eq!(head_hash(&tree), hash(0xb2));
+        assert_eq!(hash_by_number(&tree, 1), hash(0xb1));
+
+        tree.update_block(
+            block_info(2, hash(0xa2), hash(0xa1)),
+            single_slot_diff(addr, slot, 102),
+        )
+        .unwrap();
+        assert_eq!(head_hash(&tree), hash(0xa2));
+        assert_eq!(hash_by_number(&tree, 1), hash(0xa1));
+        assert_eq!(hash_by_number(&tree, 2), hash(0xa2));
+        assert_eq!(slot_at_number(&tree, 1, addr, slot), U256::from(101));
+        assert_eq!(slot_at_number(&tree, 2, addr, slot), U256::from(102));
+
+        // Duplicate delivery of current head or older ancestor is a no-op.
+        tree.update_block(
+            block_info(2, hash(0xa2), hash(0xa1)),
+            BlockStorageDiff::default(),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(1, hash(0xb1), hash(0xa0)),
+            BlockStorageDiff::default(),
+        )
+        .unwrap();
+        assert_eq!(head_hash(&tree), hash(0xa2));
+        assert_eq!(hash_by_number(&tree, 1), hash(0xa1));
+        assert_eq!(slot_at_number(&tree, 2, addr, slot), U256::from(102));
+
+        drop(tree);
+        let _ = std::fs::remove_dir_all(&db_path);
+    }
+
+    #[test]
+    fn reorg_across_cap_diff_to_db_keeps_committed_anchor_and_height_index_consistent() {
+        let (tree, db_path) = open_test_tree("aba-cap-boundary", 2);
+        let (addr, slot) = (hash(0x77), hash(0x88));
+
+        // Advance A to height 3 with depth_limit = 2, committing A1(1) to disk.
+        tree.update_block(
+            block_info(1, hash(0xa1), hash(0xa0)),
+            single_slot_diff(addr, slot, 1),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(2, hash(0xa2), hash(0xa1)),
+            single_slot_diff(addr, slot, 2),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(3, hash(0xa3), hash(0xa2)),
+            single_slot_diff(addr, slot, 3),
+        )
+        .unwrap();
+        assert_eq!(
+            tree.last_committed_block().unwrap().unwrap().header.hash,
+            hash(0xa1)
+        );
+
+        // Fork B directly off the just-committed anchor A1(1): B2(2) -> B3(3).
+        tree.update_block(
+            block_info(2, hash(0xb2), hash(0xa1)),
+            single_slot_diff(addr, slot, 22),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(3, hash(0xb3), hash(0xb2)),
+            single_slot_diff(addr, slot, 33),
+        )
+        .unwrap();
+        assert_eq!(head_hash(&tree), hash(0xb3));
+        assert_eq!(hash_by_number(&tree, 2), hash(0xb2));
+        assert_eq!(hash_by_number(&tree, 3), hash(0xb3));
+        assert_eq!(slot_at_number(&tree, 2, addr, slot), U256::from(22));
+        assert_eq!(slot_at_number(&tree, 3, addr, slot), U256::from(33));
+
+        // Switch back to A via A4(4) (without re-sending A2/A3): commits A2(2)
+        // at bottom_height = 2, which must also replace B2(2) in num_diff_map[2].
+        tree.update_block(
+            block_info(4, hash(0xa4), hash(0xa3)),
+            single_slot_diff(addr, slot, 4),
+        )
+        .unwrap();
+        assert_eq!(
+            tree.last_committed_block().unwrap().unwrap().header.hash,
+            hash(0xa2)
+        );
+        assert_eq!(head_hash(&tree), hash(0xa4));
+        assert_eq!(hash_by_number(&tree, 2), hash(0xa2));
+        assert_eq!(hash_by_number(&tree, 3), hash(0xa3));
+        assert_eq!(hash_by_number(&tree, 4), hash(0xa4));
+        assert_eq!(slot_at_number(&tree, 2, addr, slot), U256::from(2));
+        assert_eq!(slot_at_number(&tree, 3, addr, slot), U256::from(3));
+        assert_eq!(slot_at_number(&tree, 4, addr, slot), U256::from(4));
 
         drop(tree);
         let _ = std::fs::remove_dir_all(&db_path);
