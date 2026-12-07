@@ -55,6 +55,7 @@ use tracing::{debug, info, warn};
 
 mod block_index;
 mod iterator_tracker;
+pub(crate) mod mmap;
 mod rewind;
 mod state_cache;
 mod stats;

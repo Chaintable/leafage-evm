@@ -1,5 +1,5 @@
-//! Block infos keyed by number (CF `7`), found by hash through an in-memory
-//! index of the canonical blocks.
+//! Block infos keyed by number (CF `7`), found by hash through an index of
+//! the canonical blocks backed by a read-only `mmap` of [`FILE`].
 //!
 //! Requests name historical blocks by hash. `BlockHashToBlockInfo` (CF `2`) is
 //! keyed by hash, so consecutive blocks lie in unrelated data blocks and a
@@ -18,41 +18,59 @@
 //! The index splits the blocks into 256 shards by the hash's first byte.
 //! Within a shard, the next bits of the hash pick a bucket, about 8 blocks
 //! each, and the 8 bits after them are kept as a fingerprint next to the
-//! block number: 5 bytes per block and 4 per bucket (~0.7GB for bsc). Block
-//! numbers must fit in a `u32`.
+//! block number: 5 bytes per block and 4 per bucket (~0.7GB for bsc, ~2.6GB
+//! for arbitrum). Block numbers must fit in a `u32`.
 //!
-//! The index is saved to [`FILE`] in the database directory after each merge
-//! of new blocks. An open loads it and indexes the blocks of
-//! `BlockNumToBlockHash` (CF `3`) past its last one; it rebuilds the index
-//! from CF `3` instead when the file is missing, unreadable, ends at a block
-//! CF `3` no longer has (a rewind), or has too few buckets for the chain.
+//! The index is saved to [`FILE`] in the database directory and mapped
+//! read-only (`PROT_READ | MAP_SHARED`, `MADV_RANDOM`) so hot buckets stay in
+//! the kernel's page cache while cold pages remain reclaimable instead of
+//! occupying permanent heap RSS. Blocks committed after the last save stay in
+//! a small in-memory `Recent` set and are merged into a new [`FILE`] (and
+//! re-mapped) every [`MERGE_AT`] blocks. An open maps [`FILE`] and indexes the
+//! blocks past its last one; it rebuilds [`FILE`] instead when the file is
+//! missing, unreadable, ends at a block the archive no longer has (a rewind),
+//! or has too few buckets for the chain.
 
+use super::mmap::{fadvise_dontneed, Mmap};
 use super::*;
 use crate::db_impl::rocksdb_impl::sst::{ingest_external_file_options, sst_writer_options};
+use arc_swap::ArcSwap;
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
 /// The move sorts CF `2` records by number in chunks of this size.
 const CHUNK_BYTES: usize = if cfg!(test) { 4096 } else { 1 << 30 };
 
-/// New blocks are merged into the shards in batches of this size.
+/// New blocks are merged into [`FILE`] in batches of this size.
 const MERGE_AT: usize = if cfg!(test) { 4 } else { 1 << 20 };
 
+/// Maximum tail blocks buffered in `Recent` during startup catch-up before an
+/// intermediate merge runs.
+const STARTUP_MERGE_AT: usize = if cfg!(test) { MERGE_AT } else { 8 << 20 };
+
+/// Dirty bytes written to a temporary index file before syncing and dropping
+/// them from the page cache, matching `v4/file.rs`.
+const WRITE_SYNC_BYTES: usize = 32 << 20;
+
 const SHARDS: usize = 256;
+const HEADER_BYTES: usize = 64;
+const CRC_BYTES: usize = 4;
 
 /// The saved index, in the database directory.
 pub(super) const FILE: &str = "LEAFAGE_BLOCK_INDEX";
 
 const MAGIC: &[u8; 8] = b"LFBIDX01";
 
-/// Threads that scan CF `3` when the index is rebuilt.
+/// Threads that scan CF `3` / `blocks.pfx` when the index is rebuilt.
 const SCAN_THREADS: usize = 8;
 
-// The file holds the arrays in memory order.
+// The file holds the arrays in little-endian memory order.
 const _: () = assert!(cfg!(target_endian = "little"));
 
 pub(super) fn enabled() -> bool {
@@ -100,6 +118,12 @@ fn code(prefix: u64, k: u32) -> u32 {
     ((prefix >> 24) as u32) >> (24 - k)
 }
 
+#[inline(always)]
+fn read_u32_le(bytes: &[u8], index: usize) -> u32 {
+    let at = index * 4;
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
 /// The fewest bucket bits: a database synced from scratch by one process
 /// keeps at most 16 blocks per bucket on average until 2^28 blocks, as
 /// merges keep the buckets of the open.
@@ -112,77 +136,209 @@ fn bucket_bits(blocks: u64) -> u32 {
     log2.saturating_sub(11).clamp(MIN_BUCKET_BITS, 24)
 }
 
-/// One shard: entries sorted by bucket, fingerprint and number.
-struct Shard {
-    /// Bucket bits.
-    k: u32,
-    /// Entries `offsets[b]..offsets[b + 1]` are in bucket `b`.
-    offsets: Vec<u32>,
-    fingerprints: Vec<u8>,
-    numbers: Vec<u32>,
+/// Byte location and entry count of one shard within [`ShardData`].
+#[derive(Clone, Copy, Default)]
+struct ShardSpan {
+    /// Byte offset of this shard's `offsets` array inside the backing buffer.
+    pos: usize,
+    /// Number of block entries in this shard (`offsets[1 << k]`).
+    len: usize,
 }
 
-impl Shard {
-    /// From `(code, number)` entries, sorted and unique.
-    fn from_sorted(k: u32, entries: &[(u32, u32)]) -> Self {
-        let buckets = 1usize << k;
-        let mut offsets = Vec::with_capacity(buckets + 1);
-        let mut fingerprints = Vec::with_capacity(entries.len());
-        let mut numbers = Vec::with_capacity(entries.len());
-        offsets.push(0);
-        for &(code, number) in entries {
-            let bucket = (code >> 8) as usize;
-            while offsets.len() <= bucket {
-                offsets.push(numbers.len() as u32);
-            }
-            fingerprints.push(code as u8);
-            numbers.push(number);
+impl ShardSpan {
+    #[inline]
+    fn byte_len(self, k: u32) -> usize {
+        ((1usize << k) + 1) * 4 + self.len * 5
+    }
+}
+
+/// Backing storage of a serialized `LFBIDX01` shard image.
+enum ShardData {
+    Empty,
+    Mapped(Mmap),
+    /// Used only when no file path is configured (offline `BlockIndex::build`
+    /// before `save_to`, or in-memory unit tests).
+    Heap(Box<[u8]>),
+}
+
+impl ShardData {
+    #[inline]
+    fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            Self::Empty => None,
+            Self::Mapped(mmap) => Some(mmap.as_slice()),
+            Self::Heap(buf) => Some(buf),
         }
-        offsets.resize(buckets + 1, numbers.len() as u32);
+    }
+}
+
+/// Zero-copy view over one shard's `offsets`, `fingerprints` and `numbers`.
+///
+/// Uses byte slices rather than `&[u32]` because `fingerprints` has 1-byte
+/// elements (`len` bytes), so `numbers` and subsequent shards are not
+/// guaranteed to be 4-byte aligned when `len % 4 != 0`.
+#[derive(Clone, Copy)]
+struct ShardView<'a> {
+    k: u32,
+    len: usize,
+    offsets: &'a [u8],
+    fingerprints: &'a [u8],
+    numbers: &'a [u8],
+}
+
+impl<'a> ShardView<'a> {
+    #[inline]
+    fn empty(k: u32) -> Self {
         Self {
             k,
-            offsets,
-            fingerprints,
-            numbers,
+            len: 0,
+            offsets: &[],
+            fingerprints: &[],
+            numbers: &[],
+        }
+    }
+
+    #[inline]
+    fn bucket_range(&self, bucket: usize) -> std::ops::Range<usize> {
+        let start = read_u32_le(self.offsets, bucket) as usize;
+        let end = (read_u32_le(self.offsets, bucket + 1) as usize).min(self.len);
+        start.min(end)..end
+    }
+
+    fn candidates(&self, prefix: u64, out: &mut Vec<u64>) {
+        if self.len == 0 {
+            return;
+        }
+        let c = code(prefix, self.k);
+        let bucket = (c >> 8) as usize;
+        let range = self.bucket_range(bucket);
+        for (i, &fp) in self.fingerprints[range.clone()].iter().enumerate() {
+            if fp == c as u8 {
+                out.push(u64::from(read_u32_le(self.numbers, range.start + i)));
+            }
         }
     }
 
     fn entries(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.offsets.windows(2).enumerate().flat_map(move |(b, w)| {
-            (w[0] as usize..w[1] as usize).map(move |i| {
+        let buckets = if self.len == 0 { 0 } else { 1usize << self.k };
+        (0..buckets).flat_map(move |b| {
+            let range = self.bucket_range(b);
+            range.map(move |i| {
                 (
                     (b as u32) << 8 | u32::from(self.fingerprints[i]),
-                    self.numbers[i],
+                    read_u32_le(self.numbers, i),
                 )
             })
         })
     }
+}
 
-    /// This shard with `new` entries, sorted and unique, merged in.
-    fn merged(&self, new: &[(u32, u32)]) -> Self {
-        let mut all = Vec::with_capacity(self.numbers.len() + new.len());
-        let mut new = new.iter().copied().peekable();
-        for e in self.entries() {
-            while let Some(n) = new.next_if(|&n| n <= e) {
-                if n < e {
-                    all.push(n);
-                }
+/// Merge sorted, unique `old` shard entries with sorted, unique `new` entries.
+fn merge_shard_entries(old: ShardView<'_>, new: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    out.reserve(old.len + new.len());
+    let mut new = new.iter().copied().peekable();
+    for e in old.entries() {
+        while let Some(n) = new.next_if(|&n| n <= e) {
+            if n < e {
+                out.push(n);
             }
-            all.push(e);
         }
-        all.extend(new);
-        Self::from_sorted(self.k, &all)
+        out.push(e);
+    }
+    out.extend(new);
+}
+
+/// Encode one sorted shard `(code, number)` slice into `offsets`,
+/// `fingerprints` and `numbers` byte buffers.
+fn encode_shard(
+    k: u32,
+    entries: &[(u32, u32)],
+    off_buf: &mut Vec<u8>,
+    fp_buf: &mut Vec<u8>,
+    num_buf: &mut Vec<u8>,
+) {
+    let buckets = 1usize << k;
+    off_buf.clear();
+    off_buf.reserve((buckets + 1) * 4);
+    fp_buf.clear();
+    fp_buf.reserve(entries.len());
+    num_buf.clear();
+    num_buf.reserve(entries.len() * 4);
+
+    off_buf.extend_from_slice(&0u32.to_le_bytes());
+    let mut written_buckets = 1usize;
+    for (i, &(c, number)) in entries.iter().enumerate() {
+        let bucket = (c >> 8) as usize;
+        let idx_bytes = (i as u32).to_le_bytes();
+        while written_buckets <= bucket {
+            off_buf.extend_from_slice(&idx_bytes);
+            written_buckets += 1;
+        }
+        fp_buf.push(c as u8);
+        num_buf.extend_from_slice(&number.to_le_bytes());
+    }
+    let len_bytes = (entries.len() as u32).to_le_bytes();
+    while written_buckets <= buckets {
+        off_buf.extend_from_slice(&len_bytes);
+        written_buckets += 1;
+    }
+}
+
+/// All 256 shards backed by [`ShardData`].
+struct Shards {
+    k: u32,
+    blocks: usize,
+    spans: Box<[ShardSpan; SHARDS]>,
+    data: ShardData,
+}
+
+impl Shards {
+    fn empty(k: u32) -> Self {
+        Self {
+            k,
+            blocks: 0,
+            spans: Box::new([ShardSpan::default(); SHARDS]),
+            data: ShardData::Empty,
+        }
     }
 
-    fn candidates(&self, prefix: u64, out: &mut Vec<u64>) {
-        let code = code(prefix, self.k);
-        let bucket = (code >> 8) as usize;
-        let range = self.offsets[bucket] as usize..self.offsets[bucket + 1] as usize;
-        for (i, &fp) in self.fingerprints[range.clone()].iter().enumerate() {
-            if fp == code as u8 {
-                out.push(u64::from(self.numbers[range.start + i]));
-            }
+    #[cfg(test)]
+    fn is_mapped(&self) -> bool {
+        matches!(self.data, ShardData::Mapped(_))
+    }
+
+    #[inline]
+    fn shard(&self, s: usize) -> ShardView<'_> {
+        let Some(bytes) = self.data.as_slice() else {
+            return ShardView::empty(self.k);
+        };
+        let span = self.spans[s];
+        let offsets_bytes = ((1usize << self.k) + 1) * 4;
+        let fp_start = span.pos + offsets_bytes;
+        let num_start = fp_start + span.len;
+        let num_end = num_start + span.len * 4;
+        ShardView {
+            k: self.k,
+            len: span.len,
+            offsets: &bytes[span.pos..fp_start],
+            fingerprints: &bytes[fp_start..num_start],
+            numbers: &bytes[num_start..num_end],
         }
+    }
+
+    /// Raw serialized bytes of shard `s` (`offsets || fingerprints || numbers`),
+    /// when `self` already holds an `LFBIDX01` image.
+    #[inline]
+    fn raw_shard(&self, s: usize) -> Option<(&[u8], usize)> {
+        let bytes = self.data.as_slice()?;
+        let span = self.spans[s];
+        let end = span.pos + span.byte_len(self.k);
+        Some((&bytes[span.pos..end], span.len))
+    }
+
+    fn candidates(&self, p: u64, out: &mut Vec<u64>) {
+        self.shard(shard_of(p)).candidates(p, out);
     }
 }
 
@@ -294,18 +450,82 @@ impl BlockHashes for super::v4::Store {
     }
 }
 
-pub(super) struct BlockIndex {
-    shards: Vec<RwLock<Arc<Shard>>>,
+struct IndexState {
+    shards: ArcSwap<Shards>,
     recent: RwLock<Recent>,
-    /// The block last merged into the shards; every block CF `3` had when
-    /// it was committed is in them too. None once a block below it, or
-    /// another block at it, is written, until the next merge.
+    /// The block last saved in `file` (or merged into `shards` when `file` is
+    /// `None`). `None` once a block below it, or another block at it, is
+    /// written.
     last: Mutex<Option<(u32, H256)>>,
-    /// Held by a merge.
-    merge: Mutex<()>,
-    /// Where merges save the index.
+    /// Target `last` of an in-flight background merge, consulted by `note` so
+    /// a concurrent rewrite waits for the save and removes `file`.
+    pending_last: Mutex<Option<(u32, H256)>>,
+    /// Set once `note` removes `file` due to a rewrite below `last`: prevents
+    /// later merges in this run from writing pre-rewind shard entries back to
+    /// disk before the next open rebuilds cleanly.
+    rewritten: AtomicBool,
+    next_merge_at: AtomicUsize,
+    /// Where merges save and mmap the index.
     file: Option<PathBuf>,
-    /// The save running in the background.
+}
+
+impl IndexState {
+    fn run_merge(
+        &self,
+        batch: Arc<BTreeSet<(u64, u32)>>,
+        batch_last: Option<(u32, H256)>,
+        save_to_disk: bool,
+    ) {
+        let old = self.shards.load_full();
+        let effective_last = batch_last.or_else(|| *self.last.lock().unwrap());
+        let Some(target_last) = effective_last else {
+            self.recent.write().unwrap().merging = Arc::default();
+            *self.pending_last.lock().unwrap() = None;
+            return;
+        };
+
+        let result = match (&self.file, save_to_disk) {
+            (Some(file), true) => merge_to_file(file, &old, &batch, target_last),
+            _ => Ok(merge_to_heap(&old, &batch, target_last)),
+        };
+
+        match result {
+            Ok(new_shards) => {
+                if save_to_disk || self.file.is_none() {
+                    let mut shard_last = self.last.lock().unwrap();
+                    if batch_last.is_some() {
+                        *shard_last = batch_last;
+                    }
+                }
+                *self.pending_last.lock().unwrap() = None;
+                let mut recent = self.recent.write().unwrap();
+                self.shards.store(Arc::new(new_shards));
+                recent.merging = Arc::default();
+                self.next_merge_at.store(MERGE_AT, Ordering::Relaxed);
+            }
+            Err(e) => {
+                warn!(target: "rocksdb", error = %e, "saving the archive block index failed");
+                *self.pending_last.lock().unwrap() = None;
+                let mut recent = self.recent.write().unwrap();
+                for &item in batch.iter() {
+                    recent.new.insert(item);
+                }
+                if recent.last.is_none() {
+                    recent.last = batch_last;
+                }
+                recent.merging = Arc::default();
+                let backoff = recent.new.len().saturating_add(MERGE_AT);
+                self.next_merge_at.store(backoff, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+pub(super) struct BlockIndex {
+    state: Arc<IndexState>,
+    /// Held while initiating a merge or checking for rewrites in `note`.
+    merge: Mutex<()>,
+    /// The merge-and-save running in the background.
     saving: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -320,42 +540,44 @@ impl Debug for BlockIndex {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlockIndex")
             .field("k", &self.k())
-            .field("last", &*self.last.lock().unwrap())
+            .field("last", &*self.state.last.lock().unwrap())
             .finish()
     }
 }
 
 impl BlockIndex {
-    fn new(shards: Vec<Shard>, last: Option<(u32, H256)>) -> Self {
+    fn new(shards: Shards, last: Option<(u32, H256)>, file: Option<PathBuf>) -> Self {
         Self {
-            shards: shards
-                .into_iter()
-                .map(|s| RwLock::new(Arc::new(s)))
-                .collect(),
-            recent: RwLock::default(),
-            last: Mutex::new(last),
+            state: Arc::new(IndexState {
+                shards: ArcSwap::from_pointee(shards),
+                recent: RwLock::default(),
+                last: Mutex::new(last),
+                pending_last: Mutex::new(None),
+                rewritten: AtomicBool::new(false),
+                next_merge_at: AtomicUsize::new(MERGE_AT),
+                file,
+            }),
             merge: Mutex::new(()),
-            file: None,
             saving: Mutex::new(None),
         }
     }
 
-    /// The index of the archive in `dir`: loaded from its file and completed
-    /// from CF `3`, or rebuilt from CF `3` and saved.
+    /// The index of the archive in `dir`: mapped from its file and completed
+    /// from CF `3` / `blocks.pfx`, or rebuilt and mapped.
     pub(super) fn open(db: &(impl BlockHashes + ?Sized), dir: &Path) -> Result<Self, Error> {
         let start = Instant::now();
         let file = dir.join(FILE);
         let blocks = db.last()?.map_or(0, |(number, _)| number + 1);
         let loaded = match load(&file) {
-            Ok(Some((k, shards, last))) => {
+            Ok(Some((shards, last))) => {
                 if db.hash(u64::from(last.0))? != Some(last.1) {
                     warn!(target: "rocksdb", last = last.0, "archive block index file ends at a block CF 3 no longer has, rebuilding");
                     None
-                } else if k + 1 < bucket_bits(blocks) {
-                    warn!(target: "rocksdb", k, blocks, "archive block index file has too few buckets, rebuilding");
+                } else if shards.k + 1 < bucket_bits(blocks) {
+                    warn!(target: "rocksdb", k = shards.k, blocks, "archive block index file has too few buckets, rebuilding");
                     None
                 } else {
-                    Some(Self::new(shards, Some(last)))
+                    Some(Self::new(shards, Some(last), Some(file)))
                 }
             }
             Ok(None) => None,
@@ -365,9 +587,8 @@ impl BlockIndex {
             }
         };
         match loaded {
-            Some(mut index) => {
-                index.file = Some(file);
-                let from = u64::from(index.last.lock().unwrap().unwrap().0) + 1;
+            Some(index) => {
+                let from = u64::from(index.state.last.lock().unwrap().unwrap().0) + 1;
                 let tail = index.index_from(db, from)?;
                 info!(target: "rocksdb", blocks, tail, secs = start.elapsed().as_secs(),
                     "archive block index loaded");
@@ -377,26 +598,37 @@ impl BlockIndex {
         }
     }
 
-    /// The index of the archive in `dir`, built from CF `3` and saved. The
-    /// move from CF 2 uses it: a file left by a failed move is not kept up
-    /// to date while the archive runs on CF 2.
+    /// Build the index of the archive in `dir`, save it to [`FILE`] and map it
+    /// read-only. The move from CF `2` uses this too: a file left by a failed
+    /// move is not kept up to date while the archive runs on CF `2`.
     pub(super) fn rebuild(db: &(impl BlockHashes + ?Sized), dir: &Path) -> Result<Self, Error> {
         let start = Instant::now();
         let file = dir.join(FILE);
-        let mut index = Self::build(db)?;
-        index.save_to(&file)?;
-        index.file = Some(file);
+        let index = Self::build_inner(db, Some(&file))?;
         info!(target: "rocksdb", blocks = index.len(), secs = start.elapsed().as_secs(),
             "archive block index built");
         Ok(index)
     }
 
-    /// Index every block of CF `3`, scanning ranges of block numbers in
-    /// parallel.
+    /// Index every canonical block in memory (used by offline conversion
+    /// before `save_to` chooses the destination path).
     pub(super) fn build(db: &(impl BlockHashes + ?Sized)) -> Result<Self, Error> {
+        Self::build_inner(db, None)
+    }
+
+    fn build_inner(db: &(impl BlockHashes + ?Sized), file: Option<&Path>) -> Result<Self, Error> {
         let last = db.last()?;
         let blocks = last.map_or(0, |(number, _)| number + 1);
         let k = bucket_bits(blocks);
+        let Some((last_number, last_hash)) = last else {
+            return Ok(Self::new(
+                Shards::empty(k),
+                None,
+                file.map(Path::to_path_buf),
+            ));
+        };
+        let (last_hash, last_u32) = entry(&last_hash, last_number)?;
+        let last = (last_u32, last_hash);
         let per = blocks.div_ceil(SCAN_THREADS as u64).max(1);
         // Entries by scanning thread, then by shard.
         let mut scanned = std::thread::scope(|s| {
@@ -419,7 +651,6 @@ impl BlockIndex {
                 .map(|scan| scan.join().unwrap())
                 .collect::<Result<Vec<_>, Error>>()
         })?;
-        // Each thread sorts a range of shards.
         let mut by_shard: Vec<Vec<Vec<(u32, u32)>>> = (0..SHARDS)
             .map(|s| {
                 scanned
@@ -428,35 +659,45 @@ impl BlockIndex {
                     .collect()
             })
             .collect();
-        let shards: Vec<Shard> = std::thread::scope(|s| {
-            let sorts: Vec<_> = by_shard
-                .chunks_mut(SHARDS / SCAN_THREADS)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        chunk
-                            .iter_mut()
-                            .map(|parts| {
-                                let mut entries = parts.concat();
-                                parts.clear();
-                                entries.sort_unstable();
-                                Shard::from_sorted(k, &entries)
-                            })
-                            .collect::<Vec<_>>()
+        drop(scanned);
+
+        // Sort `SCAN_THREADS` shards per batch and stream them directly to the
+        // destination sink, freeing each batch's vectors before sorting the
+        // next so peak memory never holds both `scanned` and 256 built shards.
+        let mut sink = match file {
+            Some(path) => IndexSink::new_file(path, k)?,
+            None => IndexSink::new_heap(k),
+        };
+        for (chunk_idx, chunk) in by_shard.chunks_mut(SCAN_THREADS).enumerate() {
+            let sorted_batch: Vec<Vec<(u32, u32)>> = std::thread::scope(|s| {
+                let workers: Vec<_> = chunk
+                    .iter_mut()
+                    .map(|parts| {
+                        s.spawn(move || {
+                            let total: usize = parts.iter().map(Vec::len).sum();
+                            let mut entries = Vec::with_capacity(total);
+                            for mut part in std::mem::take(parts) {
+                                entries.append(&mut part);
+                            }
+                            entries.sort_unstable();
+                            entries.dedup();
+                            entries
+                        })
                     })
-                })
-                .collect();
-            sorts
-                .into_iter()
-                .flat_map(|sort| sort.join().unwrap())
-                .collect()
-        });
-        let last = last
-            .map(|(number, hash)| entry(&hash, number).map(|(hash, number)| (number, hash)))
-            .transpose()?;
-        Ok(Self::new(shards, last))
+                    .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            let base_shard = chunk_idx * SCAN_THREADS;
+            for (offset, entries) in sorted_batch.into_iter().enumerate() {
+                sink.write_shard(base_shard + offset, &entries)?;
+            }
+        }
+        let shards = sink.finish(last)?;
+        Ok(Self::new(shards, Some(last), file.map(Path::to_path_buf)))
     }
 
-    /// Index the blocks of CF `3` from `from` on; returns how many.
+    /// Index the blocks of CF `3` / `blocks.pfx` from `from` on; returns how
+    /// many.
     fn index_from(&self, db: &(impl BlockHashes + ?Sized), from: u64) -> Result<usize, Error> {
         let mut blocks = 0;
         let mut batch = Vec::new();
@@ -471,12 +712,12 @@ impl BlockIndex {
         };
         db.scan(from, u64::MAX, &mut |number, hash| {
             batch.push(entry(&hash, number)?);
-            if batch.len() == MERGE_AT {
+            if batch.len() == STARTUP_MERGE_AT {
                 blocks += batch.len();
                 whole(&mut batch)?;
                 self.note(&batch)?;
                 batch.clear();
-                self.merge(false);
+                self.merge_sync(false);
             }
             Ok(())
         })?;
@@ -484,7 +725,7 @@ impl BlockIndex {
         whole(&mut batch)?;
         self.note(&batch)?;
         if blocks >= MERGE_AT {
-            self.merge(true);
+            self.merge_sync(true);
         }
         Ok(blocks)
     }
@@ -493,18 +734,18 @@ impl BlockIndex {
     pub(super) fn candidates(&self, hash: &H256) -> Vec<u64> {
         let p = prefix(hash);
         let mut numbers = Vec::new();
-        let recent = self.recent.read().unwrap();
-        for set in [&recent.new, &*recent.merging] {
-            numbers.extend(
-                set.range((p, 0)..=(p, u32::MAX))
-                    .map(|&(_, n)| u64::from(n)),
-            );
-        }
-        let shard = self.shards[shard_of(p)].read().unwrap().clone();
-        drop(recent);
-        let from = numbers.len();
-        shard.candidates(p, &mut numbers);
-        // A block a merge has moved but not yet dropped from `merging`.
+        let (shards, from) = {
+            let recent = self.state.recent.read().unwrap();
+            for set in [&recent.new, &*recent.merging] {
+                numbers.extend(
+                    set.range((p, 0)..=(p, u32::MAX))
+                        .map(|&(_, n)| u64::from(n)),
+                );
+            }
+            (self.state.shards.load_full(), numbers.len())
+        };
+        shards.candidates(p, &mut numbers);
+        // Deduplicate if `recent` also held a recommitted block already in `shards`.
         if from > 0 {
             numbers.sort_unstable();
             numbers.dedup();
@@ -519,13 +760,8 @@ impl BlockIndex {
 
     /// Blocks indexed.
     fn len(&self) -> usize {
-        let recent = self.recent.read().unwrap();
-        let shards: usize = self
-            .shards
-            .iter()
-            .map(|s| s.read().unwrap().numbers.len())
-            .sum();
-        shards + recent.new.len()
+        let recent = self.state.recent.read().unwrap();
+        self.state.shards.load().blocks + recent.merging.len() + recent.new.len()
     }
 
     /// Index blocks about to be committed. The record carries its hash, so
@@ -534,34 +770,43 @@ impl BlockIndex {
         let Some(lowest) = blocks.iter().map(|&(_, number)| number).min() else {
             return Ok(());
         };
-        // No merge saves a snapshot without these blocks once the check
-        // below has passed.
+        // No merge starts or saves a snapshot without these blocks once the
+        // rewrite check below has passed.
         let _merge = self.merge.lock().unwrap();
+        let rewrites_saved = |saved: Option<(u32, H256)>| {
+            saved.is_some_and(|(last, last_hash)| {
+                blocks
+                    .iter()
+                    .any(|&(hash, number)| number < last || (number == last && hash != last_hash))
+            })
+        };
         // On its first commit after an open the state tree writes the head
-        // it opened on again, unchanged; that keeps the file.
-        if self.last.lock().unwrap().is_some_and(|(last, last_hash)| {
-            blocks
-                .iter()
-                .any(|&(hash, number)| number < last || (number == last && hash != last_hash))
-        }) {
+        // it opened on again, unchanged; that keeps the file. Normal forward
+        // commits (`number > last`) never wait on an in-flight background save.
+        let has_rewrite = rewrites_saved(*self.state.pending_last.lock().unwrap())
+            || rewrites_saved(*self.state.last.lock().unwrap());
+        if has_rewrite {
             // Blocks the file covers are rewritten (after a head-only
             // rewind), while CF 3 may still hold its last one: drop it before
             // the write. `last` stays until the file is gone, so a failed
             // drop is retried.
             self.wait_saved();
-            if let Some(file) = &self.file {
-                match std::fs::remove_file(file) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                    _ => {}
+            if rewrites_saved(*self.state.last.lock().unwrap()) {
+                if let Some(file) = &self.state.file {
+                    match std::fs::remove_file(file) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                        _ => {}
+                    }
+                    if let Some(dir) = file.parent() {
+                        File::open(dir)?.sync_all()?;
+                    }
+                    warn!(target: "rocksdb", block = lowest, "archive block rewritten below the saved index, file dropped");
                 }
-                if let Some(dir) = file.parent() {
-                    File::open(dir)?.sync_all()?;
-                }
-                warn!(target: "rocksdb", block = lowest, "archive block rewritten below the saved index, file dropped");
+                self.state.rewritten.store(true, Ordering::Release);
+                *self.state.last.lock().unwrap() = None;
             }
-            *self.last.lock().unwrap() = None;
         }
-        let mut recent = self.recent.write().unwrap();
+        let mut recent = self.state.recent.write().unwrap();
         for &(hash, number) in blocks {
             recent.new.insert((prefix(&hash), number));
             recent.last = Some((number, hash));
@@ -569,84 +814,90 @@ impl BlockIndex {
         Ok(())
     }
 
-    /// After a commit: merge the new blocks into the shards once there are
-    /// enough of them, and save the index in the background.
+    /// After a commit: merge the new blocks into [`FILE`] and re-mmap it in
+    /// the background once enough have accumulated.
     pub(super) fn committed(&self) {
-        if self.recent.read().unwrap().new.len() >= MERGE_AT {
-            self.merge(true);
+        let threshold = self.state.next_merge_at.load(Ordering::Relaxed);
+        if self.state.recent.read().unwrap().new.len() >= threshold {
+            self.merge_background();
         }
     }
 
     /// Bucket bits of the shards.
     fn k(&self) -> u32 {
-        self.shards[0].read().unwrap().k
+        self.state.shards.load().k
     }
 
-    /// Merge `recent.new` into the shards, one shard at a time. The buckets
-    /// stay those of the open, whose file check adds more as the chain grows.
-    fn merge(&self, save_after: bool) {
+    fn merge_background(&self) {
         let _merge = self.merge.lock().unwrap();
-        // The last save holds the shards it saved.
         self.wait_saved();
-        let (batch, last) = {
-            let mut recent = self.recent.write().unwrap();
+        if self.state.rewritten.load(Ordering::Acquire) && self.state.file.is_some() {
+            let len = self.state.recent.read().unwrap().new.len();
+            self.state
+                .next_merge_at
+                .store(len.saturating_add(MERGE_AT), Ordering::Relaxed);
+            return;
+        }
+        let (batch, batch_last) = {
+            let mut recent = self.state.recent.write().unwrap();
+            if recent.new.len() < self.state.next_merge_at.load(Ordering::Relaxed) {
+                return;
+            }
             let batch = Arc::new(std::mem::take(&mut recent.new));
             recent.merging = batch.clone();
             (batch, recent.last.take())
         };
-        let mut entries = batch.iter().peekable();
-        for (s, shard) in self.shards.iter().enumerate() {
-            let old = shard.read().unwrap().clone();
-            let mut new: Vec<(u32, u32)> =
-                std::iter::from_fn(|| entries.next_if(|(p, _)| shard_of(*p) == s))
-                    .map(|&(p, n)| (code(p, old.k), n))
-                    .collect();
-            if new.is_empty() {
-                continue;
-            }
-            new.sort_unstable();
-            new.dedup();
-            let merged = Arc::new(old.merged(&new));
-            drop(old);
-            *shard.write().unwrap() = merged;
-        }
-        self.recent.write().unwrap().merging = Arc::default();
-        let last = {
-            let mut shard_last = self.last.lock().unwrap();
-            if last.is_some() {
-                *shard_last = last;
-            }
-            *shard_last
-        };
-        let Some(file) = self.file.clone().filter(|_| save_after) else {
-            return;
-        };
-        // Taken under the merge lock: the shards hold every block up to `last`.
-        let shards = self.snapshot();
+        *self.state.pending_last.lock().unwrap() = batch_last;
+        let state = self.state.clone();
         *self.saving.lock().unwrap() = Some(std::thread::spawn(move || {
-            if let Err(e) = save(&file, &shards, last.as_ref()) {
-                warn!(target: "rocksdb", error = %e, "saving the archive block index failed");
-            }
+            state.run_merge(batch, batch_last, true);
         }));
     }
 
-    /// Wait for the save running in the background, if any.
+    /// Synchronously merge `recent.new` into `shards` (saving & mapping [`FILE`]
+    /// when `save_after` and `file` are set).
+    fn merge_sync(&self, save_after: bool) {
+        let _merge = self.merge.lock().unwrap();
+        self.wait_saved();
+        let save_to_disk = save_after && !self.state.rewritten.load(Ordering::Acquire);
+        let (batch, batch_last) = {
+            let mut recent = self.state.recent.write().unwrap();
+            if recent.new.is_empty() {
+                return;
+            }
+            let batch = Arc::new(std::mem::take(&mut recent.new));
+            recent.merging = batch.clone();
+            (batch, recent.last.take())
+        };
+        // If `file` is configured, always stream to `file` rather than
+        // materializing a multi-GiB heap copy during intermediate startup
+        // batches (unless a post-rewind rewrite disabled saving).
+        let use_disk = (save_to_disk || self.state.file.is_some())
+            && !self.state.rewritten.load(Ordering::Acquire);
+        self.state.run_merge(batch, batch_last, use_disk);
+    }
+
+    /// Wait for the merge-and-save running in the background, if any.
     pub(super) fn wait_saved(&self) {
         if let Some(saving) = self.saving.lock().unwrap().take() {
             let _ = saving.join();
         }
     }
 
-    fn snapshot(&self) -> Vec<Arc<Shard>> {
-        self.shards
-            .iter()
-            .map(|s| s.read().unwrap().clone())
-            .collect()
-    }
-
     /// Save the index to `file`, for an archive that has its blocks.
     pub(super) fn save_to(&self, file: &Path) -> Result<(), Error> {
-        save(file, &self.snapshot(), self.last.lock().unwrap().as_ref())
+        self.wait_saved();
+        let shards = self.state.shards.load_full();
+        let (batch, recent_last) = {
+            let recent = self.state.recent.read().unwrap();
+            (recent.new.clone(), recent.last)
+        };
+        let eff_last = recent_last.or_else(|| *self.state.last.lock().unwrap());
+        let Some(last) = eff_last else {
+            return Ok(());
+        };
+        let _ = merge_to_file(file, &shards, &batch, last)?;
+        Ok(())
     }
 }
 
@@ -664,53 +915,283 @@ fn last_block(db: &DB) -> Result<Option<(u64, H256)>, Error> {
         .transpose()
 }
 
-/// The file: a 64-byte header (magic, bucket bits, block count, last block
-/// number and hash), each shard's offsets, fingerprints and numbers, then a
-/// CRC32 of all of it.
-fn save(file: &Path, shards: &[Arc<Shard>], last: Option<&(u32, H256)>) -> Result<(), Error> {
-    let Some(&(last, hash)) = last else {
-        return Ok(());
-    };
-    let start = Instant::now();
-    let tmp = file.with_extension("tmp");
-    let mut out = Crc::new(BufWriter::with_capacity(8 << 20, File::create(&tmp)?));
-    let blocks: usize = shards.iter().map(|s| s.numbers.len()).sum();
-    out.write_all(MAGIC)?;
-    out.write_all(&shards[0].k.to_le_bytes())?;
-    out.write_all(&[0; 4])?;
-    out.write_all(&(blocks as u64).to_le_bytes())?;
-    out.write_all(&u64::from(last).to_le_bytes())?;
-    out.write_all(hash.as_slice())?;
-    for shard in shards {
-        out.write_all(as_bytes(&shard.offsets))?;
-        out.write_all(&shard.fingerprints)?;
-        out.write_all(as_bytes(&shard.numbers))?;
+fn encode_header(k: u32, blocks: usize, last: (u32, H256)) -> [u8; HEADER_BYTES] {
+    let mut header = [0u8; HEADER_BYTES];
+    header[0..8].copy_from_slice(MAGIC);
+    header[8..12].copy_from_slice(&k.to_le_bytes());
+    header[16..24].copy_from_slice(&(blocks as u64).to_le_bytes());
+    header[24..32].copy_from_slice(&u64::from(last.0).to_le_bytes());
+    header[32..64].copy_from_slice(last.1.as_slice());
+    header
+}
+
+fn expected_file_len(k: u32, blocks: usize) -> Option<usize> {
+    let per_shard_offsets = ((1usize.checked_shl(k)?) + 1).checked_mul(4)?;
+    let all_offsets = SHARDS.checked_mul(per_shard_offsets)?;
+    let all_entries = blocks.checked_mul(5)?;
+    HEADER_BYTES
+        .checked_add(all_offsets)?
+        .checked_add(all_entries)?
+        .checked_add(CRC_BYTES)
+}
+
+/// Streaming serializer for `LFBIDX01` shard images, targeting either an
+/// atomic file write + read-only `Mmap` or an in-memory `Box<[u8]>`.
+struct IndexSink {
+    k: u32,
+    pos: usize,
+    total_blocks: usize,
+    spans: Box<[ShardSpan; SHARDS]>,
+    body_crc: crc32fast::Hasher,
+    off_buf: Vec<u8>,
+    fp_buf: Vec<u8>,
+    num_buf: Vec<u8>,
+    target: SinkTarget,
+}
+
+enum SinkTarget {
+    File {
+        final_path: PathBuf,
+        tmp_path: PathBuf,
+        writer: BufWriter<File>,
+        synced: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl IndexSink {
+    fn new_file(path: &Path, k: u32) -> Result<Self, Error> {
+        let tmp_path = path.with_extension("tmp");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(8 << 20, file);
+        // Reserve space for the 64-byte header, filled in once `total_blocks`
+        // is known after deduplicating all 256 shards.
+        writer.write_all(&[0u8; HEADER_BYTES])?;
+        Ok(Self {
+            k,
+            pos: HEADER_BYTES,
+            total_blocks: 0,
+            spans: Box::new([ShardSpan::default(); SHARDS]),
+            body_crc: crc32fast::Hasher::new(),
+            off_buf: Vec::new(),
+            fp_buf: Vec::new(),
+            num_buf: Vec::new(),
+            target: SinkTarget::File {
+                final_path: path.to_path_buf(),
+                tmp_path,
+                writer,
+                synced: 0,
+            },
+        })
     }
-    let crc = out.crc.finalize();
-    let mut out = out.inner;
-    out.write_all(&crc.to_le_bytes())?;
-    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    std::fs::rename(&tmp, file)?;
-    if let Some(dir) = file.parent() {
-        File::open(dir)?.sync_all()?;
+
+    fn new_heap(k: u32) -> Self {
+        let mut buf = Vec::new();
+        buf.resize(HEADER_BYTES, 0);
+        Self {
+            k,
+            pos: HEADER_BYTES,
+            total_blocks: 0,
+            spans: Box::new([ShardSpan::default(); SHARDS]),
+            body_crc: crc32fast::Hasher::new(),
+            off_buf: Vec::new(),
+            fp_buf: Vec::new(),
+            num_buf: Vec::new(),
+            target: SinkTarget::Heap(buf),
+        }
     }
-    info!(target: "rocksdb", blocks, last, secs = start.elapsed().as_secs(), "archive block index saved");
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.body_crc.update(bytes);
+        self.pos += bytes.len();
+        match &mut self.target {
+            SinkTarget::File { writer, synced, .. } => {
+                writer.write_all(bytes)?;
+                if self.pos - *synced >= WRITE_SYNC_BYTES {
+                    writer.flush()?;
+                    let f = writer.get_ref();
+                    f.sync_data()?;
+                    fadvise_dontneed(f);
+                    *synced = self.pos;
+                }
+            }
+            SinkTarget::Heap(buf) => buf.extend_from_slice(bytes),
+        }
+        Ok(())
+    }
+
+    fn write_shard(&mut self, shard: usize, entries: &[(u32, u32)]) -> Result<(), Error> {
+        self.spans[shard] = ShardSpan {
+            pos: self.pos,
+            len: entries.len(),
+        };
+        self.total_blocks += entries.len();
+        encode_shard(
+            self.k,
+            entries,
+            &mut self.off_buf,
+            &mut self.fp_buf,
+            &mut self.num_buf,
+        );
+        let off = std::mem::take(&mut self.off_buf);
+        let fp = std::mem::take(&mut self.fp_buf);
+        let num = std::mem::take(&mut self.num_buf);
+        let res = self
+            .write_bytes(&off)
+            .and_then(|()| self.write_bytes(&fp))
+            .and_then(|()| self.write_bytes(&num));
+        self.off_buf = off;
+        self.fp_buf = fp;
+        self.num_buf = num;
+        res
+    }
+
+    fn copy_raw_shard(&mut self, shard: usize, len: usize, raw: &[u8]) -> Result<(), Error> {
+        self.spans[shard] = ShardSpan { pos: self.pos, len };
+        self.total_blocks += len;
+        self.write_bytes(raw)
+    }
+
+    fn finish(self, last: (u32, H256)) -> Result<Shards, Error> {
+        let header = encode_header(self.k, self.total_blocks, last);
+        let mut crc_hasher = crc32fast::Hasher::new();
+        crc_hasher.update(&header);
+        crc_hasher.combine(&self.body_crc);
+        let crc = crc_hasher.finalize();
+
+        match self.target {
+            SinkTarget::File {
+                final_path,
+                tmp_path,
+                writer,
+                ..
+            } => {
+                let start = Instant::now();
+                let finish_io = || -> Result<Mmap, Error> {
+                    let file = writer.into_inner().map_err(|e| e.into_error())?;
+                    file.write_all_at(&header, 0)?;
+                    file.write_all_at(&crc.to_le_bytes(), self.pos as u64)?;
+                    file.sync_all()?;
+                    fadvise_dontneed(&file);
+                    std::fs::rename(&tmp_path, &final_path)?;
+                    if let Some(dir) = final_path.parent() {
+                        File::open(dir)?.sync_all()?;
+                    }
+                    Ok(Mmap::open_file(&file, self.pos + CRC_BYTES, true)?)
+                };
+                match finish_io() {
+                    Ok(mapped) => {
+                        info!(
+                            target: "rocksdb",
+                            blocks = self.total_blocks,
+                            last = last.0,
+                            secs = start.elapsed().as_secs(),
+                            "archive block index saved"
+                        );
+                        Ok(Shards {
+                            k: self.k,
+                            blocks: self.total_blocks,
+                            spans: self.spans,
+                            data: ShardData::Mapped(mapped),
+                        })
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        Err(e)
+                    }
+                }
+            }
+            SinkTarget::Heap(mut buf) => {
+                buf[..HEADER_BYTES].copy_from_slice(&header);
+                buf.extend_from_slice(&crc.to_le_bytes());
+                Ok(Shards {
+                    k: self.k,
+                    blocks: self.total_blocks,
+                    spans: self.spans,
+                    data: ShardData::Heap(buf.into_boxed_slice()),
+                })
+            }
+        }
+    }
+}
+
+fn stream_merged_shards(
+    sink: &mut IndexSink,
+    old: &Shards,
+    batch: &BTreeSet<(u64, u32)>,
+) -> Result<(), Error> {
+    let k = old.k;
+    let mut entries = batch.iter().peekable();
+    let mut merged = Vec::new();
+    let mut new_shard = Vec::new();
+    for s in 0..SHARDS {
+        new_shard.clear();
+        new_shard.extend(
+            std::iter::from_fn(|| entries.next_if(|(p, _)| shard_of(*p) == s))
+                .map(|&(p, n)| (code(p, k), n)),
+        );
+        if new_shard.is_empty() {
+            if let Some((raw, len)) = old.raw_shard(s) {
+                sink.copy_raw_shard(s, len, raw)?;
+            } else {
+                sink.write_shard(s, &[])?;
+            }
+            continue;
+        }
+        new_shard.sort_unstable();
+        new_shard.dedup();
+        merge_shard_entries(old.shard(s), &new_shard, &mut merged);
+        sink.write_shard(s, &merged)?;
+    }
     Ok(())
 }
 
-type Loaded = (u32, Vec<Shard>, (u32, H256));
+fn merge_to_file(
+    file: &Path,
+    old: &Shards,
+    batch: &BTreeSet<(u64, u32)>,
+    last: (u32, H256),
+) -> Result<Shards, Error> {
+    let mut sink = IndexSink::new_file(file, old.k)?;
+    if let Err(e) = stream_merged_shards(&mut sink, old, batch) {
+        if let SinkTarget::File { tmp_path, .. } = &sink.target {
+            let _ = std::fs::remove_file(tmp_path);
+        }
+        return Err(e);
+    }
+    sink.finish(last)
+}
 
-/// The index saved in `file`, if there is one.
+fn merge_to_heap(old: &Shards, batch: &BTreeSet<(u64, u32)>, last: (u32, H256)) -> Shards {
+    let mut sink = IndexSink::new_heap(old.k);
+    stream_merged_shards(&mut sink, old, batch).expect("in-memory shard merge cannot fail");
+    sink.finish(last)
+        .expect("in-memory shard finish cannot fail")
+}
+
+type Loaded = (Shards, (u32, H256));
+
+/// Map and validate the index saved in `file`, if there is one.
 fn load(file: &Path) -> Result<Option<Loaded>, Error> {
-    let f = match File::open(file) {
+    let mut f = match File::open(file) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let bad = |what: &str| Error::UnSupported(format!("{}: {what}", file.display()));
-    let mut input = Crc::new(BufReader::with_capacity(8 << 20, f));
-    let mut header = [0u8; 64];
-    input.read_exact(&mut header)?;
+    let file_len_u64 = f.metadata()?.len();
+    let file_len = usize::try_from(file_len_u64).map_err(|_| bad("index file overflows usize"))?;
+    if file_len < HEADER_BYTES + CRC_BYTES {
+        return Err(bad("not an archive block index"));
+    }
+
+    let mut header = [0u8; HEADER_BYTES];
+    f.read_exact(&mut header)?;
     if &header[..8] != MAGIC {
         return Err(bad("not an archive block index"));
     }
@@ -718,83 +1199,83 @@ fn load(file: &Path) -> Result<Option<Loaded>, Error> {
     if k > 24 {
         return Err(bad("bad bucket bits"));
     }
-    let blocks = u64::from_le_bytes(header[16..24].try_into().unwrap()) as usize;
+    let blocks_u64 = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let blocks = usize::try_from(blocks_u64).map_err(|_| bad("block count overflows usize"))?;
     let last = u32::try_from(u64::from_le_bytes(header[24..32].try_into().unwrap()))
         .map_err(|_| bad("bad last block"))?;
     let hash = H256::from_slice(&header[32..64]);
-    let mut shards = Vec::with_capacity(SHARDS);
-    let mut read = 0;
-    for _ in 0..SHARDS {
-        let mut offsets = vec![0u32; (1usize << k) + 1];
-        input.read_exact(as_bytes_mut(&mut offsets))?;
-        let len = *offsets.last().unwrap() as usize;
-        read += len;
-        if read > blocks {
-            return Err(bad("more blocks than its header says"));
-        }
-        let mut fingerprints = vec![0u8; len];
-        input.read_exact(&mut fingerprints)?;
-        let mut numbers = vec![0u32; len];
-        input.read_exact(as_bytes_mut(&mut numbers))?;
-        shards.push(Shard {
-            k,
-            offsets,
-            fingerprints,
-            numbers,
-        });
-    }
-    let crc = input.crc.finalize();
-    let mut stored = [0u8; 4];
-    input.inner.read_exact(&mut stored)?;
-    if read != blocks || crc != u32::from_le_bytes(stored) || input.inner.read(&mut [0])? != 0 {
+    if expected_file_len(k, blocks) != Some(file_len) {
         return Err(bad("checksum mismatch"));
     }
-    Ok(Some((k, shards, (last, hash))))
-}
 
-/// A reader or writer that checksums what goes through it.
-struct Crc<T> {
-    inner: T,
-    crc: crc32fast::Hasher,
-}
-
-impl<T> Crc<T> {
-    fn new(inner: T) -> Self {
-        Self {
-            inner,
-            crc: crc32fast::Hasher::new(),
+    // Stream CRC32 verification with a small fixed buffer and drop the
+    // sequential scan pages afterwards so opening a multi-GiB index does not
+    // pin cold buckets in a memory-constrained container's page cache.
+    let payload_end = file_len - CRC_BYTES;
+    let mut crc_hasher = crc32fast::Hasher::new();
+    crc_hasher.update(&header);
+    let mut buf = vec![0u8; (8 << 20).min(payload_end.saturating_sub(HEADER_BYTES).max(1))];
+    let mut at = HEADER_BYTES;
+    while at < payload_end {
+        let want = (payload_end - at).min(buf.len());
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(bad("truncated archive block index"));
         }
+        crc_hasher.update(&buf[..n]);
+        at += n;
     }
-}
+    let mut stored_crc = [0u8; CRC_BYTES];
+    f.read_exact(&mut stored_crc)?;
+    fadvise_dontneed(&f);
+    if crc_hasher.finalize() != u32::from_le_bytes(stored_crc) {
+        return Err(bad("checksum mismatch"));
+    }
+    drop(buf);
 
-impl<W: Write> Write for Crc<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.crc.update(&buf[..n]);
-        Ok(n)
+    let mapped = Mmap::open_file(&f, file_len, true)?;
+    let bytes = mapped.as_slice();
+    let offsets_bytes = ((1usize << k) + 1) * 4;
+    let mut spans = Box::new([ShardSpan::default(); SHARDS]);
+    let mut pos = HEADER_BYTES;
+    let mut total_entries = 0usize;
+    for span in spans.iter_mut() {
+        if pos + offsets_bytes > payload_end {
+            return Err(bad("truncated shard offsets"));
+        }
+        if read_u32_le(&bytes[pos..pos + offsets_bytes], 0) != 0 {
+            return Err(bad("non-zero initial bucket offset"));
+        }
+        let len = read_u32_le(&bytes[pos..pos + offsets_bytes], 1usize << k) as usize;
+        total_entries = total_entries
+            .checked_add(len)
+            .ok_or_else(|| bad("more blocks than its header says"))?;
+        if total_entries > blocks {
+            return Err(bad("more blocks than its header says"));
+        }
+        let next_pos = pos
+            .checked_add(offsets_bytes)
+            .and_then(|p| p.checked_add(len.checked_mul(5)?))
+            .ok_or_else(|| bad("shard size overflow"))?;
+        if next_pos > payload_end {
+            return Err(bad("truncated shard entries"));
+        }
+        *span = ShardSpan { pos, len };
+        pos = next_pos;
+    }
+    if pos != payload_end || total_entries != blocks {
+        return Err(bad("checksum mismatch"));
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl<R: Read> Read for Crc<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.crc.update(&buf[..n]);
-        Ok(n)
-    }
-}
-
-fn as_bytes(v: &[u32]) -> &[u8] {
-    // SAFETY: any u32 is 4 initialized bytes, and u8 has no alignment.
-    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
-}
-
-fn as_bytes_mut(v: &mut [u32]) -> &mut [u8] {
-    // SAFETY: as above, and any 4 bytes are a valid u32.
-    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), std::mem::size_of_val(v)) }
+    Ok(Some((
+        Shards {
+            k,
+            blocks,
+            spans,
+            data: ShardData::Mapped(mapped),
+        },
+        (last, hash),
+    )))
 }
 
 /// Copy the records of the canonical blocks, those `index` holds, from CF `2`
@@ -905,7 +1386,7 @@ fn write_chunk(
 }
 
 impl DataBaseRef {
-    /// The block info of `hash` from CF `7`.
+    /// The block info of `hash` from CF `7` or v4's `blocks.dat`.
     pub(super) fn read_block_info_by_number(
         &self,
         index: &BlockIndex,
@@ -1061,6 +1542,14 @@ mod tests {
         assert!(!cols.contains(&StorageTypeColumn::BlockHashToBlockInfo));
         assert!(!dir.join(".block_index_tmp").exists());
         assert!(dir.join(FILE).exists());
+        assert!(db
+            .block_index
+            .as_ref()
+            .unwrap()
+            .state
+            .shards
+            .load()
+            .is_mapped());
         assert_eq!(records(&db), (1..=60).collect::<Vec<_>>());
         assert_reads(&db, 1..=60);
         assert_eq!(db.read_block_info(hash(20, true)).unwrap(), None);
@@ -1068,15 +1557,33 @@ mod tests {
         drop(db);
 
         let db = open(&dir, false);
+        assert!(db
+            .block_index
+            .as_ref()
+            .unwrap()
+            .state
+            .shards
+            .load()
+            .is_mapped());
         assert_eq!(db.read_latest_block_num().unwrap(), Some(60));
-        // New blocks, merged into the sorted entries along the way.
+        // New blocks, merged into the mapped index along the way.
         for number in 61..=75 {
             commit(&db, [number], false);
         }
+        db.block_index.as_ref().unwrap().wait_saved();
+        assert!(db
+            .block_index
+            .as_ref()
+            .unwrap()
+            .state
+            .shards
+            .load()
+            .is_mapped());
         assert!(
             db.block_index
                 .as_ref()
                 .unwrap()
+                .state
                 .recent
                 .read()
                 .unwrap()
@@ -1178,6 +1685,14 @@ mod tests {
         drop(db);
 
         let db = open(&dir, false);
+        assert!(db
+            .block_index
+            .as_ref()
+            .unwrap()
+            .state
+            .shards
+            .load()
+            .is_mapped());
         commit(&db, 6..=8, false);
         assert_eq!(records(&db), (1..=8).collect::<Vec<_>>());
         assert_reads(&db, 1..=8);
@@ -1191,10 +1706,9 @@ mod tests {
 
     /// An index of `blocks` merged into the shards, with `k` bucket bits.
     fn index_of(k: u32, blocks: &[(H256, u32)]) -> BlockIndex {
-        let empty = (0..SHARDS).map(|_| Shard::from_sorted(k, &[])).collect();
-        let index = BlockIndex::new(empty, None);
+        let index = BlockIndex::new(Shards::empty(k), None, None);
         index.note(blocks).unwrap();
-        index.merge(false);
+        index.merge_sync(false);
         index
     }
 
@@ -1215,9 +1729,9 @@ mod tests {
         // Noted, then merged.
         index.note(&[(d, 12)]).unwrap();
         assert_eq!(index.candidates(&d), vec![3, 12]);
-        index.merge(false);
+        index.merge_sync(false);
         assert_eq!(index.candidates(&d), vec![3, 12]);
-        assert_eq!(*index.last.lock().unwrap(), Some((12, d)));
+        assert_eq!(*index.state.last.lock().unwrap(), Some((12, d)));
     }
 
     /// With the production floor of bucket bits.
@@ -1236,11 +1750,33 @@ mod tests {
 
     #[test]
     fn merge_keeps_entries_sorted_and_unique() {
-        let shard = Shard::from_sorted(2, &[(0x002, 4), (0x101, 9), (0x101, 10), (0x3ff, 1)]);
-        assert_eq!(shard.offsets, vec![0, 1, 3, 3, 4]);
-        let merged = shard.merged(&[(0x001, 7), (0x101, 9), (0x2aa, 2), (0x3ff, 0)]);
+        let mut off = Vec::new();
+        let mut fp = Vec::new();
+        let mut num = Vec::new();
+        encode_shard(
+            2,
+            &[(0x002, 4), (0x101, 9), (0x101, 10), (0x3ff, 1)],
+            &mut off,
+            &mut fp,
+            &mut num,
+        );
+        let offsets: Vec<u32> = (0..5).map(|i| read_u32_le(&off, i)).collect();
+        assert_eq!(offsets, vec![0, 1, 3, 3, 4]);
+        let view = ShardView {
+            k: 2,
+            len: 4,
+            offsets: &off,
+            fingerprints: &fp,
+            numbers: &num,
+        };
+        let mut merged = Vec::new();
+        merge_shard_entries(
+            view,
+            &[(0x001, 7), (0x101, 9), (0x2aa, 2), (0x3ff, 0)],
+            &mut merged,
+        );
         assert_eq!(
-            merged.entries().collect::<Vec<_>>(),
+            merged,
             vec![
                 (0x001, 7),
                 (0x002, 4),
@@ -1251,7 +1787,9 @@ mod tests {
                 (0x3ff, 1)
             ]
         );
-        assert_eq!(merged.offsets, vec![0, 2, 4, 5, 7]);
+        encode_shard(2, &merged, &mut off, &mut fp, &mut num);
+        let merged_offsets: Vec<u32> = (0..5).map(|i| read_u32_le(&off, i)).collect();
+        assert_eq!(merged_offsets, vec![0, 2, 4, 5, 7]);
     }
 
     #[test]
@@ -1264,35 +1802,49 @@ mod tests {
         assert_eq!(bucket_bits(u64::from(u32::MAX) + 1), 21);
     }
 
-    /// The file round-trips, and a damaged one fails to load.
+    /// The file round-trips via read-only `mmap` (with byte-exact `LFBIDX01`
+    /// CRC32 compatibility), and a damaged one fails to load.
     #[test]
     fn file_round_trip() {
         let dir = temp_dir("file", false);
-        let blocks: Vec<(H256, u32)> = (1..=40).map(|n| (hash(n, false), n as u32)).collect();
+        // 41 entries guarantees non-multiple-of-4 shard lengths across shards,
+        // exercising unaligned `numbers` and subsequent shard `offsets` slices.
+        let blocks: Vec<(H256, u32)> = (1..=41).map(|n| (hash(n, false), n as u32)).collect();
         let index = index_of(1, &blocks);
         let file = dir.join(FILE);
         index.save_to(&file).unwrap();
-        let (k, shards, last) = load(&file).unwrap().unwrap();
-        assert_eq!((k, last), (1, (40, hash(40, false))));
-        let loaded = BlockIndex::new(shards, Some(last));
+
+        let bytes = std::fs::read(&file).unwrap();
+        let mut seq_crc = crc32fast::Hasher::new();
+        seq_crc.update(&bytes[..bytes.len() - CRC_BYTES]);
+        assert_eq!(
+            seq_crc.finalize(),
+            u32::from_le_bytes(bytes[bytes.len() - CRC_BYTES..].try_into().unwrap())
+        );
+
+        let (shards, last) = load(&file).unwrap().unwrap();
+        assert!(shards.is_mapped());
+        assert_eq!((shards.k, last), (1, (41, hash(41, false))));
+        let loaded = BlockIndex::new(shards, Some(last), None);
         for &(hash, number) in &blocks {
             assert_eq!(loaded.candidates(&hash), index.candidates(&hash));
             assert!(loaded.contains(&hash, u64::from(number)));
         }
+        drop(loaded);
 
-        let mut bytes = std::fs::read(&file).unwrap();
-        bytes[100] ^= 1;
-        std::fs::write(&file, &bytes).unwrap();
+        let mut damaged = bytes;
+        damaged[100] ^= 1;
+        std::fs::write(&file, &damaged).unwrap();
         assert!(load(&file).err().unwrap().to_string().contains("checksum"));
-        std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+        std::fs::write(&file, &damaged[..damaged.len() - 1]).unwrap();
         assert!(load(&file).is_err());
         std::fs::remove_file(&file).unwrap();
         assert!(load(&file).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An open loads the saved index and indexes the blocks after it; a
-    /// damaged file is rebuilt.
+    /// An open maps the saved index and indexes the blocks after it; a
+    /// damaged file is rebuilt and re-mapped.
     #[test]
     fn open_loads_the_saved_index() {
         let _g = super::super::ARCHIVE_DB_TEST_LOCK
@@ -1306,13 +1858,16 @@ mod tests {
                 commit(&db, [number], false);
             }
         }
-        let (_, _, last) = load(&dir.join(FILE)).unwrap().unwrap();
+        let (shards, last) = load(&dir.join(FILE)).unwrap().unwrap();
+        assert!(shards.is_mapped());
         assert_eq!(last, (8, hash(8, false)));
+        drop(shards);
         {
             let db = open(&dir, false);
             let index = db.block_index.as_ref().unwrap();
-            assert_eq!(*index.last.lock().unwrap(), Some((8, hash(8, false))));
-            assert_eq!(index.recent.read().unwrap().new.len(), 2);
+            assert!(index.state.shards.load().is_mapped());
+            assert_eq!(*index.state.last.lock().unwrap(), Some((8, hash(8, false))));
+            assert_eq!(index.state.recent.read().unwrap().new.len(), 2);
             assert_reads(&db, 1..=10);
         }
 
@@ -1324,17 +1879,22 @@ mod tests {
         {
             let db = open(&dir, false);
             let index = db.block_index.as_ref().unwrap();
-            assert_eq!(*index.last.lock().unwrap(), Some((10, hash(10, false))));
+            assert!(index.state.shards.load().is_mapped());
+            assert_eq!(
+                *index.state.last.lock().unwrap(),
+                Some((10, hash(10, false)))
+            );
             assert_reads(&db, 1..=10);
         }
-        let (_, _, last) = load(&file).unwrap().unwrap();
+        let (_, last) = load(&file).unwrap().unwrap();
         assert_eq!(last, (10, hash(10, false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Blocks rewritten below the saved index's last one, or another block
     /// at it (after a head-only rewind, CF 3 keeps the higher blocks), drop
-    /// the file, so the next open rebuilds and finds them.
+    /// the file while keeping the current process's mapping alive, so the next
+    /// open rebuilds and finds them.
     #[test]
     fn rewritten_blocks_drop_the_saved_index() {
         let _g = super::super::ARCHIVE_DB_TEST_LOCK
@@ -1347,26 +1907,31 @@ mod tests {
                 commit(&db, [number], false);
             }
         }
-        assert_eq!(load(&dir.join(FILE)).unwrap().unwrap().2 .0, 8);
+        assert_eq!(load(&dir.join(FILE)).unwrap().unwrap().1 .0, 8);
         {
             let db = open(&dir, false);
-            // Block 5 of another chain, as after a head-only rewind to 4.
-            let mut batch = db.prepare_write_batch().unwrap();
-            let info = info(5, true);
-            db.write_block_hash(&mut batch, 5, info.header.hash)
-                .unwrap();
-            db.write_latest_block_hash(&mut batch, info.header.hash)
-                .unwrap();
-            db.write_block_info(&mut batch, info).unwrap();
-            db.commit(batch).unwrap();
+            // Block 5 of another chain, as after a head-only rewind to 4,
+            // followed by >= MERGE_AT more commits: the dropped file must stay
+            // absent until the next open rebuilds cleanly.
+            rewrite(&db, 5).unwrap();
             assert!(!dir.join(FILE).exists());
+            for number in 6..=10 {
+                commit(&db, [number], false);
+            }
+            db.block_index.as_ref().unwrap().wait_saved();
+            assert!(!dir.join(FILE).exists());
+            assert_eq!(
+                db.read_block_info(hash(5, true)).unwrap(),
+                Some(info(5, true))
+            );
         }
         let db = open(&dir, false);
+        assert!(dir.join(FILE).exists());
         assert_eq!(
             db.read_block_info(hash(5, true)).unwrap(),
             Some(info(5, true))
         );
-        assert_reads(&db, (1..=8).filter(|&n| n != 5));
+        assert_reads(&db, (1..=10).filter(|&n| n != 5));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1387,7 +1952,7 @@ mod tests {
             }
         }
         let file = dir.join(FILE);
-        assert_eq!(load(&file).unwrap().unwrap().2 .0, 8);
+        assert_eq!(load(&file).unwrap().unwrap().1 .0, 8);
         {
             let db = open(&dir, false);
             commit(&db, [8, 9], false);
@@ -1490,6 +2055,231 @@ mod tests {
         );
         assert_reads(&db, (1..=10).filter(|&n| n != 5));
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent readers never miss a block while background merges rewrite
+    /// `LEAFAGE_BLOCK_INDEX` and swap to a fresh `Mmap`; a transient save
+    /// failure preserves every block in `recent` until saving succeeds again.
+    #[test]
+    fn concurrent_reads_across_mmap_merges_and_save_failure_recovery() {
+        let dir = temp_dir("concurrent-mmap", false);
+        let file = dir.join(FILE);
+        let initial: Vec<(H256, u32)> = (1..=20).map(|n| (hash(n, false), n as u32)).collect();
+        let index = Arc::new(BlockIndex::new(Shards::empty(4), None, Some(file.clone())));
+        index.note(&initial).unwrap();
+        index.merge_sync(true);
+        assert!(index.state.shards.load().is_mapped());
+        assert_eq!(index.len(), 20);
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let idx = &index;
+                let stop = &stop;
+                s.spawn(move || {
+                    let mut iter = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let n = 1 + (iter + t * 7) % 20;
+                        assert_eq!(idx.candidates(&hash(n, false)), vec![n]);
+                        iter += 1;
+                    }
+                });
+            }
+            for n in 21..=80u64 {
+                index.note(&[(hash(n, false), n as u32)]).unwrap();
+                index.committed();
+                assert_eq!(index.candidates(&hash(n, false)), vec![n]);
+            }
+            index.wait_saved();
+            stop.store(true, Ordering::Relaxed);
+        });
+
+        assert!(index.state.shards.load().is_mapped());
+        assert_eq!(index.len(), 80);
+        for n in 1..=80u64 {
+            assert_eq!(index.candidates(&hash(n, false)), vec![n]);
+        }
+
+        // Simulate a failed background save by blocking `.tmp` creation with a
+        // directory; all noted blocks must remain queryable and recover cleanly
+        // once `.tmp` is unblocked.
+        let tmp = file.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        for n in 81..=84u64 {
+            index.note(&[(hash(n, false), n as u32)]).unwrap();
+            index.committed();
+        }
+        index.wait_saved();
+        for n in 1..=84u64 {
+            assert_eq!(index.candidates(&hash(n, false)), vec![n]);
+        }
+        assert_eq!(
+            *index.state.last.lock().unwrap(),
+            Some((80, hash(80, false)))
+        );
+
+        std::fs::remove_dir(&tmp).unwrap();
+        for n in 85..=88u64 {
+            index.note(&[(hash(n, false), n as u32)]).unwrap();
+            index.committed();
+        }
+        index.wait_saved();
+        assert_eq!(
+            *index.state.last.lock().unwrap(),
+            Some((88, hash(88, false)))
+        );
+        assert_eq!(load(&file).unwrap().unwrap().1, (88, hash(88, false)));
+        for n in 1..=88u64 {
+            assert_eq!(index.candidates(&hash(n, false)), vec![n]);
+        }
+
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_database_builds_empty_index_then_maps_after_merge() {
+        let _g = super::super::ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("empty-init", true);
+        let db = open(&dir, true);
+        let index = db.block_index.as_ref().unwrap();
+        assert!(!dir.join(FILE).exists());
+        assert_eq!(index.len(), 0);
+        assert_eq!(db.read_block_info(hash(1, false)).unwrap(), None);
+
+        for n in 1..=5 {
+            commit(&db, [n], false);
+        }
+        index.wait_saved();
+        assert!(dir.join(FILE).exists());
+        assert!(index.state.shards.load().is_mapped());
+        assert_reads(&db, 1..=5);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v4_block_index_mmap_across_flushes_restarts_and_rewinds() {
+        let _g = super::super::ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("v4-mmap", false);
+        udt::init_archive_schema(&dir, udt::ArchiveSchema::V4).unwrap();
+        {
+            let db = open(&dir, false);
+            for n in 1..=18 {
+                commit(&db, [n], false);
+            }
+            db.flush().unwrap();
+            assert_reads(&db, 1..=18);
+        }
+        assert!(dir.join(FILE).exists());
+
+        // Reopen loads via mmap + catches up tail blocks (17, 18) from blocks.pfx.
+        {
+            let db = open(&dir, false);
+            let index = db.block_index.as_ref().unwrap();
+            assert!(index.state.shards.load().is_mapped());
+            assert_reads(&db, 1..=18);
+        }
+
+        // Deleting `LEAFAGE_BLOCK_INDEX` forces a rebuild from `v4/blocks.pfx`
+        // that writes and immediately mmaps the rebuilt file.
+        std::fs::remove_file(dir.join(FILE)).unwrap();
+        {
+            let db = open(&dir, false);
+            let index = db.block_index.as_ref().unwrap();
+            assert!(dir.join(FILE).exists());
+            assert!(index.state.shards.load().is_mapped());
+            assert_reads(&db, 1..=18);
+        }
+        {
+            let maint = DataBaseRef::open_for_rewind(&dir, 64).unwrap();
+            maint.rewind_to(&info(10, false), true).unwrap();
+        }
+
+        // Reopen after v4 rewind detects stale `LEAFAGE_BLOCK_INDEX` (`last = 18`
+        // > rewound head `10`), rebuilds + mmaps up to 10, and accepts a fork.
+        let db = open(&dir, false);
+        assert!(db
+            .block_index
+            .as_ref()
+            .unwrap()
+            .state
+            .shards
+            .load()
+            .is_mapped());
+        assert_reads(&db, 1..=10);
+        assert_eq!(db.read_block_info(hash(11, false)).unwrap(), None);
+        rewrite(&db, 11).unwrap();
+        assert_eq!(
+            db.read_block_info(hash(11, true)).unwrap(),
+            Some(info(11, true))
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_headers_and_shard_bounds_are_rejected() {
+        let dir = temp_dir("malformed", false);
+        let file = dir.join(FILE);
+        let blocks: Vec<(H256, u32)> = (1..=12).map(|n| (hash(n, false), n as u32)).collect();
+        index_of(1, &blocks).save_to(&file).unwrap();
+        let valid = std::fs::read(&file).unwrap();
+
+        let resign = |mut raw: Vec<u8>| -> Vec<u8> {
+            let end = raw.len() - CRC_BYTES;
+            let mut h = crc32fast::Hasher::new();
+            h.update(&raw[..end]);
+            let crc = h.finalize();
+            raw[end..].copy_from_slice(&crc.to_le_bytes());
+            raw
+        };
+
+        // Too short (< 68 bytes).
+        std::fs::write(&file, [0u8; 32]).unwrap();
+        assert!(load(&file).is_err());
+
+        // Bad magic.
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        std::fs::write(&file, resign(bad_magic)).unwrap();
+        assert!(load(&file)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not an archive block index"));
+
+        // Bucket bits > 24.
+        let mut bad_k = valid.clone();
+        bad_k[8..12].copy_from_slice(&25u32.to_le_bytes());
+        std::fs::write(&file, resign(bad_k)).unwrap();
+        assert!(load(&file)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("bad bucket bits"));
+
+        // `last` > u32::MAX.
+        let mut bad_last = valid.clone();
+        bad_last[24..32].copy_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+        std::fs::write(&file, resign(bad_last)).unwrap();
+        assert!(load(&file)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("bad last block"));
+
+        // Non-zero initial bucket offset in shard 0 (with recalculated CRC).
+        let mut bad_off0 = valid;
+        bad_off0[HEADER_BYTES..HEADER_BYTES + 4].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&file, resign(bad_off0)).unwrap();
+        assert!(load(&file).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
