@@ -1,4 +1,5 @@
 use super::{
+    ed25519::{IEd25519, ED25519_ADDRESS},
     extend_arc_precompiles,
     helpers::{
         revert_message_to_bytes, ERR_CLEAR_EMPTY, ERR_DELEGATE_CALL_NOT_ALLOWED,
@@ -13,7 +14,10 @@ use super::{
         compute_gas_values_storage_slot, GasValues, ISystemAccounting, SYSTEM_ACCOUNTING_ADDRESS,
     },
 };
-use crate::arc::config::ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET;
+use crate::arc::config::{
+    ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+    ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+};
 use crate::arc::{
     native::{blocklist_storage_slot, eip7708_transfer_log},
     ArcChainConfig, ArcContext, ArcEvm, ArcEvmFactory, ArcForkActivation, ArcHardforkSchedule,
@@ -339,6 +343,7 @@ fn provider_uses_cold_dynamic_lookup_and_keeps_standard_p256() {
         ArcForkActivation::Block(0),
         ArcForkActivation::Block(0),
         ArcForkActivation::Block(0),
+        ArcForkActivation::Never,
         ArcForkActivation::Never,
         ArcForkActivation::Never,
         ArcForkActivation::Never,
@@ -1640,6 +1645,257 @@ fn pq_zero_gas_call_does_not_copy_byte_arguments() {
         allocated < BODY_LEN,
         "zero-gas PQ call allocated {allocated} bytes; the byte arguments are copied before gas is charged"
     );
+}
+
+fn arc_evm_at(timestamp: u64) -> ArcEvm<InMemoryDB, NoOpInspector> {
+    ArcEvmFactory::new(ArcChainConfig::mainnet())
+        .create(
+            evm_env_at_timestamp(timestamp),
+            InMemoryDB::default(),
+            NoOpInspector {},
+        )
+        .expect("valid Arc test environment")
+}
+
+#[test]
+fn pq_zero9_rejects_wrong_lengths_before_base_gas() {
+    let fixture: PqFixture = serde_json::from_str(include_str!("pq_test_vectors.json"))
+        .expect("official PQ fixture JSON");
+    let vector = &fixture.slh_dsa_sha2_128s[0];
+    let exact_gas = 230_000 + (decode_hex(&vector.message).len() as u64).div_ceil(32) * 6;
+    let call = |data, gas| {
+        let mut evm = arc_evm_at(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
+        direct_call(&mut evm, USER, PQ_ADDRESS, data, gas, U256::ZERO)
+    };
+
+    for (shared_len, error) in [
+        (0, "Invalid verifying key length"),
+        (32, "Invalid signature length"),
+        (4096, "Invalid verifying key length"),
+    ] {
+        let result = call(pq_aliased_call(shared_len), 200);
+        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_gas_spent(&result), 200);
+        assert_eq!(
+            call_output(&result),
+            revert_message_to_bytes(error).as_ref()
+        );
+        let result = call(pq_aliased_call(shared_len), 199);
+        assert_eq!(call_instruction(&result), InstructionResult::PrecompileOOG);
+    }
+
+    for vector in &fixture.slh_dsa_sha2_128s {
+        let gas = 230_000 + (decode_hex(&vector.message).len() as u64).div_ceil(32) * 6;
+        let result = call(pq_call(vector), gas);
+        assert_eq!(call_instruction(&result), InstructionResult::Return);
+        assert_eq!(call_gas_spent(&result), gas);
+        assert_eq!(
+            decode_bool::<IPQ::verifySlhDsaSha2128sCall>(call_output(&result)),
+            vector.is_valid
+        );
+    }
+    let oog = call(pq_call(vector), exact_gas - 1);
+    assert_eq!(call_instruction(&oog), InstructionResult::PrecompileOOG);
+}
+
+// RFC 8032 section 7.1, TEST 2.
+const ED25519_VK: [u8; 32] =
+    hex!("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+const ED25519_MSG: &[u8] = &[0x72];
+const ED25519_SIG: [u8; 64] = hex!(
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+    "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+);
+
+fn ed25519_call(vk: &[u8], message: &[u8], sig: &[u8]) -> Bytes {
+    IEd25519::verifyEd25519Call {
+        vk: vk.to_vec().into(),
+        message: message.to_vec().into(),
+        sig: sig.to_vec().into(),
+    }
+    .abi_encode()
+    .into()
+}
+
+fn run_ed25519(data: Bytes, gas: u64) -> FrameResult {
+    let mut evm = arc_evm_at(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
+    direct_call(&mut evm, USER, ED25519_ADDRESS, data, gas, U256::ZERO)
+}
+
+#[test]
+fn ed25519_is_registered_cold_exactly_from_zero9() {
+    for (timestamp, active) in [(1_797_346_799, false), (1_797_346_800, true)] {
+        let evm = arc_evm_at(timestamp);
+        let precompiles = &evm.inner.precompiles;
+        assert_eq!(precompiles.get(&ED25519_ADDRESS).is_some(), active);
+        assert!(
+            !<PrecompilesMap as PrecompileProvider<ArcContext<InMemoryDB>>>::warm_addresses(
+                precompiles
+            )
+            .contains(&ED25519_ADDRESS)
+        );
+    }
+}
+
+#[test]
+fn ed25519_follows_set_block_across_zero9() {
+    let before = evm_env_at_timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - 1);
+    let after = evm_env_at_timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
+    let tx = call_tx(
+        USER,
+        ED25519_ADDRESS,
+        ed25519_call(&ED25519_VK, ED25519_MSG, &ED25519_SIG),
+        100_000,
+        0,
+    );
+    for (created, executed, active) in [(&before, &after, true), (&after, &before, false)] {
+        let mut evm = ArcEvmFactory::new(ArcChainConfig::mainnet())
+            .create(created.clone(), InMemoryDB::default(), NoOpInspector {})
+            .unwrap();
+        evm.set_block(executed.block_env.clone());
+        let result = evm.transact(tx.clone()).unwrap().result;
+        assert!(result.is_success());
+        let expected = if active {
+            U256::ONE.to_be_bytes::<32>().to_vec()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(result.output().unwrap().as_ref(), expected);
+    }
+}
+
+#[test]
+fn ed25519_matches_arc_v090_signature_vectors() {
+    assert_eq!(IEd25519::verifyEd25519Call::SELECTOR, hex!("17046c15"));
+
+    let mut s_plus_l = ED25519_SIG;
+    s_plus_l[32..].copy_from_slice(&hex!(
+        "f52db7415978abc61b2c2eb6aeebfca0387b2eaeb4302aeeb00d291612bb0c10"
+    ));
+    // RFC 8032 section 7.1, TEST 1.
+    let empty_vk = hex!("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let empty_sig = hex!(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    );
+    // arc-node v0.9.0 crates/precompiles/src/ed25519.rs: accepted by ZIP-215 but not by strict
+    // Ed25519 verification.
+    let zip215_vk = hex!("ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c");
+    let torsion_r_sig = hex!(
+        "c76d83aa303646968bf86e2fa585dac8dd6fa801d5df7048966ab8bf847cef88"
+        "a4940c8eb02d4feabf302d6ed2e24f8b6e3a227ef84e77913307eab7add30007"
+    );
+    let non_canonical_r_sig = hex!(
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+        "6bdd1117fd0eddb70580035d5982e3869a84ebd70e31078d2b211c738f46df09"
+    );
+
+    for (vk, message, sig, valid, gas) in [
+        (empty_vk, &b""[..], empty_sig, true, 25_000),
+        (ED25519_VK, ED25519_MSG, ED25519_SIG, true, 25_022),
+        (ED25519_VK, &[0x73], ED25519_SIG, false, 25_022),
+        (ED25519_VK, ED25519_MSG, s_plus_l, false, 25_022),
+        (zip215_vk, b"ZIP-215 torsion R", torsion_r_sig, true, 25_022),
+        (
+            zip215_vk,
+            b"ZIP-215 non-canonical R",
+            non_canonical_r_sig,
+            true,
+            25_022,
+        ),
+        (ED25519_VK, &[0xa5; 32], ED25519_SIG, false, 25_022),
+        (ED25519_VK, &[0xa5; 33], ED25519_SIG, false, 25_044),
+    ] {
+        let data = ed25519_call(&vk, message, &sig);
+        let result = run_ed25519(data.clone(), gas);
+        assert_eq!(call_instruction(&result), InstructionResult::Return);
+        assert_eq!(call_gas_spent(&result), gas);
+        assert_eq!(
+            decode_bool::<IEd25519::verifyEd25519Call>(call_output(&result)),
+            valid,
+            "message {message:x?}"
+        );
+        let oog = run_ed25519(data, gas - 1);
+        assert_eq!(call_instruction(&oog), InstructionResult::PrecompileOOG);
+    }
+}
+
+#[test]
+fn ed25519_rejected_keys_revert_after_verify_gas() {
+    // arc-node v0.9.0 crates/shared/src/consensus_key.rs test vectors.
+    let mut not_on_curve = [1u8; 32];
+    not_on_curve[31] = 0;
+    for (vk, error) in [
+        (not_on_curve, "Invalid verifying key"),
+        (
+            hex!("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            "Non-canonical verifying key",
+        ),
+        (
+            hex!("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+            "Non-canonical verifying key",
+        ),
+        (
+            hex!("0100000000000000000000000000000000000000000000000000000000000000"),
+            "Small-order verifying key",
+        ),
+        (
+            hex!("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+            "Small-order verifying key",
+        ),
+        (
+            hex!("f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43"),
+            "Mixed-order verifying key",
+        ),
+    ] {
+        let result = run_ed25519(ed25519_call(&vk, ED25519_MSG, &ED25519_SIG), 100_000);
+        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_gas_spent(&result), 25_022, "{error}");
+        assert_eq!(
+            call_output(&result),
+            revert_message_to_bytes(error).as_ref()
+        );
+    }
+}
+
+#[test]
+fn ed25519_malformed_input_costs_only_the_early_penalty() {
+    let message = [0xa5; 4096];
+    for (data, error) in [
+        (Bytes::from_static(&[1, 2]), "Input too short"),
+        (Bytes::from_static(&[0; 4]), "Invalid selector"),
+        (
+            IEd25519::verifyEd25519Call::SELECTOR.into(),
+            "Execution reverted",
+        ),
+        (
+            ed25519_call(&ED25519_VK[..31], &message, &ED25519_SIG[..63]),
+            "Invalid verifying key length",
+        ),
+        (
+            ed25519_call(&[0; 33], &message, &ED25519_SIG),
+            "Invalid verifying key length",
+        ),
+        // The length is reported before the key policy, which would reject an all-zero key.
+        (
+            ed25519_call(&[0; 32], &message, &ED25519_SIG[..63]),
+            "Invalid signature length",
+        ),
+        (
+            ed25519_call(&ED25519_VK, &message, &[0; 65]),
+            "Invalid signature length",
+        ),
+    ] {
+        let result = run_ed25519(data.clone(), 200);
+        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_gas_spent(&result), 200);
+        assert_eq!(
+            call_output(&result),
+            revert_message_to_bytes(error).as_ref()
+        );
+        let oog = run_ed25519(data, 199);
+        assert_eq!(call_instruction(&oog), InstructionResult::PrecompileOOG);
+    }
 }
 
 /// Global allocator for this crate's test binary that counts bytes requested on the current

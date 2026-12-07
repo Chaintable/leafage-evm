@@ -1190,6 +1190,7 @@ mod tests {
         ArcHardfork, ArcHardforkFlags, ARC_MAINNET_CHAIN_ID,
         ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
         ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+        ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
     };
     use alloy::primitives::{address, keccak256, Address, Bytes, LogData, B256};
     use alloy::sol_types::{sol, SolCall};
@@ -1198,6 +1199,7 @@ mod tests {
     use revm::primitives::KECCAK_EMPTY;
     use revm::{
         bytecode::{opcode, Bytecode},
+        context::result::{EVMError, InvalidTransaction},
         context_interface::block::BlobExcessGasAndPrice,
         database::InMemoryDB,
         handler::PrecompileProvider,
@@ -1713,6 +1715,142 @@ mod tests {
             assert_ne!(before, after, "{tx:?} must differ across Zero7/Zero8");
             assert_eq!(run(&pre_zero7, &zero8.block_env, tx), after, "{tx:?}");
             assert_eq!(run(&zero8, &pre_zero7.block_env, tx), before, "{tx:?}");
+        }
+    }
+
+    /// Ported from arc-node v0.9.0 `test_value_create_to_blocklisted_address`.
+    #[test]
+    fn value_create_to_blocklisted_address_is_invalid_from_zero9() {
+        const SENDER: Address = address!("5555555555555555555555555555555555555555");
+        const FACTORY: Address = address!("6666666666666666666666666666666666666666");
+        // `cast compute-address <creator> --nonce <n>`
+        const SENDER_CREATED_AT_0: Address = address!("3add2a25f91d1a73785a204ac8fb006a0fc5344b");
+        const FACTORY_CREATED_AT_1: Address = address!("73c4a97892c8afb97f81d2484cf310451d5abb12");
+
+        // PUSH1 0; PUSH1 0; REVERT
+        const REVERT_INITCODE: [u8; 5] = [0x60, 0, 0x60, 0, 0xfd];
+        let mut factory_code = vec![opcode::PUSH5];
+        factory_code.extend_from_slice(&REVERT_INITCODE);
+        factory_code.extend_from_slice(&[
+            opcode::PUSH1,
+            0,
+            opcode::MSTORE,
+            opcode::PUSH1,
+            5,
+            opcode::PUSH1,
+            27,
+            opcode::PUSH1,
+            100,
+            opcode::CREATE,
+            opcode::STOP,
+        ]);
+        let create = (TxKind::Create, Bytes::from_static(&REVERT_INITCODE));
+        let nested = (TxKind::Call(FACTORY), Bytes::new());
+        let unrelated = Address::with_last_byte(0xee);
+
+        // (tx, value, blocked, zero9, Some((success, creator, creator nonce)) or None if invalid)
+        for ((kind, data), value, blocked, zero9, expected) in [
+            (&create, 100, unrelated, true, Some((false, SENDER, 1))),
+            (
+                &create,
+                100,
+                SENDER_CREATED_AT_0,
+                false,
+                Some((false, SENDER, 0)),
+            ),
+            (&create, 100, SENDER_CREATED_AT_0, true, None),
+            (
+                &create,
+                0,
+                SENDER_CREATED_AT_0,
+                true,
+                Some((false, SENDER, 1)),
+            ),
+            (
+                &create,
+                100,
+                SENDER.create(1),
+                true,
+                Some((false, SENDER, 1)),
+            ),
+            (&nested, 0, unrelated, false, Some((true, FACTORY, 2))),
+            (&nested, 0, unrelated, true, Some((true, FACTORY, 2))),
+            (
+                &nested,
+                0,
+                FACTORY_CREATED_AT_1,
+                false,
+                Some((true, FACTORY, 1)),
+            ),
+            (
+                &nested,
+                0,
+                FACTORY_CREATED_AT_1,
+                true,
+                Some((true, FACTORY, 1)),
+            ),
+        ] {
+            for inspect in [false, true] {
+                let mut db = InMemoryDB::default();
+                db.insert_account_info(
+                    SENDER,
+                    AccountInfo {
+                        balance: U256::from(1000),
+                        ..Default::default()
+                    },
+                );
+                let code = Bytecode::new_raw(factory_code.clone().into());
+                db.insert_account_info(
+                    FACTORY,
+                    AccountInfo {
+                        balance: U256::from(1000),
+                        nonce: 1,
+                        code_hash: code.hash_slow(),
+                        code: Some(code),
+                        ..Default::default()
+                    },
+                );
+                db.insert_account_storage(
+                    NATIVE_COIN_CONTROL_ADDRESS,
+                    blocklist_storage_slot(blocked),
+                    U256::ONE,
+                )
+                .unwrap();
+                let timestamp = ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - u64::from(!zero9);
+                let mut evm = ArcEvmFactory::new(ArcChainConfig::mainnet())
+                    .create(evm_env_at(timestamp), db, NoOpInspector {})
+                    .unwrap();
+                let tx = TxEnv {
+                    caller: SENDER,
+                    kind: *kind,
+                    value: U256::from(value),
+                    data: data.clone(),
+                    gas_limit: 200_000,
+                    chain_id: Some(ARC_MAINNET_CHAIN_ID),
+                    ..Default::default()
+                };
+                let outcome = if inspect {
+                    evm.inspect_tx(tx)
+                } else {
+                    evm.transact(tx)
+                };
+                let case = format!("{kind:?} value={value} blocked={blocked} zero9={zero9}");
+                match expected {
+                    None => assert!(
+                        matches!(
+                            &outcome,
+                            Err(EVMError::Transaction(InvalidTransaction::Str(message)))
+                                if message == ERR_BLOCKED_ADDRESS
+                        ),
+                        "{case}: {outcome:?}"
+                    ),
+                    Some((success, creator, nonce)) => {
+                        let outcome = outcome.unwrap();
+                        assert_eq!(outcome.result.is_success(), success, "{case}");
+                        assert_eq!(outcome.state[&creator].info.nonce, nonce, "{case}");
+                    }
+                }
+            }
         }
     }
 

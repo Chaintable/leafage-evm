@@ -521,6 +521,7 @@ mod tests {
             ArcForkActivation::Never,
             activation(zero7),
             activation(zero8),
+            ArcForkActivation::Never,
         )
         .flags_at(0, 0)
     }

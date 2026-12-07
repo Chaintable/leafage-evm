@@ -16,6 +16,7 @@ use revm::{
     handler::{EthFrame, EvmTr, FrameTr, Handler, MainnetHandler},
     inspector::{Inspector, InspectorHandler},
     interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
+    primitives::TxKind,
 };
 
 /// Arc transaction handler shared by normal and inspected execution.
@@ -48,14 +49,23 @@ impl<DB: Database, I> ArcHandler<DB, I> {
         &self,
         evm: &mut ArcEvm<DB, I>,
         caller: Address,
-        kind: revm::primitives::TxKind,
+        kind: TxKind,
         value: U256,
+        nonce: u64,
     ) -> Result<(), EVMError<DB::Error>> {
         if self.is_address_blocklisted(evm, caller)? {
             return Err(InvalidTransaction::Str(ERR_BLOCKED_ADDRESS.into()).into());
         }
-        if let revm::primitives::TxKind::Call(to) = kind {
-            if !value.is_zero() && self.is_address_blocklisted(evm, to)? {
+        let recipient = match kind {
+            TxKind::Call(to) => Some(to),
+            TxKind::Create if self.hardfork_flags.is_active(ArcHardfork::Zero9) => {
+                Some(caller.create(nonce))
+            }
+            // Before Zero9 a blocked creation is reverted at frame init instead.
+            TxKind::Create => None,
+        };
+        if let Some(recipient) = recipient {
+            if !value.is_zero() && self.is_address_blocklisted(evm, recipient)? {
                 return Err(InvalidTransaction::Str(ERR_BLOCKED_ADDRESS.into()).into());
             }
         }
@@ -76,16 +86,16 @@ impl<DB: Database, I> Handler for ArcHandler<DB, I> {
         evm: &mut Self::Evm,
         init_and_floor_gas: &mut InitialAndFloorGas,
     ) -> Result<(), Self::Error> {
-        let (caller, kind, value) = {
+        let (caller, kind, value, nonce) = {
             let ctx = evm.ctx();
             let tx = ctx.tx();
-            (tx.caller(), tx.kind(), tx.value())
+            (tx.caller(), tx.kind(), tx.value(), tx.nonce())
         };
 
         evm.ctx_mut()
             .journal_mut()
             .load_account(NATIVE_COIN_CONTROL_ADDRESS)?;
-        self.check_transaction_blocklist(evm, caller, kind, value)?;
+        self.check_transaction_blocklist(evm, caller, kind, value, nonce)?;
         self.mainnet
             .validate_against_state_and_deduct_caller(evm, init_and_floor_gas)
     }
@@ -147,7 +157,6 @@ mod tests {
         handler::FrameResult,
         inspector::NoOpInspector,
         interpreter::{CallOutcome, Gas, InstructionResult, InterpreterResult},
-        primitives::TxKind,
         state::AccountInfo,
     };
 
@@ -224,6 +233,7 @@ mod tests {
             ArcForkActivation::Never,
             activation(zero7),
             activation(zero8),
+            ArcForkActivation::Never,
         )
         .flags_at(0, 0)
     }

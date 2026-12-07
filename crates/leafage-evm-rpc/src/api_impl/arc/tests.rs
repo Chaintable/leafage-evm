@@ -11,6 +11,7 @@ use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::arc::{
     ArcChainConfig, ARC_MAINNET_CHAIN_ID, ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
     ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+    ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
 };
 use leafage_evm_storage::{
     BlockContext, EvmStorageWrapper, EvmStorageWrite, MultiStorage, StateDBProvider,
@@ -1380,6 +1381,83 @@ async fn arc_normal_and_inspect_paths_share_nca_pq_and_p256_precompiles() {
     );
 
     fixture.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arc_rpc_methods_execute_ed25519_from_zero9() {
+    // verifyEd25519(bytes,bytes,bytes) with RFC 8032 section 7.1, TEST 2.
+    let mut input = selector("verifyEd25519(bytes,bytes,bytes)").to_vec();
+    for word in [0x60u64, 0xa0, 0xe0, 32] {
+        input.extend_from_slice(&U256::from(word).to_be_bytes::<32>());
+    }
+    input.extend_from_slice(&hex!(
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    ));
+    input.extend_from_slice(&U256::ONE.to_be_bytes::<32>());
+    input.extend_from_slice(&hex!(
+        "7200000000000000000000000000000000000000000000000000000000000000"
+    ));
+    input.extend_from_slice(&U256::from(64).to_be_bytes::<32>());
+    input.extend_from_slice(&hex!(
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    ));
+    let anchor = BlockId::Number(BlockNumberOrTag::Number(ANCHOR_NUMBER));
+
+    for (timestamp, expected) in [
+        (ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - 1, vec![]),
+        (
+            ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+            vec![U256::ONE],
+        ),
+    ] {
+        let fixture = build_arc_fixture_at_timestamp(100, timestamp);
+        let request = request_with_input(
+            fixture.addresses.funded,
+            address!("1800000000000000000000000000000000000006"),
+            input.clone().into(),
+        );
+        let call = fixture
+            .api
+            .call(request.clone(), anchor, None, None)
+            .await
+            .unwrap();
+        assert_eq!(output_words(&call), expected);
+
+        let calls = fixture
+            .api
+            .contract_multi_call(
+                vec![request.clone()],
+                anchor_context(),
+                None,
+                None,
+                Some(false),
+                Some(false),
+                Some(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.results[0].code, 0);
+        assert_eq!(output_words(&calls.results[0].result), expected);
+
+        let simulated = fixture
+            .api
+            .simulate_transactions(vec![request.clone()], anchor_context(), None)
+            .await
+            .unwrap();
+        assert_eq!(simulated.results[0].code, 0);
+        let gas = simulated.results[0].gas_used;
+        if !expected.is_empty() {
+            assert_eq!(
+                output_words(&root_trace_output(&simulated.results[0])),
+                expected
+            );
+        }
+        // The precompile call costs 25,022 gas on top of the intrinsic gas.
+        assert_eq!(gas > 21_000 + 25_022, !expected.is_empty());
+        assert!(estimate(&fixture.api, request, None).await.unwrap() >= U256::from(gas));
+        fixture.close();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
