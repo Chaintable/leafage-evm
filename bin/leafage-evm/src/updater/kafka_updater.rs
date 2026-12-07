@@ -317,6 +317,10 @@ where
             // whether an object was written for this block at all.
             let diff_key = if hash_keyed {
                 Some(block_hash)
+            } else if block_info.header.number == 0 {
+                // Genesis has a full StateDiff and no parent to compare. Its
+                // notification may be consumed again after S3 initialization.
+                Some(block_info.header.state_root)
             } else {
                 let parent_hash = block_info.header.parent_hash;
                 let parent_block_info =
@@ -1036,6 +1040,63 @@ mod tests {
             catchup_max_lag: Duration::from_secs(10),
         };
         (updater, requests, server)
+    }
+
+    #[tokio::test]
+    async fn prepare_update_loads_genesis_diff_without_fetching_a_parent() {
+        let mut genesis = block(0, 1, 0);
+        genesis.header.state_root = genesis.header.hash;
+        let mut child = block(1, 2, 1);
+        child.header.state_root = genesis.header.state_root;
+        let (mut updater, requests, server) =
+            chain_updater(ChainTree::default(), &[genesis.clone(), child.clone()], 8).await;
+        updater.state_diff_key = StateDiffKey::StateRoot;
+        let blocks = [genesis, child];
+        let notification = KafkaBlockChangeNotification {
+            change_type: 1,
+            new_blocks: blocks
+                .iter()
+                .map(|block| KafkaBlockContext {
+                    hash: block.header.hash,
+                    parent_hash: block.header.parent_hash,
+                    block_number: block.header.number,
+                    timestamp: 0,
+                })
+                .collect(),
+            drop_blocks: vec![],
+        };
+        let messages = [OwnedMessage::new(
+            Some(gzip(&notification)),
+            None,
+            "test".into(),
+            Timestamp::NotAvailable,
+            0,
+            0,
+            None,
+        )];
+        assert_eq!(
+            updater.prepare_update(&messages).await.unwrap(),
+            notification.new_blocks
+        );
+        let contexts = updater.hash_to_blockctx.lock().unwrap();
+        assert_eq!(contexts.len(), 2);
+        // Ordinary no-state-change blocks still use an empty diff linked to
+        // the parent's root; genesis must load its actual object instead.
+        assert_eq!(
+            contexts[&blocks[1].header.hash].block_diff.parent_hash,
+            blocks[0].header.state_root
+        );
+        let requests = requests.lock().unwrap();
+        assert!(requests
+            .iter()
+            .any(|(key, _)| key.ends_with(&format!("{}/stateDiff", blocks[0].header.state_root))));
+        assert!(requests
+            .iter()
+            .all(|(key, _)| !key.contains(&H256::ZERO.to_string())));
+        assert!(requests
+            .iter()
+            .all(|(key, _)| !key.ends_with(&format!("{}/stateDiff", blocks[1].header.hash))));
+        server.abort();
     }
 
     /// The by-number index named two blocks of an abandoned branch (11 and
