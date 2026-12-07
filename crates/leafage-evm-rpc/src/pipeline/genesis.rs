@@ -468,11 +468,32 @@ mod tests {
 
     #[test]
     fn genesis_tx_id_matches_go() {
-        // fmt.Sprintf("0x%02d%022d%s", 1, 0, "b005…b632")
-        assert_eq!(
-            genesis_tx_id(1, "0xb005741528b86f5952469d80a8614591e3c5b632"),
-            "0x010000000000000000000000b005741528b86f5952469d80a8614591e3c5b632"
-        );
-        assert_eq!(genesis_tx_id(3, NATIVE_TOKEN).len(), 66);
+        // Keep byte-for-byte compatibility with Pipeline's libevm-apertum
+        // genesisTxID format: 0x + kind + 22 zeroes + 20-byte address.
+        let cases = [
+            (
+                1,
+                "0x0000000000000000000000000000000000000001",
+                "0x0100000000000000000000000000000000000000000000000000000000000001",
+            ),
+            (
+                2,
+                "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+                "0x020000000000000000000000abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+            ),
+            (
+                3,
+                NATIVE_TOKEN,
+                "0x030000000000000000000000eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            ),
+        ];
+
+        for (kind, address, expected) in cases {
+            let got = genesis_tx_id(kind, address);
+            assert_eq!(got, expected);
+            assert_eq!(got.len(), 66, "genesis transaction ID must be bytes32");
+            let decoded: B256 = got.parse().expect("genesis ID must parse as bytes32");
+            assert_eq!(format!("{decoded:#x}"), got, "genesis ID must round-trip");
+        }
     }
 }
