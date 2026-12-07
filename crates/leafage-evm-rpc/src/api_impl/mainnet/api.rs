@@ -278,18 +278,29 @@ mod apertum_tests {
     fn uses_apertum_fork_schedule_for_historical_blocks() {
         let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
         cfg.chain_id = APERTUM_CHAIN_ID;
-        let mut block = BlockEnv::default();
+        let block_at = |timestamp| BlockEnv {
+            timestamp: U256::from(timestamp),
+            ..Default::default()
+        };
 
-        block.timestamp = U256::from(1_709_740_799u64);
-        assert_eq!(cfg_for_block(&cfg, &block).spec, MainnetSpecId::LONDON);
-        block.timestamp = U256::from(APERTUM_SHANGHAI_TIMESTAMP);
-        assert_eq!(cfg_for_block(&cfg, &block).spec, MainnetSpecId::SHANGHAI);
-        block.timestamp = U256::from(APERTUM_CANCUN_TIMESTAMP);
-        assert_eq!(cfg_for_block(&cfg, &block).spec, MainnetSpecId::CANCUN);
+        assert_eq!(
+            cfg_for_block(&cfg, &block_at(1_709_740_799u64)).spec,
+            MainnetSpecId::LONDON
+        );
+        assert_eq!(
+            cfg_for_block(&cfg, &block_at(APERTUM_SHANGHAI_TIMESTAMP)).spec,
+            MainnetSpecId::SHANGHAI
+        );
+        assert_eq!(
+            cfg_for_block(&cfg, &block_at(APERTUM_CANCUN_TIMESTAMP)).spec,
+            MainnetSpecId::CANCUN
+        );
 
         cfg.chain_id = 1;
-        block.timestamp = U256::ZERO;
-        assert_eq!(cfg_for_block(&cfg, &block).spec, MainnetSpecId::CANCUN);
+        assert_eq!(
+            cfg_for_block(&cfg, &block_at(0u64)).spec,
+            MainnetSpecId::CANCUN
+        );
     }
 }
 
