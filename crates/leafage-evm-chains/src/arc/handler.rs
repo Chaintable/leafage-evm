@@ -11,7 +11,7 @@ use leafage_evm_types::{Address, U256};
 use revm::{
     context::{
         result::{EVMError, HaltReason, InvalidTransaction},
-        Block, ContextTr, JournalTr, Transaction,
+        Block, Cfg, ContextTr, JournalTr, Transaction,
     },
     handler::{EthFrame, EvmTr, FrameTr, Handler, MainnetHandler},
     inspector::{Inspector, InspectorHandler},
@@ -125,6 +125,11 @@ impl<DB: Database, I> Handler for ArcHandler<DB, I> {
                     InvalidTransaction::Str(ERR_SELFDESTRUCTED_BALANCE_INCREASED.into()).into(),
                 );
             }
+        }
+
+        // The caller was never charged, so there is no fee to credit.
+        if evm.ctx().cfg().is_fee_charge_disabled() {
+            return Ok(());
         }
 
         evm.ctx_mut()
@@ -343,10 +348,48 @@ mod tests {
     }
 
     #[test]
+    fn beneficiary_gets_no_fee_when_fee_charge_is_disabled() {
+        let caller = Address::with_last_byte(1);
+        let beneficiary = Address::with_last_byte(9);
+        for flags in [hardfork_flags(true, false), hardfork_flags(true, true)] {
+            let mut evm = evm_with_balance(caller, U256::from(1_000_000));
+            evm.ctx_mut().cfg.disable_fee_charge = true;
+            evm.ctx_mut()
+                .set_tx(value_call(caller, Address::with_last_byte(2), U256::ZERO));
+            let mut result = FrameResult::Call(CallOutcome::new(
+                InterpreterResult::new(
+                    InstructionResult::Return,
+                    Default::default(),
+                    Gas::new_spent_with_reservoir(21_000, 0),
+                ),
+                0..0,
+            ));
+
+            ArcHandler::new(flags)
+                .reward_beneficiary(&mut evm, &mut result)
+                .unwrap();
+
+            let account = evm
+                .ctx_mut()
+                .journal_mut()
+                .load_account(beneficiary)
+                .unwrap();
+            assert_eq!(account.info.balance, U256::ZERO);
+        }
+    }
+
+    #[test]
     fn zero8_rejects_reward_for_beneficiary_selfdestructed_in_this_transaction() {
+        for disable_fee_charge in [false, true] {
+            assert_zero8_rejects_selfdestructed_beneficiary(disable_fee_charge);
+        }
+    }
+
+    fn assert_zero8_rejects_selfdestructed_beneficiary(disable_fee_charge: bool) {
         let caller = Address::with_last_byte(1);
         let beneficiary = Address::with_last_byte(9);
         let mut evm = evm_with_balance(caller, U256::from(1_000_000));
+        evm.ctx_mut().cfg.disable_fee_charge = disable_fee_charge;
         evm.ctx_mut().block.beneficiary = beneficiary;
         evm.ctx_mut()
             .set_tx(value_call(caller, Address::with_last_byte(2), U256::ZERO));

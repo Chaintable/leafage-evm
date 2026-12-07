@@ -685,7 +685,7 @@ async fn arc_multicalls_isolate_subcalls_and_preserve_each_fast_fail_contract() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn arc_simulation_commits_sequential_state_fees_and_exact_fast_stop() {
+async fn arc_simulation_commits_sequential_state_without_fees_and_exact_fast_stop() {
     let fixture = build_arc_fixture(100);
     let addresses = fixture.addresses;
     let initial_funded_balance = U256::ONE << 128;
@@ -746,14 +746,13 @@ async fn arc_simulation_commits_sequential_state_fees_and_exact_fast_stop() {
         output_words(&root_trace_output(&simulated.results[2])),
         vec![transferred]
     );
-    let first_fee = U256::from(simulated.results[0].gas_used) * U256::from(5);
     assert_eq!(
         output_words(&root_trace_output(&simulated.results[3])),
         vec![initial_funded_balance - transferred]
     );
     assert_eq!(
         output_words(&root_trace_output(&simulated.results[4])),
-        vec![first_fee]
+        vec![U256::ZERO]
     );
 
     let stopped = fixture
