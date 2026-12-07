@@ -90,9 +90,11 @@ impl LinkedDiffLayer {
             bottom_num = diff_layer.unwrap_diff_layer().block_info.header.number;
             cache_layer
                 .unwrap_cache_layer()
-                .commit(diff_layer, &statedb)?;
-            let next_diff_layer = diff_layers.back().unwrap();
-            *next_diff_layer.unwrap_diff_layer().next.write().unwrap() = cache_layer.clone();
+                .commit(diff_layer.clone(), &statedb)?;
+            *diff_layer.unwrap_diff_layer().next.write().unwrap() = cache_layer.clone();
+            if let Some(next_diff_layer) = diff_layers.back() {
+                *next_diff_layer.unwrap_diff_layer().next.write().unwrap() = cache_layer.clone();
+            }
         }
         if bottom_num == 0 {
             // Metadata-only handle (block_info_arc). `None` disables cache
@@ -228,6 +230,11 @@ impl CacheDiskLayer {
             .unwrap_or_else(|err| err.into_inner())
     }
 
+    #[inline]
+    pub(crate) fn last_committed_diff_layer(&self) -> Option<Arc<LinkedDiffLayer>> {
+        self.old_diff_layer_lock().clone()
+    }
+
     pub fn commit<DB, E>(&self, diff_layer: Arc<LinkedDiffLayer>, db: &DB) -> Result<(), E>
     where
         DB: EvmStorageWrite<Error = E> + BlockContext<Error = E>,
@@ -243,6 +250,12 @@ impl CacheDiskLayer {
 
         let old_head = self.old_diff_layer_lock().clone();
         if let Some(old_head) = old_head {
+            // A sibling branch forked directly off `old_head` still links to it
+            // until that branch itself reaches `depth_limit`; skip re-committing
+            // the anchor that is already on disk.
+            if old_head.unwrap_diff_layer().block_info.header.hash == diff.block_info.header.hash {
+                return Ok(());
+            }
             assert_eq!(
                 old_head.unwrap_diff_layer().block_info.header.hash,
                 diff.block_info.header.parent_hash
@@ -388,6 +401,20 @@ impl FlattenedLayerView {
     #[inline]
     pub(crate) fn head(&self) -> &Arc<LinkedDiffLayer> {
         self.layers.first().unwrap_or(&self.terminal)
+    }
+
+    #[inline]
+    pub(crate) fn layers(&self) -> &[Arc<LinkedDiffLayer>] {
+        &self.layers
+    }
+
+    /// Pre-built view for the ancestor at `start` (`0` is `self.head()`),
+    /// sharing the post-cap tail without walking `next` locks again.
+    pub(crate) fn suffix(&self, start: usize) -> Arc<Self> {
+        Arc::new(Self {
+            layers: self.layers[start..].into(),
+            terminal: self.terminal.clone(),
+        })
     }
 
     pub(crate) fn empty() -> Arc<Self> {
