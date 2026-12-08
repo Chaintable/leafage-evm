@@ -163,6 +163,8 @@ For HyperEVM, use `--evm-type=hyper --chain-cfg=999`. Add `--upstream-url` and `
 
 For Apertum mainnet, use `--evm-type=apertum --chain-cfg=2786`. Leafage follows Apertum's timestamp-based hardfork schedule; `--spec-id` overrides are not supported.
 
+Apertum also serves the top-level `trace_transaction` API. It uses `--rpc-addr` to locate the transaction, then reads the gzipped Pipeline block file from `outer_bucket_name` in `--kafka-s3-config` at `<s3_chain_id>/<version>/<blockHash>` (`version` is omitted when empty). Configure `s3_chain_id` as `2786`; the AWS SDK credential chain must have read access to that bucket. This API reads the stored transaction traces and does not require Leafage archive mode. Suicide actions retain Parity fields and include generic aliases needed by the existing Nodectl S3 verifier.
+
 For Cosmos chains, configure additional native precompile addresses with:
 
 ```bash

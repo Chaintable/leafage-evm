@@ -5590,6 +5590,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "aws-sdk-s3",
+ "axum",
  "bytes 1.12.1",
  "criterion",
  "flate2",

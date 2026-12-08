@@ -10,7 +10,7 @@
 
 use alloy::primitives::{Address, Bloom, Bytes, B256, B64, U256, U64};
 use md5::{Digest as _, Md5};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,7 +46,7 @@ impl BlockFile {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PipelineBlock {
     pub id: String,
     pub height: u64,
@@ -59,7 +59,7 @@ pub struct PipelineBlock {
     pub process_start_timestamp: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PipelineTransaction {
     pub id: String,
     pub from_addr: String,
@@ -89,7 +89,7 @@ pub struct PipelineEvent {
     pub idx: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PipelineTrace {
     pub id: String,
     pub from_addr: String,
@@ -109,6 +109,7 @@ pub struct PipelineTrace {
     pub storage_change: bool,
     pub subtraces: i64,
     pub trace_address: Vec<i64>,
+    #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
 }

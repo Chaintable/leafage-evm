@@ -9,6 +9,7 @@ use crate::utils::{
 };
 use crate::warm::Warmup;
 use anyhow::{anyhow, bail, Result};
+use aws_sdk_s3::config::timeout::TimeoutConfig;
 use clap::Parser;
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
 use leafage_evm_chains::arc::{ArcChainConfig, ARC_MAINNET_CHAIN_ID};
@@ -1195,6 +1196,41 @@ impl Command {
             .with_evm_exec_concurrency(self.evm_exec_concurrency)
             .with_state_read_concurrency(self.state_read_concurrency)
             .with_multicall_parallelism(self.multicall_parallelism);
+
+        if self.evm_type == "apertum" {
+            let trace_s3_config = self
+                .kafka_s3_config
+                .as_ref()
+                .filter(|config| !config.outer_bucket_name.is_empty());
+            let (s3_client, s3_bucket, s3_chain_id, version) = if let Some(config) = trace_s3_config
+            {
+                let aws_config = aws_config::from_env()
+                    .timeout_config(
+                        TimeoutConfig::builder()
+                            .operation_timeout(std::time::Duration::from_secs(
+                                config.s3_read_timeout_secs.get(),
+                            ))
+                            .build(),
+                    )
+                    .load()
+                    .await;
+                (
+                    Some(aws_sdk_s3::Client::new(&aws_config)),
+                    Some(config.outer_bucket_name.clone()),
+                    config.s3_chain_id.clone(),
+                    config.version.clone(),
+                )
+            } else {
+                (None, None, String::new(), String::new())
+            };
+            rpc_builder = rpc_builder.with_trace_transaction_config(
+                self.rpc_addr.clone(),
+                s3_client,
+                s3_bucket,
+                s3_chain_id,
+                version,
+            )?;
+        }
 
         #[cfg(target_os = "linux")]
         {
