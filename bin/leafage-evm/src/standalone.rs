@@ -991,6 +991,12 @@ impl Command {
                     ),
                     LATENCY_BUCKETS,
                 )?
+                .set_buckets_for_metric(
+                    metrics_exporter_prometheus::Matcher::Full(
+                        "leafage_apertum_trace_stage_seconds".to_string(),
+                    ),
+                    LATENCY_BUCKETS,
+                )?
                 // blockx_stateReadBatch stage latencies and state-read
                 // admission queue wait; buckets must be registered per
                 // metric name or the exporter renders summaries.
