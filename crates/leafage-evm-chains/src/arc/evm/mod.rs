@@ -1722,9 +1722,10 @@ mod tests {
     #[test]
     fn value_create_to_blocklisted_address_is_invalid_from_zero9() {
         const SENDER: Address = address!("5555555555555555555555555555555555555555");
+        const SENDER_NONCE: u64 = 5;
         const FACTORY: Address = address!("6666666666666666666666666666666666666666");
         // `cast compute-address <creator> --nonce <n>`
-        const SENDER_CREATED_AT_0: Address = address!("3add2a25f91d1a73785a204ac8fb006a0fc5344b");
+        const SENDER_CREATED_AT_5: Address = address!("5c6551b230a3794d6cd060f4234ecb45bab2f5ff");
         const FACTORY_CREATED_AT_1: Address = address!("73c4a97892c8afb97f81d2484cf310451d5abb12");
 
         // PUSH1 0; PUSH1 0; REVERT
@@ -1750,28 +1751,28 @@ mod tests {
 
         // (tx, value, blocked, zero9, Some((success, creator, creator nonce)) or None if invalid)
         for ((kind, data), value, blocked, zero9, expected) in [
-            (&create, 100, unrelated, true, Some((false, SENDER, 1))),
+            (&create, 100, unrelated, true, Some((false, SENDER, 6))),
             (
                 &create,
                 100,
-                SENDER_CREATED_AT_0,
+                SENDER_CREATED_AT_5,
                 false,
-                Some((false, SENDER, 0)),
+                Some((false, SENDER, 5)),
             ),
-            (&create, 100, SENDER_CREATED_AT_0, true, None),
+            (&create, 100, SENDER_CREATED_AT_5, true, None),
             (
                 &create,
                 0,
-                SENDER_CREATED_AT_0,
+                SENDER_CREATED_AT_5,
                 true,
-                Some((false, SENDER, 1)),
+                Some((false, SENDER, 6)),
             ),
             (
                 &create,
                 100,
-                SENDER.create(1),
+                SENDER.create(SENDER_NONCE - 1),
                 true,
-                Some((false, SENDER, 1)),
+                Some((false, SENDER, 6)),
             ),
             (&nested, 0, unrelated, false, Some((true, FACTORY, 2))),
             (&nested, 0, unrelated, true, Some((true, FACTORY, 2))),
@@ -1796,6 +1797,7 @@ mod tests {
                     SENDER,
                     AccountInfo {
                         balance: U256::from(1000),
+                        nonce: SENDER_NONCE,
                         ..Default::default()
                     },
                 );
@@ -1822,6 +1824,7 @@ mod tests {
                     .unwrap();
                 let tx = TxEnv {
                     caller: SENDER,
+                    nonce: SENDER_NONCE,
                     kind: *kind,
                     value: U256::from(value),
                     data: data.clone(),

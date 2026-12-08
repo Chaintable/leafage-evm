@@ -1663,10 +1663,12 @@ fn pq_zero9_rejects_wrong_lengths_before_base_gas() {
         .expect("official PQ fixture JSON");
     let vector = &fixture.slh_dsa_sha2_128s[0];
     let exact_gas = 230_000 + (decode_hex(&vector.message).len() as u64).div_ceil(32) * 6;
-    let call = |data, gas| {
-        let mut evm = arc_evm_at(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
+    let call_at = |timestamp, data, gas| {
+        let mut evm = arc_evm_at(timestamp);
         direct_call(&mut evm, USER, PQ_ADDRESS, data, gas, U256::ZERO)
     };
+    let call = |data, gas| call_at(1_797_346_800, data, gas);
+    let call_before_zero9 = |data, gas| call_at(1_797_346_799, data, gas);
 
     for (shared_len, error) in [
         (0, "Invalid verifying key length"),
@@ -1681,6 +1683,18 @@ fn pq_zero9_rejects_wrong_lengths_before_base_gas() {
             revert_message_to_bytes(error).as_ref()
         );
         let result = call(pq_aliased_call(shared_len), 199);
+        assert_eq!(call_instruction(&result), InstructionResult::PrecompileOOG);
+
+        // One second earlier, the same input still pays the base and message gas first.
+        let full_gas = 230_000 + (shared_len as u64).div_ceil(32) * 6;
+        let result = call_before_zero9(pq_aliased_call(shared_len), full_gas);
+        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_gas_spent(&result), full_gas);
+        assert_eq!(
+            call_output(&result),
+            revert_message_to_bytes(error).as_ref()
+        );
+        let result = call_before_zero9(pq_aliased_call(shared_len), full_gas - 1);
         assert_eq!(call_instruction(&result), InstructionResult::PrecompileOOG);
     }
 
