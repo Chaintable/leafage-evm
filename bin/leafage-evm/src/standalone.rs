@@ -1202,31 +1202,33 @@ impl Command {
                 .kafka_s3_config
                 .as_ref()
                 .filter(|config| !config.outer_bucket_name.is_empty());
-            let (s3_client, s3_bucket, s3_chain_id, version) = if let Some(config) = trace_s3_config
-            {
-                let aws_config = aws_config::from_env()
-                    .timeout_config(
-                        TimeoutConfig::builder()
-                            .operation_timeout(std::time::Duration::from_secs(
-                                config.s3_read_timeout_secs.get(),
-                            ))
-                            .build(),
+            let (s3_client, s3_bucket, s3_nodex_bucket, s3_chain_id, version) =
+                if let Some(config) = trace_s3_config {
+                    let aws_config = aws_config::from_env()
+                        .timeout_config(
+                            TimeoutConfig::builder()
+                                .operation_timeout(std::time::Duration::from_secs(
+                                    config.s3_read_timeout_secs.get(),
+                                ))
+                                .build(),
+                        )
+                        .load()
+                        .await;
+                    (
+                        Some(aws_sdk_s3::Client::new(&aws_config)),
+                        Some(config.outer_bucket_name.clone()),
+                        (!config.bucket_name.is_empty()).then(|| config.bucket_name.clone()),
+                        config.s3_chain_id.clone(),
+                        config.version.clone(),
                     )
-                    .load()
-                    .await;
-                (
-                    Some(aws_sdk_s3::Client::new(&aws_config)),
-                    Some(config.outer_bucket_name.clone()),
-                    config.s3_chain_id.clone(),
-                    config.version.clone(),
-                )
-            } else {
-                (None, None, String::new(), String::new())
-            };
+                } else {
+                    (None, None, None, String::new(), String::new())
+                };
             rpc_builder = rpc_builder.with_trace_transaction_config(
                 self.rpc_addr.clone(),
                 s3_client,
                 s3_bucket,
+                s3_nodex_bucket,
                 s3_chain_id,
                 version,
             )?;

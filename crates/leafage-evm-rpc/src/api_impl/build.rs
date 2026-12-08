@@ -2,7 +2,7 @@ use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
 use super::mainnet::trace::{
-    ApertumTraceS3Config, ApertumTraceTransaction, EthPipeline,
+    ApertumArchiveTrace, ApertumTraceS3Config, ApertumTraceTransaction, EthPipeline,
 };
 use super::mainnet::APERTUM_CHAIN_ID;
 use super::tempo::api::TempoEvmCustomConfig;
@@ -180,14 +180,16 @@ where
         Ok(self)
     }
 
-    /// Configure Apertum's historical `trace_transaction` lookup. The RPC
-    /// endpoint locates a transaction; its Pipeline block file is read from
-    /// the configured outer S3 bucket.
+    /// Configure Apertum's historical trace RPCs. `trace_transaction` locates
+    /// a transaction through the node RPC and reads its Pipeline block file
+    /// from the outer S3 bucket. Archive `trace_debankBlock` also reads header
+    /// and state-diff artifacts from the NodeX bucket.
     pub fn with_trace_transaction_config(
         mut self,
         rpc_url: Option<String>,
         s3_client: Option<aws_sdk_s3::Client>,
         s3_bucket: Option<String>,
+        s3_nodex_bucket: Option<String>,
         s3_chain_id: String,
         version: String,
     ) -> std::io::Result<Self> {
@@ -209,6 +211,7 @@ where
             self.trace_transaction_s3 = Some(ApertumTraceS3Config {
                 client,
                 bucket,
+                nodex_bucket: s3_nodex_bucket,
                 chain_id: s3_chain_id,
                 version,
             });
@@ -399,7 +402,7 @@ where
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
                 if env.chain_id == APERTUM_CHAIN_ID {
-                    run_chain_setup!(env, None::<NoneEvmCustomConfig>, |_api| {
+                    run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
                         rpc_module
                             .merge(TraceTransactionApiServer::into_rpc(
                                 ApertumTraceTransaction::new(
@@ -413,6 +416,26 @@ where
                                     format!("Failed to merge trace_transaction rpc module: {e}"),
                                 )
                             })?;
+                        if is_archive {
+                            if let Some(s3) = self
+                                .trace_transaction_s3
+                                .clone()
+                                .filter(|s3| s3.nodex_bucket.is_some())
+                            {
+                                rpc_module
+                                    .merge(TraceDebankApiServer::into_rpc(
+                                        ApertumArchiveTrace::new(api.clone(), s3),
+                                    ))
+                                    .map_err(|e| {
+                                        std::io::Error::new(
+                                            std::io::ErrorKind::Other,
+                                            format!(
+                                                "Failed to merge Apertum archive trace RPC: {e}"
+                                            ),
+                                        )
+                                    })?;
+                            }
+                        }
                     })
                 } else {
                     run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
