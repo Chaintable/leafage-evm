@@ -20,6 +20,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::Read;
 use std::sync::Arc;
+use std::time::Instant;
+use tracing::{info, warn};
 
 pub(crate) struct ApertumArchiveTrace<C> {
     api: Api<C>,
@@ -48,21 +50,42 @@ fn artifact_key(chain_id: &str, version: &str, suffix: &str) -> String {
     }
 }
 
-async fn get_object(client: &S3Client, bucket: &str, key: &str) -> Result<Vec<u8>> {
-    let object = client
-        .get_object()
-        .bucket(bucket)
-        .key(key)
-        .send()
-        .await
-        .map_err(|err| anyhow!("get s3://{bucket}/{key}: {err}"))?;
-    Ok(object
-        .body
-        .collect()
-        .await
-        .map_err(|err| anyhow!("read s3://{bucket}/{key}: {err}"))?
-        .into_bytes()
-        .to_vec())
+async fn get_object(
+    client: &S3Client,
+    bucket: &str,
+    key: &str,
+    stage: &'static str,
+) -> Result<Vec<u8>> {
+    let started_at = Instant::now();
+    let result = async {
+        let object = client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|err| anyhow!("get s3://{bucket}/{key}: {err}"))?;
+        Ok(object
+            .body
+            .collect()
+            .await
+            .map_err(|err| anyhow!("read s3://{bucket}/{key}: {err}"))?
+            .into_bytes()
+            .to_vec())
+    }
+    .await;
+    super::record_trace_stage("trace_debankBlock", stage, started_at, result.is_ok());
+    if let Err(err) = &result {
+        warn!(
+            target: "trace",
+            stage,
+            bucket,
+            key,
+            error = %err,
+            "Apertum trace_debankBlock S3 read failed"
+        );
+    }
+    result
 }
 
 fn decode_gzip_json<T: DeserializeOwned>(bytes: &[u8], name: &str) -> Result<T> {
@@ -191,11 +214,17 @@ where
     C: ApiBase,
     C::DB: BlockIndex + Clone + Send + Sync + 'static,
 {
+    #[tracing::instrument(
+        name = "apertum_trace_debank_block",
+        skip(self),
+        fields(block_id = ?block_id)
+    )]
     async fn debank_block(
         &self,
         block_id: BlockId,
         options: Option<TraceBlockOptions>,
     ) -> RpcResult<DebankBlockOutput> {
+        let request_started = Instant::now();
         if self.s3.chain_id != APERTUM_CHAIN_ID.to_string() {
             return Err(rpc_error_with_code(
                 DebankErrorCode::InternalError as i32,
@@ -221,14 +250,24 @@ where
             database_error("Apertum trace_debankBlock requires the Pipeline NodeX S3 bucket")
         })?;
         let header_key = artifact_key(chain_id, version, &format!("{block_hash_text}/block"));
-        let block_file_future = get_object(&self.s3.client, &self.s3.bucket, &block_file_key);
-        let header_future = get_object(&self.s3.client, nodex_bucket, &header_key);
+        let block_file_future = get_object(
+            &self.s3.client,
+            &self.s3.bucket,
+            &block_file_key,
+            "s3_block_file",
+        );
+        let header_future = get_object(&self.s3.client, nodex_bucket, &header_key, "s3_header");
         let state_diff_requested = options.unwrap_or_default().state_diff;
         let (block_file_bytes, header_bytes, state_diff_bytes) = if state_diff_requested {
             let state_root = format!("{:#x}", info.header.state_root);
             let state_diff_key =
                 artifact_key(chain_id, version, &format!("{state_root}/stateDiff"));
-            let state_diff_future = get_object(&self.s3.client, nodex_bucket, &state_diff_key);
+            let state_diff_future = get_object(
+                &self.s3.client,
+                nodex_bucket,
+                &state_diff_key,
+                "s3_state_diff",
+            );
             let (block_file, header, state_diff) =
                 tokio::try_join!(block_file_future, header_future, state_diff_future)
                     .map_err(database_error)?;
@@ -257,7 +296,8 @@ where
             None
         };
 
-        tokio::task::spawn_blocking(move || {
+        let validation_started = Instant::now();
+        let output_result = tokio::task::spawn_blocking(move || {
             let block_file = decode_block_file(&block_file_bytes)?;
             let header: PipelineHeader = decode_gzip_json(&header_bytes, "Pipeline header")?;
             let state_diff = state_diff_bytes
@@ -287,8 +327,33 @@ where
             })
         })
         .await
-        .map_err(|err| database_error(format!("decode Apertum Pipeline artifacts: {err}")))?
-        .map_err(database_error)
+        .map_err(|err| database_error(format!("decode Apertum Pipeline artifacts: {err}")))
+        .and_then(|result| result.map_err(database_error));
+        super::record_trace_stage(
+            "trace_debankBlock",
+            "decode_validate_artifacts",
+            validation_started,
+            output_result.is_ok(),
+        );
+        let output = output_result.map_err(|err| {
+            warn!(
+                target: "trace",
+                block_number,
+                block_hash = %format!("{block_hash:#x}"),
+                error = %err,
+                "Apertum trace_debankBlock artifact validation failed"
+            );
+            err
+        })?;
+        info!(
+            target: "trace",
+            block_number,
+            block_hash = %format!("{block_hash:#x}"),
+            state_diff = state_diff_requested,
+            total_ms = request_started.elapsed().as_millis() as u64,
+            "Apertum trace_debankBlock"
+        );
+        Ok(output)
     }
 }
 
