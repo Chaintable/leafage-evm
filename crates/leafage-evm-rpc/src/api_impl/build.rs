@@ -1,13 +1,18 @@
 use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
-use super::mainnet::trace::EthPipeline;
+use super::mainnet::trace::{
+    ApertumTraceS3Config, ApertumTraceTransaction, EthPipeline,
+};
+use super::mainnet::APERTUM_CHAIN_ID;
 use super::tempo::api::TempoEvmCustomConfig;
 use super::token_collector::TokenCollector;
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
 use super::{InterceptorConfig, InterceptorLayer};
-use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
+use crate::api::{
+    BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer, TraceTransactionApiServer,
+};
 use crate::api_impl::core::{
     Api, ApiBase, ApiCore, EvmExecutor, GetHaltReason, GetTransactionError, MultiChainCfgEnv,
     ToJsonRpcError,
@@ -48,6 +53,8 @@ pub struct ApiBuilder<DB> {
     forward_read_precompiles: bool,
     trace_block_client: Option<HttpClient>,
     trace_block_check_state: bool,
+    trace_transaction_rpc: Option<HttpClient>,
+    trace_transaction_s3: Option<ApertumTraceS3Config>,
     replay_blocks: Option<Vec<Vec<DebankTransaction>>>,
     warmup_erc20_addresses: Option<(Address, Vec<Address>)>,
     token_collector: Option<TokenCollector>,
@@ -77,6 +84,8 @@ where
             forward_read_precompiles: false,
             trace_block_client: None,
             trace_block_check_state: true,
+            trace_transaction_rpc: None,
+            trace_transaction_s3: None,
             replay_blocks: None,
             warmup_erc20_addresses: None,
             token_collector: None,
@@ -167,6 +176,42 @@ where
                     )
                 })?;
             self.trace_block_client = Some(client);
+        }
+        Ok(self)
+    }
+
+    /// Configure Apertum's historical `trace_transaction` lookup. The RPC
+    /// endpoint locates a transaction; its Pipeline block file is read from
+    /// the configured outer S3 bucket.
+    pub fn with_trace_transaction_config(
+        mut self,
+        rpc_url: Option<String>,
+        s3_client: Option<aws_sdk_s3::Client>,
+        s3_bucket: Option<String>,
+        s3_chain_id: String,
+        version: String,
+    ) -> std::io::Result<Self> {
+        if let Some(url) = rpc_url {
+            self.trace_transaction_rpc = Some(
+                HttpClientBuilder::default()
+                    .request_timeout(Duration::from_secs(30))
+                    .max_response_size(u32::MAX)
+                    .build(&url)
+                    .map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid trace transaction rpc {url:?}: {err}"),
+                        )
+                    })?,
+            );
+        }
+        if let (Some(client), Some(bucket)) = (s3_client, s3_bucket) {
+            self.trace_transaction_s3 = Some(ApertumTraceS3Config {
+                client,
+                bucket,
+                chain_id: s3_chain_id,
+                version,
+            });
         }
         Ok(self)
     }
@@ -353,15 +398,33 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
-                    merge_trace(
-                        &mut rpc_module,
-                        api,
-                        EthPipeline,
-                        trace_block_client.take(),
-                        self.trace_block_check_state,
-                    )?;
-                })
+                if env.chain_id == APERTUM_CHAIN_ID {
+                    run_chain_setup!(env, None::<NoneEvmCustomConfig>, |_api| {
+                        rpc_module
+                            .merge(TraceTransactionApiServer::into_rpc(
+                                ApertumTraceTransaction::new(
+                                    self.trace_transaction_rpc.clone(),
+                                    self.trace_transaction_s3.clone(),
+                                ),
+                            ))
+                            .map_err(|e| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::Other,
+                                    format!("Failed to merge trace_transaction rpc module: {e}"),
+                                )
+                            })?;
+                    })
+                } else {
+                    run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
+                        merge_trace(
+                            &mut rpc_module,
+                            api,
+                            EthPipeline,
+                            trace_block_client.take(),
+                            self.trace_block_check_state,
+                        )?;
+                    })
+                }
             }
             MultiChainCfgEnv::Hyper(env) => {
                 let custom_cfg = HyperEvmConfig::from_upstream(

@@ -4,6 +4,9 @@ pub use eth::{EthApiClient, EthApiServer};
 mod trace;
 pub use trace::TraceApiClient;
 
+mod trace_transaction;
+pub use trace_transaction::TraceTransactionApiServer;
+
 mod pre;
 pub use pre::PreApiServer;
 
