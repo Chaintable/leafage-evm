@@ -5549,6 +5549,7 @@ dependencies = [
  "cometbft-light-client",
  "cometbft-light-client-verifier",
  "cometbft-proto",
+ "curve25519-dalek-ng",
  "ed25519-consensus",
  "elliptic-curve 0.13.8",
  "k256 0.13.4",

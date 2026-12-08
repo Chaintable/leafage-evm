@@ -61,6 +61,7 @@ tendermint = { git = "https://github.com/bnb-chain/tendermint-rs-parlia", rev = 
 bytes = "1.10.1"
 scoped-tls = "1.0"
 ed25519-consensus = { workspace = true }
+curve25519-dalek-ng.workspace = true # Arc Ed25519 precompile: public key validation
 
 # Celo L1's deployed BLS serialization uses arkworks 0.3. Keep this
 # protocol dependency separate from the newer curves used by other chains.

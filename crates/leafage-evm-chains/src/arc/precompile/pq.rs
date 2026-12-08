@@ -18,6 +18,7 @@ use super::helpers::{
     PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
 };
 use super::macros::precompile;
+use crate::arc::ArcHardfork;
 use alloy::primitives::{address, Address};
 use alloy::sol_types::{abi, sol, SolCall, SolType, SolValue};
 use revm::interpreter::gas::KECCAK256WORD;
@@ -50,7 +51,8 @@ sol! {
         /// rely on them for authentication, but pair them with classical
         /// signatures.
         ///
-        /// Gas cost: 230,000 base + 6 per 32-byte word of message (same as KECCAK256)
+        /// Gas cost: 230,000 base + 6 per 32-byte word of message (same as KECCAK256).
+        /// From Zero9, a `vk` or `sig` of the wrong length reverts for 200 gas instead.
         function verifySlhDsaSha2128s(bytes calldata vk, bytes calldata message, bytes calldata sig) external returns (bool isValid);
     }
 }
@@ -61,10 +63,23 @@ type CallParams<'a> = <IPQ::verifySlhDsaSha2128sCall as SolCall>::Parameters<'a>
 /// Token form of [`CallParams`]: three `PackedSeqToken`s that borrow from the input.
 type CallTokens<'a> = <IPQ::verifySlhDsaSha2128sCall as SolCall>::Token<'a>;
 
+// SLH-DSA-SHA2-128s constants from FIPS 205
+const VK_LEN: usize = 32;
+const SIG_LEN: usize = 7856;
+
+fn check_lengths(vk: &[u8], sig: &[u8]) -> Result<(), &'static str> {
+    if vk.len() != VK_LEN {
+        Err("Invalid verifying key length")
+    } else if sig.len() != SIG_LEN {
+        Err("Invalid signature length")
+    } else {
+        Ok(())
+    }
+}
+
 precompile!(run_pq, precompile_input, hardfork_flags; {
     IPQ::verifySlhDsaSha2128sCall => |input| {
         (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let _ = hardfork_flags;
             let mut gas_counter = Gas::new(precompile_input.gas);
 
             // Tokenize and type-check without copying: same checks as
@@ -80,7 +95,19 @@ precompile!(run_pq, precompile_input, hardfork_flags; {
                     )
                 })?;
 
-            // Charge base gas, then per-word message gas, then validate inputs
+            let lengths = check_lengths(tokens.0.as_slice(), tokens.2.as_slice());
+            if hardfork_flags.is_active(ArcHardfork::Zero9) {
+                lengths.map_err(|message| {
+                    PrecompileErrorOrRevert::new_reverted_with_penalty(
+                        gas_counter,
+                        PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+                        message,
+                    )
+                })?;
+            }
+
+            // Charge base gas, then per-word message gas. Before Zero9, a wrong length reverts
+            // only after both charges.
             record_cost_or_out_of_gas(&mut gas_counter, VERIFY_BASE_GAS)?;
 
             // GAS_PER_MSG_WORD (6) < 32, so the product cannot exceed u64::MAX
@@ -88,26 +115,10 @@ precompile!(run_pq, precompile_input, hardfork_flags; {
             let msg_word_gas = (tokens.1.as_slice().len() as u64).div_ceil(32) * GAS_PER_MSG_WORD;
             record_cost_or_out_of_gas(&mut gas_counter, msg_word_gas)?;
 
+            lengths.map_err(|message| PrecompileErrorOrRevert::new_reverted(gas_counter, message))?;
+
             // Paid for: copy the byte arguments out of the input.
             let args = IPQ::verifySlhDsaSha2128sCall::new(CallParams::<'_>::detokenize(tokens));
-
-            // SLH-DSA-SHA2-128s constants from FIPS 205
-            const VK_LEN: usize = 32;
-            const SIG_LEN: usize = 7856;
-
-            if args.vk.len() != VK_LEN {
-                return Err(PrecompileErrorOrRevert::new_reverted(
-                    gas_counter,
-                    "Invalid verifying key length",
-                ));
-            }
-
-            if args.sig.len() != SIG_LEN {
-                return Err(PrecompileErrorOrRevert::new_reverted(
-                    gas_counter,
-                    "Invalid signature length",
-                ));
-            }
 
             let verifying_key = SlhDsaVerifyingKey::<Sha2_128s>::try_from(args.vk.as_ref())
                 .map_err(|_| PrecompileErrorOrRevert::new_reverted(gas_counter, "Failed to parse verifying key"))?;
