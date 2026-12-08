@@ -1598,15 +1598,19 @@ async fn arc_estimate_uses_shared_transfer_and_validation_policy() {
             .value(U256::ONE),
         other: Default::default(),
     };
-    // Writer-style estimation does not synthesize a balance to pay tx.value.
-    // Ordinary calls retain their existing balance-check-disabled policy.
-    assert!(execute_arc_estimate_probe(
-        &fixture.api,
-        value_without_balance.clone(),
-        None,
-        MIN_TRANSACTION_GAS,
-    )
-    .is_success());
+    // Like the Writer, neither calls nor estimation synthesize a balance to pay tx.value.
+    assert!(matches!(
+        execute_arc_estimate_probe(
+            &fixture.api,
+            value_without_balance.clone(),
+            None,
+            MIN_TRANSACTION_GAS,
+        ),
+        ExecutionResult::Halt {
+            reason: HaltReason::OutOfFunds,
+            ..
+        }
+    ));
     let insufficient = estimate(&fixture.api, value_without_balance, None)
         .await
         .unwrap_err();
