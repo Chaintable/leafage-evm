@@ -24,6 +24,7 @@ use std::str::FromStr;
 pub(crate) struct S3Config {
     pub client: S3Client,
     pub bucket: String,
+    pub(crate) nodex_bucket: Option<String>,
     pub chain_id: String,
     pub version: String,
 }
@@ -587,6 +588,7 @@ mod tests {
             Some(S3Config {
                 client: S3Client::from_conf(s3_config),
                 bucket: "pipeline".to_string(),
+                nodex_bucket: None,
                 chain_id: APERTUM_CHAIN_ID.to_string(),
                 version: "v-test".to_string(),
             }),
