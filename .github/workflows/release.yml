@@ -1,13 +1,17 @@
 name: Build and Release
 
+# Releases publish the Git tag; pushes to main publish the commit SHA.
 on:
   release:
     types:
       - created
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   REGISTRY: public.ecr.aws/b2h7a5c4/chaintable
@@ -15,6 +19,8 @@ env:
 
 jobs:
   build:
+    # The publish role trusts only main and v* tags.
+    if: (github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')) || github.ref == 'refs/heads/main'
     name: build-${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -37,7 +43,12 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set revision
-        run: echo "REVISION=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            echo "REVISION=${GITHUB_REF#refs/tags/}" >> "$GITHUB_ENV"
+          else
+            echo "REVISION=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          fi
 
       # ---------- Docker ----------
       - name: Set up Buildx
@@ -46,7 +57,7 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: arn:aws:iam::294354037686:role/chaintable-leafage-evm-ecr-public-publish
           aws-region: us-east-1
 
       - name: Login to Public ECR
@@ -81,7 +92,12 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set revision
-        run: echo "REVISION=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            echo "REVISION=${GITHUB_REF#refs/tags/}" >> "$GITHUB_ENV"
+          else
+            echo "REVISION=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          fi
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -89,7 +105,7 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: arn:aws:iam::294354037686:role/chaintable-leafage-evm-ecr-public-publish
           aws-region: us-east-1
 
       - name: Login to Public ECR
@@ -99,8 +115,12 @@ jobs:
 
       - name: Create and push multi-arch manifest
         run: |
+          latest=()
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            latest=(-t "${REGISTRY}/${IMAGE_NAME}:latest")
+          fi
           docker buildx imagetools create \
             -t ${REGISTRY}/${IMAGE_NAME}:${REVISION} \
-            -t ${REGISTRY}/${IMAGE_NAME}:latest \
+            "${latest[@]}" \
             ${REGISTRY}/${IMAGE_NAME}:${REVISION}-amd64 \
             ${REGISTRY}/${IMAGE_NAME}:${REVISION}-arm64
