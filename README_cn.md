@@ -97,7 +97,7 @@ leafage-evm 是一个基于 [alloy](https://github.com/alloy-rs/alloy) 和 [revm
 | `getBlockById` | 按哈希获取区块 |
 | `blockIsValid` | 校验区块有效性 |
 
-> **注意**：区块查询方法（`eth_getBlockByNumber`、`eth_getBlockByHash`、`getLatestBlock`、`getBlockByHeight`、`getBlockById`）**仅返回 header**，`transactions` 和 `uncles` 始终为空。leafage-evm 不存储交易数据。
+> **注意**：`eth_getBlockByNumber` 和 `eth_getBlockByHash` 返回区块中已存储的交易哈希列表。它们的 `full` 参数目前会被忽略，因此不会将哈希展开为完整交易对象。leafage-evm 不存储已签名的交易体。DeBank 区块查询方法仅返回区块头。
 
 ### pre_*
 
