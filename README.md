@@ -98,7 +98,7 @@ Any EVM-compatible chain can potentially be supported. The following chains are 
 | `getBlockById` | Get block by hash |
 | `blockIsValid` | Validate block |
 
-> **Note**: Block query methods (`eth_getBlockByNumber`, `eth_getBlockByHash`, `getLatestBlock`, `getBlockByHeight`, `getBlockById`) return **header only** - `transactions` and `uncles` are always empty. leafage-evm does not store transaction data.
+> **Note**: `eth_getBlockByNumber` and `eth_getBlockByHash` return the stored transaction-hash list. Their `full` argument is ignored, so the transactions are not expanded into transaction objects. Leafage does not store signed transaction bodies. DeBank block query methods return the block header only.
 
 ### pre_*
 
