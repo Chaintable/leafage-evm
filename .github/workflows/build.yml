@@ -1,23 +1,19 @@
 name: build
 
+# PR images are built without registry credentials; release.yml publishes.
 on:
   pull_request:
     branches: [main]
-  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  REGISTRY: public.ecr.aws/b2h7a5c4/chaintable
-  IMAGE_NAME: leafage-evm-x
+permissions:
+  contents: read
 
 jobs:
   build:
-    # Fork and Dependabot PRs get no secrets, so they cannot assume the image
-    # publish role. Skip the build for them.
-    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     name: build-${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -31,78 +27,22 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
 
-    permissions:
-      contents: read
-      id-token: write
-
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Set revision
-        run: echo "REVISION=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
 
       # ---------- Docker ----------
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: us-east-1
-
-      - name: Login to Public ECR
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
-        with:
-          registry-type: public
-
-      - name: Build & Push
+      - name: Build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile
           platforms: ${{ matrix.platform }}
-          push: true
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.REVISION }}-${{ matrix.arch }}
+          push: false
           cache-from: type=gha,scope=build-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
           provenance: false
           sbom: false
-
-  manifest:
-    name: merge-manifest
-    needs: build
-    runs-on: ubuntu2404-linux-x86-64-16c
-
-    permissions:
-      contents: read
-      id-token: write
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Set revision
-        run: echo "REVISION=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: us-east-1
-
-      - name: Login to Public ECR
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
-        with:
-          registry-type: public
-
-      - name: Create and push multi-arch manifest
-        run: |
-          docker buildx imagetools create \
-            -t ${REGISTRY}/${IMAGE_NAME}:${REVISION} \
-            ${REGISTRY}/${IMAGE_NAME}:${REVISION}-amd64 \
-            ${REGISTRY}/${IMAGE_NAME}:${REVISION}-arm64
