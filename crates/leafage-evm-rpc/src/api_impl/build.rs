@@ -8,10 +8,8 @@ use super::ApiImpl;
 #[cfg(target_os = "linux")]
 use super::{InterceptorConfig, InterceptorLayer};
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
-use crate::api_impl::core::{
-    Api, ApiBase, ApiCore, EvmExecutor, GetHaltReason, GetTransactionError, MultiChainCfgEnv,
-    ToJsonRpcError,
-};
+use crate::api_impl::core::{Api, ApiBase, MultiChainCfgEnv};
+use crate::api_impl::engine::ExecEngine;
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
 use crate::api_impl::hyper::HyperEvmConfig;
 use crate::metrics::{HttpMetricLayer, RpcMetric};
@@ -26,7 +24,7 @@ use leafage_evm_chains::arc::ARC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::bsc::mainnet::BSC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
 use leafage_evm_storage::{ApeYieldStorage, BlockIndex, EvmStorageRead};
-use leafage_evm_types::{Address, DebankBlock, DebankErrorCode, DebankTransaction, PreErrorCode};
+use leafage_evm_types::{Address, DebankBlock, DebankTransaction};
 use std::time::Duration;
 use tracing::{error, warn};
 
@@ -325,7 +323,7 @@ where
                 api_impl.forward_estimategas = self.forward_estimategas;
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
-                let api = Api::new(api_impl);
+                let api = Api::revm(api_impl);
                 warmup_api(
                     &api,
                     self.replay_blocks.take(),
@@ -424,7 +422,7 @@ where
                 api_impl.forward_estimategas = self.forward_estimategas;
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
-                let api = Api::new(api_impl);
+                let api = Api::revm(api_impl);
                 warmup_api(
                     &api,
                     self.replay_blocks.take(),
@@ -490,7 +488,7 @@ where
                 api_impl.forward_estimategas = self.forward_estimategas;
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
-                let api = Api::new(api_impl);
+                let api = Api::revm(api_impl);
                 warmup_api(
                     &api,
                     self.replay_blocks.take(),
@@ -514,11 +512,8 @@ async fn warmup_api<A>(
     blocks: Option<Vec<Vec<DebankTransaction>>>,
     erc20_addresses: Option<(Address, Vec<Address>)>,
 ) where
-    A: ApiCore,
+    A: ExecEngine,
     A::DB: EvmStorageRead + BlockIndex,
-    A::TransactionError: ToJsonRpcError + GetTransactionError,
-    A::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<A as EvmExecutor>::EvmHaltReason>,
 {
     if let Some(blocks) = blocks {
         if let Err(err) = api.replay_blocks(blocks).await {
@@ -566,11 +561,8 @@ where
 
 fn register_api<A>(rpc_module: &mut RpcModule<()>, api: Api<A>) -> std::io::Result<()>
 where
-    A: ApiCore,
+    A: ExecEngine,
     <A as ApiBase>::DB: BlockIndex + EvmStorageRead,
-    <A as EvmExecutor>::EvmHaltReason: GetHaltReason,
-    DebankErrorCode: From<<A as EvmExecutor>::EvmHaltReason>,
-    PreErrorCode: From<<A as EvmExecutor>::EvmHaltReason>,
 {
     rpc_module
         .merge(DebankApiServer::into_rpc(api.clone()))

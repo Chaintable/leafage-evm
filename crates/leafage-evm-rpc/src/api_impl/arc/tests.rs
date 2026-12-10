@@ -1,6 +1,7 @@
 use crate::api::{DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::core::{Api, EvmExecutor, TxSetter};
 use crate::api_impl::debank::MIN_TRANSACTION_GAS;
+use crate::api_impl::revm_engine::RevmEngine;
 use crate::api_impl::{utils, ApiImpl};
 use alloy::eips::eip7702::Authorization;
 use alloy::primitives::{address, hex, keccak256, TxKind};
@@ -35,7 +36,8 @@ use std::sync::{
     Arc,
 };
 
-type ArcTestApi = Api<ApiImpl<Arc<StateTree<MultiStorage>>, MainnetSpecId, ArcChainConfig>>;
+type ArcTestApi =
+    Api<RevmEngine<ApiImpl<Arc<StateTree<MultiStorage>>, MainnetSpecId, ArcChainConfig>>>;
 
 const ARC_RPC_GAS_CAP: u64 = 25_000_000;
 const BLOCK_GAS_LIMIT: u64 = 30_000_000;
@@ -417,7 +419,7 @@ fn build_arc_fixture_with_timestamp(
     cfg.disable_base_fee = true;
     cfg.chain_id = ARC_MAINNET_CHAIN_ID;
     cfg.tx_gas_limit_cap = Some(rpc_gas_cap);
-    let api = Api::new(ApiImpl::new(
+    let api = Api::revm(ApiImpl::new(
         tree,
         cfg,
         Some(arc_config),

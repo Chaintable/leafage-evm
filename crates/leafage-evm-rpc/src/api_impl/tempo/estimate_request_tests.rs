@@ -1,5 +1,8 @@
 use super::*;
-use crate::{api_impl::core::Api, DebankApiServer};
+use crate::{
+    api_impl::{core::Api, revm_engine::RevmEngine},
+    DebankApiServer,
+};
 use alloy::primitives::{address, keccak256, Address, Signature, B256, U256};
 use leafage_evm_chains::tempo::{fee_payer as fp, precompile::storage_types::StorageKey};
 use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
@@ -103,7 +106,7 @@ async fn formal_t11_rpc_uses_requested_timestamp_for_strict_abi() {
                 forward_estimategas: false,
                 token_collector: None,
             };
-            let api = Api::new(core);
+            let api = Api::revm(core);
             let mut module = crate::EthApiServer::into_rpc(api.clone());
             module.merge(DebankApiServer::into_rpc(api)).unwrap();
             let overrides = use_override.then(|| json!({"time": format!("0x{timestamp:x}")}));
@@ -256,7 +259,7 @@ async fn review_signed_sponsor_estimate_dispatch_uses_state_nonce_without_fallba
             forward_estimategas: false,
             token_collector: None,
         };
-        let module = DebankApiServer::into_rpc(Api::new(core));
+        let module = DebankApiServer::into_rpc(Api::revm(core));
         let raw = json!({"jsonrpc":"2.0","id":1,"method":"estimateGas", "params":[request,{"block_id":"0x64","type":"Equals"}]}).to_string();
         let (response, _) = module.raw_json_request(&raw, 1).await.unwrap();
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
@@ -360,7 +363,7 @@ async fn upstream_forwarding_simulate_and_estimate_gas() {
         forward_estimategas: true,
         token_collector: None,
     };
-    let module = DebankApiServer::into_rpc(Api::new(core));
+    let module = DebankApiServer::into_rpc(Api::revm(core));
 
     let raw_sim = json!({
         "jsonrpc": "2.0",
@@ -396,9 +399,9 @@ async fn upstream_forwarding_simulate_and_estimate_gas() {
 fn t14_rpc(
     db: EstimateState,
 ) -> jsonrpsee::RpcModule<
-    Api<TempoApiImpl<crate::api_impl::tempo::storage::TempoStorage<EstimateState>>>,
+    Api<RevmEngine<TempoApiImpl<crate::api_impl::tempo::storage::TempoStorage<EstimateState>>>>,
 > {
-    let api = Api::new(ApiImpl {
+    let api = Api::revm(ApiImpl {
         db: crate::api_impl::tempo::storage::TempoStorage(db),
         evm_cfg: tests::review_api().evm_cfg,
         historical_client: None,

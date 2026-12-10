@@ -4,6 +4,7 @@ use crate::{
     api::{DebankApiClient, EthApiServer},
     api_impl::{
         core::{Api, ApiBase, EvmExecutor, ToJsonRpcError},
+        revm_engine::RevmEngine,
         debank::combine_error_message,
         historical_overload::{historical_rpc_overloaded_error, is_historical_rpc_overloaded},
         utils,
@@ -51,11 +52,11 @@ trait CeloL1Rpc {
     async fn get_block_by_hash(&self, block_hash: H256, full: bool) -> RpcResult<Option<Value>>;
 }
 
-struct CeloRpc<DB>(Api<CeloL1ApiImpl<DB>>);
+struct CeloRpc<DB>(Api<RevmEngine<CeloL1ApiImpl<DB>>>);
 
 pub(crate) fn register<DB>(
     module: &mut RpcModule<()>,
-    api: Api<CeloL1ApiImpl<DB>>,
+    api: Api<RevmEngine<CeloL1ApiImpl<DB>>>,
 ) -> std::io::Result<()>
 where
     DB: EvmStorageRead + BlockIndex + Send + Sync + 'static,

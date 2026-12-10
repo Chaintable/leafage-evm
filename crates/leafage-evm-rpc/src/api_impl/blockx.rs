@@ -15,9 +15,8 @@
 use super::debank::combine_error_message;
 use super::utils;
 use crate::api::{BlockxApiServer, DebankApiClient};
-use crate::api_impl::core::{
-    Api, ApiCore, EvmExecutor, GetHaltReason, GetTransactionError, ToJsonRpcError,
-};
+use crate::api_impl::core::Api;
+use crate::api_impl::engine::ExecEngine;
 use crate::error::{internal_rpc_err, invalid_params_rpc_err};
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::http_client::HttpClient;
@@ -74,11 +73,8 @@ fn block_context(context: &BsrbContext) -> DebankBlockContext {
 
 impl<C> Api<C>
 where
-    C: ApiCore,
+    C: ExecEngine,
     C::DB: EvmStorageRead + BlockIndex,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
 {
     /// Blocking part: one `state_at`, then batched, deduplicated reads.
     /// A failed batched read degrades to the scalar path so errors stay
@@ -496,11 +492,8 @@ async fn historical_item(
 #[async_trait::async_trait]
 impl<C> BlockxApiServer for Api<C>
 where
-    C: ApiCore,
+    C: ExecEngine,
     C::DB: EvmStorageRead + BlockIndex,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
 {
     async fn state_read_batch(&self, payload: Bytes) -> RpcResult<Bytes> {
         // Strict binary decoding doubles as request validation: version,

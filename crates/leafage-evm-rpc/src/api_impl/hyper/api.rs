@@ -183,6 +183,7 @@ impl<DB> ApiCore for HyperApiImpl<DB> where DB: Sync + Send + 'static {}
 mod tests {
     use super::*;
     use crate::api_impl::core::Api;
+    use crate::api_impl::revm_engine::RevmEngine;
     use crate::{DebankApiServer, EthApiServer};
     use alloy::primitives::TxKind;
     use jsonrpsee::{server::ServerBuilder, types::ErrorObjectOwned, RpcModule};
@@ -250,7 +251,10 @@ mod tests {
 
     const L1_BLOCK_NUMBER_OUTPUT: [u8; 32] = [0x2a; 32];
 
-    fn api_with_forwarding(state: MockState, url: &str) -> Api<HyperApiImpl<MockState>> {
+    fn api_with_forwarding(
+        state: MockState,
+        url: &str,
+    ) -> Api<RevmEngine<HyperApiImpl<MockState>>> {
         let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
         cfg.chain_id = 999;
         cfg.disable_balance_check = true;
@@ -261,7 +265,7 @@ mod tests {
 
         let forwarder =
             ReadPrecompileForwarder::new(url, tokio::runtime::Handle::current()).unwrap();
-        Api::new(ApiImpl::new(
+        Api::revm(ApiImpl::new(
             state,
             cfg,
             Some(HyperEvmConfig {
@@ -398,7 +402,7 @@ mod tests {
         cfg.disable_block_gas_limit = true;
         cfg.disable_base_fee = true;
         cfg.tx_gas_limit_cap = Some(u64::MAX);
-        let api: Api<HyperApiImpl<MockState>> = Api::new(ApiImpl::new(
+        let api: Api<RevmEngine<HyperApiImpl<MockState>>> = Api::revm(ApiImpl::new(
             mock_state(),
             cfg,
             Some(HyperEvmConfig::default()),

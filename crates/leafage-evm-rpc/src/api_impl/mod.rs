@@ -22,6 +22,8 @@ mod interceptor;
 pub use interceptor::{InterceptorConfig, InterceptorLayer};
 
 pub(crate) mod core;
+pub(crate) mod engine;
+pub(crate) mod revm_engine;
 pub use core::MultiChainCfgEnv;
 pub(crate) use core::{ApiCore, EvmExecutor, GasFeeHandler};
 
