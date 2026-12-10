@@ -5,7 +5,7 @@
 
 use crate::api_impl::core::ApiBase;
 use crate::error::rpc_error_with_code;
-use alloy::primitives::{Bytes, Log, U256};
+use alloy::primitives::{Address, Bytes, Log, U256};
 use alloy::sol_types::decode_revert_reason;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::types::ErrorObjectOwned;
@@ -134,13 +134,13 @@ pub(crate) trait Estimator {
     fn max_gas_limit(&self) -> u64;
     /// A call without input to an account without code, which needs only
     /// the base cost.
-    fn is_transfer_to_no_code(&self) -> bool;
+    fn is_transfer_to_no_code(&mut self) -> bool;
     /// The gas the sender can pay for, when the transaction has a gas price.
-    fn gas_allowance(&self) -> RpcResult<Option<u64>>;
+    fn gas_allowance(&mut self) -> RpcResult<Option<u64>>;
     /// Executes the transaction with `gas_limit`.
     fn run(&mut self, gas_limit: u64) -> Result<ExecOutcome, ExecError>;
     /// Gas charged outside execution, such as an L1 data fee.
-    fn l1_overhead(&self, gas_limit: u64) -> u64;
+    fn l1_overhead(&mut self, gas_limit: u64) -> u64;
 }
 
 pub(crate) trait ExecEngine: ApiBase
@@ -215,6 +215,34 @@ where
         cancel_token: CancellationToken,
         search: impl FnOnce(&mut dyn Estimator) -> RpcResult<U256>,
     ) -> RpcResult<U256>;
+}
+
+/// The `from` and `to` accounts of a multicall's calls that `cached` does
+/// not have yet, deduplicated, for a batched read before the calls run.
+/// Skips the native-token sentinel, whose calls bypass the EVM.
+pub(crate) fn prefetch_addresses(
+    requests: &[CallRequest],
+    cached: impl Fn(&Address) -> bool,
+) -> Vec<Address> {
+    // leafage-py chunks multicalls at 20 calls, so real traffic
+    // always fits this window; on oversized batches the tail keeps
+    // lazy on-demand reads instead of growing the eager work done
+    // ahead of the loop's fast_fail / cancellation checks.
+    const MAX_PREFETCH_CALLS: usize = 32;
+    let mut addresses: Vec<Address> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for request in requests.iter().take(MAX_PREFETCH_CALLS) {
+        let to = request.to.and_then(|txkind| txkind.to().copied());
+        for address in request.from.into_iter().chain(to) {
+            if address == *crate::api_impl::utils::NATIVE_TOKEN_SENTINEL {
+                continue;
+            }
+            if !cached(&address) && seen.insert(address) {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
 }
 
 fn revert_reason(output: &Bytes) -> String {

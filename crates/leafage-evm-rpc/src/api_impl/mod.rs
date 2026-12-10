@@ -24,6 +24,9 @@ pub use interceptor::{InterceptorConfig, InterceptorLayer};
 pub(crate) mod core;
 pub(crate) mod engine;
 pub(crate) mod revm_engine;
+// No chain runs on evm2 yet; its tests use it.
+#[allow(dead_code)]
+pub(crate) mod evm2_engine;
 pub use core::MultiChainCfgEnv;
 pub(crate) use core::{ApiCore, EvmExecutor, GasFeeHandler};
 

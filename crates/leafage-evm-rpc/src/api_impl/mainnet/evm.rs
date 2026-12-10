@@ -15,16 +15,16 @@ use revm::{Context, MainBuilder, MainContext};
 /// Helper type for representing the fees of a [CallRequest]
 pub(crate) struct CallFees {
     /// EIP-1559 priority fee
-    max_priority_fee_per_gas: Option<U256>,
+    pub(crate) max_priority_fee_per_gas: Option<U256>,
     /// Unified gas price setting
     ///
     /// Will be the configured `basefee` if unset in the request
     ///
     /// `gasPrice` for legacy,
     /// `maxFeePerGas` for EIP-1559
-    gas_price: U256,
+    pub(crate) gas_price: U256,
     /// Max Fee per Blob gas for EIP-4844 transactions
-    max_fee_per_blob_gas: Option<U256>,
+    pub(crate) max_fee_per_blob_gas: Option<U256>,
 }
 
 pub(crate) fn ensure_fees(

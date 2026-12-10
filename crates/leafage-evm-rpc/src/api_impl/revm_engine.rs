@@ -6,8 +6,8 @@ use crate::api_impl::core::{
 };
 use crate::api_impl::debank::estimate_gas_limit_cap;
 use crate::api_impl::engine::{
-    CallCache, CallRunner, EstimateHalt, EstimateTxError, Estimator, ExecEngine, ExecError,
-    ExecOutcome, HaltInfo, StateOf, TraceOutput, TraceRequest,
+    prefetch_addresses, CallCache, CallRunner, EstimateHalt, EstimateTxError, Estimator,
+    ExecEngine, ExecError, ExecOutcome, HaltInfo, StateOf, TraceOutput, TraceRequest,
 };
 use crate::api_impl::token_collector::TokenCollector;
 use crate::api_impl::utils::{self, build_debank_traces};
@@ -130,7 +130,7 @@ fn base_halt_code(reason: HaltReason) -> i32 {
     DebankErrorCode::from(reason) as i32
 }
 
-fn halt_info<R>(reason: &R) -> HaltInfo
+pub(crate) fn halt_info<R>(reason: &R) -> HaltInfo
 where
     R: Debug + Clone + GetHaltReason,
     DebankErrorCode: From<R>,
@@ -181,6 +181,17 @@ where
     }
 }
 
+/// How the estimateGas search treats a rejected transaction.
+pub(crate) fn estimate_tx_error(invalid: &InvalidTransaction) -> EstimateTxError {
+    match invalid {
+        InvalidTransaction::CallerGasLimitMoreThanBlock
+        | InvalidTransaction::TxGasLimitGreaterThanCap { .. } => EstimateTxError::LowerHigh,
+        InvalidTransaction::CallGasCostMoreThanGasLimit { .. }
+        | InvalidTransaction::GasFloorMoreThanGasLimit { .. } => EstimateTxError::RaiseLow,
+        e => EstimateTxError::Invalid(format!("{:?}", e)),
+    }
+}
+
 fn exec_error<DBError, T>(err: EVMError<DBError, T>) -> ExecError
 where
     DBError: std::error::Error,
@@ -192,13 +203,9 @@ where
         || matches!(&err, EVMError::Custom(message)
             if message.starts_with("Arbitrum Classic:")
                 && !message.starts_with("Arbitrum Classic: invalid "));
-    let estimate = err.get_transaction_error().map(|invalid| match invalid {
-        InvalidTransaction::CallerGasLimitMoreThanBlock
-        | InvalidTransaction::TxGasLimitGreaterThanCap { .. } => EstimateTxError::LowerHigh,
-        InvalidTransaction::CallGasCostMoreThanGasLimit { .. }
-        | InvalidTransaction::GasFloorMoreThanGasLimit { .. } => EstimateTxError::RaiseLow,
-        e => EstimateTxError::Invalid(format!("{:?}", e)),
-    });
+    let estimate = err
+        .get_transaction_error()
+        .map(|invalid| estimate_tx_error(&invalid));
     ExecError {
         rpc: err.to_rpc_error(),
         call_scoped,
@@ -259,24 +266,8 @@ where
         cache_db: &mut CacheDB<Wrapped<C>>,
         cancel_token: &CancellationToken,
     ) {
-        // leafage-py chunks multicalls at 20 calls, so real traffic
-        // always fits this window; on oversized batches the tail keeps
-        // lazy on-demand reads instead of growing the eager work done
-        // ahead of the loop's fast_fail / cancellation checks.
-        const MAX_PREFETCH_CALLS: usize = 32;
-        let mut addresses: Vec<Address> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for request in requests.iter().take(MAX_PREFETCH_CALLS) {
-            let to = request.to.and_then(|txkind| txkind.to().copied());
-            for address in request.from.into_iter().chain(to) {
-                if address == *utils::NATIVE_TOKEN_SENTINEL {
-                    continue;
-                }
-                if !cache_db.cache.accounts.contains_key(&address) && seen.insert(address) {
-                    addresses.push(address);
-                }
-            }
-        }
+        let addresses =
+            prefetch_addresses(requests, |address| cache_db.cache.accounts.contains_key(address));
         if addresses.is_empty() {
             return;
         }
@@ -899,7 +890,7 @@ where
         self.max_gas_limit
     }
 
-    fn is_transfer_to_no_code(&self) -> bool {
+    fn is_transfer_to_no_code(&mut self) -> bool {
         // Skipped with a virtual balance (Tempo): its TIP-1000 nonce==0
         // surcharge adds 250k gas that the base cost doesn't account for.
         if GasFeeHandler::virtual_balance(self.engine).is_some() || !self.tx.input().is_empty() {
@@ -916,7 +907,7 @@ where
             .unwrap_or(true)
     }
 
-    fn gas_allowance(&self) -> RpcResult<Option<u64>> {
+    fn gas_allowance(&mut self) -> RpcResult<Option<u64>> {
         if self.tx.gas_price() == 0 {
             return Ok(None);
         }
@@ -934,7 +925,7 @@ where
             .map_err(exec_error)
     }
 
-    fn l1_overhead(&self, gas_limit: u64) -> u64 {
+    fn l1_overhead(&mut self, gas_limit: u64) -> u64 {
         let mut tx = self.tx.clone();
         tx.set_gas_limit(gas_limit);
         self.engine

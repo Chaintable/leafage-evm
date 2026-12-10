@@ -12,7 +12,7 @@ use revm::{Database, DatabaseCommit};
 use revm_inspectors::tracing::types::{CallTraceNode, TraceMemberOrder};
 use revm_inspectors::tracing::CallTraceArena;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
@@ -74,11 +74,31 @@ impl<DB: DatabaseRef> DatabaseRef for RequestCacheDB<DB> {
 /// `block_hash[number - 1]` is set (defaults to `current_block_hash` if not provided),
 /// and returns `Some(hash)` as the parent block hash for EIP-2935 system call.
 pub fn apply_block_overrides<DB>(
-    mut overrides: BlockOverrides,
+    overrides: BlockOverrides,
     db: &mut CacheDB<DB>,
     env: &mut BlockEnv,
-    mut latest_header: Header,
+    latest_header: Header,
 ) -> Option<Header> {
+    let (header, block_hashes) = override_block_env(overrides, env, latest_header);
+    if let Some(block_hashes) = block_hashes {
+        // override block hashes
+        db.cache.block_hashes.extend(
+            block_hashes
+                .into_iter()
+                .map(|(num, hash)| (U256::from(num), hash)),
+        )
+    }
+    header
+}
+
+/// Applies the block overrides to `env`. Returns the header for the
+/// EIP-2935 system call, as [`apply_block_overrides`] does, and the block
+/// hashes the state must report.
+pub(crate) fn override_block_env(
+    mut overrides: BlockOverrides,
+    env: &mut BlockEnv,
+    mut latest_header: Header,
+) -> (Option<Header>, Option<BTreeMap<u64, H256>>) {
     let mut header = None;
 
     if let Some(number) = overrides.number {
@@ -108,15 +128,6 @@ pub fn apply_block_overrides<DB>(
         withdrawals: _,
     } = overrides;
 
-    if let Some(block_hashes) = block_hash {
-        // override block hashes
-        db.cache.block_hashes.extend(
-            block_hashes
-                .into_iter()
-                .map(|(num, hash)| (U256::from(num), hash)),
-        )
-    }
-
     if let Some(number) = number {
         env.number = number.saturating_to();
     }
@@ -139,7 +150,7 @@ pub fn apply_block_overrides<DB>(
         env.basefee = base_fee.saturating_to();
     }
 
-    header
+    (header, block_hash)
 }
 
 /// Applies the given state overrides (a set of [`AccountOverride`]) to the [`CacheDB`].
