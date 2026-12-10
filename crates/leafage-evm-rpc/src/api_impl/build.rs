@@ -401,8 +401,9 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
-                if env.chain_id == APERTUM_CHAIN_ID {
-                    run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
+                let is_apertum = env.chain_id == APERTUM_CHAIN_ID;
+                run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
+                    if is_apertum {
                         rpc_module
                             .merge(TraceTransactionApiServer::into_rpc(
                                 ApertumTraceTransaction::new(
@@ -436,9 +437,7 @@ where
                                     })?;
                             }
                         }
-                    })
-                } else {
-                    run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
+                    } else {
                         merge_trace(
                             &mut rpc_module,
                             api,
@@ -446,8 +445,8 @@ where
                             trace_block_client.take(),
                             self.trace_block_check_state,
                         )?;
-                    })
-                }
+                    }
+                })
             }
             MultiChainCfgEnv::Hyper(env) => {
                 let custom_cfg = HyperEvmConfig::from_upstream(
