@@ -1,6 +1,8 @@
 use crate::db::{StateDBProvider, StateDBWrapper};
 use crate::db_impl::StorageError;
-use crate::interface::{BlockContext, BlockIndex, EvmStorageRead, EvmStorageWrite};
+use crate::interface::{
+    BlockContext, BlockIndex, EvmStorageRead, EvmStorageWrite, RevmState, StateDB, StateTypes,
+};
 use crate::metrics::BLOCK_METRICS;
 use crate::state_tree::error::Error;
 use crate::state_tree::layer::{
@@ -58,20 +60,20 @@ impl Default for StateTreeConfig {
 }
 
 #[derive(Clone, Debug)]
-struct StateIndex {
+struct StateIndex<T: StateTypes = RevmState> {
     /// Pre-built read view for the current head. The linked head inside the
     /// view remains available for extending the topology with a child block.
-    latest: Arc<FlattenedLayerView>,
+    latest: Arc<FlattenedLayerView<T>>,
     /// blockhash -> immutable read view for every in-memory block head.
     /// Each view owns O(depth) Arc pointers, so retaining a canonical window
     /// of `depth` heads costs O(depth^2) pointers; recent forks add O(depth)
     /// each until clear_diff_map prunes their height.
-    hash_diff_map: HashMap<H256, Arc<FlattenedLayerView>>,
+    hash_diff_map: HashMap<H256, Arc<FlattenedLayerView<T>>>,
     /// blocknum -> immutable read view for every in-memory canonical block head.
-    num_diff_map: HashMap<u64, Arc<FlattenedLayerView>>,
+    num_diff_map: HashMap<u64, Arc<FlattenedLayerView<T>>>,
 }
 
-impl StateIndex {
+impl<T: StateTypes> StateIndex<T> {
     /// Remove diff heads lower than bottom_height from the next published
     /// snapshot. Readers continue using the previous immutable snapshot until
     /// the complete update is atomically published.
@@ -86,22 +88,24 @@ impl StateIndex {
 }
 
 /// [`StateTree`] is a tree structure that stores the state of the EVM.
-pub struct StateTree<DB> {
+pub struct StateTree<DB, T: StateTypes = RevmState> {
     /// One immutable, atomically-published snapshot keeps latest/by-hash/
     /// by-number mutually consistent and makes the RPC read side lock-free.
-    index: ArcSwap<StateIndex>,
+    index: ArcSwap<StateIndex<T>>,
     /// Serialize the copy-on-write publisher. Reads never acquire this lock.
     update_lock: Mutex<()>,
     /// Bottom CacheDiskLayer held directly so state_at() can read
     /// `committed_height` in O(1) instead of walking the diff chain.
-    cache_layer: Arc<LinkedDiffLayer>,
+    cache_layer: Arc<LinkedDiffLayer<T>>,
+    /// The view of no layers, for reads served by the db alone.
+    empty_view: Arc<FlattenedLayerView<T>>,
     /// config stores the config of the StateTree.
     config: StateTreeConfig,
     /// db is the underlying database.
     db: DB,
 }
 
-impl<DB> StateTree<DB> {
+impl<DB, T: StateTypes> StateTree<DB, T> {
     pub fn get_config(&self) -> StateTreeConfig {
         self.config.clone()
     }
@@ -143,13 +147,14 @@ where
             }),
             update_lock: Mutex::new(()),
             cache_layer,
+            empty_view: FlattenedLayerView::empty(),
             config,
             db,
         })
     }
 }
 
-impl<DB> EvmStorageWrite for StateTree<DB>
+impl<DB, T: StateTypes> EvmStorageWrite for StateTree<DB, T>
 where
     DB: StateDBProvider,
 {
@@ -309,7 +314,7 @@ where
     }
 }
 
-impl<DB> BlockIndex for StateTree<DB>
+impl<DB, T: StateTypes> BlockIndex for StateTree<DB, T>
 where
     DB: StateDBProvider + Sync + Send + 'static,
 {
@@ -367,12 +372,13 @@ where
     }
 }
 
-impl<DB> EvmStorageRead for StateTree<DB>
+impl<DB, T: StateTypes> EvmStorageRead<T> for StateTree<DB, T>
 where
     DB: StateDBProvider + Send + Sync + Debug + 'static,
+    StateDBWrapper<<DB as StateDBProvider>::StateDBReadWrite>: StateDB<T, Error = StorageError>,
 {
     type Error = Error<StorageError>;
-    type StateDB = HybridStateDB<StateDBWrapper<<DB as StateDBProvider>::StateDBReadWrite>>;
+    type StateDB = HybridStateDB<StateDBWrapper<<DB as StateDBProvider>::StateDBReadWrite>, T>;
 
     fn state_at(&self, block_arg: BlockId) -> Result<Option<Self::StateDB>, Self::Error> {
         let index = self.index.load();
@@ -403,7 +409,7 @@ where
                 let statedb = self.db.state_at(block_arg)?;
                 match statedb {
                     Some(statedb) => Ok(Some(HybridStateDB::from_flattened(
-                        FlattenedLayerView::empty(),
+                        self.empty_view.clone(),
                         statedb,
                         None,
                     ))),
