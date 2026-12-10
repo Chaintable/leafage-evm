@@ -468,6 +468,16 @@ mod tests {
 
     #[test]
     fn genesis_tx_id_matches_go() {
+        // fmt.Sprintf("0x%02d%022d%s", 1, 0, "b005…b632")
+        assert_eq!(
+            genesis_tx_id(1, "0xb005741528b86f5952469d80a8614591e3c5b632"),
+            "0x010000000000000000000000b005741528b86f5952469d80a8614591e3c5b632"
+        );
+        assert_eq!(genesis_tx_id(3, NATIVE_TOKEN).len(), 66);
+    }
+
+    #[test]
+    fn genesis_tx_ids_cover_all_kinds_and_round_trip() {
         // Keep byte-for-byte compatibility with Pipeline's libevm-apertum
         // genesisTxID format: 0x + kind + 22 zeroes + 20-byte address.
         let cases = [
