@@ -326,7 +326,8 @@ fn fixture() -> Fixture {
     diff.storage_diffs.push(AccountStorageDiff {
         address: keccak256(STORAGE.as_slice()),
         diffs: vec![IndexValuePair {
-            index: H256::with_last_byte(1),
+            // The storage keeps hashed slots.
+            index: keccak256(H256::with_last_byte(1)),
             value: U256::from(0x99),
         }],
     });
@@ -843,7 +844,13 @@ async fn overrides_and_sequential_state_match() {
         ),
     ] {
         let requests = vec![read(1), read(2), request(FUNDED, CODE_HASH, word(NOT_EXIST))];
-        f.multicall(case, requests.clone(), overrides.clone(), None).await;
+        let result = f.multicall(case, requests.clone(), overrides.clone(), None).await;
+        let slot_1 = result["ok"]["results"][0]["result"].as_str().unwrap_or_default();
+        match case {
+            "stateDiff" => assert!(slot_1.ends_with("99"), "{result}"),
+            "state" => assert!(slot_1.ends_with(&"0".repeat(64)), "{result}"),
+            _ => {}
+        }
         for request in requests {
             f.call(case, request, overrides.clone(), None).await;
         }
