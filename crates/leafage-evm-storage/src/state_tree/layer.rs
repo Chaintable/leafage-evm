@@ -344,7 +344,7 @@ impl<T: StateTypes> DiffLayer<T> {
         }
         for new_code in block_diff.new_codes.iter() {
             let code_hash = new_code.code_hash;
-            let code = T::code(new_code.code.clone());
+            let code = T::code(new_code.code_hash, new_code.code.clone());
             contracts.insert(code_hash, code);
         }
         Self {

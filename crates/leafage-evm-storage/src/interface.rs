@@ -16,7 +16,7 @@ pub trait StateTypes: Clone + Debug + Send + Sync + 'static {
     type Account: Clone + Debug + Send + Sync + 'static;
     type Code: Clone + Debug + Default + Send + Sync + 'static;
     fn account(account: NewAccount) -> Self::Account;
-    fn code(code: Bytes) -> Self::Code;
+    fn code(code_hash: H256, code: Bytes) -> Self::Code;
 }
 
 /// revm's [`AccountInfo`] and analyzed [`Bytecode`].
@@ -31,7 +31,7 @@ impl StateTypes for RevmState {
         account.into()
     }
 
-    fn code(code: Bytes) -> Bytecode {
+    fn code(_code_hash: H256, code: Bytes) -> Bytecode {
         Bytecode::new_raw(code.0.into())
     }
 }
