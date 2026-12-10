@@ -320,14 +320,57 @@ impl<T: StateDB> DatabaseRef for EvmStorageWrapper<T> {
     }
 }
 
-/// The evm2 reads. The OVM balance and zkSync account rules above are not
-/// supported here yet.
+/// The evm2 reads, with the OVM balance and zkSync account rules of the
+/// revm reads above.
 impl<T: StateDB<Evm2State>> evm2::evm::DatabaseRef for EvmStorageWrapper<T> {
     type Error = T::Error;
 
     fn get_account(&self, address: &Address) -> Result<Option<evm2::AccountInfo>, Self::Error> {
-        debug_assert!(self.ovm_address.is_none() && !self.zksync);
-        self.db.basic(hash_address(address))
+        let account = self.db.basic(hash_address(address))?;
+        if let Some(ovm_address) = self.ovm_address {
+            let balance = self
+                .db
+                .storage(ovm_address, keccak256(get_ovm_balance_key(*address)))?;
+
+            if let Some(mut account) = account {
+                account.balance = balance;
+                return Ok(Some(account));
+            }
+
+            if balance != U256::ZERO {
+                let mut account = evm2::AccountInfo::empty();
+                account.balance = balance;
+                return Ok(Some(account));
+            }
+        }
+        if self.zksync {
+            let balance_slot = get_era_balance_key(*address);
+            let balance = self
+                .db
+                .storage(hash_address(&ERA_BASE_TOKEN_ADDRESS), keccak256(balance_slot.as_slice()))?;
+
+            let nonce_slot = get_era_nonce_key(*address);
+            let raw_nonce = self
+                .db
+                .storage(hash_address(&ERA_NONCE_HOLDER_ADDRESS), keccak256(nonce_slot.as_slice()))?;
+            let nonce = (raw_nonce & U256::from(u128::MAX)).to::<u64>();
+
+            let code_slot = get_era_code_key(*address);
+            let code_hash_val = self
+                .db
+                .storage(hash_address(&ERA_ACCOUNT_CODE_ADDRESS), keccak256(code_slot.as_slice()))?;
+            let code_hash = B256::from(code_hash_val.to_be_bytes());
+
+            let mut code = None;
+            if !code_hash.is_zero() {
+                code = self.db.code_by_hash(code_hash).ok();
+            }
+
+            if balance != U256::ZERO || nonce != 0 || !code_hash.is_zero() {
+                return Ok(Some(evm2::AccountInfo::new(balance, nonce, code_hash, code)));
+            }
+        }
+        Ok(account)
     }
 
     fn get_code_by_hash(&self, code_hash: &H256) -> Result<evm2::bytecode::Bytecode, Self::Error> {
@@ -426,7 +469,14 @@ impl<T: StateDB<Evm2State>> EvmStorageWrapper<T> {
         &self,
         addresses: &[Address],
     ) -> Result<Vec<Option<evm2::AccountInfo>>, T::Error> {
-        debug_assert!(self.ovm_address.is_none() && !self.zksync);
+        // The OVM and zkSync rules read extra slots per account, so those
+        // chains take the scalar path, as `basic_many_ref` does.
+        if self.ovm_address.is_some() || self.zksync {
+            return addresses
+                .iter()
+                .map(|address| evm2::evm::DatabaseRef::get_account(self, address))
+                .collect();
+        }
         let hashed: Vec<H256> = addresses.iter().map(hash_address).collect();
         self.db.basic_many(&hashed)
     }
