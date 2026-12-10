@@ -5,7 +5,8 @@ use crate::register::register_build;
 use crate::runner::run_until_ctrl_c;
 use crate::updater::updater_build;
 use crate::utils::{
-    parse_kafka_s3_config, EtcdRegisterConfig, KafkaS3Config, NodeTypeArg, StateDiffKey,
+    parse_kafka_s3_config, s3_client, EtcdRegisterConfig, KafkaS3Config, NodeTypeArg,
+    StateDiffKey,
 };
 use crate::warm::Warmup;
 use anyhow::{anyhow, bail, Result};
@@ -1221,7 +1222,7 @@ impl Command {
                         .load()
                         .await;
                     (
-                        Some(aws_sdk_s3::Client::new(&aws_config)),
+                        Some(s3_client(&aws_config)),
                         Some(config.outer_bucket_name.clone()),
                         (!config.bucket_name.is_empty()).then(|| config.bucket_name.clone()),
                         config.s3_chain_id.clone(),

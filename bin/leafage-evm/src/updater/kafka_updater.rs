@@ -1,6 +1,6 @@
 use crate::bundle::{bundle_end, s3_read_bundle};
 use crate::utils::{
-    s3_get_block_diff, s3_get_block_info, s3_get_block_info_and_diff_by_hash,
+    s3_client, s3_get_block_diff, s3_get_block_info, s3_get_block_info_and_diff_by_hash,
     s3_get_block_info_and_diff_by_number,
     s3_get_block_info_and_diff_by_number_with_parent_state_root, KafkaS3Config, StateDiffKey,
 };
@@ -169,7 +169,7 @@ where
             )
             .load()
             .await;
-        let s3_client = aws_sdk_s3::Client::new(&s3_config);
+        let s3_client = s3_client(&s3_config);
         let read_from_bundle = !kafka_s3_cfg.bundle_bucket_name.is_empty();
 
         Ok(Self {

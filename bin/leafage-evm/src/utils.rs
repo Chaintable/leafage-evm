@@ -16,6 +16,20 @@ use tracing::{debug, trace};
 
 pub(crate) const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 20;
 
+pub(crate) fn s3_client(config: &aws_config::SdkConfig) -> Client {
+    let builder = aws_sdk_s3::config::Builder::from(config);
+    let builder = if std::env::var("AWS_S3_FORCE_PATH_STYLE")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        builder
+            .force_path_style(true)
+            .disable_s3_express_session_auth(true)
+    } else {
+        builder
+    };
+    Client::from_conf(builder.build())
+}
+
 static S3_BLOCK_CACHE: LazyLock<RwLock<LruCache<H256, BlockInfo>>> =
     LazyLock::new(|| RwLock::new(LruCache::new(NonZeroUsize::new(1024).unwrap())));
 

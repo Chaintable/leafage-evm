@@ -1,5 +1,7 @@
 use crate::bundle::s3_read_bundle;
-use crate::utils::{s3_get_block_info_and_diff_by_number_for_genesis, KafkaS3Config, StateDiffKey};
+use crate::utils::{
+    s3_client, s3_get_block_info_and_diff_by_number_for_genesis, KafkaS3Config, StateDiffKey,
+};
 use anyhow::Result;
 use aws_sdk_s3::{config::timeout::TimeoutConfig, Client};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
@@ -42,7 +44,7 @@ where
             )
             .load()
             .await;
-        let s3_client = aws_sdk_s3::Client::new(&s3_config);
+        let s3_client = s3_client(&s3_config);
         Ok(Self {
             state_diff_key,
             rpc_client,
