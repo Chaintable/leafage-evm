@@ -420,6 +420,40 @@ impl<T: StateDB> EvmStorageWrapper<T> {
     }
 }
 
+/// The batched evm2 reads, with the same keys as the scalar ones.
+impl<T: StateDB<Evm2State>> EvmStorageWrapper<T> {
+    pub fn get_accounts(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<Option<evm2::AccountInfo>>, T::Error> {
+        debug_assert!(self.ovm_address.is_none() && !self.zksync);
+        let hashed: Vec<H256> = addresses.iter().map(hash_address).collect();
+        self.db.basic_many(&hashed)
+    }
+
+    pub fn get_storages(&self, keys: &[(Address, U256)]) -> Result<Vec<U256>, T::Error> {
+        let hashed: Vec<(H256, H256)> = keys
+            .iter()
+            .map(|(address, index)| {
+                let index = keccak256::<[u8; 32]>(if self.normalize_state_key {
+                    to_normalize_state_key(*index)
+                } else {
+                    index.to_be_bytes()
+                });
+                (hash_address(address), index)
+            })
+            .collect();
+        self.db.storage_many(&hashed)
+    }
+
+    pub fn get_codes_by_hash(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<evm2::bytecode::Bytecode>, T::Error> {
+        self.db.code_by_hash_many(code_hashes)
+    }
+}
+
 /// NormalizeStateKey ANDs the 0th bit of the first byte in `key`,
 /// which ensures this bit will be 0 and all other bits are left the same.
 /// This partitions normal state storage from multicoin storage.
