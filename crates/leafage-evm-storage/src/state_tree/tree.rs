@@ -587,6 +587,14 @@ mod tests {
         }
         check(&tree);
 
+        // A new tree on the same db reads block 1 from the db itself.
+        drop(tree);
+        let db =
+            MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let tree: StateTree<_, Evm2State> =
+            StateTree::new(db, StateTreeConfig::new(1, 100, 100, 100, true)).unwrap();
+        check(&tree);
+
         drop(tree);
         let _ = std::fs::remove_dir_all(&db_path);
     }
