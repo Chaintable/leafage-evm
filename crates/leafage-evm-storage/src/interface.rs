@@ -36,6 +36,25 @@ impl StateTypes for RevmState {
     }
 }
 
+/// evm2's [`evm2::AccountInfo`] and [`evm2::bytecode::Bytecode`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Evm2State;
+
+impl StateTypes for Evm2State {
+    type Account = evm2::AccountInfo;
+    type Code = evm2::bytecode::Bytecode;
+
+    fn account(account: NewAccount) -> evm2::AccountInfo {
+        evm2::AccountInfo::new(account.balance, account.nonce, account.code_hash, None)
+    }
+
+    fn code(code_hash: H256, code: Bytes) -> evm2::bytecode::Bytecode {
+        let code = evm2::bytecode::Bytecode::from_stored(code);
+        code.seed_hash(code_hash);
+        code
+    }
+}
+
 /// [`StateDB`] is a trait that provides access to the state of the EVM at a specific block height.
 #[auto_impl(&, Box, Arc)]
 pub trait StateDB<T: StateTypes = RevmState> {
@@ -298,6 +317,38 @@ impl<T: StateDB> DatabaseRef for EvmStorageWrapper<T> {
     }
     fn block_hash_ref(&self, number: u64) -> Result<H256, Self::Error> {
         self.db.block_hash(number).map(|h| h.0.into())
+    }
+}
+
+/// The evm2 reads. The OVM balance and zkSync account rules above are not
+/// supported here yet.
+impl<T: StateDB<Evm2State>> evm2::evm::DatabaseRef for EvmStorageWrapper<T> {
+    type Error = T::Error;
+
+    fn get_account(&self, address: &Address) -> Result<Option<evm2::AccountInfo>, Self::Error> {
+        debug_assert!(self.ovm_address.is_none() && !self.zksync);
+        self.db.basic(hash_address(address))
+    }
+
+    fn get_code_by_hash(&self, code_hash: &H256) -> Result<evm2::bytecode::Bytecode, Self::Error> {
+        self.db.code_by_hash(*code_hash)
+    }
+
+    fn get_storage(&self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
+        let index = keccak256::<[u8; 32]>(if self.normalize_state_key {
+            to_normalize_state_key(*index)
+        } else {
+            index.to_be_bytes()
+        });
+        self.db.storage(hash_address(address), index)
+    }
+
+    fn get_block_hash(&self, number: &U256) -> Result<H256, Self::Error> {
+        // Numbers past u64 have no block.
+        match u64::try_from(*number) {
+            Ok(number) => self.db.block_hash(number),
+            Err(_) => Ok(H256::ZERO),
+        }
     }
 }
 

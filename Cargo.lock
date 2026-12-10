@@ -5750,6 +5750,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "dashmap",
+ "evm2 1.0.0",
  "leafage-evm-types",
  "libc",
  "libmdbx",

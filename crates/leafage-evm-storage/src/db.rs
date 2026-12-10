@@ -1,5 +1,5 @@
 use crate::db_impl::StorageError;
-use crate::interface::{BlockContext, EvmStorageWrite, StateDB};
+use crate::interface::{BlockContext, Evm2State, EvmStorageWrite, StateDB, StateTypes};
 use crate::metrics::STORAGE_METRICS;
 use auto_impl::auto_impl;
 use leafage_evm_types::{
@@ -396,6 +396,73 @@ where
     }
 }
 
+impl<T> StateDB<Evm2State> for StateDBWrapper<T>
+where
+    T: StateDBRead,
+{
+    type Error = StorageError;
+
+    fn basic(&self, address: H256) -> Result<Option<evm2::AccountInfo>, Self::Error> {
+        Ok(self.0.read_account(address)?.map(Evm2State::account))
+    }
+
+    fn code_by_hash(&self, code_hash: H256) -> Result<evm2::bytecode::Bytecode, Self::Error> {
+        Ok(self
+            .0
+            .read_code(code_hash)?
+            .map(|code| Evm2State::code(code_hash, code))
+            .unwrap_or_default())
+    }
+
+    fn storage(&self, address: H256, index: H256) -> Result<U256, Self::Error> {
+        self.0.read_storage(address, index)
+    }
+
+    fn block_hash(&self, number: u64) -> Result<H256, Self::Error> {
+        self.0.read_block_hash(number)
+    }
+
+    fn basic_many(
+        &self,
+        addresses: &[H256],
+    ) -> Result<Vec<Option<evm2::AccountInfo>>, Self::Error> {
+        Ok(self
+            .0
+            .read_account_many(addresses)?
+            .into_iter()
+            .map(|raw| raw.map(Evm2State::account))
+            .collect())
+    }
+
+    fn code_by_hash_many(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<evm2::bytecode::Bytecode>, Self::Error> {
+        Ok(self
+            .0
+            .read_code_many(code_hashes)?
+            .into_iter()
+            .zip(code_hashes)
+            .map(|(code, hash)| {
+                code.map(|code| Evm2State::code(*hash, code))
+                    .unwrap_or_default()
+            })
+            .collect())
+    }
+
+    fn storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Self::Error> {
+        self.0.read_storage_many(keys)
+    }
+
+    fn supports_batched_reads(&self) -> bool {
+        self.0.supports_batched_reads()
+    }
+
+    fn storage_slots(&self, address: H256) -> Result<Option<Vec<(H256, U256)>>, Self::Error> {
+        self.0.read_storage_slots(address)
+    }
+}
+
 impl<T> EvmStorageWrite for StateDBWrapper<T>
 where
     T: StateDBWrite + StateDBRead,
@@ -498,6 +565,7 @@ pub trait StateDBProvider: Send + Sync + 'static {
 #[cfg(test)]
 mod analyzed_code_cache_tests {
     use super::*;
+    use crate::interface::RevmState;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -550,8 +618,8 @@ mod analyzed_code_cache_tests {
             ..Default::default()
         };
         let db = StateDBWrapper(reader);
-        let first = db.code_by_hash(h).unwrap();
-        let second = db.code_by_hash(h).unwrap();
+        let first = StateDB::<RevmState>::code_by_hash(&db, h).unwrap();
+        let second = StateDB::<RevmState>::code_by_hash(&db, h).unwrap();
         assert_eq!(first, Bytecode::new_raw(code.0.clone().into()));
         assert_eq!(first, second);
         assert!(first.legacy_jump_table().unwrap().is_valid(4));
@@ -563,8 +631,14 @@ mod analyzed_code_cache_tests {
     fn missing_code_is_empty_and_not_remembered() {
         let h = hash(2);
         let db = StateDBWrapper(CodeOnly::default());
-        assert_eq!(db.code_by_hash(h).unwrap(), Bytecode::default());
-        assert_eq!(db.code_by_hash(h).unwrap(), Bytecode::default());
+        assert_eq!(
+            StateDB::<RevmState>::code_by_hash(&db, h).unwrap(),
+            Bytecode::default()
+        );
+        assert_eq!(
+            StateDB::<RevmState>::code_by_hash(&db, h).unwrap(),
+            Bytecode::default()
+        );
         assert_eq!(db.0.reads.load(Ordering::Relaxed), 2);
     }
 
@@ -579,8 +653,8 @@ mod analyzed_code_cache_tests {
         };
         let db = StateDBWrapper(reader);
         // Warm only `a`, then ask for a mixed batch with a duplicate.
-        db.code_by_hash(a).unwrap();
-        let batch = db.code_by_hash_many(&[b, a, missing, b]).unwrap();
+        StateDB::<RevmState>::code_by_hash(&db, a).unwrap();
+        let batch = StateDB::<RevmState>::code_by_hash_many(&db, &[b, a, missing, b]).unwrap();
         assert_eq!(
             batch,
             vec![
@@ -591,7 +665,7 @@ mod analyzed_code_cache_tests {
             ]
         );
         let reads = db.0.reads.load(Ordering::Relaxed);
-        db.code_by_hash(b).unwrap();
+        StateDB::<RevmState>::code_by_hash(&db, b).unwrap();
         let expected_reads = if cache_enabled() { reads } else { reads + 1 };
         assert_eq!(db.0.reads.load(Ordering::Relaxed), expected_reads);
     }

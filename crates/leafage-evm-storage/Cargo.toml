@@ -12,6 +12,7 @@ exclude.workspace = true
 thiserror.workspace = true
 leafage-evm-types.workspace = true
 revm.workspace = true
+evm2.workspace = true
 auto_impl.workspace = true
 tracing.workspace = true
 tokio.workspace = true

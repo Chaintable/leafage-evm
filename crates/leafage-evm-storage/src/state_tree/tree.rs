@@ -111,7 +111,7 @@ impl<DB, T: StateTypes> StateTree<DB, T> {
     }
 }
 
-impl<DB> StateTree<DB>
+impl<DB, T: StateTypes> StateTree<DB, T>
 where
     DB: StateDBProvider,
 {
@@ -470,7 +470,10 @@ mod tests {
         }
     }
 
-    fn open_test_tree(label: &str, depth_limit: usize) -> (StateTree<MultiStorage>, PathBuf) {
+    fn open_test_tree<T: StateTypes>(
+        label: &str,
+        depth_limit: usize,
+    ) -> (StateTree<MultiStorage, T>, PathBuf) {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -522,6 +525,73 @@ mod tests {
     }
 
     #[test]
+    fn evm2_reads_native_types_from_layers_and_db() {
+        use crate::interface::{Evm2State, EvmStorageWrapper};
+        use alloy::primitives::keccak256;
+        use evm2::evm::DatabaseRef as _;
+        use leafage_evm_types::{Address, Bytes, NewAccount, NewCode};
+
+        let (tree, db_path) = open_test_tree::<Evm2State>("evm2-reads", 1);
+        let address = Address::repeat_byte(0x11);
+        let code = Bytes::from(vec![0x60, 0x04, 0x56, 0xfe, 0x5b, 0x00]);
+        let code_hash = keccak256(&code);
+        let mut diff = single_slot_diff(
+            keccak256(address),
+            keccak256(U256::from(1).to_be_bytes::<32>()),
+            9,
+        );
+        diff.new_accounts = vec![NewAccount {
+            address: keccak256(address),
+            balance: U256::from(7),
+            nonce: 3,
+            code_hash,
+        }];
+        diff.new_codes = vec![NewCode {
+            code_hash,
+            code: code.clone(),
+        }];
+        tree.update_block(block_info(1, hash(0xa1), hash(0xa0)), diff)
+            .unwrap();
+
+        let check = |tree: &StateTree<MultiStorage, Evm2State>| {
+            let state = tree
+                .state_at(BlockId::Number(BlockNumberOrTag::Latest))
+                .unwrap()
+                .unwrap();
+            let db = EvmStorageWrapper::new(state);
+            let account = db.get_account(&address).unwrap().unwrap();
+            assert_eq!(account.balance, U256::from(7));
+            assert_eq!(account.nonce, 3);
+            assert_eq!(account.code_hash, code_hash);
+            let read = db.get_code_by_hash(&code_hash).unwrap();
+            assert_eq!(read.original_bytes(), code);
+            assert_eq!(
+                db.get_storage(&address, &U256::from(1)).unwrap(),
+                U256::from(9)
+            );
+            assert!(db
+                .get_account(&Address::repeat_byte(0x22))
+                .unwrap()
+                .is_none());
+        };
+        // Block 1 is still a diff layer.
+        check(&tree);
+
+        // With a depth of one, two more blocks push block 1 into the db.
+        for (number, parent) in [(2, 0xa1), (3, 0xa2)] {
+            tree.update_block(
+                block_info(number, hash(0xa0 + number as u8), hash(parent)),
+                BlockStorageDiff::default(),
+            )
+            .unwrap();
+        }
+        check(&tree);
+
+        drop(tree);
+        let _ = std::fs::remove_dir_all(&db_path);
+    }
+
+    #[test]
     fn update_block_builds_one_post_cap_view_shared_by_all_reads() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -544,7 +614,8 @@ mod tests {
         .update_block(genesis, BlockStorageDiff::default())
         .unwrap();
 
-        let tree = StateTree::new(db, StateTreeConfig::new(2, 100, 100, 100, true)).unwrap();
+        let tree: StateTree<_> =
+            StateTree::new(db, StateTreeConfig::new(2, 100, 100, 100, true)).unwrap();
         tree.update_block(
             block_info(1, hash(0xa1), hash(0xa0)),
             BlockStorageDiff::default(),
