@@ -28,7 +28,10 @@ type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, NoneEvmCustomConfig>;
 const APERTUM_SHANGHAI_TIMESTAMP: u64 = 1_709_740_800;
 const APERTUM_CANCUN_TIMESTAMP: u64 = 1_734_368_400;
 
-fn cfg_for_block(cfg: &CfgEnv<MainnetSpecId>, block_env: &BlockEnv) -> CfgEnv<MainnetSpecId> {
+pub(super) fn cfg_for_block(
+    cfg: &CfgEnv<MainnetSpecId>,
+    block_env: &BlockEnv,
+) -> CfgEnv<MainnetSpecId> {
     if cfg.chain_id != APERTUM_CHAIN_ID {
         return cfg.clone();
     }

@@ -351,7 +351,7 @@ pub struct Command {
     forward_read_precompiles: bool,
 
     /// Upstream RPC of the chain serving full block bodies. Enables
-    /// `trace_debankBlock` on BSC, Ethereum and Arc mainnet archive nodes, which
+    /// `trace_debankBlock` on BSC, Ethereum, Arc and Apertum mainnet archive nodes, which
     /// replays a block on the archive state to regenerate its pipeline traces
     /// and events.
     #[arg(long, value_name = "URL")]
