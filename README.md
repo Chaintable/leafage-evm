@@ -98,7 +98,7 @@ Any EVM-compatible chain can potentially be supported. The following chains are 
 | `getBlockById` | Get block by hash |
 | `blockIsValid` | Validate block |
 
-> **Note**: Block query methods (`eth_getBlockByNumber`, `eth_getBlockByHash`, `getLatestBlock`, `getBlockByHeight`, `getBlockById`) return **header only** - `transactions` and `uncles` are always empty. leafage-evm does not store transaction data.
+> **Note**: `eth_getBlockByNumber` and `eth_getBlockByHash` return the stored transaction-hash list. Their `full` argument is ignored, so the transactions are not expanded into transaction objects. Leafage does not store signed transaction bodies. DeBank block query methods return the block header only.
 
 ### pre_*
 
@@ -141,7 +141,7 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--db-path` | - | Database path (required) |
 | `--listen-addr` | 0.0.0.0:8545 | RPC listen address |
 | `--rpc-addr` | - | Geth RPC address (for HTTP mode state updates) |
-| `--evm-type` | mainnet | EVM type: mainnet/hyper/op/celo/bsc/cosmos |
+| `--evm-type` | mainnet | EVM type: mainnet/apertum/hyper/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | Chain ID |
 | `--db-type` | rocksdb | Database type: rocksdb/mdbx |
 | `--db-cache` | 2048 | Database cache size (MB) |
@@ -160,6 +160,16 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--forward-read-precompiles` | false | `hyper` only: resolve HyperEVM's HyperCore read precompiles (`0x800..=0x814`) through `--upstream-url` instead of treating them as empty accounts |
 
 For HyperEVM, use `--evm-type=hyper --chain-cfg=999`. Add `--upstream-url` and `--forward-read-precompiles` to resolve the chain's HyperCore read precompiles (`0x800..=0x814`) during `eth_call`, `estimateGas`, `simulateTransactions` and the `pre_*` traces; the state behind them lives in HyperCore and never reaches the EVM archive, so the upstream is always queried at its latest block and forwarded reads in historical simulations are approximate.
+
+For Apertum mainnet, use `--evm-type=apertum --chain-cfg=2786`. Leafage follows Apertum's timestamp-based hardfork schedule; `--spec-id` overrides are not supported.
+
+To expose Prometheus metrics for the read node, set `--prometheus-addr=0.0.0.0:9261` and publish port `9261` from the container. Prometheus scrapes `http://<node-host>:9261/metrics`; metrics include the `chain_id="2786"` label. Metrics are disabled when `--prometheus-addr` is omitted.
+
+Apertum's S3-backed `trace_transaction` API uses the shared `leafage_rpc_call_time` and `leafage_rpc_call_status` metrics for request latency and outcome. Trace logs include transaction/block identifiers and S3 or artifact-validation failures.
+
+Apertum also serves the top-level `trace_transaction` API. It uses `--rpc-addr` to locate the transaction, then reads the gzipped Pipeline block file from `outer_bucket_name` in `--kafka-s3-config` at `<s3_chain_id>/<version>/<blockHash>` (`version` is omitted when empty). Configure `s3_chain_id` as `2786`; the AWS SDK credential chain must have read access to that bucket. This API reads the stored transaction traces and does not require Leafage archive mode. Suicide actions retain Parity fields and include generic aliases needed by the existing Nodectl S3 verifier.
+
+Apertum archive `trace_debankBlock` uses the shared historical replay flow with `--trace-block-rpc=<writer EVM RPC>` and archive storage. It regenerates outputs from the parent state instead of returning stored S3 artifacts. The Apertum replay path implements NativeMinter, FeeManager, RewardManager, and Warp stateful precompiles, including their activation, gas, storage, event, and Warp predicate behavior.
 
 For Cosmos chains, configure additional native precompile addresses with:
 

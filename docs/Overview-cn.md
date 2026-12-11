@@ -297,7 +297,7 @@ leafage-evm 通过 `--evm-type` 参数支持多条 EVM 兼容链：
 | `eth_getStorageAt` | 存储槽值 |
 | `eth_getTransactionCount` | 账户 nonce |
 | `eth_blockNumber` | 最新区块号 |
-| `eth_getBlockByNumber` / `eth_getBlockByHash` | 仅返回区块头（无交易体） |
+| `eth_getBlockByNumber` / `eth_getBlockByHash` | 返回区块头和已存储的交易哈希；`full` 不会展开为交易对象 |
 | `eth_chainId` | 链 ID |
 | `eth_baseFee` | 当前 base fee |
 

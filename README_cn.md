@@ -97,7 +97,7 @@ leafage-evm 是一个基于 [alloy](https://github.com/alloy-rs/alloy) 和 [revm
 | `getBlockById` | 按哈希获取区块 |
 | `blockIsValid` | 校验区块有效性 |
 
-> **注意**：区块查询方法（`eth_getBlockByNumber`、`eth_getBlockByHash`、`getLatestBlock`、`getBlockByHeight`、`getBlockById`）**仅返回 header**，`transactions` 和 `uncles` 始终为空。leafage-evm 不存储交易数据。
+> **注意**：`eth_getBlockByNumber` 和 `eth_getBlockByHash` 返回区块中已存储的交易哈希列表。它们的 `full` 参数目前会被忽略，因此不会将哈希展开为完整交易对象。leafage-evm 不存储已签名的交易体。DeBank 区块查询方法仅返回区块头。
 
 ### pre_*
 
@@ -140,7 +140,7 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--db-path` | - | 数据库路径（必需） |
 | `--listen-addr` | 0.0.0.0:8545 | RPC 监听地址 |
 | `--rpc-addr` | - | Geth RPC 地址（用于 HTTP 模式状态更新） |
-| `--evm-type` | mainnet | EVM 类型：mainnet/op/celo/bsc/cosmos |
+| `--evm-type` | mainnet | EVM 类型：mainnet/apertum/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | 链 ID |
 | `--db-type` | rocksdb | 数据库类型：rocksdb/mdbx |
 | `--db-cache` | 2048 | 数据库缓存大小（MB） |
@@ -155,6 +155,12 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--iterator-timeout-secs` | 0 | 归档模式迭代器超时（0 = 禁用） |
 | `--historical-rpc` | - | 历史 RPC 端点，用于无法获取 block diff 的区块（如 OP pre-bedrock） |
 | `--historical-height` | - | 历史 RPC 转发的分叉高度阈值 |
+
+Apertum 主网使用 `--evm-type=apertum --chain-cfg=2786`。Leafage 按 Apertum 的时间戳分叉表选择执行规则，不支持通过 `--spec-id` 固定覆盖分叉。
+
+读节点 Prometheus 监控使用 `--prometheus-addr=0.0.0.0:9261`，并在容器中发布 `9261` 端口。Prometheus 抓取地址为 `http://<节点主机>:9261/metrics`；指标带有 `chain_id="2786"` 标签。省略 `--prometheus-addr` 时不会启动 metrics 服务。
+
+Apertum 的 S3 trace RPC 使用共享的 `leafage_rpc_call_time` 和 `leafage_rpc_call_status` 指标记录 RPC 耗时和结果。trace 日志包含交易/区块标识，并记录 S3 读取或产物校验失败。
 
 Cosmos 链可配置额外的原生预编译地址：
 

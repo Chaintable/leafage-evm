@@ -10,7 +10,7 @@
 
 use alloy::primitives::{Address, Bloom, Bytes, B256, B64, U256, U64};
 use md5::{Digest as _, Md5};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,14 +23,20 @@ pub struct DebankBlockOutput {
     pub validation_hash: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct BlockFile {
     pub block: PipelineBlock,
+    #[serde(default)]
     pub txs: Vec<PipelineTransaction>,
+    #[serde(default)]
     pub events: Vec<PipelineEvent>,
+    #[serde(default)]
     pub traces: Vec<PipelineTrace>,
+    #[serde(default)]
     pub error_events: Vec<PipelineEvent>,
+    #[serde(default)]
     pub error_traces: Vec<PipelineTrace>,
+    #[serde(default)]
     pub storage_contracts: Vec<String>,
 }
 
@@ -46,7 +52,8 @@ impl BlockFile {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct PipelineBlock {
     pub id: String,
     pub height: u64,
@@ -59,7 +66,7 @@ pub struct PipelineBlock {
     pub process_start_timestamp: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PipelineTransaction {
     pub id: String,
     pub from_addr: String,
@@ -76,7 +83,7 @@ pub struct PipelineTransaction {
     pub value: U256,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PipelineEvent {
     pub id: String,
     pub contract_id: String,
@@ -89,7 +96,7 @@ pub struct PipelineEvent {
     pub idx: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PipelineTrace {
     pub id: String,
     pub from_addr: String,
@@ -108,13 +115,15 @@ pub struct PipelineTrace {
     pub self_storage_change: bool,
     pub storage_change: bool,
     pub subtraces: i64,
+    #[serde(default)]
     pub trace_address: Vec<i64>,
+    #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
 }
 
 /// `ptypes.Header`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineHeader {
     pub number: U256,
@@ -144,6 +153,7 @@ pub struct PipelineHeader {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_beacon_block_root: Option<B256>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "requestsRoot")]
     pub requests_hash: Option<B256>,
 }
 

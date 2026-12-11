@@ -9,6 +9,7 @@ use crate::utils::{
 };
 use crate::warm::Warmup;
 use anyhow::{anyhow, bail, Result};
+use aws_sdk_s3::config::timeout::TimeoutConfig;
 use clap::Parser;
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
 use leafage_evm_chains::arc::{ArcChainConfig, ARC_MAINNET_CHAIN_ID};
@@ -49,6 +50,7 @@ pub struct Command {
         long,
         value_parser = [
             "mainnet",
+            "apertum",
             "hyper",
             "zksync",
             "arc",
@@ -349,7 +351,7 @@ pub struct Command {
     forward_read_precompiles: bool,
 
     /// Upstream RPC of the chain serving full block bodies. Enables
-    /// `trace_debankBlock` on BSC, Ethereum and Arc mainnet archive nodes, which
+    /// `trace_debankBlock` on BSC, Ethereum, Arc and Apertum mainnet archive nodes, which
     /// replays a block on the archive state to regenerate its pipeline traces
     /// and events.
     #[arg(long, value_name = "URL")]
@@ -656,6 +658,27 @@ impl Command {
             bail!("--forward-read-precompiles is only supported with --evm-type=hyper");
         }
         match evm_type.as_str() {
+            "apertum" => {
+                const APERTUM_CHAIN_ID: u64 = 2786;
+                if chain_id != APERTUM_CHAIN_ID {
+                    bail!(
+                        "apertum evm-type only supports --chain-cfg {APERTUM_CHAIN_ID}, got {chain_id}"
+                    );
+                }
+                if self.spec_id != u8::MAX {
+                    bail!(
+                        "apertum follows its on-chain hardfork schedule; --spec-id is not supported"
+                    );
+                }
+                let mut chain_cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+                chain_cfg.disable_balance_check = true;
+                chain_cfg.disable_eip3607 = true;
+                chain_cfg.disable_block_gas_limit = true;
+                chain_cfg.disable_base_fee = true;
+                chain_cfg.chain_id = chain_id;
+                chain_cfg.tx_gas_limit_cap = Some(gas_cap);
+                Ok(MultiChainCfgEnv::Mainnet(chain_cfg))
+            }
             "mainnet" => {
                 let spec = resolve_mainnet_spec(self.spec_id, MainnetSpecId::OSAKA, "mainnet")?;
                 let mut chain_cfg = CfgEnv::new_with_spec(spec);
@@ -1174,6 +1197,43 @@ impl Command {
             .with_state_read_concurrency(self.state_read_concurrency)
             .with_multicall_parallelism(self.multicall_parallelism);
 
+        if self.evm_type == "apertum" {
+            let trace_s3_config = self
+                .kafka_s3_config
+                .as_ref()
+                .filter(|config| !config.outer_bucket_name.is_empty());
+            let (s3_client, s3_bucket, s3_nodex_bucket, s3_chain_id, version) =
+                if let Some(config) = trace_s3_config {
+                    let aws_config = aws_config::from_env()
+                        .timeout_config(
+                            TimeoutConfig::builder()
+                                .operation_timeout(std::time::Duration::from_secs(
+                                    config.s3_read_timeout_secs.get(),
+                                ))
+                                .build(),
+                        )
+                        .load()
+                        .await;
+                    (
+                        Some(aws_sdk_s3::Client::new(&aws_config)),
+                        Some(config.outer_bucket_name.clone()),
+                        (!config.bucket_name.is_empty()).then(|| config.bucket_name.clone()),
+                        config.s3_chain_id.clone(),
+                        config.version.clone(),
+                    )
+                } else {
+                    (None, None, None, String::new(), String::new())
+                };
+            rpc_builder = rpc_builder.with_trace_transaction_config(
+                self.rpc_addr.clone(),
+                s3_client,
+                s3_bucket,
+                s3_nodex_bucket,
+                s3_chain_id,
+                version,
+            )?;
+        }
+
         #[cfg(target_os = "linux")]
         {
             rpc_builder = rpc_builder.with_interceptor_cfg(self.interceptor_config.clone());
@@ -1334,6 +1394,26 @@ mod chain_config_tests {
             panic!("expected OP configuration")
         };
         cfg
+    }
+
+    #[test]
+    fn apertum_selects_chain_scheduled_evm_rules() {
+        let parse = |args: &[&str]| {
+            Command::try_parse_from(
+                ["standalone", "--db-path=/unused", "--evm-type=apertum"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap()
+            .build_chain_cfg_env()
+        };
+        let MultiChainCfgEnv::Mainnet(cfg) = parse(&["--chain-cfg=2786"]).unwrap() else {
+            panic!("expected mainnet-compatible EVM configuration");
+        };
+        assert_eq!(cfg.chain_id, 2786);
+        assert_eq!(cfg.spec, MainnetSpecId::CANCUN);
+        assert!(parse(&["--chain-cfg=1"]).is_err());
+        assert!(parse(&["--chain-cfg=2786", "--spec-id=17"]).is_err());
     }
 
     #[test]
