@@ -35,6 +35,31 @@ pub fn block_env_from_block<T>(block: &Block<T>) -> BlockEnv {
     }
 }
 
+pub fn block_env_from_block<T>(block: &Block<T>) -> BlockEnv {
+    BlockEnv {
+        number: U256::from(block.header.number),
+        beneficiary: block.header.beneficiary,
+        timestamp: U256::from(block.header.timestamp),
+        difficulty: block.header.difficulty,
+        basefee: block.header.base_fee_per_gas.unwrap_or_default(),
+        gas_limit: block.header.gas_limit,
+        prevrandao: if block.header.difficulty.is_zero() {
+            Some(block.header.mix_hash)
+        } else {
+            Some(H256::ZERO)
+        },
+        blob_excess_gas_and_price: block.header.excess_blob_gas.or(Some(0)).map(|excess_gas| {
+            let blob_gasprice =
+                alloy::eips::eip7840::BlobParams::cancun().calc_blob_fee(excess_gas);
+            BlobExcessGasAndPrice {
+                excess_blob_gas: excess_gas,
+                blob_gasprice,
+            }
+        }),
+        slot_num: Default::default(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebankOutPut {
     pub header: HeaderInfo,
