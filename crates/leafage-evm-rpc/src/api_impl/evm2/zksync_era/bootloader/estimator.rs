@@ -1,6 +1,6 @@
+use crate::api_impl::evm2::types::ExecutionResult;
+use evm2::evm::DynDatabase;
 use primitive_types::U256;
-use revm::context::result::ExecutionResult;
-use revm::DatabaseRef;
 use tokio_util::sync::CancellationToken;
 
 use super::constants::MAX_L2_TX_GAS_LIMIT;
@@ -10,7 +10,7 @@ use super::pubdata::derive_overhead;
 use super::types::TransactionData;
 
 pub struct GasEstimator<'a, DB> {
-    db: &'a DB,
+    db: &'a mut DB,
     tx: TransactionData,
     env: BootloaderEnv,
     gas_per_pubdata_byte: u64,
@@ -19,9 +19,9 @@ pub struct GasEstimator<'a, DB> {
     cancel_token: CancellationToken,
 }
 
-impl<'a, DB: DatabaseRef> GasEstimator<'a, DB> {
+impl<'a, DB: DynDatabase> GasEstimator<'a, DB> {
     pub fn new(
-        db: &'a DB,
+        db: &'a mut DB,
         tx: TransactionData,
         env: BootloaderEnv,
         gas_per_pubdata_byte: u64,
@@ -44,12 +44,15 @@ impl<'a, DB: DatabaseRef> GasEstimator<'a, DB> {
         derive_overhead(self.tx.encoding_len()) as u64
     }
 
-    fn unadjusted_step(&self, forced_gas_limit: u64) -> Result<BootloaderExecutionOutput, String> {
+    fn unadjusted_step(
+        &mut self,
+        forced_gas_limit: u64,
+    ) -> Result<BootloaderExecutionOutput, String> {
         let mut tx = self.tx.clone();
         tx.gas_limit = U256::from(forced_gas_limit);
 
         execute_bootloader(
-            self.db,
+            &mut *self.db,
             &tx,
             &self.env,
             forced_gas_limit,
@@ -58,12 +61,12 @@ impl<'a, DB: DatabaseRef> GasEstimator<'a, DB> {
         .map_err(|e| format!("Bootloader execution error: {:?}", e))
     }
 
-    pub fn step(&self, tx_gas_limit: u64) -> Result<BootloaderExecutionOutput, String> {
+    pub fn step(&mut self, tx_gas_limit: u64) -> Result<BootloaderExecutionOutput, String> {
         let gas_with_overhead = (tx_gas_limit + self.tx_overhead()).min(MAX_L2_TX_GAS_LIMIT);
         self.unadjusted_step(gas_with_overhead)
     }
 
-    pub fn estimate(&self) -> Result<u64, String> {
+    pub fn estimate(&mut self) -> Result<u64, String> {
         // Step 1: Initial estimate with max gas limit
         let initial_output = self.unadjusted_step(MAX_L2_TX_GAS_LIMIT)?;
 

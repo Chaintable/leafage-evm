@@ -15,20 +15,18 @@
 use super::debank::combine_error_message;
 use super::utils;
 use crate::api::{BlockxApiServer, DebankApiClient};
-use crate::api_impl::core::{
-    Api, ApiCore, EvmExecutor, GetHaltReason, GetTransactionError, ToJsonRpcError,
-};
+use crate::api_impl::evm2::core::{Api, ApiCore};
 use crate::error::{internal_rpc_err, invalid_params_rpc_err};
+use evm2::evm::DatabaseRef as _;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::http_client::HttpClient;
-use leafage_evm_storage::{BlockIndex, EvmStorageRead};
+use leafage_evm_storage::{BlockIndex, Evm2State, EvmStorageRead};
 use leafage_evm_types::{
     Address, BlockId, BlockNumberOrTag, BlockType, BsrbContext, BsrbOutcome, BsrbRead, BsrbRequest,
     BsrbResponse, Bytes, DebankBlockContext, DebankErrorCode, JsonStorageKey, H256,
     KECCAK256_EMPTY, U256,
 };
 use metrics::{counter, histogram};
-use revm::database::DatabaseRef;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -75,10 +73,7 @@ fn block_context(context: &BsrbContext) -> DebankBlockContext {
 impl<C> Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead + BlockIndex,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State> + BlockIndex,
 {
     /// Blocking part: one `state_at`, then batched, deduplicated reads.
     /// A failed batched read degrades to the scalar path so errors stay
@@ -156,7 +151,7 @@ where
             .map(|(address, slot)| (*address, U256::from_be_bytes((*slot).into())))
             .collect();
         let storage_results: Vec<Result<U256, ItemError>> =
-            match state.storage_many_ref(&storage_index_keys) {
+            match state.get_storages(&storage_index_keys) {
                 Ok(values) => values.into_iter().map(Ok).collect(),
                 // The batched read failed as a whole; re-read each key on
                 // the scalar path so failures are attributed per item with
@@ -165,7 +160,7 @@ where
                     .iter()
                     .map(|(address, slot)| {
                         state
-                            .storage_ref(address.0.into(), U256::from_be_bytes((*slot).into()))
+                            .get_storage(address, &U256::from_be_bytes((*slot).into()))
                             .map_err(|e| ItemError {
                                 code: DebankErrorCode::DataBaseFailed as i32,
                                 message: format!(
@@ -181,12 +176,12 @@ where
 
         // Account infos, then deduplicated code fetches by code hash.
         let stage_start = Instant::now();
-        let account_results = match state.basic_many_ref(&account_addresses) {
+        let account_results = match state.get_accounts(&account_addresses) {
             Ok(values) => values.into_iter().map(Ok).collect::<Vec<_>>(),
             Err(_) => account_addresses
                 .iter()
                 .map(|address| {
-                    state.basic_ref(address.0.into()).map_err(|e| ItemError {
+                    state.get_account(address).map_err(|e| ItemError {
                         code: DebankErrorCode::DataBaseFailed as i32,
                         message: e.to_string(),
                     })
@@ -215,12 +210,12 @@ where
                 }
             }
         }
-        let code_hash_results = match state.code_by_hash_many_ref(&code_hashes) {
+        let code_hash_results = match state.get_codes_by_hash(&code_hashes) {
             Ok(values) => values.into_iter().map(Ok).collect::<Vec<_>>(),
             Err(_) => code_hashes
                 .iter()
                 .map(|hash| {
-                    state.code_by_hash_ref(*hash).map_err(|e| ItemError {
+                    state.get_code_by_hash(hash).map_err(|e| ItemError {
                         code: DebankErrorCode::DataBaseFailed as i32,
                         message: e.to_string(),
                     })
@@ -251,7 +246,7 @@ where
                     return Ok(Bytes::new());
                 }
                 match &code_hash_results[code_hash_slots[&account.code_hash]] {
-                    Ok(code) => Ok(code.original_bytes().0.clone().into()),
+                    Ok(code) => Ok(code.original_bytes()),
                     Err(err) => Err(err.clone()),
                 }
             })
@@ -497,10 +492,7 @@ async fn historical_item(
 impl<C> BlockxApiServer for Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead + BlockIndex,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State> + BlockIndex,
 {
     async fn state_read_batch(&self, payload: Bytes) -> RpcResult<Bytes> {
         // Strict binary decoding doubles as request validation: version,

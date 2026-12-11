@@ -1,11 +1,10 @@
 #![allow(dead_code)]
 
+use crate::api_impl::evm2::types::{ExecutionResult, HaltReason, Output, ResultGas, SuccessReason};
 use alloy::primitives::Bytes;
+use evm2::evm::DynDatabase;
+use evm2::interpreter::InstrStop;
 use primitive_types::{H160, U256};
-use revm::context::result::{
-    EVMError, ExecutionResult, HaltReason, InvalidTransaction, Output, ResultGas, SuccessReason,
-};
-use revm::DatabaseRef;
 use zksync_vm2::interface::{CallframeInterface, HeapId, StateInterface, Tracer};
 use zksync_vm2::{ExecutionEnd, FatPointer, Program, Settings, VirtualMachine};
 
@@ -14,11 +13,11 @@ use super::constants::*;
 use super::hook::VmHook;
 use super::layout::{self, BootloaderEnv};
 use super::types::TransactionData;
-use crate::api_impl::zksync_era::executor::EraStorageWorld;
+use crate::api_impl::evm2::zksync_era::executor::EraStorageWorld;
 
 #[derive(Debug)]
 pub struct BootloaderExecutionOutput {
-    pub result: ExecutionResult<HaltReason>,
+    pub result: ExecutionResult,
     pub computational_gas_used: u64,
     pub pubdata_published: u64,
     pub gas_refunded: u64,
@@ -76,13 +75,13 @@ pub fn compute_refund(
     }
 }
 
-pub fn execute_bootloader<DB: DatabaseRef>(
+pub fn execute_bootloader<DB: DynDatabase>(
     db: DB,
     tx: &TransactionData,
     env: &BootloaderEnv,
     gas_limit: u64,
     settlement_layer: u64,
-) -> Result<BootloaderExecutionOutput, EVMError<DB::Error, InvalidTransaction>> {
+) -> Result<BootloaderExecutionOutput, String> {
     let mut world = EraStorageWorld::new(db);
     world.set_expected_caller(tx.from);
 
@@ -126,7 +125,7 @@ pub fn execute_bootloader<DB: DatabaseRef>(
     vm.manually_decommit(&mut world, &mut tracer, bootloader_hash);
 
     let mut account_validation_split: Option<(u32, u32)> = None;
-    let mut last_tx_result: Option<ExecutionResult<HaltReason>> = None;
+    let mut last_tx_result: Option<ExecutionResult> = None;
     let mut gas_refunded: u64 = 0;
 
     let execution_result = loop {
@@ -250,14 +249,14 @@ pub fn execute_bootloader<DB: DatabaseRef>(
             }
             ExecutionEnd::Panicked => {
                 break ExecutionResult::Halt {
-                    reason: HaltReason::OpcodeNotFound,
+                    reason: HaltReason(InstrStop::OpcodeNotFound),
                     gas: ResultGas::default().with_total_gas_spent(gas_limit),
                     logs: vec![],
                 };
             }
             ExecutionEnd::StoppedByTracer => {
                 break ExecutionResult::Halt {
-                    reason: HaltReason::PrecompileError,
+                    reason: HaltReason(InstrStop::PrecompileError),
                     gas: ResultGas::default().with_total_gas_spent(gas_limit),
                     logs: vec![],
                 };

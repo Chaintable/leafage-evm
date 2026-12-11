@@ -1,19 +1,19 @@
 use crate::api::EthApiServer;
-use crate::api_impl::core::{Api, ApiCore, GetHaltReason, GetTransactionError, ToJsonRpcError};
-use crate::api_impl::utils;
+use crate::api_impl::evm2::core::{Api, ApiCore, ToJsonRpcError};
+use crate::api_impl::evm2::types::ExecutionResult;
+use crate::api_impl::evm2::utils::{self, block_env_from_block};
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err, rpc_error_with_code};
 use alloy::rpc::types::state::StateOverride;
 use alloy::sol_types::{decode_revert_reason, SolValue};
+use evm2::evm::{CacheDB, DatabaseRef, DbRef};
 use jsonrpsee::core::RpcResult;
-use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead};
+use leafage_evm_storage::{BlockContext, BlockIndex, Evm2State, EvmStorageRead};
 use leafage_evm_types::{
-    block_env_from_block, calc_next_block_base_fee, Address, BaseFeeParams, Block, BlockId, BlockInfo,
-    BlockNumberOrTag, BlockOverrides, Bytes, CallRequest, DebankErrorCode, Header, JsonStorageKey,
+    calc_next_block_base_fee, Address, BaseFeeParams, Block, BlockId, BlockInfo, BlockNumberOrTag,
+    BlockOverrides, Bytes, CallRequest, DebankErrorCode, Header, JsonStorageKey,
     MultiCallErrorCode, MultiCallResp, MultiCallStats, SingleCallResult, H256, KECCAK256_EMPTY,
     U256,
 };
-use revm::context::result::ExecutionResult;
-use revm::database::{CacheDB, DatabaseRef};
 use serde_json::Value;
 use std::error::Error;
 use std::sync::Arc;
@@ -30,10 +30,7 @@ fn balance_of_account(data: &[u8]) -> Option<Address> {
 impl<C> Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead + BlockIndex,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<C::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State> + BlockIndex,
 {
     fn base_fee_inner(&self, block_id: BlockId) -> RpcResult<u64> {
         let state = self.resolve_state(block_id)?;
@@ -75,7 +72,7 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let mut block_env = block_env_from_block(&block);
-        let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
+        let mut db = CacheDB::new(DbRef::new(self.inner.wrap_storage(state.clone())));
         if let Some(overrides) = block_overrides {
             super::utils::apply_block_overrides(
                 overrides,
@@ -87,16 +84,11 @@ where
         if let Some(state_override) = state_override {
             super::utils::apply_state_overrides(state_override, &mut db)?;
         }
-        let tx = self.inner.create_txn_env(
-            &block,
-            &block_env,
-            request,
-            &db,
-            self.inner.evm_cfg().cfg.chain_id,
-        )?;
+        let mut evm = self.inner.new_evm(block_env, db);
+        let tx = self.inner.create_txn_env(&block, request, &mut evm)?;
         let res = self
             .inner
-            .transact(&block_env, &db, tx)
+            .transact(&mut evm, tx)
             .map_err(|e| e.to_rpc_error())?
             .into();
         match res {
@@ -274,6 +266,9 @@ where
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let state = self.inner.wrap_storage(state.clone());
         let block_env = block_env_from_block(&block);
+        let mut evm = self
+            .inner
+            .new_evm(block_env, CacheDB::new(DbRef::new(state.clone())));
         let mut stats = MultiCallStats {
             block_num: block.header.number,
             block_time: block.header.timestamp,
@@ -320,17 +315,11 @@ where
                     }
                 }
             }
-            let tx = self.inner.create_txn_env(
-                &block,
-                &block_env,
-                request,
-                state.clone(),
-                self.inner.evm_cfg().cfg.chain_id,
-            )?;
+            let tx = self.inner.create_txn_env(&block, request, &mut evm)?;
 
             let mut res: SingleCallResult = self
                 .inner
-                .transact(&block_env, state.clone(), tx)
+                .transact(&mut evm, tx)
                 .map_err(|e| e.to_rpc_error())?
                 .into();
             res.time_cost = start.elapsed().as_secs_f64();
@@ -428,7 +417,7 @@ where
         let state = self.resolve_state(block_number)?;
         let state = self.inner.wrap_storage(state);
         let account = state
-            .basic_ref(address.0.into())
+            .get_account(&address)
             .map_err(|e| database_rpc_err(e.to_string()))?;
         if account.is_none() {
             return Ok(Bytes::new());
@@ -438,9 +427,9 @@ where
                 return Ok(Bytes::new());
             }
             let code = state
-                .code_by_hash_ref(account.code_hash)
+                .get_code_by_hash(&account.code_hash)
                 .map_err(|e| database_rpc_err(e.to_string()))?;
-            Ok(code.original_bytes().0.clone().into())
+            Ok(code.original_bytes())
         }
     }
 
@@ -463,7 +452,7 @@ where
         let state = self.resolve_state(block_number)?;
         let state = self.inner.wrap_storage(state);
         let storage = state
-            .storage_ref(address.0.into(), U256::from_be_bytes(index.into()))
+            .get_storage(&address, &U256::from_be_bytes(index.into()))
             .map_err(|e| {
                 database_rpc_err(format!(
                     "Failed to get storage at {:?} {:?}: {:?}",
@@ -497,7 +486,7 @@ where
         let state = self.resolve_state(block_number)?;
         let state = self.inner.wrap_storage(state);
         let account = state
-            .basic_ref(address.0.into())
+            .get_account(&address)
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let nonce = account.map(|a| a.nonce);
         Ok(U256::from(nonce.unwrap_or_default()))
@@ -526,10 +515,7 @@ where
 impl<C> EthApiServer for Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead + BlockIndex,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<C::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State> + BlockIndex,
 {
     async fn call(
         &self,

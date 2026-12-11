@@ -1,56 +1,19 @@
-use super::{LocalizedTransactionTrace, Log};
+use crate::api_impl::evm2::types::{ExecutionResult, HaltReason};
 use alloy::sol_types::decode_revert_reason;
-use op_revm::OpHaltReason;
-use revm::context::result::{ExecutionResult, HaltReason};
-use serde::{Deserialize, Serialize};
-use std::fmt::Debug;
-
-#[repr(i64)]
-#[derive(Clone, Eq, PartialEq, Debug, Deserialize)]
-pub enum PreErrorCode {
-    UnKnown = 1000,
-    InsufficientBalane = 1001,
-    Reverted = 1002,
-}
+use evm2::interpreter::InstrStop;
+use leafage_evm_types::{Log, PreError, PreErrorCode, PreResult};
 
 impl From<HaltReason> for PreErrorCode {
     fn from(reason: HaltReason) -> Self {
-        match reason {
-            HaltReason::OutOfFunds => PreErrorCode::InsufficientBalane,
+        match reason.0 {
+            InstrStop::OutOfFunds => PreErrorCode::InsufficientBalane,
             _ => PreErrorCode::UnKnown,
         }
     }
 }
 
-impl From<OpHaltReason> for PreErrorCode {
-    fn from(reason: OpHaltReason) -> Self {
-        match reason {
-            OpHaltReason::Base(HaltReason::OutOfFunds) => PreErrorCode::InsufficientBalane,
-            _ => PreErrorCode::UnKnown,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
-pub struct PreError {
-    pub code: i64,
-    pub msg: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
-pub struct PreResult {
-    pub trace: Vec<LocalizedTransactionTrace>,
-    pub logs: Vec<Log>,
-    pub error: PreError,
-    #[serde(rename = "gasUsed")]
-    pub gas_used: u64,
-}
-
-impl<T: Clone + Debug> From<ExecutionResult<T>> for PreResult
-where
-    PreErrorCode: From<T>,
-{
-    fn from(exec_res: ExecutionResult<T>) -> Self {
+impl From<ExecutionResult> for PreResult {
+    fn from(exec_res: ExecutionResult) -> Self {
         match exec_res {
             ExecutionResult::Revert { gas, output, .. } => {
                 let reason = decode_revert_reason(&output).unwrap_or("execution revert".to_string());
