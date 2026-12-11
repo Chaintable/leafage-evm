@@ -8,9 +8,7 @@ use anyhow::{Context, Result};
 use aws_sdk_s3::{config::timeout::TimeoutConfig, Client};
 use futures::stream::StreamExt;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use leafage_evm_storage::{
-    BlockContext, EvmStorageRead, EvmStorageWrite,
-};
+use leafage_evm_storage::{BlockContext, EvmStorageRead, EvmStorageWrite, RevmState, StateTypes};
 use leafage_evm_types::{
     BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, KafkaBlockChangeNotification,
     KafkaBlockContext, H256,
@@ -24,6 +22,7 @@ use rdkafka::{
     ClientConfig, Message, Offset, TopicPartitionList,
 };
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -104,7 +103,7 @@ fn split_chunk<M>(chunk: Vec<KafkaResult<M>>) -> (Vec<M>, ChunkSignal) {
 }
 
 /// [`Updater`] is used to update the snapshot tree to the latest block
-pub struct Updater<Tree> {
+pub struct Updater<Tree, T = RevmState> {
     rpc_client: Option<HttpClient>,
     kafka_s3_cfg: KafkaS3Config,
     state_diff_key: StateDiffKey,
@@ -127,12 +126,14 @@ pub struct Updater<Tree> {
     /// A batch whose newest block is at most this old marks the node as
     /// caught up with the chain head (see [`Updater::start`]).
     catchup_max_lag: Duration,
+    _state: PhantomData<fn() -> T>,
 }
 
-impl<Tree> Updater<Tree>
+impl<Tree, T> Updater<Tree, T>
 where
-    Tree: EvmStorageRead
-        + EvmStorageWrite<Error = <Tree as EvmStorageRead>::Error>
+    T: StateTypes,
+    Tree: EvmStorageRead<T>
+        + EvmStorageWrite<Error = <Tree as EvmStorageRead<T>>::Error>
         + Send
         + Sync
         + 'static,
@@ -181,6 +182,7 @@ where
             bundle_range_size_mib,
             read_from_bundle: AtomicBool::new(read_from_bundle),
             catchup_max_lag,
+            _state: PhantomData,
         })
     }
 
@@ -904,6 +906,7 @@ mod tests {
             bundle_range_size_mib: 32,
             read_from_bundle: AtomicBool::new(false),
             catchup_max_lag: Duration::from_secs(10),
+            _state: PhantomData,
         };
         let messages = vec![OwnedMessage::new(
             Some(gzip(&notification)),
@@ -1034,6 +1037,7 @@ mod tests {
             bundle_range_size_mib: 32,
             read_from_bundle: AtomicBool::new(false),
             catchup_max_lag: Duration::from_secs(10),
+            _state: PhantomData,
         };
         (updater, requests, server)
     }

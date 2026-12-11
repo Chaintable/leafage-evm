@@ -1,5 +1,7 @@
+use crate::api_impl::evm2::core::{ChainCfg, MultiChainCfgEnv as Evm2MultiChainCfgEnv};
 use crate::api_impl::token_collector::TokenCollector;
 use alloy::consensus::BlockHeader;
+use evm2::EvmFeatures;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::http_client::HttpClient;
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
@@ -404,6 +406,74 @@ impl MultiChainCfgEnv {
     }
 }
 
+/// Whether `cfg`'s chain is served by the evm2 entry. A chain's migration
+/// adds it here.
+pub fn runs_on_evm2(_cfg: &MultiChainCfgEnv) -> bool {
+    false
+}
+
+// The node builds revm settings; the evm2 entry takes them converted.
+impl<SpecId> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
+    fn from(cfg: CfgEnv<SpecId>) -> Self {
+        let mut disabled_features = EvmFeatures::empty();
+        disabled_features.set(EvmFeatures::BALANCE_CHECK, cfg.disable_balance_check);
+        disabled_features.set(EvmFeatures::EIP3607, cfg.disable_eip3607);
+        disabled_features.set(
+            EvmFeatures::BLOCK_GAS_LIMIT_CHECK,
+            cfg.disable_block_gas_limit,
+        );
+        disabled_features.set(EvmFeatures::BASE_FEE_CHECK, cfg.disable_base_fee);
+        Self {
+            spec: cfg.spec,
+            chain_id: cfg.chain_id,
+            tx_gas_limit_cap: cfg.tx_gas_limit_cap,
+            disabled_features,
+            max_code_size: cfg.limit_contract_code_size,
+            // revm doubles the code size limit when no initcode limit is set.
+            max_initcode_size: cfg.limit_contract_initcode_size.or_else(|| {
+                cfg.limit_contract_code_size
+                    .map(|size| size.saturating_mul(2))
+            }),
+            max_blobs_per_tx: cfg.max_blobs_per_tx.map(|max| max as usize),
+        }
+    }
+}
+
+// Chains with no evm2 settings yet fail to convert.
+impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
+    type Error = std::io::Error;
+
+    fn try_from(cfg: MultiChainCfgEnv) -> Result<Self, Self::Error> {
+        use MultiChainCfgEnv as Revm;
+        Ok(match cfg {
+            Revm::Mainnet(cfg) => Self::Mainnet(cfg.into()),
+            Revm::Hyper(cfg) => Self::Hyper(cfg.into()),
+            Revm::Zksync(cfg) => Self::Zksync(cfg.into()),
+            Revm::Arc((cfg, custom)) => Self::Arc((cfg.into(), custom)),
+            Revm::Arbitrum((cfg, custom)) => Self::Arbitrum((cfg.into(), custom)),
+            Revm::Op(cfg) => Self::Op(cfg.into()),
+            Revm::Celo(cfg) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("chain {} is not served by the evm2 entry", cfg.chain_id()),
+                ))
+            }
+            Revm::Base(cfg) => Self::Base(cfg.into()),
+            Revm::Bsc(cfg) => Self::Bsc(cfg.into()),
+            Revm::Cosmos((cfg, custom)) => Self::Cosmos((cfg.into(), custom)),
+            Revm::Iotex(cfg) => Self::Iotex(cfg.into()),
+            Revm::Mantle(cfg) => Self::Mantle(cfg.into()),
+            Revm::Monad(cfg) => Self::Monad(cfg.into()),
+            Revm::Moonbeam(cfg) => Self::Moonbeam(cfg.into()),
+            Revm::Polygon(cfg) => Self::Polygon(cfg.into()),
+            Revm::Rsk(cfg) => Self::Rsk(cfg.into()),
+            Revm::Hemi(cfg) => Self::Hemi(cfg.into()),
+            Revm::Tempo(cfg) => Self::Tempo(cfg.into()),
+            Revm::Citrea(cfg) => Self::Citrea(cfg.into()),
+        })
+    }
+}
+
 /// Shared checks for [`EvmExecutor::with_call_executor`] overrides.
 #[cfg(test)]
 pub(crate) mod call_executor_test {
@@ -510,6 +580,52 @@ mod tests {
 
     impl GasFeeHandler for DefaultGasFeeHandler {
         type Tx = TxEnv;
+    }
+
+    /// The node's revm settings carry over to the evm2 version: skipped
+    /// checks, chain id, gas cap, and revm's initcode limit of twice the
+    /// code size limit.
+    #[test]
+    fn chain_cfg_applies_revm_settings() {
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+        cfg.disable_balance_check = true;
+        cfg.disable_base_fee = true;
+        cfg.chain_id = 10;
+        cfg.tx_gas_limit_cap = Some(50_000_000);
+        cfg.limit_contract_code_size = Some(0xc000);
+        let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
+        ChainCfg::from(cfg).apply(&mut version);
+
+        assert!(!version.features.contains(EvmFeatures::BALANCE_CHECK));
+        assert!(!version.features.contains(EvmFeatures::BASE_FEE_CHECK));
+        assert!(version.features.contains(EvmFeatures::EIP3607));
+        assert!(version
+            .features
+            .contains(EvmFeatures::BLOCK_GAS_LIMIT_CHECK));
+        assert_eq!(version.chain_id, 10);
+        assert_eq!(version.tx_gas_limit_cap, 50_000_000);
+        assert_eq!(version.max_code_size, 0xc000);
+        assert_eq!(version.max_initcode_size, 0x18000);
+        assert_eq!(version.max_blobs_per_tx, usize::MAX);
+
+        // Without size limits the spec's own limits stay.
+        let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
+        let spec_version = version;
+        ChainCfg::from(CfgEnv::new_with_spec(MainnetSpecId::OSAKA)).apply(&mut version);
+        assert_eq!(version.max_code_size, spec_version.max_code_size);
+        assert_eq!(version.max_initcode_size, spec_version.max_initcode_size);
+    }
+
+    /// Celo has no evm2 settings yet, so its settings do not convert.
+    #[test]
+    fn celo_settings_do_not_convert_to_evm2() {
+        let cfg = MultiChainCfgEnv::Celo(leafage_evm_chains::celo::CeloCfgEnv::L2(
+            CfgEnv::new_with_spec(OpSpecId::JOVIAN),
+        ));
+        let err = Evm2MultiChainCfgEnv::try_from(cfg).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        let mainnet = MultiChainCfgEnv::Mainnet(CfgEnv::new_with_spec(MainnetSpecId::OSAKA));
+        assert!(Evm2MultiChainCfgEnv::try_from(mainnet).is_ok());
     }
 
     #[test]

@@ -1,11 +1,12 @@
-use crate::api_impl::evm2::core::{is_invalid_transaction, ApiBase, EvmCfg, ToJsonRpcError};
+use crate::api_impl::evm2::core::{
+    is_invalid_transaction, ApiBase, ChainCfg, EvmCfg, ToJsonRpcError,
+};
 use crate::api_impl::token_collector::TokenCollector;
 use crate::error::rpc_error_with_code;
 use alloy::primitives::keccak256;
 use evm2::registry::HandlerError;
 use jsonrpsee::http_client::HttpClient;
-use leafage_evm_types::{Address, CfgEnv, DebankBlock, DebankErrorCode};
-use revm::primitives::hardfork::SpecId as EthSpecId;
+use leafage_evm_types::{Address, DebankBlock, DebankErrorCode};
 use std::str::FromStr;
 
 /// [`ApiImpl`] implements the EthApi trait.
@@ -24,7 +25,7 @@ pub struct ApiImpl<DB, SpecId, CustomCfg> {
 impl<DB, SpecId, CustomCfg> ApiImpl<DB, SpecId, CustomCfg> {
     pub fn new(
         db: DB,
-        cfg: CfgEnv<SpecId>,
+        cfg: ChainCfg<SpecId>,
         custom_cfg: Option<CustomCfg>,
         ovm_address: Option<Address>,
         historical_client: Option<HttpClient>,
@@ -66,7 +67,7 @@ impl<DB, SpecId, CustomCfg> ApiImpl<DB, SpecId, CustomCfg> {
 impl<DB, SpecId, CustomCfg> ApiBase for ApiImpl<DB, SpecId, CustomCfg>
 where
     DB: Sync + Send + 'static,
-    SpecId: Send + Sync + 'static + Into<EthSpecId> + Clone,
+    SpecId: Send + Sync + 'static + Clone,
     CustomCfg: Send + Sync + 'static,
 {
     type DB = DB;
