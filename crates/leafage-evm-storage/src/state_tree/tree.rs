@@ -596,6 +596,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(&db_path);
     }
 
+    /// The evm2 account reads apply the OVM balance and zkSync account rules
+    /// like the revm reads.
+    #[test]
+    fn evm2_account_rules_match_revm() {
+        use crate::interface::{
+            get_era_balance_key, get_era_code_key, get_era_nonce_key, get_ovm_balance_key,
+            Evm2State, EvmStorageWrapper, RevmState, ERA_ACCOUNT_CODE_ADDRESS,
+            ERA_BASE_TOKEN_ADDRESS, ERA_NONCE_HOLDER_ADDRESS,
+        };
+        use alloy::primitives::keccak256;
+        use leafage_evm_types::{Address, Bytes, NewAccount, NewCode};
+        use revm::DatabaseRef as _;
+
+        let plain = Address::repeat_byte(0x11);
+        let era = Address::repeat_byte(0x22);
+        let ovm_only = Address::repeat_byte(0x33);
+        let missing = Address::repeat_byte(0x44);
+        let ovm_contract = keccak256(Address::repeat_byte(0xee));
+        let code = Bytes::from(vec![0x60, 0x00, 0x56]);
+        let code_hash = keccak256(&code);
+        let slot = |contract: Address, key: H256, value: U256| AccountStorageDiff {
+            address: keccak256(contract),
+            diffs: vec![IndexValuePair {
+                index: keccak256(key),
+                value,
+            }],
+        };
+        let mut diff = BlockStorageDiff {
+            new_accounts: vec![NewAccount {
+                address: keccak256(plain),
+                balance: U256::from(5),
+                nonce: 2,
+                code_hash: H256::ZERO,
+            }],
+            new_codes: vec![NewCode {
+                code_hash,
+                code: code.clone(),
+            }],
+            storage_diffs: vec![
+                slot(
+                    ERA_BASE_TOKEN_ADDRESS,
+                    get_era_balance_key(era),
+                    U256::from(70),
+                ),
+                slot(
+                    ERA_NONCE_HOLDER_ADDRESS,
+                    get_era_nonce_key(era),
+                    (U256::from(9) << 128) | U256::from(4),
+                ),
+                slot(
+                    ERA_ACCOUNT_CODE_ADDRESS,
+                    get_era_code_key(era),
+                    U256::from_be_bytes(code_hash.0),
+                ),
+            ],
+            ..Default::default()
+        };
+        for (address, balance) in [(plain, 8u64), (ovm_only, 12)] {
+            diff.storage_diffs.push(AccountStorageDiff {
+                address: ovm_contract,
+                diffs: vec![IndexValuePair {
+                    index: keccak256(get_ovm_balance_key(address)),
+                    value: U256::from(balance),
+                }],
+            });
+        }
+        let (revm_tree, revm_path) = open_test_tree::<RevmState>("rules-revm", 4);
+        let (evm2_tree, evm2_path) = open_test_tree::<Evm2State>("rules-evm2", 4);
+        revm_tree
+            .update_block(block_info(1, hash(0xa1), hash(0xa0)), diff.clone())
+            .unwrap();
+        evm2_tree
+            .update_block(block_info(1, hash(0xa1), hash(0xa0)), diff)
+            .unwrap();
+        let latest = BlockId::Number(BlockNumberOrTag::Latest);
+        let addresses = [plain, era, ovm_only, missing];
+        for (ovm_address, zksync) in [(None, true), (Some(ovm_contract), false)] {
+            let revm = EvmStorageWrapper {
+                db: revm_tree.state_at(latest).unwrap().unwrap(),
+                ovm_address,
+                normalize_state_key: false,
+                zksync,
+            };
+            let evm2 = EvmStorageWrapper {
+                db: evm2_tree.state_at(latest).unwrap().unwrap(),
+                ovm_address,
+                normalize_state_key: false,
+                zksync,
+            };
+            let batch = evm2.get_accounts(&addresses).unwrap();
+            for (address, batched) in addresses.iter().zip(batch) {
+                let expected = revm.basic_ref(*address).unwrap();
+                let got = evm2::evm::DatabaseRef::get_account(&evm2, address).unwrap();
+                let fields = |balance, nonce, code_hash| (balance, nonce, code_hash);
+                let expected = expected.map(|a| fields(a.balance, a.nonce, a.code_hash));
+                let as_fields = |a: Option<evm2::AccountInfo>| {
+                    a.map(|a| fields(a.balance, a.nonce, a.code_hash))
+                };
+                assert_eq!(
+                    as_fields(got.clone()),
+                    expected,
+                    "{address} zksync={zksync}"
+                );
+                assert_eq!(
+                    as_fields(batched),
+                    expected,
+                    "{address} zksync={zksync} batched"
+                );
+                if zksync && *address == era {
+                    assert_eq!(got.unwrap().code.unwrap().original_bytes(), code);
+                }
+            }
+        }
+        drop((revm_tree, evm2_tree));
+        let _ = std::fs::remove_dir_all(&revm_path);
+        let _ = std::fs::remove_dir_all(&evm2_path);
+    }
+
     #[test]
     fn update_block_builds_one_post_cap_view_shared_by_all_reads() {
         let unique = SystemTime::now()
