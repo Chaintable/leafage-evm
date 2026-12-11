@@ -15,6 +15,8 @@ leafage-evm-chains.workspace = true
 revm = { workspace = true, features = ["optional_fee_charge"] }
 op-revm.workspace = true
 revm-inspectors.workspace = true
+evm2.workspace = true
+evm2-inspectors.workspace = true
 jsonrpsee.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
