@@ -38,12 +38,6 @@ struct BlockContextWithOffset {
     block_info: BlockInfo,
 }
 
-const APERTUM_S3_CHAIN_ID: &str = "2786";
-
-fn is_apertum_genesis(s3_chain_id: &str, block_info: &BlockInfo) -> bool {
-    s3_chain_id == APERTUM_S3_CHAIN_ID && block_info.header.number == 0
-}
-
 /// Builds the librdkafka configuration for the updater consumer.
 fn consumer_config(kafka_s3_cfg: &KafkaS3Config) -> ClientConfig {
     let mut config = ClientConfig::new();
@@ -323,12 +317,6 @@ where
             // whether an object was written for this block at all.
             let diff_key = if hash_keyed {
                 Some(block_hash)
-            } else if is_apertum_genesis(&self.kafka_s3_cfg.s3_chain_id, &block_info) {
-                // Genesis has a full StateDiff and no parent to compare. Its
-                // notification may be consumed again after S3 initialization.
-                // Keep this workaround scoped to Apertum; other chains retain
-                // their existing parent-diff behavior.
-                Some(block_info.header.state_root)
             } else {
                 let parent_hash = block_info.header.parent_hash;
                 let parent_block_info =
@@ -1004,7 +992,6 @@ mod tests {
 
     /// An updater over `tree` whose S3 holds `blocks` under their hashes.
     async fn chain_updater(
-        s3_chain_id: &str,
         tree: ChainTree,
         blocks: &[BlockInfo],
         max_diff_depth: usize,
@@ -1015,12 +1002,9 @@ mod tests {
     ) {
         let mut objects = HashMap::new();
         for block in blocks {
+            objects.insert(format!("56/v1/{}/block", block.header.hash), gzip(block));
             objects.insert(
-                format!("{s3_chain_id}/v1/{}/block", block.header.hash),
-                gzip(block),
-            );
-            objects.insert(
-                format!("{s3_chain_id}/v1/{}/stateDiff", block.header.hash),
+                format!("56/v1/{}/stateDiff", block.header.hash),
                 alloy_rlp::encode(BlockStorageDiff::default()),
             );
         }
@@ -1030,7 +1014,7 @@ mod tests {
         let updater = Updater {
             rpc_client: None,
             kafka_s3_cfg: KafkaS3Config {
-                s3_chain_id: s3_chain_id.into(),
+                s3_chain_id: "56".into(),
                 version: "v1".into(),
                 bucket_name: "source".into(),
                 ..Default::default()
@@ -1054,81 +1038,6 @@ mod tests {
         (updater, requests, server)
     }
 
-    #[tokio::test]
-    async fn prepare_update_loads_genesis_diff_without_fetching_a_parent() {
-        let mut genesis = block(0, 1, 0);
-        genesis.header.state_root = genesis.header.hash;
-        let mut child = block(1, 2, 1);
-        child.header.state_root = genesis.header.state_root;
-        let (mut updater, requests, server) = chain_updater(
-            APERTUM_S3_CHAIN_ID,
-            ChainTree::default(),
-            &[genesis.clone(), child.clone()],
-            8,
-        )
-        .await;
-        updater.state_diff_key = StateDiffKey::StateRoot;
-        let blocks = [genesis, child];
-        let notification = KafkaBlockChangeNotification {
-            change_type: 1,
-            new_blocks: blocks
-                .iter()
-                .map(|block| KafkaBlockContext {
-                    hash: block.header.hash,
-                    parent_hash: block.header.parent_hash,
-                    block_number: block.header.number,
-                    timestamp: 0,
-                })
-                .collect(),
-            drop_blocks: vec![],
-        };
-        let messages = [OwnedMessage::new(
-            Some(gzip(&notification)),
-            None,
-            "test".into(),
-            Timestamp::NotAvailable,
-            0,
-            0,
-            None,
-        )];
-        assert_eq!(
-            updater.prepare_update(&messages).await.unwrap(),
-            notification.new_blocks
-        );
-        let contexts = updater.hash_to_blockctx.lock().unwrap();
-        assert_eq!(contexts.len(), 2);
-        // Ordinary no-state-change blocks still use an empty diff linked to
-        // the parent's root; genesis must load its actual object instead.
-        assert_eq!(
-            contexts[&blocks[1].header.hash].block_diff.parent_hash,
-            blocks[0].header.state_root
-        );
-        let requests = requests.lock().unwrap();
-        assert!(requests
-            .iter()
-            .any(|(key, _)| key.ends_with(&format!("{}/stateDiff", blocks[0].header.state_root))));
-        assert!(requests
-            .iter()
-            .all(|(key, _)| !key.contains(&H256::ZERO.to_string())));
-        assert!(requests
-            .iter()
-            .all(|(key, _)| !key.ends_with(&format!("{}/stateDiff", blocks[1].header.hash))));
-        server.abort();
-    }
-
-    #[test]
-    fn genesis_state_diff_workaround_is_apertum_only() {
-        let genesis = block(0, 1, 0);
-        for s3_chain_id in ["1", "56", "999", "42161"] {
-            assert!(
-                !is_apertum_genesis(s3_chain_id, &genesis),
-                "chain {s3_chain_id} must retain its existing genesis handling"
-            );
-        }
-        assert!(is_apertum_genesis(APERTUM_S3_CHAIN_ID, &genesis));
-        assert!(!is_apertum_genesis(APERTUM_S3_CHAIN_ID, &block(1, 2, 1)));
-    }
-
     /// The by-number index named two blocks of an abandoned branch (11 and
     /// 12 below): the canonical block after them brings its branch along.
     #[tokio::test]
@@ -1142,7 +1051,7 @@ mod tests {
         ];
         let (c381, c382, c383) = (block(381, 21, 10), block(382, 22, 21), block(383, 23, 22));
         let (updater, requests, server) =
-            chain_updater("56", tree, &[c381.clone(), c382.clone()], 8).await;
+            chain_updater(tree, &[c381.clone(), c382.clone()], 8).await;
 
         updater
             .update_block_connected(c383.clone(), BlockStorageDiff::default())
@@ -1176,7 +1085,7 @@ mod tests {
         let tree = ChainTree::default();
         *tree.blocks.lock().unwrap() = vec![H256::from([10; 32])];
         let chain = [block(381, 21, 10), block(382, 22, 21), block(383, 23, 22)];
-        let (updater, _, server) = chain_updater("56", tree, &chain, 2).await;
+        let (updater, _, server) = chain_updater(tree, &chain, 2).await;
 
         let err = updater
             .update_block_connected(block(384, 24, 23), BlockStorageDiff::default())
