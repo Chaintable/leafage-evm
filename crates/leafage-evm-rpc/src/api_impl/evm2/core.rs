@@ -1,0 +1,634 @@
+use crate::api_impl::token_collector::TokenCollector;
+use alloy::consensus::BlockHeader;
+use jsonrpsee::core::RpcResult;
+use jsonrpsee::http_client::HttpClient;
+use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
+use leafage_evm_chains::arc::ArcChainConfig;
+use leafage_evm_chains::base::BaseHardfork;
+use leafage_evm_chains::bsc::BscHardfork;
+use leafage_evm_chains::citrea::CitreaHardfork;
+use leafage_evm_chains::cosmos::{CosmosEvmConfig, CosmosHardfork};
+use leafage_evm_chains::hemi::HemiHardfork;
+use leafage_evm_chains::iotex::IotexHardfork;
+use leafage_evm_chains::mantle::MantleHardfork;
+use leafage_evm_chains::monad::MonadHardfork;
+use leafage_evm_chains::moonbeam::MoonbeamHardfork;
+use leafage_evm_chains::polygon::PolygonHardfork;
+use leafage_evm_chains::rsk::RskHardfork;
+use leafage_evm_chains::tempo::hardfork::TempoHardfork;
+use leafage_evm_storage::EvmStorageRead;
+use leafage_evm_types::{
+    BlockEnv, BlockId, BlockInfo, CallRequest, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId, H256,
+};
+use revm::context::result::{EVMError, InvalidTransaction};
+use revm::context::result::{ExecutionResult, HaltReason};
+use revm::context::Transaction as TransactionTrait;
+use revm::primitives::{eip7825, hardfork::SpecId as EthSpecId};
+use revm::{DatabaseCommit, DatabaseRef};
+use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
+use std::fmt::Debug;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct EvmCfg<SpecId, CustomCfg> {
+    pub is_archive: bool,
+    pub normalize_state_key: bool,
+    pub zksync: bool,
+    pub cfg: CfgEnv<SpecId>,
+    pub ovm_address: Option<H256>,
+    pub version: String,
+    pub estimate_gas_buffer: u64,
+    pub custom_cfg: Option<CustomCfg>,
+    /// Per-server limiter for CPU-bound EVM execution (call / multicall /
+    /// estimateGas / simulate / trace). `None` keeps execution unbounded.
+    pub exec_limiter: Option<Arc<tokio::sync::Semaphore>>,
+    /// Per-server limiter for plain state reads (getAddressCode /
+    /// getStorageAt / nonce / balance and blockx_stateReadBatch), kept
+    /// separate from the EVM limiter: reads are disk-bound and must not
+    /// starve — or be starved by — CPU-bound execution. `None` keeps
+    /// reads unbounded.
+    pub state_read_limiter: Option<Arc<tokio::sync::Semaphore>>,
+    /// Worker threads executing the calls of one contractMultiCall in
+    /// parallel; `0`/`1` keeps the serial loop. A parallel multicall
+    /// holds `workers` exec-limiter permits for its whole duration, so
+    /// the builder clamps this to the exec concurrency (acquiring more
+    /// permits than exist would deadlock).
+    pub multicall_parallelism: usize,
+}
+
+impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
+    pub fn wrap_storage<T>(&self, db: T) -> leafage_evm_storage::EvmStorageWrapper<T> {
+        leafage_evm_storage::EvmStorageWrapper {
+            db,
+            ovm_address: self.ovm_address,
+            normalize_state_key: self.normalize_state_key,
+            zksync: self.zksync,
+        }
+    }
+}
+
+pub(crate) trait ApiCore:
+    ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
+{
+}
+
+pub(crate) trait ApiBase: Sync + Send + 'static {
+    type DB;
+    type SpecId: Into<revm::primitives::hardfork::SpecId> + Clone;
+    type CustomCfg;
+
+    fn db(&self) -> &Self::DB;
+
+    fn evm_cfg(&self) -> &EvmCfg<Self::SpecId, Self::CustomCfg>;
+
+    fn wrap_storage<T>(&self, db: T) -> leafage_evm_storage::EvmStorageWrapper<T> {
+        self.evm_cfg().wrap_storage(db)
+    }
+
+    fn historical_client(&self) -> Option<&HttpClient>;
+
+    fn historical_height(&self) -> Option<u64>;
+
+    fn block_zero_at(&self, height: u64) -> Option<&DebankBlock>;
+
+    fn upstream_client(&self) -> Option<&HttpClient>;
+
+    fn forward_simulate(&self) -> bool;
+
+    fn forward_estimategas(&self) -> bool;
+
+    fn token_collector(&self) -> Option<&TokenCollector>;
+}
+
+pub(crate) trait GasFeeHandler: Sync + Send + 'static {
+    type Tx: TxSetter + TransactionTrait + Clone;
+
+    /// Resolve the chain's per-transaction gas cap at the requested execution
+    /// block. Chains whose forks map to the same Ethereum spec can select their
+    /// own schedule from `block_env`.
+    fn consensus_tx_gas_limit_cap(&self, spec: EthSpecId, _block_env: &BlockEnv) -> u64 {
+        if spec.is_enabled_in(EthSpecId::OSAKA) {
+            eip7825::TX_GAS_LIMIT_CAP
+        } else {
+            u64::MAX
+        }
+    }
+
+    fn virtual_balance(&self) -> Option<alloy::primitives::U256> {
+        None
+    }
+
+    fn gas_allowance<StateDB: DatabaseRef>(
+        &self,
+        _request: &CallRequest,
+        tx: &Self::Tx,
+        db: &StateDB,
+        _block_env: &BlockEnv,
+    ) -> RpcResult<u64> {
+        use crate::error::rpc_error_with_code;
+        use leafage_evm_types::DebankErrorCode;
+
+        let caller = db.basic_ref(tx.caller()).map_err(|e| {
+            rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
+        })?;
+        let balance = caller
+            .map(|acc| acc.balance)
+            .unwrap_or_default()
+            .checked_sub(tx.value())
+            .ok_or_else(|| {
+                rpc_error_with_code(
+                    DebankErrorCode::BalanceExhausted as i32,
+                    "Insufficient funds".to_string(),
+                )
+            })?;
+        Ok(balance
+            .checked_div(alloy::primitives::U256::from(tx.gas_price()))
+            .unwrap_or_default()
+            .saturating_to::<u64>())
+    }
+
+    fn estimate_l1_overhead<StateDB>(
+        &self,
+        _block: &BlockInfo,
+        _block_env: &BlockEnv,
+        _tx: Self::Tx,
+        _state: &StateDB,
+    ) -> u64
+    where
+        StateDB: DatabaseRef + Debug,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        0
+    }
+}
+
+pub(crate) trait EvmExecutor: Sync + Send + 'static {
+    type Tx: TxSetter + TransactionTrait + Clone;
+
+    type TransactionError: ToJsonRpcError + GetTransactionError;
+
+    type EvmHaltReason: std::fmt::Debug + Clone;
+
+    fn create_txn_env<StateDB: DatabaseRef>(
+        &self,
+        block: &BlockInfo,
+        block_env: &BlockEnv,
+        request: CallRequest,
+        db: StateDB,
+        chain_id: u64,
+    ) -> RpcResult<Self::Tx>;
+
+    fn apply_pre_execution_changes<StateDB>(
+        &self,
+        _header: impl BlockHeader,
+        _block_env: &BlockEnv,
+        _state: &mut StateDB,
+    ) -> RpcResult<()>
+    where
+        StateDB: DatabaseCommit + DatabaseRef + Debug,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        Ok(())
+    }
+
+    fn transact<StateDB>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        tx: Self::Tx,
+    ) -> Result<
+        ExecutionResult<Self::EvmHaltReason>,
+        EVMError<StateDB::Error, Self::TransactionError>,
+    >
+    where
+        StateDB: DatabaseRef + Debug,
+        StateDB::Error: Sync + Send + 'static;
+
+    /// Execute an isolated gas-estimation probe. Chains may override execution
+    /// settings without changing ordinary calls or committed simulations.
+    fn transact_for_estimation<StateDB>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        tx: Self::Tx,
+    ) -> Result<
+        ExecutionResult<Self::EvmHaltReason>,
+        EVMError<StateDB::Error, Self::TransactionError>,
+    >
+    where
+        StateDB: DatabaseRef + Debug,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        self.transact(block_env, state, tx)
+    }
+
+    /// Runs `f` with an executor for a run of independent read-only calls that
+    /// share `block_env` and `state`, such as the calls of one multicall. Each
+    /// call behaves exactly like [`Self::transact`] and never sees another
+    /// call's state changes. The default builds a fresh EVM for every call;
+    /// chains whose EVM is costly to set up per call override it to keep one
+    /// EVM for the whole run. A call that panics may leave that EVM
+    /// mid-transaction, so the executor must not be called again after a
+    /// panic.
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        f(&mut |tx| self.transact(block_env, state.clone(), tx))
+    }
+
+    fn inspect_tx_commit<StateDB, R, F>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        inspector_cfg: TracingInspectorConfig,
+        inspector_collect: F,
+        tx: Self::Tx,
+    ) -> Result<
+        (ExecutionResult<Self::EvmHaltReason>, R),
+        EVMError<StateDB::Error, Self::TransactionError>,
+    >
+    where
+        StateDB: DatabaseCommit + DatabaseRef + Debug,
+        StateDB::Error: Sync + Send + 'static,
+        F: FnOnce(TracingInspector) -> R;
+}
+
+/// One read-only call of a [`EvmExecutor::with_call_executor`] run.
+pub(crate) type CallExecutor<'a, E, StateDB> = dyn FnMut(
+        <E as EvmExecutor>::Tx,
+    ) -> Result<
+        ExecutionResult<<E as EvmExecutor>::EvmHaltReason>,
+        EVMError<<StateDB as DatabaseRef>::Error, <E as EvmExecutor>::TransactionError>,
+    > + 'a;
+
+pub(crate) trait TxSetter {
+    fn set_gas_limit(&mut self, gas_limit: u64);
+
+    /// Assign chain-specific replay context to one entry in a stateful RPC batch.
+    fn set_stateful_simulation_context(&mut self, _block_hash: H256, _index: u64) {}
+
+    /// Mark this transaction as a gas-estimation run. Chains whose gas
+    /// accounting depends on the run mode (Arbitrum's L1 poster padding)
+    /// override this; the default is a no-op.
+    fn set_gas_estimation(&mut self) {}
+}
+
+pub(crate) trait ToJsonRpcError: std::fmt::Display {
+    fn to_rpc_error(&self) -> jsonrpsee::types::ErrorObjectOwned;
+}
+
+pub(crate) trait GetTransactionError {
+    fn get_transaction_error(&self) -> Option<InvalidTransaction>;
+}
+
+pub(crate) trait GetHaltReason {
+    fn get_halt_reason(&self) -> Option<HaltReason>;
+}
+
+pub(crate) struct Api<C> {
+    pub inner: Arc<C>,
+}
+
+impl<C> Clone for Api<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<C: ApiBase> Api<C> {
+    /// Error for a block this node has no state for: `-39007 InvalidBlockID`
+    /// on archive, `-39006 BlockNotFound` on a state node, where nodex-proxy
+    /// retries the request against archive. leafage-py parses these
+    /// messages, so the text must not change.
+    pub(crate) fn block_unavailable_err(
+        &self,
+        block_id: impl Debug,
+    ) -> jsonrpsee::types::ErrorObjectOwned {
+        use crate::error::rpc_error_with_code;
+        use leafage_evm_types::DebankErrorCode;
+
+        if self.inner.evm_cfg().is_archive {
+            rpc_error_with_code(
+                DebankErrorCode::InvalidBlockID as i32,
+                format!("block block_id {:?} is invalid", block_id),
+            )
+        } else {
+            rpc_error_with_code(
+                DebankErrorCode::BlockNotFound as i32,
+                format!("block block_id {:?} not found for state node", block_id),
+            )
+        }
+    }
+}
+
+impl<C: ApiBase> Api<C>
+where
+    C::DB: EvmStorageRead,
+{
+    /// State at `block_id`, failing with [`block_lookup_err`] or
+    /// [`Self::block_unavailable_err`].
+    ///
+    /// [`block_lookup_err`]: crate::error::block_lookup_err
+    pub(crate) fn resolve_state(
+        &self,
+        block_id: BlockId,
+    ) -> RpcResult<<C::DB as EvmStorageRead>::StateDB> {
+        self.inner
+            .db()
+            .state_at(block_id)
+            .map_err(|e| crate::error::block_lookup_err(block_id, e))?
+            .ok_or_else(|| self.block_unavailable_err(block_id))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum MultiChainCfgEnv {
+    Mainnet(CfgEnv<MainnetSpecId>),
+    /// HyperEVM: mainnet execution rules with HyperCore-backed read precompiles.
+    Hyper(CfgEnv<MainnetSpecId>),
+    Zksync(CfgEnv<MainnetSpecId>),
+    Arc((CfgEnv<MainnetSpecId>, ArcChainConfig)),
+    Arbitrum((CfgEnv<ArbitrumHardfork>, Option<ArbitrumEvmConfig>)),
+    Op(CfgEnv<OpSpecId>),
+    Celo(leafage_evm_chains::celo::CeloCfgEnv),
+    Base(CfgEnv<BaseHardfork>),
+    Bsc(CfgEnv<BscHardfork>),
+    Cosmos((CfgEnv<CosmosHardfork>, Option<CosmosEvmConfig>)),
+    Iotex(CfgEnv<IotexHardfork>),
+    Mantle(CfgEnv<MantleHardfork>),
+    Monad(CfgEnv<MonadHardfork>),
+    Moonbeam(CfgEnv<MoonbeamHardfork>),
+    Polygon(CfgEnv<PolygonHardfork>),
+    Rsk(CfgEnv<RskHardfork>),
+    Hemi(CfgEnv<HemiHardfork>),
+    Tempo(CfgEnv<TempoHardfork>),
+    Citrea(CfgEnv<CitreaHardfork>),
+}
+
+impl MultiChainCfgEnv {
+    pub fn chain_id(&self) -> u64 {
+        match self {
+            MultiChainCfgEnv::Mainnet(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Hyper(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Zksync(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Arc(cfg) => cfg.0.chain_id,
+            MultiChainCfgEnv::Arbitrum(cfg) => cfg.0.chain_id,
+            MultiChainCfgEnv::Op(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Celo(cfg) => cfg.chain_id(),
+            MultiChainCfgEnv::Base(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Bsc(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Cosmos(cfg) => cfg.0.chain_id,
+            MultiChainCfgEnv::Iotex(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Mantle(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Monad(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Moonbeam(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Polygon(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Rsk(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Hemi(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Tempo(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Citrea(cfg) => cfg.chain_id,
+        }
+    }
+
+    pub fn is_zksync(&self) -> bool {
+        matches!(self, MultiChainCfgEnv::Zksync(_))
+    }
+}
+
+/// Shared checks for [`EvmExecutor::with_call_executor`] overrides.
+#[cfg(test)]
+pub(crate) mod call_executor_test {
+    use super::EvmExecutor;
+    use alloy::primitives::{Address, Bytes, U256};
+    use revm::context::result::ExecutionResult;
+    use revm::context::{BlockEnv, TxEnv};
+    use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
+
+    /// Runs the same calls through `with_call_executor` (one EVM for the run)
+    /// and through `transact` (a fresh EVM per call) and asserts the results are
+    /// equal: a counter that writes storage (each call must see the stored 0),
+    /// a value transfer, a revert, a tx rejected for its nonce and the counter
+    /// again, so no call may see another's writes, transfers or fee payments
+    /// and a rejected call must not leak into the next one.
+    pub(crate) fn assert_matches_transact<E>(
+        api: &E,
+        block_env: &BlockEnv,
+        to_tx: impl Fn(TxEnv) -> E::Tx,
+    ) where
+        E: EvmExecutor,
+        E::EvmHaltReason: PartialEq,
+    {
+        let caller = Address::repeat_byte(0x11);
+        let counter = Address::repeat_byte(0x21);
+        let reverter = Address::repeat_byte(0x22);
+        let payee = Address::repeat_byte(0x23);
+        let mut state = InMemoryDB::default();
+        state.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(10u128.pow(18)),
+                ..Default::default()
+            },
+        );
+        // slot0 += 1; return slot0
+        let counter_code = Bytecode::new_raw(Bytes::from_static(&[
+            0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x80, 0x60, 0x00, 0x55, 0x60, 0x00, 0x52, 0x60,
+            0x20, 0x60, 0x00, 0xf3,
+        ]));
+        state.insert_account_info(counter, AccountInfo::from_bytecode(counter_code));
+        // revert(0, 0)
+        let reverter_code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd]));
+        state.insert_account_info(reverter, AccountInfo::from_bytecode(reverter_code));
+        let tx = |to: Address, value: u64, nonce: u64| {
+            to_tx(
+                TxEnv::builder()
+                    .caller(caller)
+                    .to(to)
+                    .nonce(nonce)
+                    .gas_limit(100_000)
+                    .gas_price(5)
+                    .value(U256::from(value))
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let txs = [
+            tx(counter, 0, 0),
+            tx(counter, 0, 0),
+            tx(payee, 1_000, 0),
+            tx(reverter, 0, 0),
+            tx(counter, 0, 7),
+            tx(counter, 0, 0),
+        ];
+
+        let per_call: Vec<Result<ExecutionResult<E::EvmHaltReason>, String>> = txs
+            .iter()
+            .map(|tx| {
+                api.transact(block_env, &state, tx.clone())
+                    .map_err(|e| e.to_string())
+            })
+            .collect();
+        let reused: Vec<Result<ExecutionResult<E::EvmHaltReason>, String>> = api
+            .with_call_executor(block_env, &state, |exec| {
+                txs.iter()
+                    .map(|tx| exec(tx.clone()).map_err(|e| e.to_string()))
+                    .collect()
+            });
+
+        assert_eq!(reused, per_call);
+        let one = Bytes::from(U256::from(1).to_be_bytes::<32>().to_vec());
+        for i in [0, 1, 5] {
+            assert_eq!(reused[i].as_ref().unwrap().output(), Some(&one), "call {i}");
+        }
+        assert!(
+            reused[2].as_ref().unwrap().is_success(),
+            "the transfer succeeds"
+        );
+        assert!(
+            !reused[3].as_ref().unwrap().is_success(),
+            "the revert stays a revert"
+        );
+        assert!(reused[4].is_err(), "a wrong nonce is rejected");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revm::context::TxEnv;
+
+    struct DefaultGasFeeHandler;
+
+    impl GasFeeHandler for DefaultGasFeeHandler {
+        type Tx = TxEnv;
+    }
+
+    #[test]
+    fn test_multichain_cfg_env_zksync() {
+        let env = MultiChainCfgEnv::Zksync(CfgEnv::new_with_spec(MainnetSpecId::OSAKA));
+        assert!(env.is_zksync());
+        let mainnet_env = MultiChainCfgEnv::Mainnet(CfgEnv::new_with_spec(MainnetSpecId::OSAKA));
+        assert!(!mainnet_env.is_zksync());
+    }
+
+    #[test]
+    fn default_consensus_cap_keeps_mainnet_eip7825_boundary() {
+        let handler = DefaultGasFeeHandler;
+        assert_eq!(
+            handler.consensus_tx_gas_limit_cap(EthSpecId::PRAGUE, &BlockEnv::default()),
+            u64::MAX
+        );
+        assert_eq!(
+            handler.consensus_tx_gas_limit_cap(EthSpecId::OSAKA, &BlockEnv::default()),
+            eip7825::TX_GAS_LIMIT_CAP
+        );
+    }
+
+    #[test]
+    fn default_estimation_execution_keeps_mainnet_fee_charging() {
+        use crate::api_impl::{api_impl::NoneEvmCustomConfig, ApiImpl};
+        use alloy::primitives::{Address, Bytes, U256};
+        use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
+
+        let api = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
+            (),
+            CfgEnv::new_with_spec(EthSpecId::OSAKA),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        let caller = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0x22);
+        let mut state = InMemoryDB::default();
+        state.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(1_000_000),
+                nonce: 7,
+                ..Default::default()
+            },
+        );
+        // Return the caller's balance during execution, after reserving fees.
+        let code = Bytecode::new_raw(Bytes::from_static(&[
+            0x33, 0x31, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        ]));
+        state.insert_account_info(
+            target,
+            AccountInfo {
+                code_hash: code.hash_slow(),
+                code: Some(code),
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        let block_env = BlockEnv {
+            basefee: 3,
+            ..Default::default()
+        };
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .to(target)
+            .nonce(7)
+            .gas_limit(50_000)
+            .gas_price(5)
+            .value(U256::from(7))
+            .build()
+            .unwrap();
+        let normal = api.transact(&block_env, &state, tx.clone()).unwrap();
+        let estimated = api.transact_for_estimation(&block_env, &state, tx).unwrap();
+        assert_eq!(estimated, normal);
+        assert_eq!(
+            estimated.output().unwrap().as_ref(),
+            U256::from(749_993).to_be_bytes::<32>()
+        );
+        assert!(!api.evm_cfg.cfg.disable_fee_charge);
+    }
+
+    #[test]
+    fn default_gas_allowance_saturates_at_u64_max() {
+        use alloy::primitives::{Address, U256};
+        use revm::{database::InMemoryDB, state::AccountInfo};
+
+        let caller = Address::repeat_byte(0x11);
+        for (balance, gas_price, expected) in [
+            (U256::from(1_000_000), 5, 200_000),
+            // A tiny gas price with a large balance must not overflow u64.
+            (U256::MAX, 1, u64::MAX),
+        ] {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                caller,
+                AccountInfo {
+                    balance,
+                    ..Default::default()
+                },
+            );
+            let tx = TxEnv::builder()
+                .caller(caller)
+                .gas_price(gas_price)
+                .build()
+                .unwrap();
+            let allowance = DefaultGasFeeHandler
+                .gas_allowance(&CallRequest::default(), &tx, &db, &BlockEnv::default())
+                .unwrap();
+            assert_eq!(allowance, expected);
+        }
+    }
+}
