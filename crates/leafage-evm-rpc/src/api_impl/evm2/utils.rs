@@ -1,18 +1,16 @@
 use crate::error::{database_rpc_err, invalid_params_rpc_err};
+use evm2::bytecode::Bytecode;
+use evm2::env::BlockEnvExt;
+use evm2::evm::{CacheDB, DynDatabase};
+use evm2::AccountInfo;
+use evm2_inspectors::tracing::types::{CallTraceNode, TraceMemberOrder};
+use evm2_inspectors::tracing::CallTraceArena;
 use jsonrpsee::core::RpcResult;
+use leafage_evm_storage::{Evm2State, EvmStorageWrapper, StateDB};
 use leafage_evm_types::{
-    AccountInfo, AccountOverride, BlockOverrides, Bytecode, DebankEvent, DebankID, DebankTrace,
-    Header, StateOverride, H256, U256,
+    AccountOverride, Address, BlockOverrides, DebankEvent, DebankID, DebankTrace, Header,
+    StateOverride, H256, U256,
 };
-use revm::context::BlockEnv;
-use revm::database::{CacheDB, DatabaseRef};
-use revm::primitives::Address;
-use revm::state::{Account, AccountStatus, EvmStorageSlot, TransactionId};
-use revm::{Database, DatabaseCommit};
-use revm_inspectors::tracing::types::{CallTraceNode, TraceMemberOrder};
-use revm_inspectors::tracing::CallTraceArena;
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
@@ -26,49 +24,17 @@ pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> = LazyLock::new(|| {
     Address::from_str("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap()
 });
 
-/// Adapter exposing revm's caching `Database` methods (`&mut self`)
-/// through `DatabaseRef`, so repeated reads inside one RPC request —
-/// across the calls of a multicall, or the re-executions of an
-/// estimateGas binary search — hit this request-local cache instead of
-/// re-walking the layered state (keccak + diff layers + shared cache)
-/// every time. Single-threaded by design: it lives inside one blocking
-/// task, which the `RefCell` makes explicit.
-pub(crate) struct RequestCacheDB<DB: DatabaseRef>(RefCell<CacheDB<DB>>);
-
-impl<DB: DatabaseRef> RequestCacheDB<DB> {
-    pub(crate) fn new(db: CacheDB<DB>) -> Self {
-        Self(RefCell::new(db))
-    }
+/// Whether eager batched prefetch is recommended for the storage behind
+/// `db`, as `EvmStorageWrapper::supports_batched_reads` decides on the
+/// revm path.
+pub(crate) fn supports_batched_reads<S: StateDB<Evm2State>>(
+    db: &CacheDB<evm2::evm::DbRef<EvmStorageWrapper<S>>>,
+) -> bool {
+    let storage = db.db.inner();
+    storage.ovm_address.is_none() && !storage.zksync && storage.db.supports_batched_reads()
 }
 
-impl<DB: DatabaseRef> std::fmt::Debug for RequestCacheDB<DB> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RequestCacheDB").finish_non_exhaustive()
-    }
-}
-
-impl<DB: DatabaseRef> DatabaseRef for RequestCacheDB<DB> {
-    type Error = DB::Error;
-
-    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        self.0.borrow_mut().basic(address)
-    }
-
-    fn code_by_hash_ref(&self, code_hash: H256) -> Result<Bytecode, Self::Error> {
-        self.0.borrow_mut().code_by_hash(code_hash)
-    }
-
-    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        self.0.borrow_mut().storage(address, index)
-    }
-
-    fn block_hash_ref(&self, number: u64) -> Result<H256, Self::Error> {
-        self.0.borrow_mut().block_hash(number)
-    }
-}
-
-
-/// Applies the given block overrides to the [`CacheDB`] and [`BlockEnv`].
+/// Applies the given block overrides to the [`CacheDB`] and [`BlockEnvExt`].
 ///
 /// When `overrides.number` is greater than the current `env.number`, ensures that
 /// `block_hash[number - 1]` is set (defaults to `current_block_hash` if not provided),
@@ -76,9 +42,12 @@ impl<DB: DatabaseRef> DatabaseRef for RequestCacheDB<DB> {
 pub fn apply_block_overrides<DB>(
     mut overrides: BlockOverrides,
     db: &mut CacheDB<DB>,
-    env: &mut BlockEnv,
+    env: &mut BlockEnvExt,
     mut latest_header: Header,
-) -> Option<Header> {
+) -> Option<Header>
+where
+    DB: DynDatabase,
+{
     let mut header = None;
 
     if let Some(number) = overrides.number {
@@ -110,11 +79,9 @@ pub fn apply_block_overrides<DB>(
 
     if let Some(block_hashes) = block_hash {
         // override block hashes
-        db.cache.block_hashes.extend(
-            block_hashes
-                .into_iter()
-                .map(|(num, hash)| (U256::from(num), hash)),
-        )
+        for (num, hash) in block_hashes {
+            db.insert_block_hash(&U256::from(num), &hash);
+        }
     }
 
     if let Some(number) = number {
@@ -127,16 +94,16 @@ pub fn apply_block_overrides<DB>(
         env.timestamp = U256::from(time);
     }
     if let Some(gas_limit) = gas_limit {
-        env.gas_limit = gas_limit;
+        env.gas_limit = U256::from(gas_limit);
     }
     if let Some(coinbase) = coinbase {
         env.beneficiary = coinbase;
     }
     if let Some(random) = random {
-        env.prevrandao = Some(random);
+        env.prevrandao = random.into();
     }
     if let Some(base_fee) = base_fee {
-        env.basefee = base_fee.saturating_to();
+        env.basefee = U256::from(base_fee.saturating_to::<u64>());
     }
 
     header
@@ -145,7 +112,7 @@ pub fn apply_block_overrides<DB>(
 /// Applies the given state overrides (a set of [`AccountOverride`]) to the [`CacheDB`].
 pub fn apply_state_overrides<DB>(overrides: StateOverride, db: &mut CacheDB<DB>) -> RpcResult<()>
 where
-    DB: DatabaseRef,
+    DB: DynDatabase,
 {
     for (account, account_overrides) in overrides {
         apply_account_override(account, account_overrides, db)?;
@@ -160,31 +127,25 @@ fn apply_account_override<DB>(
     db: &mut CacheDB<DB>,
 ) -> RpcResult<()>
 where
-    DB: DatabaseRef,
+    DB: DynDatabase,
 {
     let mut info = db
-        .basic(account)
+        .get_account(&account)
         .map_err(|e| database_rpc_err(format!("Failed to get basic account info: {e}")))?
-        .unwrap_or_default();
+        .unwrap_or_else(AccountInfo::empty);
 
     if let Some(nonce) = account_override.nonce {
         info.nonce = nonce;
     }
     if let Some(code) = account_override.code {
-        info.code = Some(
-            Bytecode::new_raw_checked(code)
-                .map_err(|err| invalid_params_rpc_err(format!("Invalid bytecode {}", err)))?,
-        );
+        let code = Bytecode::new_raw_checked(code)
+            .map_err(|err| invalid_params_rpc_err(format!("Invalid bytecode {}", err)))?;
+        info.code_hash = code.hash_slow();
+        info.code = Some(code);
     }
     if let Some(balance) = account_override.balance {
         info.balance = balance;
     }
-
-    // Create a new account marked as touched
-    let mut acc = Account::default();
-    acc.info = info;
-    acc.set_current_info_as_original();
-    acc.status = AccountStatus::Touched;
 
     let storage_diff = match (account_override.state, account_override.state_diff) {
         (Some(_), Some(_)) => {
@@ -194,48 +155,21 @@ where
             )))
         }
         (None, None) => None,
-        // If we need to override the entire state, we firstly mark account as destroyed to clear
-        // its storage, and then we mark it is "NewlyCreated" to make sure that old storage won't be
-        // used.
+        // `state` replaces the entire storage: unlisted slots read as zero.
         (Some(state), None) => {
-            // Destroy the account to ensure that its storage is cleared
-            db.commit(HashMap::from_iter([(
-                account,
-                Account::default()
-                    .with_selfdestruct_mark()
-                    .with_touched_mark(),
-            )]));
-            // Mark the account as created to ensure that old storage is not read
-            acc.mark_created();
+            db.cache.storage.entry(account).or_default().wipe();
             Some(state)
         }
-        (None, Some(state)) => {
-            // revm 36: empty+touched accounts are cleared by EIP-161 on commit.
-            // Mark as Created so State::commit() preserves the stateDiff storage
-            // instead of discarding it via touch_empty_eip161().
-            if acc.info.is_empty() && !state.is_empty() {
-                acc.mark_created();
-            }
-            Some(state)
-        }
+        (None, Some(state)) => Some(state),
     };
 
     if let Some(state) = storage_diff {
         for (slot, value) in state {
-            acc.storage.insert(
-                slot.into(),
-                EvmStorageSlot {
-                    // we use inverted value here to ensure that storage is treated as changed
-                    original_value: (!value).into(),
-                    present_value: value.into(),
-                    transaction_id: TransactionId::ZERO,
-                    is_cold: false,
-                },
-            );
+            db.insert_account_storage(&account, &slot.into(), &value.into());
         }
     }
 
-    db.commit(HashMap::from_iter([(account, acc)]));
+    db.insert_account_info(&account, info);
 
     Ok(())
 }
@@ -273,7 +207,11 @@ fn build_trace_node(
         match &pos {
             TraceMemberOrder::Call(i) => {
                 let child_node = &nodes[node.children[*i]];
-                if !child_node.trace.success {
+                // revm-inspectors leaves value-free precompile calls out of the
+                // call tree; evm2-inspectors keeps them and only marks them.
+                let precompile = child_node.trace.maybe_precompile == Some(true)
+                    && child_node.trace.value.is_zero();
+                if !child_node.trace.success || precompile {
                     continue;
                 }
                 let child_trace = build_trace_node(
@@ -421,6 +359,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evm2::evm::{DbRef, DynDatabase};
     use std::sync::atomic::AtomicU64;
     use std::sync::{atomic, Arc};
     use std::time::Duration;
@@ -429,7 +368,6 @@ mod tests {
     #[derive(Debug, thiserror::Error)]
     #[error("mock error")]
     struct MockErr;
-    impl revm::database_interface::DBErrorMarker for MockErr {}
 
     /// DatabaseRef mock counting underlying reads.
     #[derive(Debug, Default)]
@@ -437,43 +375,46 @@ mod tests {
         reads: AtomicU64,
     }
 
-    impl DatabaseRef for &Counting {
+    impl evm2::evm::DatabaseRef for &Counting {
         type Error = MockErr;
-        fn basic_ref(&self, _address: Address) -> Result<Option<AccountInfo>, MockErr> {
+        fn get_account(&self, _address: &Address) -> Result<Option<AccountInfo>, MockErr> {
             self.reads.fetch_add(1, atomic::Ordering::SeqCst);
-            let mut info = AccountInfo::default();
-            info.nonce = 7;
-            Ok(Some(info))
+            Ok(Some(AccountInfo {
+                nonce: 7,
+                ..Default::default()
+            }))
         }
-        fn code_by_hash_ref(&self, _code_hash: H256) -> Result<Bytecode, MockErr> {
+        fn get_code_by_hash(&self, _code_hash: &H256) -> Result<Bytecode, MockErr> {
             self.reads.fetch_add(1, atomic::Ordering::SeqCst);
             Ok(Bytecode::default())
         }
-        fn storage_ref(&self, _address: Address, _index: U256) -> Result<U256, MockErr> {
+        fn get_storage(&self, _address: &Address, _index: &U256) -> Result<U256, MockErr> {
             self.reads.fetch_add(1, atomic::Ordering::SeqCst);
             Ok(U256::from(42u64))
         }
-        fn block_hash_ref(&self, _number: u64) -> Result<H256, MockErr> {
+        fn get_block_hash(&self, _number: &U256) -> Result<H256, MockErr> {
             self.reads.fetch_add(1, atomic::Ordering::SeqCst);
             Ok(H256::ZERO)
         }
     }
 
+    /// evm2's `CacheDB`, which the requests read through, takes the place of
+    /// `RequestCacheDB`: repeated reads within one request hit its cache.
     #[test]
     fn request_cache_db_caches_repeated_reads() {
         let counting = Counting::default();
-        let db = RequestCacheDB::new(CacheDB::new(&counting));
+        let mut db = CacheDB::new(DbRef::new(&counting));
         let addr = Address::with_last_byte(1);
 
         // Values pass through unchanged...
-        assert_eq!(db.basic_ref(addr).unwrap().unwrap().nonce, 7);
-        assert_eq!(db.storage_ref(addr, U256::from(5u64)).unwrap(), U256::from(42u64));
+        assert_eq!(db.get_account(&addr).unwrap().unwrap().nonce, 7);
+        assert_eq!(db.get_storage(&addr, &U256::from(5u64)).unwrap(), U256::from(42u64));
         let after_first = counting.reads.load(atomic::Ordering::SeqCst);
 
         // ...and repeats are served from the request-local cache.
         for _ in 0..10 {
-            assert_eq!(db.basic_ref(addr).unwrap().unwrap().nonce, 7);
-            assert_eq!(db.storage_ref(addr, U256::from(5u64)).unwrap(), U256::from(42u64));
+            assert_eq!(db.get_account(&addr).unwrap().unwrap().nonce, 7);
+            assert_eq!(db.get_storage(&addr, &U256::from(5u64)).unwrap(), U256::from(42u64));
         }
         assert_eq!(counting.reads.load(atomic::Ordering::SeqCst), after_first);
     }
@@ -529,13 +470,11 @@ mod tests {
     /// the address they had when it was taken from the frame.
     #[test]
     fn mainnet_event_emitter_is_the_frame_execution_address() {
-        use crate::api_impl::core::EvmExecutor;
-        use crate::api_impl::{api_impl::NoneEvmCustomConfig, ApiImpl};
-        use leafage_evm_types::{CfgEnv, MainnetSpecId};
-        use revm::context::TxEnv;
-        use revm::database::InMemoryDB;
-        use revm::primitives::{keccak256, B256};
-        use revm_inspectors::tracing::TracingInspectorConfig;
+        use crate::api_impl::evm2::core::test_executor::{block_env, legacy_tx, EthExecutor};
+        use crate::api_impl::evm2::core::EvmExecutor;
+        use alloy::primitives::{keccak256, B256};
+        use evm2::evm::InMemoryDB;
+        use evm2_inspectors::tracing::TracingInspectorConfig;
 
         // PUSH1 tag, PUSH0, PUSH0, LOG1, then `suffix`.
         fn log1(tag: u8, suffix: &[u8]) -> Vec<u8> {
@@ -587,7 +526,7 @@ mod tests {
 
         let mut db = InMemoryDB::default();
         db.insert_account_info(
-            caller,
+            &caller,
             AccountInfo {
                 balance: U256::from(1_000_000_000u64),
                 ..Default::default()
@@ -602,7 +541,7 @@ mod tests {
         ] {
             let code = Bytecode::new_raw(code.into());
             db.insert_account_info(
-                address,
+                &address,
                 AccountInfo {
                     nonce: 1,
                     code_hash: code.hash_slow(),
@@ -612,31 +551,11 @@ mod tests {
             );
         }
 
-        let api = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
-            (),
-            CfgEnv::new_with_spec(MainnetSpecId::OSAKA),
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            String::new(),
-            100,
-            None,
-            None,
-            None,
-        );
+        let api = EthExecutor::default();
         let inspect = |to: Address| {
-            let tx = TxEnv::builder()
-                .caller(caller)
-                .to(to)
-                .gas_limit(1_000_000)
-                .build()
-                .unwrap();
+            let tx = legacy_tx(caller, to, 0, 1_000_000, 0, U256::ZERO);
             api.inspect_tx_commit(
-                &BlockEnv::default(),
-                db.clone(),
+                &mut api.new_evm(block_env(), db.clone()),
                 TracingInspectorConfig::default_parity().set_record_logs(true),
                 |inspector| {
                     let arena = inspector.into_traces();
@@ -690,5 +609,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(reverter, tag(5))]
         );
+    }
+
+    /// Block overrides set the evm2 block env as they set the revm one,
+    /// including a number above u64.
+    #[test]
+    fn block_overrides_match_revm() {
+        use alloy::primitives::{address, b256};
+        let overrides = BlockOverrides {
+            number: Some(U256::from(u64::MAX) + U256::from(5)),
+            difficulty: Some(U256::from(7)),
+            time: Some(1_700_000_000),
+            gas_limit: Some(30_000_000),
+            coinbase: Some(address!("0x00000000000000000000000000000000000000c0")),
+            random: Some(b256!(
+                "0x00000000000000000000000000000000000000000000000000000000000000ab"
+            )),
+            base_fee: Some(U256::from(9)),
+            ..Default::default()
+        };
+        let header: Header = Header::default();
+
+        let mut revm_db = revm::database::CacheDB::new(revm::database::EmptyDB::default());
+        let mut revm_env = revm::context::BlockEnv::default();
+        let revm_header = crate::api_impl::utils::apply_block_overrides(
+            overrides.clone(),
+            &mut revm_db,
+            &mut revm_env,
+            header.clone(),
+        );
+        let mut db = CacheDB::new(evm2::evm::EmptyDB::default());
+        let mut env = BlockEnvExt::default();
+        let evm2_header = apply_block_overrides(overrides, &mut db, &mut env, header);
+
+        assert_eq!(evm2_header, revm_header);
+        assert_eq!(env.number, revm_env.number);
+        assert_eq!(env.difficulty, revm_env.difficulty);
+        assert_eq!(env.timestamp, revm_env.timestamp);
+        assert_eq!(env.gas_limit, U256::from(revm_env.gas_limit));
+        assert_eq!(env.beneficiary, revm_env.beneficiary);
+        assert_eq!(
+            env.prevrandao,
+            U256::from_be_bytes(revm_env.prevrandao.unwrap().0)
+        );
+        assert_eq!(env.basefee, U256::from(revm_env.basefee));
     }
 }

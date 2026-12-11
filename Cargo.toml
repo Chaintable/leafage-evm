@@ -92,6 +92,7 @@ revm-bytecode = "43.0.0"
 # evm2: native-code backends (gmp, mcl, aws-lc) left out; pure-Rust fallbacks are used.
 evm2 = { version = "=1.0.0", default-features = false, features = [
     "std",
+    "block",
     "map-foldhash",
     "parse",
     "asm-keccak",

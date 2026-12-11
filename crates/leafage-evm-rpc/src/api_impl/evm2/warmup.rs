@@ -1,17 +1,15 @@
-use crate::api_impl::core::{Api, GetHaltReason, GetTransactionError, ToJsonRpcError, TxSetter};
-use crate::api_impl::{ApiCore, EvmExecutor};
+use super::core::{Api, ApiCore};
 use crate::error::internal_rpc_err;
 use crate::DebankApiServer;
 use alloy::core::sol;
 use alloy::primitives::TxKind;
 use alloy::sol_types::SolCall;
 use jsonrpsee::core::RpcResult;
-use leafage_evm_storage::{BlockIndex, EvmStorageRead};
+use leafage_evm_storage::{BlockIndex, Evm2State, EvmStorageRead};
 use leafage_evm_types::{
-    BlockId, BlockNumberOrTag, BlockType, CallRequest, DebankBlockContext, DebankErrorCode,
+    Address, BlockId, BlockNumberOrTag, BlockType, CallRequest, DebankBlockContext,
     DebankTransaction,
 };
-use revm::primitives::Address;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -36,11 +34,7 @@ sol! {
 impl<C> Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead + BlockIndex,
-    <C as EvmExecutor>::Tx: TxSetter + Clone,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State> + BlockIndex,
 {
     pub(crate) async fn replay_blocks(&self, blocks: Vec<Vec<DebankTransaction>>) -> RpcResult<()> {
         let start = std::time::Instant::now();

@@ -1,33 +1,35 @@
 use super::utils;
 use crate::api::{DebankApiClient, DebankApiServer};
-use crate::api_impl::core::{
-    Api, ApiBase, ApiCore, CallExecutor, EvmExecutor, GetHaltReason, GetTransactionError,
-    ToJsonRpcError, TxSetter,
+use crate::api_impl::evm2::api_impl::InvalidTransaction;
+use crate::api_impl::evm2::core::{
+    is_invalid_transaction, Api, ApiBase, ApiCore, CallExecutor, TxSetter,
 };
+use crate::api_impl::evm2::utils::build_debank_traces;
 use crate::api_impl::historical_overload::{
     historical_rpc_overloaded_error, is_historical_rpc_overloaded,
 };
-use crate::api_impl::utils::build_debank_traces;
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err, rpc_error_with_code};
 
+use alloy::consensus::Transaction as TransactionTrait;
+use alloy::primitives::TxKind;
 use alloy::rpc::types::state::StateOverride;
 use alloy::sol_types::{decode_revert_reason, SolValue};
+use evm2::env::BlockEnvExt;
+use evm2::evm::{CacheDB, DatabaseRef, DbRef, DynDatabase};
+use evm2::interpreter::opcode::OpCode;
+use evm2::interpreter::InstrStop;
+use evm2::registry::HandlerError;
+use evm2::{OpcodeSet, TxResultExt};
+use evm2_inspectors::tracing::TracingInspectorConfig;
 use jsonrpsee::{core::RpcResult, http_client::HttpClient};
-use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, EvmStorageWrapper};
+use leafage_evm_storage::{BlockContext, BlockIndex, Evm2State, EvmStorageRead, EvmStorageWrapper};
 use leafage_evm_types::{
-    block_env_from_block, Address, BlockEnv, BlockId, BlockInfo, BlockNumberOrTag, BlockOverrides,
-    BlockType, Bytes, CallRequest, DebankBlock, DebankBlockContext, DebankErrorCode,
-    DebankMultiCallResp, DebankMultiCallStats, DebankSimulateResp, DebankSimulateStats,
-    DebankSingleCallResult, DebankSingleSimulateResult, Header, JsonStorageKey, TransactionInfo,
-    H256, KECCAK256_EMPTY, U256,
+    block_env_from_block_evm2 as block_env_from_block, evm2::RpcHalt, Address, BlockId, BlockInfo,
+    BlockNumberOrTag, BlockOverrides, BlockType, Bytes, CallRequest, DebankBlock,
+    DebankBlockContext, DebankErrorCode, DebankMultiCallResp, DebankMultiCallStats,
+    DebankSimulateResp, DebankSimulateStats, DebankSingleCallResult, DebankSingleSimulateResult,
+    Header, JsonStorageKey, TransactionInfo, H256, KECCAK256_EMPTY, U256,
 };
-use revm::bytecode::OpCode;
-use revm::context::result::InvalidTransaction;
-use revm::context::result::{EVMError, ExecutionResult, HaltReason};
-use revm::context::{TransactTo, Transaction as TransactionTrait};
-use revm::database::{CacheDB, DatabaseRef, DbAccount};
-use revm::primitives::hardfork::SpecId as EthSpecId;
-use revm_inspectors::tracing::{OpcodeFilter, TracingInspectorConfig};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
@@ -65,7 +67,7 @@ pub const ESTIMATE_GAS_ERROR_RATIO: f64 = 0.015;
 
 /// The request-scoped read cache every call of one multicall reads through.
 type MulticallDb<C> =
-    utils::RequestCacheDB<EvmStorageWrapper<<<C as ApiBase>::DB as EvmStorageRead>::StateDB>>;
+    CacheDB<DbRef<EvmStorageWrapper<<<C as ApiBase>::DB as EvmStorageRead<Evm2State>>::StateDB>>>;
 
 impl<C> Api<C> {
     pub fn new(core: C) -> Self {
@@ -79,7 +81,7 @@ impl<C> Api<C> {
         StateDB: DatabaseRef,
     {
         let account = state
-            .basic_ref(address.0.into())
+            .get_account(&address)
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let balance = account.map(|a| a.balance);
         Ok(balance.unwrap_or_default().into())
@@ -89,10 +91,7 @@ impl<C> Api<C> {
 impl<C> Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead + BlockIndex,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State> + BlockIndex,
 {
     pub(crate) fn should_try_historical(
         &self,
@@ -124,7 +123,7 @@ where
     pub(crate) fn debank_get_state_by_ctx_impl(
         &self,
         block_ctx: Option<DebankBlockContext>,
-    ) -> RpcResult<<C::DB as EvmStorageRead>::StateDB> {
+    ) -> RpcResult<<C::DB as EvmStorageRead<Evm2State>>::StateDB> {
         if block_ctx.is_none() {
             let state = self
                 .inner
@@ -275,7 +274,7 @@ where
     ) -> RpcResult<U256> {
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
         let state = self.inner.wrap_storage(state);
-        let account = state.basic_ref(address.0.into()).map_err(|e| {
+        let account = state.get_account(&address).map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
         let nonce = account.map(|a| a.nonce);
@@ -303,7 +302,7 @@ where
     ) -> RpcResult<U256> {
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
         let state = self.inner.wrap_storage(state);
-        let account = state.basic_ref(address.0.into()).map_err(|e| {
+        let account = state.get_account(&address).map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
         let balance = account.map(|a| a.balance);
@@ -338,7 +337,7 @@ where
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
         let state = self.inner.wrap_storage(state);
         let storage = state
-            .storage_ref(address.0.into(), U256::from_be_bytes(index.into()))
+            .get_storage(&address, &U256::from_be_bytes(index.into()))
             .map_err(|e| {
                 database_rpc_err(format!(
                     "Failed to get storage at {:?} {:?}: {:?}",
@@ -371,7 +370,7 @@ where
     ) -> RpcResult<Bytes> {
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
         let state = self.inner.wrap_storage(state);
-        let account = state.basic_ref(address.0.into()).map_err(|e| {
+        let account = state.get_account(&address).map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
         if account.is_none() {
@@ -381,10 +380,10 @@ where
             if account.code_hash.is_zero() || account.code_hash == KECCAK256_EMPTY {
                 return Ok(Bytes::new());
             }
-            let code = state.code_by_hash_ref(account.code_hash).map_err(|e| {
+            let code = state.get_code_by_hash(&account.code_hash).map_err(|e| {
                 rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
             })?;
-            Ok(code.original_bytes().0.clone().into())
+            Ok(code.original_bytes())
         }
     }
     async fn debank_get_code_impl(
@@ -407,7 +406,7 @@ where
         request: CallRequest,
     ) -> DebankSingleCallResult
     where
-        StateDB: leafage_evm_storage::StateDB,
+        StateDB: leafage_evm_storage::StateDB<Evm2State>,
     {
         if let Some(data) = request.input.input() {
             if data.len() < 4 {
@@ -438,11 +437,7 @@ where
                 h160_bytes.copy_from_slice(&data[16..36]);
                 let user_addr = Address::from(h160_bytes);
                 // get address's native balance
-                let res = Self::get_balance_from_state(
-                    state,
-                    user_addr,
-                )
-                .unwrap_or_default();
+                let res = Self::get_balance_from_state(state, user_addr).unwrap_or_default();
 
                 return DebankSingleCallResult {
                     code: 0,
@@ -519,11 +514,9 @@ where
 
     fn debank_single_call_from_state_impl_inner(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
+        state: &<C::DB as EvmStorageRead<Evm2State>>::StateDB,
         block: &BlockInfo,
-        block_env: &BlockEnv,
-        db: &MulticallDb<C>,
-        exec: &mut CallExecutor<'_, C, &MulticallDb<C>>,
+        exec: &mut CallExecutor<C>,
         request: CallRequest,
     ) -> RpcResult<DebankSingleCallResult> {
         let start = std::time::Instant::now();
@@ -548,26 +541,21 @@ where
                 }
             }
         }
-        let tx = self.inner.create_txn_env(
-            block,
-            block_env,
-            request,
-            db,
-            self.inner.evm_cfg().cfg.chain_id,
-        )?;
-        let mut res: DebankSingleCallResult = match exec(tx) {
+        let tx = self.inner.create_txn_env(block, request, exec)?;
+        let mut res: DebankSingleCallResult = match self.inner.transact(exec, tx) {
             Ok(result) => result.into(),
             Err(err) => {
                 // Classic capability failures abort this EVM execution, including
                 // nested calls, but must not discard unrelated multicall results.
-                let call_error = matches!(&err, EVMError::Transaction(_))
-                    || matches!(&err, EVMError::Custom(message)
-                        if message.starts_with("Arbitrum Classic:")
-                            && !message.starts_with("Arbitrum Classic: invalid "));
+                let call_error = is_invalid_transaction(&err)
+                    || err.external_ref::<C::TransactionError>().is_some()
+                    || matches!(&err, HandlerError::Fatal(message)
+                        if message.to_string().starts_with("Arbitrum Classic:")
+                            && !message.to_string().starts_with("Arbitrum Classic: invalid "));
                 if !call_error {
-                    return Err(err.to_rpc_error());
+                    return Err(self.inner.rpc_error(&err));
                 }
-                let err = err.to_rpc_error();
+                let err = self.inner.rpc_error(&err);
                 DebankSingleCallResult {
                     code: err.code(),
                     err: err.message().to_owned(),
@@ -592,7 +580,7 @@ where
     /// prefetch a net extra read for fresh addresses.
     fn prefetch_multi_call_accounts(
         requests: &[CallRequest],
-        cache_db: &mut CacheDB<EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>>,
+        cache_db: &mut MulticallDb<C>,
         cancel_token: &CancellationToken,
     ) {
         // leafage-py chunks multicalls at 20 calls, so real traffic
@@ -616,7 +604,7 @@ where
         if addresses.is_empty() {
             return;
         }
-        let Ok(infos) = cache_db.db.basic_many_ref(&addresses) else {
+        let Ok(infos) = cache_db.db.inner().get_accounts(&addresses) else {
             return;
         };
         if cancel_token.is_cancelled() {
@@ -634,26 +622,15 @@ where
             }
         }
         if !code_hashes.is_empty() {
-            if let Ok(codes) = cache_db.db.code_by_hash_many_ref(&code_hashes) {
+            if let Ok(codes) = cache_db.db.inner().get_codes_by_hash(&code_hashes) {
                 for (code_hash, code) in code_hashes.into_iter().zip(codes) {
                     cache_db.cache.contracts.insert(code_hash, code);
                 }
             }
         }
         for (address, info) in addresses.into_iter().zip(infos) {
-            // Mirrors `CacheDB::load_account`'s construction byte for
-            // byte: `insert_account_info` would rewrite a raw zero
-            // `code_hash` to `KECCAK_EMPTY`, making prefetched accounts
-            // observably differ from lazily loaded ones (e.g. through
-            // EXTCODEHASH) — the store keeps zero hashes for EOAs.
-            let entry = match info {
-                Some(info) => DbAccount {
-                    info,
-                    ..Default::default()
-                },
-                None => DbAccount::new_not_existing(),
-            };
-            cache_db.cache.accounts.insert(address, entry);
+            // Inserted as read, like a lazily loaded account.
+            cache_db.cache.accounts.insert(address, info);
         }
     }
 
@@ -684,7 +661,7 @@ where
         // shared by every call in this multicall: overrides apply once,
         // and repeated keys across calls skip the layered-state walk.
         let mut block_env = block_env_from_block(&block);
-        let mut cache_db = CacheDB::new(self.inner.wrap_storage(state.clone()));
+        let mut cache_db = CacheDB::new(DbRef::new(self.inner.wrap_storage(state.clone())));
         if let Some(overrides) = block_overrides {
             super::utils::apply_block_overrides(
                 overrides,
@@ -700,7 +677,7 @@ where
         // batches but keeps eager prefetch off pending workload measurements;
         // MDBX and OVM account reads are scalar. Under fast_fail an early
         // failure can waste eager reads, so the prefetch window is capped.
-        if cache_db.db.supports_batched_reads() {
+        if utils::supports_batched_reads(&cache_db) {
             Self::prefetch_multi_call_accounts(&requests, &mut cache_db, &cancel_token);
         }
         if workers > 1 {
@@ -718,9 +695,9 @@ where
             stats.success = results.iter().all(|res| res.code == 0);
             return Ok(DebankMultiCallResp { stats, results });
         }
-        let db = utils::RequestCacheDB::new(cache_db);
+        let db = cache_db;
         // run in sequence, on one executor for the whole multicall
-        let results = self.inner.with_call_executor(&block_env, &db, |exec| {
+        let results = self.inner.with_call_executor(&block_env, db, |exec| {
             let mut results: Vec<DebankSingleCallResult> = vec![];
             for request in requests {
                 if cancel_token.is_cancelled() {
@@ -733,9 +710,8 @@ where
                     results.push(res);
                     continue;
                 }
-                let res = self.debank_single_call_from_state_impl_inner(
-                    &state, &block, &block_env, &db, exec, request,
-                )?;
+                let res =
+                    self.debank_single_call_from_state_impl_inner(&state, &block, exec, request)?;
                 results.push(res);
             }
             Ok(results)
@@ -753,10 +729,10 @@ where
     #[allow(clippy::too_many_arguments)]
     fn multicall_worker_loop(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
+        state: &<C::DB as EvmStorageRead<Evm2State>>::StateDB,
         block: &BlockInfo,
-        block_env: &BlockEnv,
-        db: &MulticallDb<C>,
+        block_env: &BlockEnvExt,
+        db: MulticallDb<C>,
         requests: &[CallRequest],
         slots: &[OnceLock<RpcResult<DebankSingleCallResult>>],
         next: &AtomicUsize,
@@ -775,14 +751,8 @@ where
             if stop_after.load(Ordering::SeqCst) < index {
                 continue;
             }
-            let res = self.multicall_run_call_catching_panic(
-                state,
-                block,
-                block_env,
-                db,
-                exec,
-                requests[index].clone(),
-            );
+            let res =
+                self.multicall_run_call_catching_panic(state, block, exec, requests[index].clone());
             let stops = match &res {
                 Err(_) => true,
                 Ok(res) => fast_fail && res.code != 0,
@@ -803,17 +773,13 @@ where
     /// failure mask this call exactly as the serial loop does.
     fn multicall_run_call_catching_panic(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
+        state: &<C::DB as EvmStorageRead<Evm2State>>::StateDB,
         block: &BlockInfo,
-        block_env: &BlockEnv,
-        db: &MulticallDb<C>,
-        exec: &mut CallExecutor<'_, C, &MulticallDb<C>>,
+        exec: &mut CallExecutor<C>,
         request: CallRequest,
     ) -> RpcResult<DebankSingleCallResult> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.debank_single_call_from_state_impl_inner(
-                state, block, block_env, db, exec, request,
-            )
+            self.debank_single_call_from_state_impl_inner(state, block, exec, request)
         })) {
             Ok(res) => res,
             Err(_) => {
@@ -839,17 +805,17 @@ where
     /// speculative: calls past a failure may already be running when
     /// it is discovered (their results are discarded), but workers
     /// stop picking up indexes beyond it. Every worker owns a
-    /// [`utils::RequestCacheDB`] cloned from the prefetched base
+    /// `CacheDB` cloned from the prefetched base
     /// cache, so threads share the warmed accounts and code but not
     /// each other's later reads.
     #[allow(clippy::too_many_arguments)]
     fn debank_multi_call_parallel(
         &self,
         handle: &tokio::runtime::Handle,
-        state: &<C::DB as EvmStorageRead>::StateDB,
+        state: &<C::DB as EvmStorageRead<Evm2State>>::StateDB,
         block: &Arc<BlockInfo>,
-        block_env: &BlockEnv,
-        base_db: CacheDB<EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>>,
+        block_env: &BlockEnvExt,
+        base_db: MulticallDb<C>,
         requests: Arc<Vec<CallRequest>>,
         fast_fail: bool,
         workers: usize,
@@ -880,7 +846,7 @@ where
                 let state = state.clone();
                 let block = block.clone();
                 let block_env = block_env.clone();
-                let db = utils::RequestCacheDB::new(base_db.clone());
+                let db = base_db.clone();
                 let requests = requests.clone();
                 let slots = slots.clone();
                 let next = next.clone();
@@ -897,7 +863,7 @@ where
                         &state,
                         &block,
                         &block_env,
-                        &db,
+                        db,
                         &requests,
                         &slots,
                         &next,
@@ -908,12 +874,12 @@ where
                 })
             })
             .collect();
-        let parent_db = utils::RequestCacheDB::new(base_db.clone());
+        let parent_db = base_db.clone();
         self.multicall_worker_loop(
             state,
             block.as_ref(),
             block_env,
-            &parent_db,
+            parent_db,
             &requests,
             &slots,
             &next,
@@ -972,13 +938,11 @@ where
                 // Unreachable by the stop_after invariant above; serial
                 // catch-up keeps the scan total rather than trusting it.
                 None => {
-                    let db = utils::RequestCacheDB::new(base_db.clone());
-                    self.inner.with_call_executor(block_env, &db, |exec| {
+                    let db = base_db.clone();
+                    self.inner.with_call_executor(block_env, db, |exec| {
                         self.multicall_run_call_catching_panic(
                             state,
                             block,
-                            block_env,
-                            &db,
                             exec,
                             requests[index].clone(),
                         )
@@ -1075,28 +1039,31 @@ where
             block_hash: block.header.hash,
             success: true,
         };
-        let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
+        let mut memory_db = CacheDB::new(DbRef::new(self.inner.wrap_storage(state)));
+        let mut header = None;
         if let Some(overrides) = block_overrides {
-            let header = super::utils::apply_block_overrides(
+            header = super::utils::apply_block_overrides(
                 overrides,
                 &mut memory_db,
                 &mut block_env,
                 block.header.clone(),
             );
-            if let Some(header) = header {
-                self.inner
-                    .apply_pre_execution_changes(header, &block_env, &mut memory_db)?;
-            }
+        }
+        // The EVM takes the block env, so it is built after the overrides.
+        let mut evm = self.inner.new_evm(block_env, memory_db);
+        if let Some(header) = header {
+            self.inner.apply_pre_execution_changes(header, &mut evm)?;
         }
         let mut tx_index: u64 = 0;
         let mut results: Vec<DebankSingleSimulateResult> = Vec::new();
 
         if self.inner.evm_cfg().zksync {
+            let memory_db = evm.overlay_db_mut();
             let sys_ctx = Address::from_slice(
                 super::zksync_era::bootloader::constants::SYSTEM_CONTEXT_ADDRESS.as_bytes(),
             );
             let s271: u64 = memory_db
-                .storage_ref(sys_ctx, alloy::primitives::U256::from(271))
+                .get_storage(&sys_ctx, &alloy::primitives::U256::from(271))
                 .unwrap_or_default()
                 .try_into()
                 .unwrap_or(0);
@@ -1107,7 +1074,7 @@ where
             };
 
             let s6: u64 = memory_db
-                .storage_ref(sys_ctx, alloy::primitives::U256::from(6))
+                .get_storage(&sys_ctx, &alloy::primitives::U256::from(6))
                 .unwrap_or_default()
                 .try_into()
                 .unwrap_or(0);
@@ -1118,7 +1085,7 @@ where
             };
 
             let s273: u64 = memory_db
-                .storage_ref(sys_ctx, alloy::primitives::U256::from(273))
+                .get_storage(&sys_ctx, &alloy::primitives::U256::from(273))
                 .unwrap_or_default()
                 .try_into()
                 .unwrap_or(1);
@@ -1141,10 +1108,10 @@ where
                 if let Some(prev_state) = prev_block_state {
                     let prev_wrap = self.inner.wrap_storage(prev_state);
                     let p_slot9 = prev_wrap
-                        .storage_ref(sys_ctx, alloy::primitives::U256::from(9))
+                        .get_storage(&sys_ctx, &alloy::primitives::U256::from(9))
                         .unwrap_or_default();
                     let p_slot10 = prev_wrap
-                        .storage_ref(sys_ctx, alloy::primitives::U256::from(10))
+                        .get_storage(&sys_ctx, &alloy::primitives::U256::from(10))
                         .unwrap_or_default();
 
                     let p9_bytes = p_slot9.to_be_bytes::<32>();
@@ -1153,7 +1120,7 @@ where
 
                     let p_slot = 11 + (p_num.saturating_sub(1) % 257);
                     let p_l2_hash = prev_wrap
-                        .storage_ref(sys_ctx, alloy::primitives::U256::from(p_slot))
+                        .get_storage(&sys_ctx, &alloy::primitives::U256::from(p_slot))
                         .unwrap_or_default();
 
                     use tiny_keccak::{Hasher, Keccak};
@@ -1178,7 +1145,7 @@ where
                 } else {
                     // Fallback if previous block state is not available
                     let cur_slot9 = memory_db
-                        .storage_ref(sys_ctx, alloy::primitives::U256::from(9))
+                        .get_storage(&sys_ctx, &alloy::primitives::U256::from(9))
                         .unwrap_or_default();
                     let cur_s9_bytes = cur_slot9.to_be_bytes::<32>();
                     let c_num = u128::from_be_bytes(cur_s9_bytes[0..16].try_into().unwrap());
@@ -1187,11 +1154,11 @@ where
                     let (b_num, b_ts, p_hash) = if c_num > 0 {
                         use tiny_keccak::{Hasher, Keccak};
                         let rolling_hash = memory_db
-                            .storage_ref(sys_ctx, alloy::primitives::U256::from(10))
+                            .get_storage(&sys_ctx, &alloy::primitives::U256::from(10))
                             .unwrap_or_default();
                         let prev_slot = 11 + (c_num.saturating_sub(1) % 257);
                         let prev_l2_hash = memory_db
-                            .storage_ref(sys_ctx, alloy::primitives::U256::from(prev_slot))
+                            .get_storage(&sys_ctx, &alloy::primitives::U256::from(prev_slot))
                             .unwrap_or_default();
 
                         let mut digest = [0u8; 128];
@@ -1220,7 +1187,7 @@ where
                     (
                         cur_slot9,
                         memory_db
-                            .storage_ref(sys_ctx, alloy::primitives::U256::from(10))
+                            .get_storage(&sys_ctx, &alloy::primitives::U256::from(10))
                             .unwrap_or_default(),
                         b_num,
                         b_ts,
@@ -1244,14 +1211,14 @@ where
 
                 // Reset SystemContext slots 9 and 10 in memory_db
                 let _ = memory_db.insert_account_storage(
-                    sys_ctx,
-                    alloy::primitives::U256::from(9),
-                    reset_slot9,
+                    &sys_ctx,
+                    &alloy::primitives::U256::from(9),
+                    &reset_slot9,
                 );
                 let _ = memory_db.insert_account_storage(
-                    sys_ctx,
-                    alloy::primitives::U256::from(10),
-                    reset_slot10,
+                    &sys_ctx,
+                    &alloy::primitives::U256::from(10),
+                    &reset_slot10,
                 );
 
                 let caller = req.from.unwrap_or_else(|| Address::repeat_byte(0x11));
@@ -1269,7 +1236,7 @@ where
                 let tx_hash = alloy::primitives::B256::random();
 
                 let sim_res = super::zksync_era::simulate_era_transaction(
-                    &memory_db,
+                    &mut *memory_db,
                     caller,
                     to,
                     &data,
@@ -1303,7 +1270,7 @@ where
                                 let mut v_b = [0u8; 32];
                                 val.to_big_endian(&mut v_b);
                                 let v_u256 = alloy::primitives::U256::from_be_bytes(v_b);
-                                let _ = memory_db.insert_account_storage(c_addr, k_u256, v_u256);
+                                let _ = memory_db.insert_account_storage(&c_addr, &k_u256, &v_u256);
                             }
                         }
                         results.push(out.single_result);
@@ -1348,25 +1315,19 @@ where
             let mut trace_cfg = TracingInspectorConfig::default_parity()
                 .set_record_logs(true)
                 .set_steps(true);
-            trace_cfg.record_opcodes_filter = Some(OpcodeFilter::new().enabled(OpCode::SSTORE));
-            let mut tx = self.inner.create_txn_env(
-                &block,
-                &block_env,
-                tx,
-                &memory_db,
-                self.inner.evm_cfg().cfg.chain_id,
-            )?;
-            tx.set_stateful_simulation_context(block.header.hash, tx_info.index.unwrap());
+            trace_cfg.record_opcodes_filter = Some(OpcodeSet::from_iter([OpCode::SSTORE.get()]));
+            let mut tx = self.inner.create_txn_env(&block, tx, &mut evm)?;
+            tx.inner_mut()
+                .set_stateful_simulation_context(block.header.hash, tx_info.index.unwrap());
             let (exec_res, (traces, events)) = self
                 .inner
                 .inspect_tx_commit(
-                    &block_env,
-                    &mut memory_db,
+                    &mut evm,
                     trace_cfg,
                     |inspector| build_debank_traces(tx_info.hash.unwrap(), inspector.into_traces()),
                     tx,
                 )
-                .map_err(|e| e.to_rpc_error())?;
+                .map_err(|e| self.inner.rpc_error(&e))?;
             let mut pre_res: DebankSingleSimulateResult = exec_res.into();
             pre_res.traces = traces;
             pre_res.events = events;
@@ -1392,7 +1353,7 @@ where
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
         let mut block_env = block_env_from_block(&block);
-        let mut cache_db = CacheDB::new(self.inner.wrap_storage(state));
+        let mut cache_db = CacheDB::new(DbRef::new(self.inner.wrap_storage(state)));
         if let Some(overrides) = block_overrides.clone() {
             utils::apply_block_overrides(
                 overrides,
@@ -1401,10 +1362,9 @@ where
                 block.header.clone(),
             );
         }
-        // The binary search below re-executes the same tx many times;
-        // the request-scoped cache lets every retry after the first read
-        // its state from memory instead of re-walking the layered state.
-        let memory_db = utils::RequestCacheDB::new(cache_db);
+        // The binary search below re-executes the same tx many times on one
+        // EVM, so every retry after the first reads its state from memory.
+        let mut evm = self.inner.new_evm(block_env.clone(), cache_db);
 
         if self.inner.evm_cfg().zksync {
             let caller = request.from.unwrap_or_else(|| Address::repeat_byte(0x11));
@@ -1416,12 +1376,12 @@ where
             let value = request.value.unwrap_or_default();
             let block_number = block_env.number.to();
             let block_timestamp = block_env.timestamp.to();
-            let base_fee = block_env.basefee;
+            let base_fee = block_env.basefee.saturating_to();
             let gas_per_pubdata_byte = 0;
             let block_hash = block.header.hash;
 
-            let gas = crate::api_impl::zksync_era::estimate_era_gas(
-                &memory_db,
+            let gas = super::zksync_era::estimate_era_gas(
+                evm.overlay_db_mut(),
                 caller,
                 to,
                 &data,
@@ -1433,9 +1393,7 @@ where
                 gas_per_pubdata_byte,
                 cancel_token,
             )
-            .map_err(|e| {
-                rpc_error_with_code(DebankErrorCode::EvmFailed as i32, e)
-            })?;
+            .map_err(|e| rpc_error_with_code(DebankErrorCode::EvmFailed as i32, e))?;
 
             return Ok(U256::from(gas));
         }
@@ -1443,13 +1401,13 @@ where
         // Keep a copy of gas related request values
         let tx_request_gas_limit = request.gas;
         // the gas limit of the corresponding block
-        let block_env_gas_limit = block_env.gas_limit;
+        let block_env_gas_limit: u64 = block_env.gas_limit.saturating_to();
         let cfg = &self.inner.evm_cfg().cfg;
         // Keep the configured RPC cap separate from the chain's consensus cap.
         // Cfg::tx_gas_limit_cap() cannot be used here because it derives the
         // Ethereum EIP-7825 cap from Osaka when the raw field is None; Arbitrum
         // is explicitly exempt and enforces its state-derived limit in its handler.
-        let chain_spec: EthSpecId = cfg.spec().clone().into();
+        let chain_spec = evm.config_spec_id();
         let consensus_cap = self
             .inner
             .consensus_tx_gas_limit_cap(chain_spec, &block_env);
@@ -1458,37 +1416,31 @@ where
         let mut highest_gas_limit = tx_request_gas_limit
             .map(|tx_gas_limit| tx_gas_limit.min(max_gas_limit))
             .unwrap_or(max_gas_limit);
-        let mut tx = self.inner.create_txn_env(
-            &block,
-            &block_env,
-            request.clone(),
-            &memory_db,
-            self.inner.evm_cfg().cfg.chain_id,
-        )?;
-        tx.set_gas_estimation();
+        let mut tx = self
+            .inner
+            .create_txn_env(&block, request.clone(), &mut evm)?;
+        tx.inner_mut().set_gas_estimation();
         // Skip no_code_callee early return for Tempo — TIP-1000 nonce==0 surcharge
         // adds 250k gas that this optimization doesn't account for. The early return
         // would incorrectly return MIN_TRANSACTION_GAS (21000) when the actual
         // required gas is 271000+.
         if self.inner.virtual_balance().is_none() && tx.input().is_empty() {
-            if let TransactTo::Call(to) = tx.kind() {
-                if let Ok(account) = memory_db.basic_ref(to) {
+            if let TxKind::Call(to) = tx.kind() {
+                if let Ok(account) = evm.read_account_info(&to) {
                     let no_code_callee = account
                         .map(|account| {
-                            account.is_empty_code_hash() || account.code_hash().is_zero()
+                            account.code_hash == KECCAK256_EMPTY || account.code_hash.is_zero()
                         })
                         .unwrap_or(true);
                     if no_code_callee {
                         let mut tx = tx.clone();
-                        tx.set_gas_limit(MIN_TRANSACTION_GAS);
+                        tx.inner_mut().set_gas_limit(MIN_TRANSACTION_GAS);
                         if let Ok(exec_res) =
-                            self.inner
-                                .transact_for_estimation(&block_env, &memory_db, tx.clone())
+                            self.inner.transact_for_estimation(&mut evm, tx.clone())
                         {
                             if exec_res.is_success() {
-                                let l1_overhead = self
-                                    .inner
-                                    .estimate_l1_overhead(&block, &block_env, tx, &memory_db);
+                                let l1_overhead =
+                                    self.inner.estimate_l1_overhead(&block, tx, &mut evm);
                                 return Ok(U256::from(
                                     MIN_TRANSACTION_GAS.saturating_add(l1_overhead),
                                 ));
@@ -1498,36 +1450,33 @@ where
                 }
             }
         }
-        if tx.gas_price() > 0 {
-            let gas_limit = self
-                .inner
-                .gas_allowance(&request, &tx, &memory_db, &block_env)?;
+        if tx.max_fee_per_gas() > 0 {
+            let gas_limit = self.inner.gas_allowance(&request, &tx, &mut evm)?;
             highest_gas_limit = highest_gas_limit.min(gas_limit);
         }
-        tx.set_gas_limit(tx.gas_limit().min(highest_gas_limit));
+        let gas_limit = tx.gas_limit().min(highest_gas_limit);
+        tx.inner_mut().set_gas_limit(gas_limit);
 
         let res = self
             .inner
-            .transact_for_estimation(&block_env, &memory_db, tx.clone())
-            .map_err(|e| e.to_rpc_error())?;
+            .transact_for_estimation(&mut evm, tx.clone())
+            .map_err(|e| self.inner.rpc_error(&e))?;
 
-        let gas_refund = match res {
-            ExecutionResult::Success { gas, .. } => gas.inner_refunded(),
-            ExecutionResult::Halt { reason, .. } => {
-                let code = DebankErrorCode::from(reason.clone());
-                return Err(rpc_error_with_code(
-                    code as i32,
-                    format!("Halted: {:?}", reason),
-                ));
-            }
-            ExecutionResult::Revert { output, .. } => {
-                let reason =
-                    decode_revert_reason(&output).unwrap_or("execution revert".to_string());
-                return Err(rpc_error_with_code(
-                    DebankErrorCode::EvmRevert as i32,
-                    reason,
-                ));
-            }
+        let gas_refund = if res.is_success() {
+            res.refunded
+        } else if res.is_halt() {
+            let code = RpcHalt::debank_code(&res);
+            return Err(rpc_error_with_code(
+                code as i32,
+                format!("Halted: {}", RpcHalt::halt_text(&res)),
+            ));
+        } else {
+            let reason =
+                decode_revert_reason(&res.output).unwrap_or("execution revert".to_string());
+            return Err(rpc_error_with_code(
+                DebankErrorCode::EvmRevert as i32,
+                reason,
+            ));
         };
 
         highest_gas_limit = tx.gas_limit();
@@ -1537,11 +1486,11 @@ where
         let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;
 
         if optimistic_gas_limit < highest_gas_limit {
-            tx.set_gas_limit(optimistic_gas_limit);
+            tx.inner_mut().set_gas_limit(optimistic_gas_limit);
             let res = self
                 .inner
-                .transact_for_estimation(&block_env, &memory_db, tx.clone())
-                .map_err(|e| e.to_rpc_error())?;
+                .transact_for_estimation(&mut evm, tx.clone())
+                .map_err(|e| self.inner.rpc_error(&e))?;
             gas_used = res.tx_gas_used();
             update_estimated_gas_range(
                 &res,
@@ -1570,33 +1519,35 @@ where
                 break;
             };
 
-            tx.set_gas_limit(mid_gas_limit);
+            tx.inner_mut().set_gas_limit(mid_gas_limit);
 
-            let res = self
-                .inner
-                .transact_for_estimation(&block_env, &memory_db, tx.clone());
+            let res = self.inner.transact_for_estimation(&mut evm, tx.clone());
 
             match res {
                 Err(e) => {
-                    if let Some(invalid_tx_err) = e.get_transaction_error() {
-                        match invalid_tx_err {
-                            InvalidTransaction::CallerGasLimitMoreThanBlock
-                            | InvalidTransaction::TxGasLimitGreaterThanCap { .. } => {
+                    if is_invalid_transaction(&e) {
+                        match &e {
+                            HandlerError::GasLimitMoreThanBlock { .. }
+                            | HandlerError::TxGasLimitGreaterThanCap { .. } => {
                                 highest_gas_limit = mid_gas_limit;
                             }
-                            InvalidTransaction::CallGasCostMoreThanGasLimit { .. }
-                            | InvalidTransaction::GasFloorMoreThanGasLimit { .. } => {
+                            HandlerError::IntrinsicGasTooLow { .. }
+                            | HandlerError::GasLimitBelowFloor { .. }
+                            | HandlerError::IntrinsicGasGreaterThanCap { .. } => {
                                 lowest_gas_limit = mid_gas_limit;
                             }
-                            e => {
+                            invalid_tx_err => {
                                 return Err(rpc_error_with_code(
                                     DebankErrorCode::EvmFailed as i32,
-                                    format!("Invalid transaction: {:?}", e),
+                                    format!(
+                                        "Invalid transaction: {:?}",
+                                        InvalidTransaction(invalid_tx_err)
+                                    ),
                                 ))
                             }
                         }
                     } else {
-                        return Err(e.to_rpc_error());
+                        return Err(self.inner.rpc_error(&e));
                     }
                 }
                 Ok(res) => {
@@ -1618,10 +1569,10 @@ where
             max_gas_limit,
         );
 
-        tx.set_gas_limit(final_gas);
-        let l1_overhead =
-            self.inner
-                .estimate_l1_overhead(&block, &block_env, tx.clone(), &memory_db);
+        tx.inner_mut().set_gas_limit(final_gas);
+        let l1_overhead = self
+            .inner
+            .estimate_l1_overhead(&block, tx.clone(), &mut evm);
 
         Ok(U256::from(final_gas.saturating_add(l1_overhead)))
     }
@@ -1721,42 +1672,26 @@ mod tests {
 }
 
 #[inline]
-fn update_estimated_gas_range<R: GetHaltReason + Clone>(
-    result: &ExecutionResult<R>,
+fn update_estimated_gas_range<E: RpcHalt>(
+    result: &TxResultExt<E>,
     tx_gas_limit: u64,
     highest_gas_limit: &mut u64,
     lowest_gas_limit: &mut u64,
 ) -> RpcResult<()> {
-    match result {
-        ExecutionResult::Success { .. } => {
-            // Cap the highest gas limit with the succeeding gas limit.
-            *highest_gas_limit = tx_gas_limit;
-        }
-        ExecutionResult::Revert { .. } => {
-            // Increase the lowest gas limit.
-            *lowest_gas_limit = tx_gas_limit;
-        }
-        ExecutionResult::Halt { reason, .. } => {
-            let reason = reason.get_halt_reason();
-            match reason {
-                Some(HaltReason::OutOfGas(_)) | Some(HaltReason::InvalidFEOpcode) => {
-                    *lowest_gas_limit = tx_gas_limit;
-                }
-                Some(err) => {
-                    return Err(rpc_error_with_code(
-                        DebankErrorCode::from(err.clone()) as i32,
-                        format!("Halted: {:?}", err),
-                    ))
-                }
-                None => {
-                    return Err(rpc_error_with_code(
-                        DebankErrorCode::EvmFailed as i32,
-                        format!("Halted: UnKnown"),
-                    ))
-                }
-            }
-        }
-    };
+    if result.is_success() {
+        // Cap the highest gas limit with the succeeding gas limit.
+        *highest_gas_limit = tx_gas_limit;
+    } else if result.is_revert() {
+        // Increase the lowest gas limit.
+        *lowest_gas_limit = tx_gas_limit;
+    } else if result.stop.is_out_of_gas() || result.stop == InstrStop::InvalidFEOpcode {
+        *lowest_gas_limit = tx_gas_limit;
+    } else {
+        return Err(rpc_error_with_code(
+            E::debank_code(result) as i32,
+            format!("Halted: {}", E::halt_text(result)),
+        ));
+    }
 
     Ok(())
 }
@@ -1823,10 +1758,7 @@ fn map_upstream_error(err: jsonrpsee::core::ClientError) -> jsonrpsee::types::Er
 impl<C> DebankApiServer for Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead + BlockIndex,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State> + BlockIndex,
 {
     async fn version(&self) -> RpcResult<String> {
         self.debank_version()

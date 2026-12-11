@@ -1,31 +1,24 @@
 use crate::api::PreApiServer;
-use crate::api_impl::core::{
-    Api, ApiCore, EvmExecutor, GetHaltReason, GetTransactionError, ToJsonRpcError, TxSetter,
-};
-use crate::api_impl::utils;
+use crate::api_impl::evm2::core::{Api, ApiCore, TxSetter};
+use crate::api_impl::evm2::utils;
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err};
 use alloy::primitives::Bytes;
 use alloy::rpc::types::trace::geth::GethDefaultTracingOptions;
+use evm2::evm::{CacheDB, DbRef};
+use evm2_inspectors::tracing::TracingInspectorConfig;
 use jsonrpsee::core::RpcResult;
-use leafage_evm_storage::{BlockContext, EvmStorageRead};
+use leafage_evm_storage::{BlockContext, Evm2State, EvmStorageRead};
 use leafage_evm_types::{
-    block_env_from_block, BlockId, BlockNumberOrTag, CallRequest, DefaultFrame, PreErrorCode,
-    PreResult, TransactionInfo, H256,
+    block_env_from_block_evm2 as block_env_from_block, BlockId, BlockNumberOrTag, CallRequest,
+    DefaultFrame, PreResult, TransactionInfo, H256,
 };
-use revm::context::result::ExecutionResult;
-use revm::context::Transaction as TransactionTrait;
-use revm::database::CacheDB;
-use revm_inspectors::tracing::TracingInspectorConfig;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 impl<C> Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    PreErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State>,
 {
     async fn pre_trace_call_impl(
         &self,
@@ -57,43 +50,39 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let block_env = block_env_from_block(&block);
-        let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
+        let mut evm = self.inner.new_evm(
+            block_env,
+            CacheDB::new(DbRef::new(self.inner.wrap_storage(state))),
+        );
 
         // Use geth config to enable step recording for struct logs
         let trace_cfg = TracingInspectorConfig::default_geth();
-        let tx = self.inner.create_txn_env(
-            &block,
-            &block_env,
-            request,
-            &memory_db,
-            self.inner.evm_cfg().cfg.chain_id,
-        )?;
+        let tx = self.inner.create_txn_env(&block, request, &mut evm)?;
 
         let (exec_res, inspector) = self
             .inner
-            .inspect_tx_commit(
-                &block_env,
-                &mut memory_db,
-                trace_cfg,
-                |inspector| inspector,
-                tx,
-            )
-            .map_err(|e| e.to_rpc_error())?;
+            .inspect_tx_commit(&mut evm, trace_cfg, |inspector| inspector, tx)
+            .map_err(|e| self.inner.rpc_error(&e))?;
 
         // Extract gas_used and return_value from execution result
-        let (gas_used, return_value) = match &exec_res {
-            ExecutionResult::Success {
-                gas, output, ..
-            } => (gas.tx_gas_used(), output.data().clone()),
-            ExecutionResult::Revert { gas, output, .. } => (gas.tx_gas_used(), output.clone()),
-            ExecutionResult::Halt { gas, .. } => (gas.tx_gas_used(), Bytes::new()),
+        let return_value = match exec_res.is_success() || exec_res.is_revert() {
+            true => exec_res.output.clone(),
+            false => Bytes::new(),
         };
+        let gas_used = exec_res.tx_gas_used();
 
         // Build geth traces with default options
         let geth_opts = GethDefaultTracingOptions::default();
-        let frame = inspector
-            .into_geth_builder()
-            .geth_traces(gas_used, return_value, geth_opts);
+        let mut frame = inspector.into_geth_builder().geth_traces(
+            gas_used,
+            !exec_res.is_success(),
+            return_value,
+            geth_opts,
+        );
+        // The revm path reports a zero refund where evm2-inspectors omits it.
+        for log in &mut frame.struct_logs {
+            log.refund_counter.get_or_insert(0);
+        }
 
         Ok(frame)
     }
@@ -130,7 +119,10 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let block_env = block_env_from_block(&block);
-        let mut memory_db = CacheDB::new(self.inner.wrap_storage(state));
+        let mut evm = self.inner.new_evm(
+            block_env,
+            CacheDB::new(DbRef::new(self.inner.wrap_storage(state))),
+        );
         let mut tx_index: u64 = 0;
         let mut log_index = 0;
         let mut pre_results: Vec<PreResult> = Vec::new();
@@ -156,19 +148,13 @@ where
                 }
             }
             let trace_cfg = TracingInspectorConfig::default_parity();
-            let mut tx = self.inner.create_txn_env(
-                &block,
-                &block_env,
-                tx,
-                &memory_db,
-                self.inner.evm_cfg().cfg.chain_id,
-            )?;
-            tx.set_stateful_simulation_context(block.header.hash, tx_info.index.unwrap());
+            let mut tx = self.inner.create_txn_env(&block, tx, &mut evm)?;
+            tx.inner_mut()
+                .set_stateful_simulation_context(block.header.hash, tx_info.index.unwrap());
             let (exec_res, traces) = self
                 .inner
                 .inspect_tx_commit(
-                    &block_env,
-                    &mut memory_db,
+                    &mut evm,
                     trace_cfg,
                     |inspector| {
                         inspector
@@ -177,7 +163,7 @@ where
                     },
                     tx,
                 )
-                .map_err(|e| e.to_rpc_error())?;
+                .map_err(|e| self.inner.rpc_error(&e))?;
             let mut pre_res: PreResult = exec_res.into();
             for log in &mut pre_res.logs {
                 log.log_index = Some(log_index);
@@ -199,11 +185,7 @@ where
 impl<C> PreApiServer for Api<C>
 where
     C: ApiCore,
-    C::DB: EvmStorageRead,
-    <C as EvmExecutor>::Tx: TransactionTrait + TxSetter + Clone,
-    C::TransactionError: ToJsonRpcError + GetTransactionError,
-    C::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    PreErrorCode: From<<C as EvmExecutor>::EvmHaltReason>,
+    C::DB: EvmStorageRead<Evm2State>,
 {
     async fn trace_many(
         &self,
