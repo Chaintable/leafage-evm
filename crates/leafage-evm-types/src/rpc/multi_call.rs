@@ -101,38 +101,38 @@ impl<T: Clone + Debug> From<ExecutionResult<T>> for SingleCallResult {
     }
 }
 
-impl<T: Clone + Debug> From<ExecutionResult<T>> for SingleCallResult {
-    fn from(exec_res: ExecutionResult<T>) -> Self {
-        let res = match exec_res {
-            ExecutionResult::Success {
-                output, gas, ..
-            } => SingleCallResult {
+impl<E: crate::evm2::RpcHalt> From<evm2::TxResultExt<E>> for SingleCallResult {
+    fn from(exec_res: evm2::TxResultExt<E>) -> Self {
+        let gas_used = exec_res.tx_gas_used();
+        let res = if exec_res.is_success() {
+            SingleCallResult {
                 code: MultiCallErrorCode::Success as i32,
                 err: "".to_string(),
                 from_cache: false,
-                result: output.into_data().0.into(),
-                gas_used: gas.tx_gas_used() as i64,
+                result: exec_res.output.0.into(),
+                gas_used: gas_used as i64,
                 time_cost: 0.0,
-            },
-            ExecutionResult::Revert {
-                output, gas, ..
-            } => SingleCallResult {
+            }
+        } else if exec_res.is_revert() {
+            let output = exec_res.output;
+            SingleCallResult {
                 code: MultiCallErrorCode::EVMReverted as i32,
                 err: decode_revert_reason(&output).unwrap_or("execution revert".to_string()),
                 from_cache: false,
                 // Custom errors carry no reason string, and EIP-3668 clients need the raw data.
                 result: output,
-                gas_used: gas.tx_gas_used() as i64,
+                gas_used: gas_used as i64,
                 time_cost: 0.0,
-            },
-            ExecutionResult::Halt { reason, gas, .. } => SingleCallResult {
+            }
+        } else {
+            SingleCallResult {
                 code: MultiCallErrorCode::EVMCancelled as i32,
-                err: format!("Halted: {:?}", reason),
+                err: format!("Halted: {}", E::halt_text(&exec_res)),
                 from_cache: false,
                 result: Bytes::default(),
-                gas_used: gas.tx_gas_used() as i64,
+                gas_used: gas_used as i64,
                 time_cost: 0.0,
-            },
+            }
         };
         res
     }

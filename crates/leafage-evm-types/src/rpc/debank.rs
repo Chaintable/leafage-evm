@@ -2,6 +2,7 @@ use crate::{Address, Block, BlockId, BlockInfo, Bytes, H256, U256};
 use alloy::primitives::{BlockHash, TxKind};
 use alloy::rpc::types::TransactionRequest;
 use alloy::sol_types::decode_revert_reason;
+use evm2::interpreter::InstrStop;
 use op_revm::OpHaltReason;
 use revm::context::result::{ExecutionResult, HaltReason};
 use revm_bytecode::opcode::OpCode;
@@ -148,12 +149,12 @@ impl From<HaltReason> for DebankErrorCode {
     }
 }
 
-impl From<HaltReason> for DebankErrorCode {
-    fn from(reason: HaltReason) -> Self {
-        match reason {
-            HaltReason::OutOfFunds => DebankErrorCode::BalanceExhausted,
-            HaltReason::NonceOverflow => DebankErrorCode::NonceError,
-            HaltReason::OutOfGas(_) => DebankErrorCode::GasExhausted,
+impl From<InstrStop> for DebankErrorCode {
+    fn from(stop: InstrStop) -> Self {
+        match stop {
+            InstrStop::OutOfFunds => DebankErrorCode::BalanceExhausted,
+            InstrStop::NonceOverflow => DebankErrorCode::NonceError,
+            stop if stop.is_out_of_gas() => DebankErrorCode::GasExhausted,
             _ => DebankErrorCode::EvmFailed,
         }
     }
@@ -216,41 +217,38 @@ where
     }
 }
 
-impl<T: Clone + Debug> From<ExecutionResult<T>> for DebankSingleCallResult
-where
-    DebankErrorCode: From<T>,
-{
-    fn from(exec_res: ExecutionResult<T>) -> Self {
-        let res = match exec_res {
-            ExecutionResult::Success {
-                output, gas, ..
-            } => DebankSingleCallResult {
+impl<E: crate::evm2::RpcHalt> From<evm2::TxResultExt<E>> for DebankSingleCallResult {
+    fn from(exec_res: evm2::TxResultExt<E>) -> Self {
+        let gas_used = exec_res.tx_gas_used();
+        let res = if exec_res.is_success() {
+            DebankSingleCallResult {
                 code: 0,
                 err: "".to_string(),
                 from_cache: false,
-                result: output.into_data().0.into(),
-                gas_used: gas.tx_gas_used() as i64,
+                result: exec_res.output.0.into(),
+                gas_used: gas_used as i64,
                 time_cost: 0.0,
-            },
-            ExecutionResult::Revert {
-                output, gas, ..
-            } => DebankSingleCallResult {
+            }
+        } else if exec_res.is_revert() {
+            let output = exec_res.output;
+            DebankSingleCallResult {
                 code: DebankErrorCode::EvmRevert as i32,
                 err: decode_revert_reason(&output).unwrap_or("execution revert".to_string()),
                 from_cache: false,
                 // Custom errors carry no reason string, and EIP-3668 clients need the raw data.
                 result: output,
-                gas_used: gas.tx_gas_used() as i64,
+                gas_used: gas_used as i64,
                 time_cost: 0.0,
-            },
-            ExecutionResult::Halt { reason, gas, .. } => DebankSingleCallResult {
-                code: DebankErrorCode::from(reason.clone()) as i32,
-                err: format!("Halted: {:?}", reason),
+            }
+        } else {
+            DebankSingleCallResult {
+                code: E::debank_code(&exec_res) as i32,
+                err: format!("Halted: {}", E::halt_text(&exec_res)),
                 from_cache: false,
                 result: Bytes::default(),
-                gas_used: gas.tx_gas_used() as i64,
+                gas_used: gas_used as i64,
                 time_cost: 0.0,
-            },
+            }
         };
         res
     }
@@ -327,40 +325,33 @@ where
     }
 }
 
-impl<T: Clone + Debug> From<ExecutionResult<T>> for DebankSingleSimulateResult
-where
-    DebankErrorCode: From<T>,
-{
-    fn from(exec_res: ExecutionResult<T>) -> Self {
-        match exec_res {
-            ExecutionResult::Revert { gas, output, .. } => {
-                let reason =
-                    decode_revert_reason(&output).unwrap_or("execution revert".to_string());
-                let pre_res = DebankSingleSimulateResult {
-                    code: DebankErrorCode::EvmRevert as i32,
-                    err: reason,
-                    gas_used: gas.tx_gas_used(),
-                    ..Default::default()
-                };
-                pre_res
-            }
-            ExecutionResult::Halt { reason, gas, .. } => {
-                let code = DebankErrorCode::from(reason.clone());
-                let pre_res = DebankSingleSimulateResult {
-                    code: code as i32,
-                    err: format!("Halted: {:?}", reason),
-                    gas_used: gas.tx_gas_used(),
-                    ..Default::default()
-                };
-                pre_res
-            }
-            ExecutionResult::Success { gas, .. } => {
-                let pre_res = DebankSingleSimulateResult {
-                    gas_used: gas.tx_gas_used(),
-                    ..Default::default()
-                };
-                pre_res
-            }
+impl<E: crate::evm2::RpcHalt> From<evm2::TxResultExt<E>> for DebankSingleSimulateResult {
+    fn from(exec_res: evm2::TxResultExt<E>) -> Self {
+        if exec_res.is_revert() {
+            let reason =
+                decode_revert_reason(&exec_res.output).unwrap_or("execution revert".to_string());
+            let pre_res = DebankSingleSimulateResult {
+                code: DebankErrorCode::EvmRevert as i32,
+                err: reason,
+                gas_used: exec_res.tx_gas_used(),
+                ..Default::default()
+            };
+            pre_res
+        } else if !exec_res.is_success() {
+            let code = E::debank_code(&exec_res);
+            let pre_res = DebankSingleSimulateResult {
+                code: code as i32,
+                err: format!("Halted: {}", E::halt_text(&exec_res)),
+                gas_used: exec_res.tx_gas_used(),
+                ..Default::default()
+            };
+            pre_res
+        } else {
+            let pre_res = DebankSingleSimulateResult {
+                gas_used: exec_res.tx_gas_used(),
+                ..Default::default()
+            };
+            pre_res
         }
     }
 }
@@ -521,8 +512,11 @@ impl From<&CallTraceNode> for DebankTrace {
     }
 }
 
-impl From<&CallTraceNode> for DebankTrace {
-    fn from(call_trace: &CallTraceNode) -> Self {
+impl From<&evm2_inspectors::tracing::types::CallTraceNode> for DebankTrace {
+    fn from(call_trace: &evm2_inspectors::tracing::types::CallTraceNode) -> Self {
+        use evm2::interpreter::opcode::OpCode;
+        use evm2_inspectors::tracing::types::CallKind;
+
         let trace = &call_trace.trace;
         let mut debank_trace = DebankTrace {
             id: "".to_string(),
@@ -591,8 +585,8 @@ impl From<&CallLog> for DebankEvent {
     }
 }
 
-impl From<&CallLog> for DebankEvent {
-    fn from(log: &CallLog) -> Self {
+impl From<&evm2_inspectors::tracing::types::CallLog> for DebankEvent {
+    fn from(log: &evm2_inspectors::tracing::types::CallLog) -> Self {
         let selector = log
             .raw_log
             .topics()

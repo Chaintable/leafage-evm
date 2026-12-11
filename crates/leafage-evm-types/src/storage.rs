@@ -35,28 +35,27 @@ pub fn block_env_from_block<T>(block: &Block<T>) -> BlockEnv {
     }
 }
 
-pub fn block_env_from_block<T>(block: &Block<T>) -> BlockEnv {
-    BlockEnv {
+/// [`block_env_from_block`] for evm2.
+pub fn block_env_from_block_evm2<T>(block: &Block<T>) -> evm2::env::BlockEnvExt {
+    evm2::env::BlockEnvExt {
         number: U256::from(block.header.number),
         beneficiary: block.header.beneficiary,
         timestamp: U256::from(block.header.timestamp),
         difficulty: block.header.difficulty,
-        basefee: block.header.base_fee_per_gas.unwrap_or_default(),
-        gas_limit: block.header.gas_limit,
+        basefee: U256::from(block.header.base_fee_per_gas.unwrap_or_default()),
+        gas_limit: U256::from(block.header.gas_limit),
         prevrandao: if block.header.difficulty.is_zero() {
-            Some(block.header.mix_hash)
+            block.header.mix_hash.into()
         } else {
-            Some(H256::ZERO)
+            H256::ZERO.into()
         },
-        blob_excess_gas_and_price: block.header.excess_blob_gas.or(Some(0)).map(|excess_gas| {
+        blob_basefee: {
+            let excess_gas = block.header.excess_blob_gas.unwrap_or(0);
             let blob_gasprice =
                 alloy::eips::eip7840::BlobParams::cancun().calc_blob_fee(excess_gas);
-            BlobExcessGasAndPrice {
-                excess_blob_gas: excess_gas,
-                blob_gasprice,
-            }
-        }),
-        slot_num: Default::default(),
+            U256::from(blob_gasprice)
+        },
+        ..Default::default()
     }
 }
 
