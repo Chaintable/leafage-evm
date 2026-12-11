@@ -1,7 +1,8 @@
 use alloy::primitives::{keccak256, B256};
 use auto_impl::auto_impl;
 use leafage_evm_types::{
-    AccountInfo, Address, BlockId, BlockInfo, BlockStorageDiff, Bytecode, H256, U256,
+    AccountInfo, Address, BlockId, BlockInfo, BlockStorageDiff, Bytecode, Bytes, NewAccount, H256,
+    U256,
 };
 use revm::database_interface::DBErrorMarker;
 use revm::DatabaseRef;
@@ -9,14 +10,40 @@ use std::cell::Cell;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+/// The account and code types an EVM reads the state as. The in-memory
+/// layers cache these, so each EVM gets its own types without conversion.
+pub trait StateTypes: Clone + Debug + Send + Sync + 'static {
+    type Account: Clone + Debug + Send + Sync + 'static;
+    type Code: Clone + Debug + Default + Send + Sync + 'static;
+    fn account(account: NewAccount) -> Self::Account;
+    fn code(code: Bytes) -> Self::Code;
+}
+
+/// revm's [`AccountInfo`] and analyzed [`Bytecode`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RevmState;
+
+impl StateTypes for RevmState {
+    type Account = AccountInfo;
+    type Code = Bytecode;
+
+    fn account(account: NewAccount) -> AccountInfo {
+        account.into()
+    }
+
+    fn code(code: Bytes) -> Bytecode {
+        Bytecode::new_raw(code.0.into())
+    }
+}
+
 /// [`StateDB`] is a trait that provides access to the state of the EVM at a specific block height.
 #[auto_impl(&, Box, Arc)]
-pub trait StateDB {
+pub trait StateDB<T: StateTypes = RevmState> {
     type Error: std::error::Error + DBErrorMarker + Send + Sync + 'static;
     /// Get basic account information.
-    fn basic(&self, address: H256) -> Result<Option<AccountInfo>, Self::Error>;
+    fn basic(&self, address: H256) -> Result<Option<T::Account>, Self::Error>;
     /// Get account code by its hash
-    fn code_by_hash(&self, code_hash: H256) -> Result<Bytecode, Self::Error>;
+    fn code_by_hash(&self, code_hash: H256) -> Result<T::Code, Self::Error>;
     /// Get storage value of address at index.
     fn storage(&self, address: H256, index: H256) -> Result<U256, Self::Error>;
     // History related
@@ -25,7 +52,7 @@ pub trait StateDB {
     /// Batched [`StateDB::basic`]: one result per input, same order.
     /// The scalar default keeps every implementation correct; backends
     /// that can serve point reads in one storage round trip override it.
-    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<AccountInfo>>, Self::Error> {
+    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<T::Account>>, Self::Error> {
         addresses
             .iter()
             .map(|address| self.basic(*address))
@@ -33,7 +60,7 @@ pub trait StateDB {
     }
 
     /// Batched [`StateDB::code_by_hash`]: one result per input, same order.
-    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytecode>, Self::Error> {
+    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<T::Code>, Self::Error> {
         code_hashes
             .iter()
             .map(|hash| self.code_by_hash(*hash))
@@ -389,10 +416,10 @@ pub fn get_ovm_balance_key(addr: Address) -> H256 {
 
 /// [`EvmStorageRead`] is a trait that provides specific [`StateDB`] at specific block height.
 #[auto_impl(&, Box, Arc)]
-pub trait EvmStorageRead {
+pub trait EvmStorageRead<T: StateTypes = RevmState> {
     type Error: std::error::Error + Send + Sync + 'static;
-    type StateDB: StateDB
-        + BlockContext<Error = <Self::StateDB as StateDB>::Error>
+    type StateDB: StateDB<T>
+        + BlockContext<Error = <Self::StateDB as StateDB<T>>::Error>
         + Send
         + Sync
         + Clone
