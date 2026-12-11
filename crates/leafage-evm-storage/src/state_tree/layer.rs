@@ -1,4 +1,4 @@
-use crate::interface::{BlockContext, EvmStorageWrite, RevmState, StateDB, StateTypes};
+use crate::interface::{BlockContext, Evm2State, EvmStorageWrite, RevmState, StateDB, StateTypes};
 use crate::state_tree::error::Error;
 use leafage_evm_types::{BlockInfo, BlockStorageDiff, H256, U256};
 use quick_cache::sync::{Cache, DefaultLifecycle, EntryAction, EntryResult};
@@ -438,6 +438,14 @@ pub(crate) trait EmptyLayerView: StateTypes {
 impl EmptyLayerView for RevmState {
     fn empty_layer_view() -> Arc<FlattenedLayerView<Self>> {
         static EMPTY: LazyLock<Arc<FlattenedLayerView>> =
+            LazyLock::new(|| FlattenedLayerView::build(Arc::new(LinkedDiffLayer::Empty)));
+        EMPTY.clone()
+    }
+}
+
+impl EmptyLayerView for Evm2State {
+    fn empty_layer_view() -> Arc<FlattenedLayerView<Self>> {
+        static EMPTY: LazyLock<Arc<FlattenedLayerView<Evm2State>>> =
             LazyLock::new(|| FlattenedLayerView::build(Arc::new(LinkedDiffLayer::Empty)));
         EMPTY.clone()
     }

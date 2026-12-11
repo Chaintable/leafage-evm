@@ -3966,7 +3966,7 @@ dependencies = [
  "blst",
  "c-kzg",
  "derive-where",
- "evm2-macros",
+ "evm2-macros 0.1.0",
  "k256 0.14.0",
  "once_cell",
  "p256 0.14.0",
@@ -3983,9 +3983,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "evm2"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98278115ebae2ab2e5c169e55fdb5698f23ec1aef3438e62b94e24171a9cf646"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eip7928",
+ "alloy-eips",
+ "alloy-primitives",
+ "ark-bls12-381 0.6.0",
+ "ark-bn254",
+ "ark-ec 0.6.0",
+ "ark-ff 0.6.0",
+ "ark-serialize 0.6.0",
+ "arrayref",
+ "aurora-engine-modexp",
+ "auto_impl",
+ "bitflags 2.13.2",
+ "blst",
+ "c-kzg",
+ "derive-where",
+ "evm2-macros 1.0.0",
+ "k256 0.14.0",
+ "once_cell",
+ "p256 0.14.0",
+ "paste",
+ "phf",
+ "ripemd",
+ "ruint",
+ "secp256k1 0.33.1",
+ "serde",
+ "sha2 0.11.0",
+ "thiserror 2.0.18",
+ "triomphe",
+ "typeid",
+ "wincode",
+]
+
+[[package]]
 name = "evm2-macros"
 version = "0.1.0"
 source = "git+https://github.com/alloy-rs/evm2?rev=66687c18b34d3bdbb899f5eb7605070615c03475#66687c18b34d3bdbb899f5eb7605070615c03475"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "evm2-macros"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4435338995008484abe702c73c351e2b1510aa52426c958ae852cc881e9f3167"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5674,6 +5724,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "dashmap",
+ "evm2 1.0.0",
  "leafage-evm-types",
  "libc",
  "libmdbx",
@@ -9352,7 +9403,7 @@ dependencies = [
  "alloy-eips",
  "alloy-hardforks",
  "alloy-primitives",
- "evm2",
+ "evm2 0.1.0",
  "paste",
  "serde",
 ]
@@ -9371,7 +9422,7 @@ dependencies = [
  "base64 0.22.1",
  "commonware-cryptography",
  "derive_more 2.1.1",
- "evm2",
+ "evm2 0.1.0",
  "once_cell",
  "p256 0.13.2",
  "rand 0.9.5",

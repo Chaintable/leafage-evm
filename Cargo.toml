@@ -89,6 +89,16 @@ op-revm = { path = "crates/op-revm", features = [
 ] }
 revm-inspectors = "0.44.0"
 revm-bytecode = "43.0.0"
+# evm2: native-code backends (gmp, mcl, aws-lc) left out; pure-Rust fallbacks are used.
+evm2 = { version = "=1.0.0", default-features = false, features = [
+    "std",
+    "map-foldhash",
+    "parse",
+    "asm-keccak",
+    "secp256k1",
+    "blst",
+    "portable",
+] }
 
 # alloy
 alloy-chains = "0.2.39"
