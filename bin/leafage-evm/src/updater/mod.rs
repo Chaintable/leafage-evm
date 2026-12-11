@@ -6,13 +6,14 @@ pub use kafka_updater::Updater as KafkaUpdater;
 
 use crate::utils::{KafkaS3Config, StateDiffKey};
 use anyhow::Result;
-use leafage_evm_storage::{EvmStorageRead, EvmStorageWrite};
+use leafage_evm_storage::{EvmStorageRead, EvmStorageWrite, StateTypes};
 use std::time::Duration;
 use tokio::sync::watch;
 
 pub async fn updater_build<
-    Tree: EvmStorageRead
-        + EvmStorageWrite<Error = <Tree as EvmStorageRead>::Error>
+    T: StateTypes,
+    Tree: EvmStorageRead<T>
+        + EvmStorageWrite<Error = <Tree as EvmStorageRead<T>>::Error>
         + Send
         + Sync
         + 'static,

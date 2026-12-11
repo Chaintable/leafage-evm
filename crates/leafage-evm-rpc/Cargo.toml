@@ -15,6 +15,8 @@ leafage-evm-chains.workspace = true
 revm = { workspace = true, features = ["optional_fee_charge"] }
 op-revm.workspace = true
 revm-inspectors.workspace = true
+evm2.workspace = true
+evm2-inspectors.workspace = true
 jsonrpsee.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
@@ -45,7 +47,7 @@ zksync_vm2.workspace = true
 primitive-types.workspace = true
 tiny-keccak = { version = "2.0", features = ["keccak"] }
 # Recover transaction senders with libsecp256k1 instead of the much slower k256.
-alloy-consensus = { version = "2.5.0", default-features = false, features = ["secp256k1"] }
+alloy-consensus = { version = "2.8.0", default-features = false, features = ["secp256k1"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs.workspace = true

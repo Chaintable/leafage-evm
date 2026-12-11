@@ -1,7 +1,8 @@
 use alloy::primitives::{keccak256, B256};
 use auto_impl::auto_impl;
 use leafage_evm_types::{
-    AccountInfo, Address, BlockId, BlockInfo, BlockStorageDiff, Bytecode, H256, U256,
+    AccountInfo, Address, BlockId, BlockInfo, BlockStorageDiff, Bytecode, Bytes, NewAccount, H256,
+    U256,
 };
 use revm::database_interface::DBErrorMarker;
 use revm::DatabaseRef;
@@ -9,14 +10,57 @@ use std::cell::Cell;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+/// The account and code types an EVM reads the state as. The in-memory
+/// layers cache these, so each EVM gets its own types without conversion.
+pub trait StateTypes: Clone + Debug + Send + Sync + 'static {
+    type Account: Clone + Debug + Send + Sync + 'static;
+    type Code: Clone + Debug + Default + Send + Sync + 'static;
+    fn account(account: NewAccount) -> Self::Account;
+    fn code(code: Bytes) -> Self::Code;
+}
+
+/// revm's [`AccountInfo`] and analyzed [`Bytecode`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RevmState;
+
+impl StateTypes for RevmState {
+    type Account = AccountInfo;
+    type Code = Bytecode;
+
+    fn account(account: NewAccount) -> AccountInfo {
+        account.into()
+    }
+
+    fn code(code: Bytes) -> Bytecode {
+        Bytecode::new_raw(code.0.into())
+    }
+}
+
+/// evm2's [`evm2::AccountInfo`] and [`evm2::bytecode::Bytecode`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Evm2State;
+
+impl StateTypes for Evm2State {
+    type Account = evm2::AccountInfo;
+    type Code = evm2::bytecode::Bytecode;
+
+    fn account(account: NewAccount) -> evm2::AccountInfo {
+        evm2::AccountInfo::new(account.balance, account.nonce, account.code_hash, None)
+    }
+
+    fn code(code: Bytes) -> evm2::bytecode::Bytecode {
+        evm2::bytecode::Bytecode::from_stored(code)
+    }
+}
+
 /// [`StateDB`] is a trait that provides access to the state of the EVM at a specific block height.
 #[auto_impl(&, Box, Arc)]
-pub trait StateDB {
+pub trait StateDB<T: StateTypes = RevmState> {
     type Error: std::error::Error + DBErrorMarker + Send + Sync + 'static;
     /// Get basic account information.
-    fn basic(&self, address: H256) -> Result<Option<AccountInfo>, Self::Error>;
+    fn basic(&self, address: H256) -> Result<Option<T::Account>, Self::Error>;
     /// Get account code by its hash
-    fn code_by_hash(&self, code_hash: H256) -> Result<Bytecode, Self::Error>;
+    fn code_by_hash(&self, code_hash: H256) -> Result<T::Code, Self::Error>;
     /// Get storage value of address at index.
     fn storage(&self, address: H256, index: H256) -> Result<U256, Self::Error>;
     // History related
@@ -25,7 +69,7 @@ pub trait StateDB {
     /// Batched [`StateDB::basic`]: one result per input, same order.
     /// The scalar default keeps every implementation correct; backends
     /// that can serve point reads in one storage round trip override it.
-    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<AccountInfo>>, Self::Error> {
+    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<T::Account>>, Self::Error> {
         addresses
             .iter()
             .map(|address| self.basic(*address))
@@ -33,7 +77,7 @@ pub trait StateDB {
     }
 
     /// Batched [`StateDB::code_by_hash`]: one result per input, same order.
-    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytecode>, Self::Error> {
+    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<T::Code>, Self::Error> {
         code_hashes
             .iter()
             .map(|hash| self.code_by_hash(*hash))
@@ -274,6 +318,86 @@ impl<T: StateDB> DatabaseRef for EvmStorageWrapper<T> {
     }
 }
 
+/// The evm2 reads, with the OVM balance and zkSync account rules of the
+/// revm reads above.
+impl<T: StateDB<Evm2State>> evm2::evm::DatabaseRef for EvmStorageWrapper<T> {
+    type Error = T::Error;
+
+    fn get_account(&self, address: &Address) -> Result<Option<evm2::AccountInfo>, Self::Error> {
+        let account = self.db.basic(hash_address(address))?;
+        if let Some(ovm_address) = self.ovm_address {
+            let balance = self
+                .db
+                .storage(ovm_address, keccak256(get_ovm_balance_key(*address)))?;
+
+            if let Some(mut account) = account {
+                account.balance = balance;
+                return Ok(Some(account));
+            }
+
+            if balance != U256::ZERO {
+                let mut account = evm2::AccountInfo::empty();
+                account.balance = balance;
+                return Ok(Some(account));
+            }
+        }
+        if self.zksync {
+            let balance_slot = get_era_balance_key(*address);
+            let balance = self.db.storage(
+                hash_address(&ERA_BASE_TOKEN_ADDRESS),
+                keccak256(balance_slot.as_slice()),
+            )?;
+
+            let nonce_slot = get_era_nonce_key(*address);
+            let raw_nonce = self.db.storage(
+                hash_address(&ERA_NONCE_HOLDER_ADDRESS),
+                keccak256(nonce_slot.as_slice()),
+            )?;
+            let nonce = (raw_nonce & U256::from(u128::MAX)).to::<u64>();
+
+            let code_slot = get_era_code_key(*address);
+            let code_hash_val = self.db.storage(
+                hash_address(&ERA_ACCOUNT_CODE_ADDRESS),
+                keccak256(code_slot.as_slice()),
+            )?;
+            let code_hash = B256::from(code_hash_val.to_be_bytes());
+
+            let mut code = None;
+            if !code_hash.is_zero() {
+                code = self.db.code_by_hash(code_hash).ok();
+            }
+
+            if balance != U256::ZERO || nonce != 0 || !code_hash.is_zero() {
+                return Ok(Some(evm2::AccountInfo::new(
+                    balance, nonce, code_hash, code,
+                )));
+            }
+        }
+        Ok(account)
+    }
+
+    fn get_code_by_hash(&self, code_hash: &H256) -> Result<evm2::bytecode::Bytecode, Self::Error> {
+        self.db.code_by_hash(*code_hash)
+    }
+
+    fn get_storage(&self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
+        let index = keccak256::<[u8; 32]>(if self.normalize_state_key {
+            to_normalize_state_key(*index)
+        } else {
+            index.to_be_bytes()
+        });
+        self.db.storage(hash_address(address), index)
+    }
+
+    fn get_block_hash(&self, number: &U256) -> Result<H256, Self::Error> {
+        // Numbers past u64 have no block.
+        match u64::try_from(*number) {
+            Ok(number) => self.db.block_hash(number),
+            Err(_) => Ok(H256::ZERO),
+        }
+    }
+}
+
 impl<T: StateDB> EvmStorageWrapper<T> {
     /// The slots of `address` holding a non-zero value, hashed keys with
     /// the value, as [`StateDB::storage_slots`]; `None` also when the keys
@@ -342,6 +466,47 @@ impl<T: StateDB> EvmStorageWrapper<T> {
     }
 }
 
+/// The batched evm2 reads, with the same keys as the scalar ones.
+impl<T: StateDB<Evm2State>> EvmStorageWrapper<T> {
+    pub fn get_accounts(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<Option<evm2::AccountInfo>>, T::Error> {
+        // The OVM and zkSync rules read extra slots per account, so those
+        // chains take the scalar path, as `basic_many_ref` does.
+        if self.ovm_address.is_some() || self.zksync {
+            return addresses
+                .iter()
+                .map(|address| evm2::evm::DatabaseRef::get_account(self, address))
+                .collect();
+        }
+        let hashed: Vec<H256> = addresses.iter().map(hash_address).collect();
+        self.db.basic_many(&hashed)
+    }
+
+    pub fn get_storages(&self, keys: &[(Address, U256)]) -> Result<Vec<U256>, T::Error> {
+        let hashed: Vec<(H256, H256)> = keys
+            .iter()
+            .map(|(address, index)| {
+                let index = keccak256::<[u8; 32]>(if self.normalize_state_key {
+                    to_normalize_state_key(*index)
+                } else {
+                    index.to_be_bytes()
+                });
+                (hash_address(address), index)
+            })
+            .collect();
+        self.db.storage_many(&hashed)
+    }
+
+    pub fn get_codes_by_hash(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<evm2::bytecode::Bytecode>, T::Error> {
+        self.db.code_by_hash_many(code_hashes)
+    }
+}
+
 /// NormalizeStateKey ANDs the 0th bit of the first byte in `key`,
 /// which ensures this bit will be 0 and all other bits are left the same.
 /// This partitions normal state storage from multicoin storage.
@@ -389,10 +554,10 @@ pub fn get_ovm_balance_key(addr: Address) -> H256 {
 
 /// [`EvmStorageRead`] is a trait that provides specific [`StateDB`] at specific block height.
 #[auto_impl(&, Box, Arc)]
-pub trait EvmStorageRead {
+pub trait EvmStorageRead<T: StateTypes = RevmState> {
     type Error: std::error::Error + Send + Sync + 'static;
-    type StateDB: StateDB
-        + BlockContext<Error = <Self::StateDB as StateDB>::Error>
+    type StateDB: StateDB<T>
+        + BlockContext<Error = <Self::StateDB as StateDB<T>>::Error>
         + Send
         + Sync
         + Clone
@@ -462,6 +627,26 @@ mod tests {
         }
     }
 
+    impl StateDB<Evm2State> for RecordingDB {
+        type Error = MockErr;
+        fn basic(&self, address: H256) -> Result<Option<evm2::AccountInfo>, MockErr> {
+            self.basic_keys.borrow_mut().push(address);
+            let mut info = evm2::AccountInfo::empty();
+            info.nonce = 7;
+            Ok(Some(info))
+        }
+        fn code_by_hash(&self, _code_hash: H256) -> Result<evm2::bytecode::Bytecode, MockErr> {
+            Ok(evm2::bytecode::Bytecode::default())
+        }
+        fn storage(&self, address: H256, index: H256) -> Result<U256, MockErr> {
+            self.storage_keys.borrow_mut().push((address, index));
+            Ok(U256::from(42u64))
+        }
+        fn block_hash(&self, _number: u64) -> Result<H256, MockErr> {
+            Ok(H256::ZERO)
+        }
+    }
+
     #[test]
     fn batched_wrapper_reads_derive_same_keys_as_scalar() {
         for normalize in [false, true] {
@@ -503,6 +688,58 @@ mod tests {
         let address = Address::repeat_byte(0x11);
 
         let batched = wrapper.basic_many_ref(&[address]).unwrap();
+        let account = batched[0].as_ref().unwrap();
+        // Balance overridden from the OVM storage slot, nonce untouched.
+        assert_eq!(account.balance, U256::from(42u64));
+        assert_eq!(account.nonce, 7);
+        // The balance slot is keyed by the raw (non-normalized) OVM key.
+        let keys = wrapper.db.storage_keys.borrow();
+        assert_eq!(
+            keys[0],
+            (ovm_address, keccak256(get_ovm_balance_key(address)).into())
+        );
+    }
+
+    #[test]
+    fn evm2_batched_wrapper_reads_derive_same_keys_as_scalar() {
+        use evm2::evm::DatabaseRef as _;
+        for normalize in [false, true] {
+            let wrapper = EvmStorageWrapper {
+                db: RecordingDB::default(),
+                ovm_address: None,
+                normalize_state_key: normalize,
+                zksync: false,
+            };
+            let address = Address::repeat_byte(0x11);
+            let index = U256::from(0x8000_0001u64) << 248usize;
+
+            let scalar = wrapper.get_storage(&address, &index).unwrap();
+            let batched = wrapper.get_storages(&[(address, index)]).unwrap();
+            assert_eq!(batched, vec![scalar]);
+            let keys = wrapper.db.storage_keys.borrow();
+            assert_eq!(keys[0], keys[1], "normalize={normalize}");
+
+            let scalar = wrapper.get_account(&address).unwrap();
+            let batched = wrapper.get_accounts(&[address]).unwrap();
+            assert_eq!(batched, vec![scalar]);
+            let keys = wrapper.db.basic_keys.borrow();
+            assert_eq!(keys[0], keys[1]);
+        }
+    }
+
+    /// The evm2 batch keeps the OVM balance override like the revm one.
+    #[test]
+    fn evm2_batched_basic_keeps_ovm_balance_override() {
+        let ovm_address = H256::repeat_byte(0x42);
+        let wrapper = EvmStorageWrapper {
+            db: RecordingDB::default(),
+            ovm_address: Some(ovm_address),
+            normalize_state_key: true,
+            zksync: false,
+        };
+        let address = Address::repeat_byte(0x11);
+
+        let batched = wrapper.get_accounts(&[address]).unwrap();
         let account = batched[0].as_ref().unwrap();
         // Balance overridden from the OVM storage slot, nonce untouched.
         assert_eq!(account.balance, U256::from(42u64));
