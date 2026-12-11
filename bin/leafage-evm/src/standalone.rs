@@ -22,8 +22,8 @@ use leafage_evm_chains::hemi::HemiHardfork;
 use leafage_evm_rpc::InterceptorConfig;
 use leafage_evm_rpc::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
 use leafage_evm_storage::{
-    ArchiveSchema, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
+    ArchiveSchema, Evm2State, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
+    StateTreeConfig, StorageKind,
 };
 use leafage_evm_types::{Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId};
 use metrics::gauge;
@@ -1139,7 +1139,11 @@ impl Command {
         // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
         // would blur those boundaries, so disable it for MDBX backends.
         let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
-        let tree = Arc::new(StateTree::new(
+        // A chain's migration to evm2 moves it from the revm entry to the
+        // evm2 entry; the two read the same database.
+        macro_rules! serve {
+            ($state:ty, $builder:ty, $cfg:expr) => {{
+        let tree: Arc<StateTree<_, $state>> = Arc::new(StateTree::new(
             db,
             StateTreeConfig::new(
                 self.diff_depth_limit,
@@ -1156,7 +1160,7 @@ impl Command {
             bail!("--upstream-url must be provided when --forward-simulate, --forward-estimategas or --forward-read-precompiles is enabled");
         }
 
-        let mut rpc_builder = ApiBuilder::new(tree.clone(), chain_cfg.clone())
+        let mut rpc_builder = <$builder>::new(tree.clone(), $cfg)
             .with_ovm_address(self.ovm_address)
             .with_rpc_block_zero(self.rpc_block_zero.clone())
             .with_historical_config(self.historical_rpc.clone(), self.historical_height)
@@ -1201,7 +1205,13 @@ impl Command {
                 token_collector.clone(),
             )
             .await?;
-            rpc_builder = warmup.with_warmup_data(rpc_builder).await;
+            let (replay_blocks, erc20_addresses) = warmup.warmup_data().await;
+            if let Some(blocks) = replay_blocks {
+                rpc_builder = rpc_builder.with_replay_blocks(blocks);
+            }
+            if let Some((owner, tokens)) = erc20_addresses {
+                rpc_builder = rpc_builder.with_warmup_erc20_addresses(owner, tokens);
+            }
             rpc_builder = rpc_builder.with_token_collector(token_collector);
         }
 
@@ -1218,7 +1228,7 @@ impl Command {
             )
             .await?;
 
-        let (updater_handle, mut caught_up) = updater_build(
+        let (updater_handle, caught_up) = updater_build(
             tree.clone(),
             self.rpc_addr.clone(),
             self.kafka_s3_config.clone(),
@@ -1231,6 +1241,19 @@ impl Command {
             std::time::Duration::from_secs(self.catchup_max_lag_secs),
         )
         .await?;
+        (rpc_handle, updater_handle, caught_up)
+            }};
+        }
+        let (rpc_handle, updater_handle, mut caught_up) =
+            if leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
+                serve!(
+                    Evm2State,
+                    leafage_evm_rpc::evm2::ApiBuilder<_>,
+                    chain_cfg.clone().try_into()?
+                )
+            } else {
+                serve!(RevmState, ApiBuilder<_>, chain_cfg.clone())
+            };
 
         // Register to etcd only once the updater has caught up with the chain
         // head, so a backfilling replica is not counted by the consistency

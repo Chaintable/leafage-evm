@@ -8,6 +8,7 @@ use evm2::env::BlockEnvExt;
 use evm2::evm::DynDatabase;
 use evm2::precompile::PrecompileProvider;
 use evm2::registry::{HandlerError, HandlerResult, TxRegistry};
+use evm2::{EvmFeatures, Version};
 use evm2::{EvmTypes, EvmTypesHost, TxResult};
 use evm2_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use jsonrpsee::core::RpcResult;
@@ -29,17 +30,51 @@ use leafage_evm_chains::tempo::hardfork::TempoHardfork;
 use leafage_evm_storage::{Evm2State, EvmStorageRead};
 use leafage_evm_types::evm2::RpcHalt;
 use leafage_evm_types::{
-    BlockId, BlockInfo, CallRequest, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId, H256,
+    BlockId, BlockInfo, CallRequest, DebankBlock, MainnetSpecId, OpSpecId, H256,
 };
 use std::fmt::Debug;
 use std::sync::Arc;
+
+/// A chain's spec and the changes Leafage makes to that spec's evm2
+/// [`Version`] for RPC execution.
+#[derive(Clone, Debug)]
+pub struct ChainCfg<SpecId> {
+    pub spec: SpecId,
+    pub chain_id: u64,
+    /// The RPC gas cap, which also caps a transaction's gas limit.
+    pub tx_gas_limit_cap: Option<u64>,
+    /// Checks RPC execution skips, such as the balance and base fee checks.
+    pub disabled_features: EvmFeatures,
+    pub max_code_size: Option<usize>,
+    pub max_initcode_size: Option<usize>,
+    /// `None` leaves a transaction's blob count unchecked, as revm does.
+    pub max_blobs_per_tx: Option<usize>,
+}
+
+impl<SpecId> ChainCfg<SpecId> {
+    /// Applies these settings to `version`, the base version of the spec.
+    pub fn apply(&self, version: &mut Version) {
+        version.features.remove(self.disabled_features);
+        version.chain_id = self.chain_id;
+        if let Some(cap) = self.tx_gas_limit_cap {
+            version.tx_gas_limit_cap = cap;
+        }
+        if let Some(size) = self.max_code_size {
+            version.max_code_size = size;
+        }
+        if let Some(size) = self.max_initcode_size {
+            version.max_initcode_size = size;
+        }
+        version.max_blobs_per_tx = self.max_blobs_per_tx.unwrap_or(usize::MAX);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct EvmCfg<SpecId, CustomCfg> {
     pub is_archive: bool,
     pub normalize_state_key: bool,
     pub zksync: bool,
-    pub cfg: CfgEnv<SpecId>,
+    pub cfg: ChainCfg<SpecId>,
     pub ovm_address: Option<H256>,
     pub version: String,
     pub estimate_gas_buffer: u64,
@@ -80,7 +115,7 @@ pub(crate) trait ApiCore: ApiBase + EvmExecutor + GasFeeHandler {}
 
 pub(crate) trait ApiBase: Sync + Send + 'static {
     type DB;
-    type SpecId: Into<revm::primitives::hardfork::SpecId> + Clone;
+    type SpecId: Clone;
     type CustomCfg;
 
     fn db(&self) -> &Self::DB;
@@ -360,26 +395,28 @@ where
 
 #[derive(Clone, Debug)]
 pub enum MultiChainCfgEnv {
-    Mainnet(CfgEnv<MainnetSpecId>),
+    Mainnet(ChainCfg<MainnetSpecId>),
     /// HyperEVM: mainnet execution rules with HyperCore-backed read precompiles.
-    Hyper(CfgEnv<MainnetSpecId>),
-    Zksync(CfgEnv<MainnetSpecId>),
-    Arc((CfgEnv<MainnetSpecId>, ArcChainConfig)),
-    Arbitrum((CfgEnv<ArbitrumHardfork>, Option<ArbitrumEvmConfig>)),
-    Op(CfgEnv<OpSpecId>),
-    Celo(leafage_evm_chains::celo::CeloCfgEnv),
-    Base(CfgEnv<BaseHardfork>),
-    Bsc(CfgEnv<BscHardfork>),
-    Cosmos((CfgEnv<CosmosHardfork>, Option<CosmosEvmConfig>)),
-    Iotex(CfgEnv<IotexHardfork>),
-    Mantle(CfgEnv<MantleHardfork>),
-    Monad(CfgEnv<MonadHardfork>),
-    Moonbeam(CfgEnv<MoonbeamHardfork>),
-    Polygon(CfgEnv<PolygonHardfork>),
-    Rsk(CfgEnv<RskHardfork>),
-    Hemi(CfgEnv<HemiHardfork>),
-    Tempo(CfgEnv<TempoHardfork>),
-    Citrea(CfgEnv<CitreaHardfork>),
+    Hyper(ChainCfg<MainnetSpecId>),
+    Zksync(ChainCfg<MainnetSpecId>),
+    Arc((ChainCfg<MainnetSpecId>, ArcChainConfig)),
+    Arbitrum((ChainCfg<ArbitrumHardfork>, Option<ArbitrumEvmConfig>)),
+    Op(ChainCfg<OpSpecId>),
+    Base(ChainCfg<BaseHardfork>),
+    Bsc(ChainCfg<BscHardfork>),
+    Cosmos((ChainCfg<CosmosHardfork>, Option<CosmosEvmConfig>)),
+    Iotex(ChainCfg<IotexHardfork>),
+    Mantle(ChainCfg<MantleHardfork>),
+    Monad(ChainCfg<MonadHardfork>),
+    Moonbeam(ChainCfg<MoonbeamHardfork>),
+    Polygon(ChainCfg<PolygonHardfork>),
+    Rsk(ChainCfg<RskHardfork>),
+    Hemi(ChainCfg<HemiHardfork>),
+    Tempo(ChainCfg<TempoHardfork>),
+    Citrea(ChainCfg<CitreaHardfork>),
+    /// An Ethereum chain run by the builder's tests.
+    #[cfg(test)]
+    Test(ChainCfg<evm2::SpecId>),
 }
 
 impl MultiChainCfgEnv {
@@ -391,7 +428,6 @@ impl MultiChainCfgEnv {
             MultiChainCfgEnv::Arc(cfg) => cfg.0.chain_id,
             MultiChainCfgEnv::Arbitrum(cfg) => cfg.0.chain_id,
             MultiChainCfgEnv::Op(cfg) => cfg.chain_id,
-            MultiChainCfgEnv::Celo(cfg) => cfg.chain_id(),
             MultiChainCfgEnv::Base(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Bsc(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Cosmos(cfg) => cfg.0.chain_id,
@@ -404,6 +440,8 @@ impl MultiChainCfgEnv {
             MultiChainCfgEnv::Hemi(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Tempo(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Citrea(cfg) => cfg.chain_id,
+            #[cfg(test)]
+            MultiChainCfgEnv::Test(cfg) => cfg.chain_id,
         }
     }
 
@@ -523,9 +561,18 @@ mod tests {
 
     #[test]
     fn test_multichain_cfg_env_zksync() {
-        let env = MultiChainCfgEnv::Zksync(CfgEnv::new_with_spec(MainnetSpecId::OSAKA));
+        let cfg = ChainCfg {
+            spec: MainnetSpecId::OSAKA,
+            chain_id: 1,
+            tx_gas_limit_cap: None,
+            disabled_features: EvmFeatures::empty(),
+            max_code_size: None,
+            max_initcode_size: None,
+            max_blobs_per_tx: None,
+        };
+        let env = MultiChainCfgEnv::Zksync(cfg.clone());
         assert!(env.is_zksync());
-        let mainnet_env = MultiChainCfgEnv::Mainnet(CfgEnv::new_with_spec(MainnetSpecId::OSAKA));
+        let mainnet_env = MultiChainCfgEnv::Mainnet(cfg);
         assert!(!mainnet_env.is_zksync());
     }
 

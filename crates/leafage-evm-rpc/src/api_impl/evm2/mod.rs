@@ -3,7 +3,12 @@
 
 mod api_impl;
 mod blockx;
+// Used once the first chain moves to evm2.
+#[allow(unused)]
+mod build;
+pub use build::ApiBuilder;
 pub(crate) mod core;
+pub use core::MultiChainCfgEnv;
 mod debank;
 mod eth;
 mod pre;

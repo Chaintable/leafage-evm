@@ -2,8 +2,8 @@ use crate::utils::{s3_get_block_transactions_by_number, KafkaS3Config};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{config::timeout::TimeoutConfig, Client};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use leafage_evm_rpc::{ApiBuilder, TokenCollector};
-use leafage_evm_storage::{BlockIndex, EvmStorageRead, EvmStorageWrite};
+use leafage_evm_rpc::TokenCollector;
+use leafage_evm_storage::EvmStorageWrite;
 use leafage_evm_types::{Address, DebankTransaction};
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -22,11 +22,7 @@ pub struct Warmup<Tree> {
 
 impl<Tree> Warmup<Tree>
 where
-    Tree: EvmStorageRead
-        + EvmStorageWrite<Error = <Tree as EvmStorageRead>::Error>
-        + Send
-        + Sync
-        + 'static,
+    Tree: EvmStorageWrite + Send + Sync + 'static,
 {
     pub async fn new(
         rpc_url: Option<impl AsRef<str>>,
@@ -106,19 +102,24 @@ where
         Ok(res)
     }
 
-    pub async fn with_warmup_data<DB>(&self, mut builder: ApiBuilder<DB>) -> ApiBuilder<DB>
-    where
-        DB: EvmStorageRead + BlockIndex + Sync + Send + 'static,
-    {
+    /// The blocks to replay and the ERC-20 owner and tokens to warm up, for
+    /// the RPC builder.
+    pub async fn warmup_data(
+        &self,
+    ) -> (
+        Option<Vec<Vec<DebankTransaction>>>,
+        Option<(Address, Vec<Address>)>,
+    ) {
+        let (mut replay_blocks, mut erc20_addresses) = (None, None);
         if self.warmup_blocks > 0 {
             let blocks = match self.fetch_warmup_blocks().await {
                 Ok(blocks) => blocks,
                 Err(err) => {
                     error!(target:"updater", "failed to fetch warmup blocks: {}", err);
-                    return builder;
+                    return (None, None);
                 }
             };
-            builder = builder.with_replay_blocks(blocks);
+            replay_blocks = Some(blocks);
         }
         if self.warmup_tokens > 0 {
             let owner = Address::random();
@@ -132,8 +133,8 @@ where
             info!(
                 target: "updater", "fetch local collected tokens, total unique warmup tokens: {}", tokens.len()
             );
-            builder = builder.with_warmup_erc20_addresses(owner, tokens);
+            erc20_addresses = Some((owner, tokens));
         }
-        builder
+        (replay_blocks, erc20_addresses)
     }
 }
