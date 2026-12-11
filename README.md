@@ -165,7 +165,7 @@ For Apertum mainnet, use `--evm-type=apertum --chain-cfg=2786`. Leafage follows 
 
 To expose Prometheus metrics for the read node, set `--prometheus-addr=0.0.0.0:9261` and publish port `9261` from the container. Prometheus scrapes `http://<node-host>:9261/metrics`; metrics include the `chain_id="2786"` label. Metrics are disabled when `--prometheus-addr` is omitted.
 
-Apertum's S3-backed `trace_transaction` API also exports `leafage_apertum_trace_stage_seconds` and `leafage_apertum_trace_stage_status`, labeled only by the RPC method, fixed processing stage, and outcome. The existing `leafage_rpc_call_time` and `leafage_rpc_call_status` cover total RPC latency and result status. Trace logs include transaction/block identifiers and S3 or artifact-validation failures.
+Apertum's S3-backed `trace_transaction` API uses the shared `leafage_rpc_call_time` and `leafage_rpc_call_status` metrics for request latency and outcome. Trace logs include transaction/block identifiers and S3 or artifact-validation failures.
 
 Apertum also serves the top-level `trace_transaction` API. It uses `--rpc-addr` to locate the transaction, then reads the gzipped Pipeline block file from `outer_bucket_name` in `--kafka-s3-config` at `<s3_chain_id>/<version>/<blockHash>` (`version` is omitted when empty). Configure `s3_chain_id` as `2786`; the AWS SDK credential chain must have read access to that bucket. This API reads the stored transaction traces and does not require Leafage archive mode. Suicide actions retain Parity fields and include generic aliases needed by the existing Nodectl S3 verifier.
 

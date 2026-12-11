@@ -71,17 +71,10 @@ impl TraceTransactionApiServer for ApertumTraceTransaction {
             ));
         }
 
-        let rpc_started = Instant::now();
-        let located_result: std::result::Result<Option<RpcTransactionLocation>, _> = rpc
+        let located: Option<RpcTransactionLocation> = rpc
             .request("eth_getTransactionByHash", rpc_params![tx_hash])
-            .await;
-        super::record_trace_stage(
-            "trace_transaction",
-            "rpc_lookup",
-            rpc_started,
-            located_result.is_ok(),
-        );
-        let located = located_result.map_err(|err| {
+            .await
+            .map_err(|err| {
             warn!(target: "trace", tx_hash = %tx_hash, stage = "rpc_lookup", error = %err, "Apertum trace_transaction upstream lookup failed");
             internal_rpc_err(format!(
                 "eth_getTransactionByHash failed while locating {tx_hash:#x}: {err}"
@@ -114,62 +107,30 @@ impl TraceTransactionApiServer for ApertumTraceTransaction {
         .map_err(|err| database_rpc_err(err.to_string()))?;
 
         let key = block_file_key(&s3.chain_id, &s3.version, block_hash);
-        let s3_started = Instant::now();
-        let response_result = s3
+        let response = s3
             .client
             .get_object()
             .bucket(&s3.bucket)
             .key(&key)
             .send()
-            .await;
-        super::record_trace_stage(
-            "trace_transaction",
-            "s3_get_block_file",
-            s3_started,
-            response_result.is_ok(),
-        );
-        let response = response_result.map_err(|err| {
+            .await
+            .map_err(|err| {
             warn!(target: "trace", tx_hash = %tx_hash, stage = "s3_get_block_file", bucket = %s3.bucket, key = %key, error = %err, "Apertum trace_transaction S3 read failed");
             database_rpc_err(format!(
                     "failed to read Apertum Pipeline block file s3://{}/{}: {err}",
                     s3.bucket, key
                 ))
         })?;
-        let body_started = Instant::now();
-        let body_result = response.body.collect().await;
-        super::record_trace_stage(
-            "trace_transaction",
-            "s3_read_block_file_body",
-            body_started,
-            body_result.is_ok(),
-        );
-        let compressed = body_result.map_err(|err| {
+        let compressed = response.body.collect().await.map_err(|err| {
             warn!(target: "trace", tx_hash = %tx_hash, stage = "s3_read_block_file_body", error = %err, "Apertum trace_transaction S3 body read failed");
             database_rpc_err(format!("failed to read Pipeline block-file body: {err}"))
         })?;
-        let decode_started = Instant::now();
-        let block_file_result = decode_block_file(&compressed.into_bytes());
-        super::record_trace_stage(
-            "trace_transaction",
-            "decode_block_file",
-            decode_started,
-            block_file_result.is_ok(),
-        );
-        let block_file = block_file_result.map_err(|err| {
+        let block_file = decode_block_file(&compressed.into_bytes()).map_err(|err| {
             warn!(target: "trace", tx_hash = %tx_hash, stage = "decode_block_file", error = %err, "Apertum trace_transaction block-file decode failed");
             database_rpc_err(format!("invalid Pipeline block file: {err:#}"))
         })?;
 
-        let build_started = Instant::now();
-        let traces_result =
-            build_transaction_traces(block_file, tx_hash, block_hash, block_number, tx_position);
-        super::record_trace_stage(
-            "trace_transaction",
-            "build_transaction_traces",
-            build_started,
-            traces_result.is_ok(),
-        );
-        let traces = traces_result.map_err(|err| {
+        let traces = build_transaction_traces(block_file, tx_hash, block_hash, block_number, tx_position).map_err(|err| {
             warn!(target: "trace", tx_hash = %tx_hash, stage = "build_transaction_traces", block_number, error = %err, "Apertum trace_transaction trace reconstruction failed");
             database_rpc_err(format!("invalid Pipeline traces for {tx_hash:#x}: {err:#}"))
         })?;
