@@ -1,95 +1,193 @@
-//! T7 SSTORE opcode hook for TIP-1060 storage credits.
+//! T7 SSTORE opcode for TIP-1060 storage credits.
 
-use alloy_evm::Database;
-use revm::interpreter::{
-    instructions::host::{sstore_default_gas_accounting, sstore_with_gas_accounting},
-    interpreter::EthInterpreter,
-    InstructionContext, InstructionResult,
+use alloy::primitives::{Address, U256};
+use evm2::{
+    evm::{SLoad, SStore},
+    interpreter::{Gas, Host, InstrStop, InterpreterState, MessageResult},
+    registry::{HandlerError, HandlerResult},
+    version::{GasId, GasParams},
+    Evm, EvmFeatures, HostError,
 };
+use evm2_macros::instruction;
 
-use super::{TempoContext, TempoEvm, TempoEvmError};
+use super::TempoEvmTypes;
 use crate::tempo::precompile::{
     storage_credits::{
-        account_opcode_storage_write, AccountingError, TransientState, STORAGE_CREDIT_VALUE,
+        account_storage_write, AccountingError, StorageCreditsBackend, TransientState,
+        STORAGE_CREDIT_VALUE,
     },
     STORAGE_CREDITS_ADDRESS,
 };
 
-/// Tempo SSTORE with TIP-1060 storage-credit accounting before the default
-/// dynamic gas and refund (writer: gas_credits.rs `sstore`).
-pub(crate) fn sstore<DB: Database>(
-    context: InstructionContext<'_, TempoContext<DB>, EthInterpreter>,
-) -> Result<(), InstructionResult> {
-    sstore_with_gas_accounting(context, |context, target, state_load| {
-        account_opcode_storage_write(
-            context.host,
-            &mut context.interpreter.gas,
-            target,
-            state_load,
+/// Storage-credit backend of the SSTORE opcode: the frame's gas and the host state.
+struct OpcodeStorageCreditsBackend<'a, 'state, 'host> {
+    gas: &'a mut Gas,
+    state: &'a mut InterpreterState<'state, 'host, TempoEvmTypes>,
+}
+
+fn accounting_error(error: HostError) -> AccountingError {
+    match error {
+        HostError::Halt(_) => AccountingError::OutOfGas,
+        HostError::Execution(_) => AccountingError::Fatal,
+    }
+}
+
+impl StorageCreditsBackend for OpcodeStorageCreditsBackend<'_, '_, '_> {
+    fn gas_params(&self) -> &GasParams {
+        self.state.gas_params()
+    }
+
+    fn remaining_gas(&self) -> u64 {
+        self.gas.remaining()
+    }
+
+    fn charge_gas(&mut self, gas: u64) -> core::result::Result<(), AccountingError> {
+        self.gas.spend(gas).map_err(|_| AccountingError::OutOfGas)
+    }
+
+    fn sload_raw(
+        &mut self,
+        address: Address,
+        key: U256,
+        skip_cold: bool,
+    ) -> core::result::Result<SLoad, AccountingError> {
+        self.state
+            .host()
+            .load_account(&address, false, false)
+            .map_err(accounting_error)?;
+        self.state
+            .host()
+            .sload(&address, &key, skip_cold)
+            .map_err(accounting_error)
+    }
+
+    fn sstore_raw(
+        &mut self,
+        address: Address,
+        key: U256,
+        value: U256,
+    ) -> core::result::Result<SStore, AccountingError> {
+        self.state
+            .host()
+            .sstore(&address, &key, &value, false)
+            .map_err(|_| AccountingError::Fatal)
+    }
+
+    fn tload_raw(&mut self, address: Address, key: U256) -> U256 {
+        self.state.host().tload(&address, &key)
+    }
+
+    fn tstore_raw(&mut self, address: Address, key: U256, value: U256) {
+        self.state.host().tstore(&address, &key, &value);
+    }
+}
+
+/// Tempo SSTORE: from T7 the TIP-1060 storage-credit accounting runs before
+/// the default dynamic gas and refund (writer: crates/evm/src/instructions.rs `sstore`).
+#[instruction(EvmTypes = TempoEvmTypes, dynamic_gas)]
+pub(super) fn sstore(cx: _, [key, value]: [Word]) -> Result {
+    if cx.state.is_static() {
+        return Err(InstrStop::StateChangeDuringStaticCall);
+    }
+
+    let is_eip2200 = cx.state.feature(EvmFeatures::EIP2200);
+    if is_eip2200 && cx.gas.remaining() <= cx.state.gas_params().get(GasId::CallStipend) {
+        return Err(InstrStop::ReentrancySentryOOG);
+    }
+
+    cx.gas
+        .spend(cx.state.gas_params().get(GasId::SstoreStatic))?;
+
+    let skip_cold_load = cx.state.feature(EvmFeatures::EIP2929)
+        && cx.gas.remaining() < cx.state.gas_params().get(GasId::ColdStorageAdditionalCost);
+    let destination = cx.state.message().destination;
+    let state_load = cx
+        .state
+        .host()
+        .sstore(&destination, key, value, skip_cold_load)
+        .map_err(|error| cx.state.fail(error))?;
+
+    if cx.state.host().config_spec_id().is_t7() {
+        account_storage_write(
+            &mut OpcodeStorageCreditsBackend {
+                gas: cx.gas,
+                state: cx.state,
+            },
+            destination,
+            None,
+            &state_load,
         )
         .map_err(|error| match error {
-            AccountingError::OutOfGas => InstructionResult::OutOfGas,
-            AccountingError::Fatal => InstructionResult::FatalExternalError,
+            AccountingError::OutOfGas => InstrStop::OutOfGas,
+            AccountingError::Fatal => cx.state.fail(evm2::ExecutionError::Fatal(
+                "invalid storage credits state".into(),
+            )),
         })?;
-        sstore_default_gas_accounting(context, target, state_load)
-    })
+    }
+
+    cx.gas.spend(
+        cx.state
+            .gas_params()
+            .sstore_dynamic_gas(is_eip2200, &state_load),
+    )?;
+
+    cx.gas
+        .record_refund(cx.state.gas_params().sstore_refund(is_eip2200, &state_load));
+    Ok(())
 }
 
 /// Settles successful transaction Refund-mode creations against persistent credits.
-pub(crate) fn apply_refund<DB: Database, I>(
-    evm: &mut TempoEvm<DB, I>,
-    gas: &mut revm::interpreter::Gas,
-) -> Result<(), TempoEvmError<DB::Error>> {
-    use revm::context_interface::{ContextTr, JournalTr};
-
+pub(crate) fn apply_refund(
+    evm: &mut Evm<'_, TempoEvmTypes>,
+    result: &mut MessageResult<TempoEvmTypes>,
+) -> HandlerResult<()> {
     // Take the transaction-local storage-credit slots before settling them.
-    let transient_entries: Vec<_> = evm
-        .inner
-        .ctx
-        .journaled_state
-        .transient_storage
-        .remove(&STORAGE_CREDITS_ADDRESS)
-        .map(|slots| slots.into_iter().collect())
-        .unwrap_or_default();
+    let transient_entries = evm
+        .state_mut()
+        .take_transient_storage(&STORAGE_CREDITS_ADDRESS);
 
     let mut settled_total = 0u64;
     for (key, word) in transient_entries {
-        let state = TransientState::try_from(word).map_err(|error| {
-            revm::context_interface::result::EVMError::Custom(error.to_string())
-        })?;
+        let state = TransientState::try_from(word)
+            .map_err(|error| HandlerError::Fatal(error.to_string().into()))?;
         if state.pending_refunds == 0 {
             continue;
         }
 
-        let old_word = evm
-            .ctx_mut()
-            .journal_mut()
-            .sload(STORAGE_CREDITS_ADDRESS, key)?
-            .data;
-        let balance = u64::try_from(old_word).map_err(|_| {
-            revm::context_interface::result::EVMError::Custom(
-                "invalid storage credit balance".into(),
-            )
-        })?;
+        let old_word = Host::sload(evm, &STORAGE_CREDITS_ADDRESS, &key, false)
+            .map_err(host_error)?
+            .value;
+        let balance = u64::try_from(old_word)
+            .map_err(|_| HandlerError::Fatal("invalid storage credit balance".into()))?;
         let settled = state.pending_refunds.min(balance);
         if settled == 0 {
             continue;
         }
 
-        evm.ctx_mut().journal_mut().sstore(
-            STORAGE_CREDITS_ADDRESS,
-            key,
-            revm::primitives::U256::from(balance - settled),
-        )?;
+        Host::sstore(
+            evm,
+            &STORAGE_CREDITS_ADDRESS,
+            &key,
+            &U256::from(balance - settled),
+            false,
+        )
+        .map_err(host_error)?;
         settled_total = settled_total.saturating_add(settled);
     }
 
-    gas.record_refund(
+    result.gas.record_refund(
         settled_total
             .saturating_mul(STORAGE_CREDIT_VALUE)
             .min(i64::MAX as u64) as i64,
     );
     Ok(())
+}
+
+fn host_error(error: HostError) -> HandlerError {
+    match error {
+        HostError::Execution(error) => error.into(),
+        HostError::Halt(stop) => HandlerError::Fatal(format!("{stop:?}").into()),
+    }
 }
 
 #[cfg(test)]

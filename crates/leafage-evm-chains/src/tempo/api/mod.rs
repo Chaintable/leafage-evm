@@ -1,77 +1,84 @@
-use alloy_evm::precompiles::PrecompilesMap;
-use std::ops::{Deref, DerefMut};
-
-use crate::tempo::block::TempoBlockEnv;
+use crate::tempo::block::{TempoBlockEnv, TempoBlockExt};
 use crate::tempo::hardfork::TempoHardfork;
-use crate::tempo::precompile::{extend_tempo_precompiles, storage::take_last_precompile_refund};
+use crate::tempo::precompile::{tempo_precompile, LeafageStorageProvider, StorageCtx};
 use crate::tempo::tx::TempoTxEnv;
-use alloy_evm::{Database, EvmEnv};
-use revm::{
-    context::{CfgEnv, Evm as EvmCtx, FrameStack, JournalTr},
-    context_interface::cfg::gas_params::{GasId, GasParams},
-    handler::{
-        evm::{ContextDbError, FrameInitResult},
-        instructions::EthInstructions,
-        EthFrame, EvmTr, FrameInitOrResult, FrameResult, PrecompileProvider,
+use alloy::primitives::{Address, Log};
+use alloy::sol_types::SolError;
+use evm2::{
+    evm::{
+        precompile::{PrecompileOutput, PrecompileProvider},
+        DynDatabase, PrewarmSet,
     },
-    inspector::InspectorEvmTr,
-    interpreter::{
-        interpreter::EthInterpreter, interpreter_action::FrameInit, CallInputs, Instruction,
-        InterpreterResult,
-    },
-    precompile::{PrecompileSpecId, Precompiles},
-    primitives::{Address, AddressSet},
-    Context, Inspector, Journal,
+    interpreter::{GasTracker, Message},
+    precompiles::{MovePrecompileError, PrecompileError, PrecompileId, Precompiles},
+    registry::HandlerError,
+    Evm, EvmConfig, EvmConfigSelector, EvmTypesHost, ExecutionConfig, OpcodeConfig, SpecId,
 };
 
-/// Wrapper around [`PrecompilesMap`] that propagates gas refunds from custom
-/// precompile SSTORE operations.
-///
-/// Standard Ethereum precompiles are pure functions and never produce gas refunds.
-/// Tempo's custom precompiles (TIP20, FeeManager, etc.) perform SSTORE through the
-/// journal. Since revm 37 `PrecompilesMap::run()` folds `PrecompileOutput::gas_refunded`
-/// into the frame gas; `tempo_precompile!` fills that field only for successful T4+
-/// calls (the pre-T4 writer never propagated precompile refunds). The refund is also
-/// stashed in a thread-local that this wrapper drains.
-pub struct TempoPrecompiles(PrecompilesMap);
+/// Tempo's precompiles: the Ethereum set of the hardfork plus the Tempo
+/// precompiles, looked up by address.
+#[derive(Clone, Debug)]
+pub struct TempoPrecompiles {
+    base: Precompiles<TempoEvmTypes>,
+    spec: TempoHardfork,
+}
 
 impl TempoPrecompiles {
-    pub fn new(inner: PrecompilesMap) -> Self {
-        Self(inner)
+    pub fn new(spec: TempoHardfork) -> Self {
+        Self {
+            base: Precompiles::base(ethereum_precompile_spec(spec)),
+            spec,
+        }
     }
 }
 
-impl<DB: Database> PrecompileProvider<TempoContext<DB>> for TempoPrecompiles {
-    type Output = InterpreterResult;
-
-    fn set_spec(&mut self, spec: TempoHardfork) -> bool {
-        PrecompileProvider::<TempoContext<DB>>::set_spec(&mut self.0, spec)
+impl PrecompileProvider<TempoEvmTypes> for TempoPrecompiles {
+    // Only the Ethereum precompiles start warm; Tempo's are looked up on use.
+    fn addresses(&self) -> Vec<Address> {
+        PrecompileProvider::<TempoEvmTypes>::addresses(&self.base)
     }
 
-    fn run(
-        &mut self,
-        context: &mut TempoContext<DB>,
-        inputs: &CallInputs,
-    ) -> Result<Option<InterpreterResult>, String> {
-        // Clear a stale value left by a previous fatal precompile invocation.
-        let _ = take_last_precompile_refund();
-        // Writer marks fee bookkeeping slots non-creditable only after collecting
-        // a fee (handler.rs collect_fee_pre_tx). RPC simulations never collect
-        // one, so that set is always empty here.
-        let result = self.0.run(context, inputs);
-        // The refund itself reaches the frame gas through `PrecompileOutput::gas_refunded`
-        // (see `tempo_precompile!`); drain after both success and error so the
-        // thread-local value cannot leak.
-        let _ = take_last_precompile_refund();
-        result
+    fn warm_addresses(&self, warm: &mut PrewarmSet) {
+        self.base.warm_addresses(warm);
     }
 
-    fn warm_addresses(&self) -> &AddressSet {
-        PrecompileProvider::<TempoContext<DB>>::warm_addresses(&self.0)
+    fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
+        self.base.precompile_ids()
     }
 
     fn contains(&self, address: &Address) -> bool {
-        PrecompileProvider::<TempoContext<DB>>::contains(&self.0, address)
+        PrecompileProvider::<TempoEvmTypes>::contains(&self.base, address)
+            || tempo_precompile(address, self.spec).is_some()
+    }
+
+    fn move_precompiles(
+        &mut self,
+        moves: &[(Address, Address)],
+    ) -> Result<(), MovePrecompileError> {
+        self.base.move_precompiles(moves)
+    }
+
+    fn execute(
+        &mut self,
+        evm: &mut Evm<'_, TempoEvmTypes>,
+        message: &Message<TempoEvmTypes>,
+        gas: &mut GasTracker,
+    ) -> Option<Result<PrecompileOutput, PrecompileError>> {
+        let Some(call) = tempo_precompile(&message.call_target, self.spec) else {
+            return self.base.execute(evm, message, gas);
+        };
+        if message.destination != message.call_target {
+            return Some(Err(PrecompileError::Revert(
+                crate::tempo::precompile::DelegateCallNotAllowed {}
+                    .abi_encode()
+                    .into(),
+            )));
+        }
+        let input = evm.message_input(message).to_vec();
+        let mut storage = LeafageStorageProvider::new(evm, gas, self.spec, message.is_static());
+        Some(StorageCtx::enter(&mut storage, || {
+            call(message.call_target, &input, message.caller)
+        }))
     }
 }
 
@@ -79,14 +86,110 @@ mod configurable_account;
 mod exec;
 mod storage_credits;
 
-/// Type alias for the default context type of the TempoEvm.
-pub type TempoContext<DB> = Context<TempoBlockEnv, TempoTxEnv, CfgEnv<TempoHardfork>, DB>;
+pub use exec::tempo_tx_registry;
 
-/// Tempo-specific transaction validation errors used by [`TempoEvm`].
+/// evm2 type family of Tempo execution.
+#[derive(Clone, Copy, Debug)]
+pub struct TempoEvmTypes;
+
+impl EvmTypesHost for TempoEvmTypes {
+    type ConfigSelector = TempoConfigSelector;
+    type SpecId = TempoHardfork;
+    type Tx = TempoTxEnv;
+    type EvmExt = TempoEvmExt;
+    type MessageExt = ();
+    type MessageResultExt = ();
+    type TxEnvExt = ();
+    type TxResultExt = ();
+    type BlockEnvExt = TempoBlockExt;
+    type Host<'a> = Evm<'a, Self>;
+}
+
+/// Tempo opcodes over an inherited Ethereum specification.
+#[derive(Clone, Copy, Debug)]
+pub struct TempoConfig<const BASE_SPEC_ID: u32>(());
+
+impl<const BASE_SPEC_ID: u32> EvmConfig<TempoEvmTypes> for TempoConfig<BASE_SPEC_ID> {
+    const BASE_SPEC_ID: SpecId =
+        SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid Tempo base spec id");
+    const OPCODE_CONFIG: &'static OpcodeConfig<TempoEvmTypes> =
+        &tempo_opcode_config::<BASE_SPEC_ID>();
+}
+
+/// Tempo's opcode table. Each instruction checks the active hardfork itself.
+pub const fn tempo_opcode_config<const BASE_SPEC_ID: u32>() -> OpcodeConfig<TempoEvmTypes> {
+    let mut config = OpcodeConfig::base::<TempoConfig<BASE_SPEC_ID>>();
+    config.set_instruction::<millis_timestamp>(0x4f, 0);
+    config.set_instruction::<storage_credits::sstore>(evm2::interpreter::op::SSTORE, 0);
+    config.set_instruction::<configurable_account::marker>(0xef, 0);
+    config
+}
+
+/// Selects Tempo's opcode table for the active Ethereum specification.
+#[derive(Clone, Copy, Debug)]
+pub struct TempoConfigSelector;
+
+impl EvmConfigSelector<TempoEvmTypes> for TempoConfigSelector {
+    type Config<const BASE_SPEC_ID: u32, const CUSTOM_SPEC_ID: u32> = TempoConfig<BASE_SPEC_ID>;
+
+    fn execution_config(spec_id: TempoHardfork) -> ExecutionConfig<TempoEvmTypes> {
+        let spec_id = SpecId::from(spec_id);
+        evm2::spec_to_generic!(spec_id, |SPEC_ID| ExecutionConfig::for_config::<
+            TempoConfig<SPEC_ID>,
+        >())
+    }
+}
+
+/// MILLIS_TIMESTAMP (0x4F), active before T1C only.
+/// Ported from Tempo writer: crates/evm/src/instructions.rs
+#[evm2_macros::instruction(EvmTypes = TempoEvmTypes, dynamic_gas)]
+fn millis_timestamp(cx: _) -> Result<out> {
+    if cx.state.host().config_spec_id().is_t1c() {
+        return Err(evm2::interpreter::InstrStop::OpcodeNotFound);
+    }
+    cx.gas.spend(2)?;
+    let block = cx.state.host().block();
+    *out = block.ext.timestamp_millis(block.timestamp);
+}
+
+/// Tempo state an EVM keeps across the steps of one transaction.
+#[derive(Clone, Debug, Default)]
+pub struct TempoEvmExt {
+    /// Fee token resolved before the calls of the last transaction ran.
+    pub resolved_fee_token: Option<Address>,
+    /// Events of accounts registered by the handler before the first call frame.
+    pub registration_logs: Vec<Log>,
+}
+
+/// The execution config of `spec`: Tempo's gas schedule on `chain_id`.
+pub fn tempo_execution_config(spec: TempoHardfork, chain_id: u64) -> ExecutionConfig<TempoEvmTypes> {
+    let mut version = crate::tempo::gas_params::version(spec);
+    version.chain_id = chain_id;
+    ExecutionConfig::for_spec_and_version(spec, version)
+}
+
+/// A Tempo EVM over `db` at `block`, with the hardfork of the block timestamp.
+pub fn build_tempo_evm<'a>(
+    chain_id: u64,
+    block: TempoBlockEnv,
+    db: impl DynDatabase + 'a,
+) -> Evm<'a, TempoEvmTypes> {
+    let spec = TempoHardfork::for_chain(chain_id, block.timestamp.saturating_to());
+    Evm::new_with_execution_config_and_ext(
+        tempo_execution_config(spec, chain_id),
+        spec,
+        block,
+        tempo_tx_registry(spec),
+        db,
+        TempoPrecompiles::new(spec),
+        TempoEvmExt::default(),
+    )
+}
+
+/// Tempo-specific transaction validation errors, returned in
+/// `HandlerError::External`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TempoInvalidTransaction {
-    /// Standard Ethereum transaction validation error.
-    EthInvalidTransaction(revm::context::result::InvalidTransaction),
     /// The selected fee token does not have the required TIP-20 address prefix.
     FeeTokenNotTip20 { address: Address },
     /// The selected TIP-20 fee token is not USD-denominated.
@@ -117,9 +220,9 @@ pub enum TempoInvalidTransaction {
     FeePayerSignatureRecoveryFailed,
 }
 
-impl From<revm::context::result::InvalidTransaction> for TempoInvalidTransaction {
-    fn from(value: revm::context::result::InvalidTransaction) -> Self {
-        Self::EthInvalidTransaction(value)
+impl From<TempoInvalidTransaction> for HandlerError {
+    fn from(error: TempoInvalidTransaction) -> Self {
+        Self::external(error)
     }
 }
 
@@ -129,7 +232,6 @@ impl core::fmt::Display for TempoInvalidTransaction {
             Self::ConfigurableAccount(reason) => f.write_str(reason),
             Self::KeychainPrecompileError(reason) => write!(f, "keychain precompile error: {reason}"),
             Self::FeePayerSignatureRecoveryFailed => f.write_str("fee payer signature recovery failed"),
-            Self::EthInvalidTransaction(error) => error.fmt(f),
             Self::FeeTokenNotTip20 { address } => write!(
                 f,
                 "fee token {address} is not a TIP-20 token; fee tokens must be TIP-20 tokens"
@@ -170,274 +272,15 @@ impl core::fmt::Display for TempoInvalidTransaction {
 
 impl core::error::Error for TempoInvalidTransaction {}
 
-/// EVM error type carrying Tempo transaction validation errors.
-pub type TempoEvmError<DBError> =
-    revm::context::result::EVMError<DBError, TempoInvalidTransaction>;
-
-/// Tempo EVM implementation.
-///
-/// This is a wrapper type around the `revm` evm with optional [`Inspector`] (tracing)
-/// support. [`Inspector`] support is configurable at runtime because it's part of the underlying
-/// EVM context.
-///
-/// Tempo uses standard Ethereum execution semantics (`MainnetHandler`) with custom
-/// precompiles registered via [`extend_tempo_precompiles`].
-#[allow(missing_debug_implementations)]
-pub struct TempoEvm<DB: revm::database::Database, I> {
-    pub inner: EvmCtx<
-        TempoContext<DB>,
-        I,
-        EthInstructions<EthInterpreter, TempoContext<DB>>,
-        TempoPrecompiles,
-        EthFrame,
-    >,
-    pub inspect: bool,
-    /// Events of accounts registered by the handler before the first call frame.
-    registration_logs: Vec<alloy::primitives::Log>,
-}
-
-impl<DB: revm::database::Database, I> TempoEvm<DB, I> {
-    /// Registration events of the last transaction. The handler emits them outside
-    /// any call frame, so an inspector does not observe them.
-    pub fn registration_logs(&self) -> &[alloy::primitives::Log] {
-        &self.registration_logs
-    }
-}
-
-impl<DB: Database, I> TempoEvm<DB, I> {
-    /// Creates a new [`TempoEvm`].
-    ///
-    /// This constructor:
-    /// 1. Loads standard Ethereum precompiles for the given spec
-    /// 2. Extends them with all 9 Tempo precompiles via [`extend_tempo_precompiles`]
-    /// 3. Builds the EVM context with the merged precompile set
-    pub fn new(env: EvmEnv<TempoHardfork>, db: DB, inspector: I, inspect: bool) -> Self {
-        // Derive the active hardfork from block timestamp first so precompile
-        // registration can hardfork-gate T3+ precompiles correctly.
-        let timestamp = env.block_env.timestamp.saturating_to::<u64>();
-        let hardfork = TempoHardfork::for_chain(env.cfg_env.chain_id, timestamp);
-
-        let mut precompiles =
-            PrecompilesMap::from_static(Precompiles::new(ethereum_precompile_spec(hardfork)));
-        extend_tempo_precompiles(&mut precompiles, env.cfg_env.chain_id, hardfork);
-
-        let mut cfg_env = env.cfg_env;
-        cfg_env.spec = hardfork;
-        let mut gas_params = GasParams::new_spec(hardfork.into());
-        if hardfork.is_t1() {
-            gas_params.override_gas([
-                (GasId::sstore_set_without_load_cost(), 250_000),
-                (GasId::create(), 500_000),
-                (GasId::tx_create_cost(), 500_000),
-                (GasId::new_account_cost(), 250_000),
-                (GasId::new_account_cost_for_selfdestruct(), 250_000),
-                (GasId::code_deposit_cost(), 1_000),
-                (GasId::tx_eip7702_regular_gas(), 12_500),
-                // T1 disables authorization refunds for both ordinary 0x04
-                // transactions and Tempo AA authorization lists.
-                (GasId::tx_eip7702_regular_refund(), 0),
-                // TIP-1000: Auth account creation cost (EIP-7702 auth with nonce==0).
-                // Custom GasId(255), same as Tempo writer: crates/revm/src/gas_params.rs
-                (GasId::new(255), 250_000),
-            ]);
-        }
-        if hardfork.is_t7() {
-            gas_params.override_gas([
-                (GasId::sstore_set_without_load_cost(), 5_000),
-                (GasId::sstore_set_refund(), 5_000),
-                (GasId::sstore_clearing_slot_refund(), 0),
-            ]);
-        }
-        cfg_env.gas_params = gas_params;
-        let spec: revm::primitives::hardfork::SpecId = cfg_env.spec.clone().into();
-
-        // Build instruction table with MILLIS_TIMESTAMP opcode for pre-T1C archive mode.
-        let mut instructions = EthInstructions::new_mainnet_with_spec(spec);
-        if hardfork.is_t14() {
-            instructions.insert_instruction(
-                0xef,
-                Instruction::new(configurable_account::marker::<DB>),
-                0,
-            );
-        }
-        if hardfork.is_t7() {
-            // SSTORE keeps its zero static gas; the hook charges it dynamically.
-            instructions.insert_instruction(
-                0x55,
-                Instruction::new(storage_credits::sstore::<DB>),
-                0,
-            );
-        }
-        if !hardfork.is_t1c() {
-            // Register MILLIS_TIMESTAMP (0x4F) opcode — active pre-T1C only.
-            // Ported from Tempo writer: crates/revm/src/instructions.rs
-            const MILLIS_TIMESTAMP_OPCODE: u8 = 0x4F;
-            const MILLIS_TIMESTAMP_GAS: u16 = 2;
-            instructions.insert_instruction(
-                MILLIS_TIMESTAMP_OPCODE,
-                Instruction::new(
-                    |ctx: revm::interpreter::InstructionContext<
-                        '_,
-                        TempoContext<DB>,
-                        EthInterpreter,
-                    >| {
-                        revm::interpreter::push!(
-                            ctx.interpreter,
-                            ctx.host.block.timestamp_millis()
-                        );
-                        Ok(())
-                    },
-                ),
-                MILLIS_TIMESTAMP_GAS,
-            );
-        }
-
-        Self {
-            inner: EvmCtx {
-                ctx: Context {
-                    block: TempoBlockEnv {
-                        inner: env.block_env,
-                        timestamp_millis_part: 0, // Pipeline does not carry this field.
-                    },
-                    cfg: cfg_env,
-                    journaled_state: Journal::new(db),
-                    tx: Default::default(),
-                    chain: Default::default(),
-                    local: Default::default(),
-                    error: Ok(()),
-                },
-                inspector,
-                instruction: instructions,
-                precompiles: TempoPrecompiles::new(precompiles),
-                frame_stack: Default::default(),
-            },
-            inspect,
-            registration_logs: Vec::new(),
-        }
-    }
-}
-
 /// Tempo uses Osaka EVM rules at every Tempo hardfork, but did not enable the
 /// Osaka Ethereum built-in precompile set until T1C. Keep this decision
 /// independent from `From<TempoHardfork> for SpecId` so archive calls use the
 /// correct historical MODEXP implementation.
-const fn ethereum_precompile_spec(hardfork: TempoHardfork) -> PrecompileSpecId {
+const fn ethereum_precompile_spec(hardfork: TempoHardfork) -> SpecId {
     if hardfork.is_t1c() {
-        PrecompileSpecId::OSAKA
+        SpecId::OSAKA
     } else {
-        PrecompileSpecId::PRAGUE
-    }
-}
-
-impl<DB: Database, I> TempoEvm<DB, I> {
-    /// Provides a reference to the EVM context.
-    pub const fn ctx(&self) -> &TempoContext<DB> {
-        &self.inner.ctx
-    }
-
-    /// Provides a mutable reference to the EVM context.
-    pub fn ctx_mut(&mut self) -> &mut TempoContext<DB> {
-        &mut self.inner.ctx
-    }
-}
-
-impl<DB: Database, I> Deref for TempoEvm<DB, I> {
-    type Target = TempoContext<DB>;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.ctx()
-    }
-}
-
-impl<DB: Database, I> DerefMut for TempoEvm<DB, I> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.ctx_mut()
-    }
-}
-
-impl<DB, INSP> EvmTr for TempoEvm<DB, INSP>
-where
-    DB: Database,
-{
-    type Context = TempoContext<DB>;
-    type Instructions = EthInstructions<EthInterpreter, TempoContext<DB>>;
-    type Precompiles = TempoPrecompiles;
-    type Frame = EthFrame;
-
-    fn all(
-        &self,
-    ) -> (
-        &Self::Context,
-        &Self::Instructions,
-        &Self::Precompiles,
-        &FrameStack<Self::Frame>,
-    ) {
-        self.inner.all()
-    }
-
-    fn all_mut(
-        &mut self,
-    ) -> (
-        &mut Self::Context,
-        &mut Self::Instructions,
-        &mut Self::Precompiles,
-        &mut FrameStack<Self::Frame>,
-    ) {
-        self.inner.all_mut()
-    }
-
-    fn frame_init(
-        &mut self,
-        frame_input: FrameInit,
-    ) -> Result<FrameInitResult<'_, Self::Frame>, ContextDbError<Self::Context>> {
-        self.inner.frame_init(frame_input)
-    }
-
-    fn frame_run(
-        &mut self,
-    ) -> Result<FrameInitOrResult<Self::Frame>, ContextDbError<Self::Context>> {
-        self.inner.frame_run()
-    }
-
-    fn frame_return_result(
-        &mut self,
-        result: FrameResult,
-    ) -> Result<Option<FrameResult>, ContextDbError<Self::Context>> {
-        self.inner.frame_return_result(result)
-    }
-}
-
-impl<DB, INSP> InspectorEvmTr for TempoEvm<DB, INSP>
-where
-    DB: Database,
-    INSP: Inspector<TempoContext<DB>, EthInterpreter>,
-{
-    type Inspector = INSP;
-
-    fn all_inspector(
-        &self,
-    ) -> (
-        &Self::Context,
-        &Self::Instructions,
-        &Self::Precompiles,
-        &FrameStack<Self::Frame>,
-        &Self::Inspector,
-    ) {
-        self.inner.all_inspector()
-    }
-
-    fn all_mut_inspector(
-        &mut self,
-    ) -> (
-        &mut Self::Context,
-        &mut Self::Instructions,
-        &mut Self::Precompiles,
-        &mut FrameStack<Self::Frame>,
-        &mut Self::Inspector,
-    ) {
-        self.inner.all_mut_inspector()
+        SpecId::PRAGUE
     }
 }
 

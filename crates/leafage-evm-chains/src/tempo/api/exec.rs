@@ -1,28 +1,30 @@
 mod configurable;
 
-use crate::tempo::api::{TempoContext, TempoEvm, TempoEvmError, TempoInvalidTransaction};
+use crate::tempo::api::{TempoEvmTypes, TempoInvalidTransaction};
 use crate::tempo::hardfork::TempoHardfork;
 use crate::tempo::tx::{ScopeCounts, TempoCall, TempoSigType, TempoTxEnv, TempoTxFields};
-use alloy_evm::Database;
-use revm::{
-    context::{BlockEnv, ContextSetters},
-    context_interface::{
-        cfg::gas_params::{GasId, GasParams},
-        journaled_state::account::JournaledAccountTr,
-        result::{EVMError, ExecutionResult, ResultAndState, ResultGas},
-        Cfg, ContextTr, JournalTr,
+use alloy::consensus::Transaction;
+use alloy::eips::eip2718::Typed2718;
+use alloy::primitives::{Address, Bytes, TxKind, U256};
+use evm2::{
+    env::TxEnv,
+    ethereum::{
+        self,
+        eip7702::{apply_auth_list, AuthRefunds, Eip7702Authorization},
     },
-    context_interface::journaled_state::JournalCheckpoint,
-    handler::{
-        post_execution, pre_execution, pre_execution::PreExecutionOutput, EthFrame, FrameResult,
-        Handler, MainnetHandler,
-    },
-    inspector::{InspectCommitEvm, InspectEvm, Inspector, InspectorHandler},
-    interpreter::{interpreter::EthInterpreter, Gas, GasTracker, InitialAndFloorGas},
-    primitives::U256,
-    state::EvmState,
-    DatabaseCommit, ExecuteCommitEvm, ExecuteEvm,
+    handler::GasSettlement,
+    interpreter::{GasTracker, InstrStop, MessageResult},
+    registry::{handler, HandlerError, HandlerResult, TxRegistry, TxRequest},
+    version::{GasId, GasParams},
+    Evm, EvmFeatures, SpecId, TxResult,
 };
+
+type TempoEvm<'a> = Evm<'a, TempoEvmTypes>;
+
+/// A failure without a dedicated error, printed as its reason.
+fn custom(reason: impl Into<String>) -> HandlerError {
+    HandlerError::Fatal(reason.into().into())
+}
 
 // ---------------------------------------------------------------------------
 // AA gas constants — ported from Tempo writer: crates/revm/src/handler.rs
@@ -57,9 +59,22 @@ const KEY_AUTH_PER_LIMIT_GAS: u64 = 22_000;
 /// T5 witness authorization emits one additional LOG3 event.
 const KEY_AUTH_EXTRA_EVENT_BUFFER: u64 = 1_500;
 
-/// Custom GasId for TIP-1000 auth account creation cost (250k).
-/// Same as Tempo writer: crates/revm/src/gas_params.rs `GasId::new(255)`.
-const TIP1000_AUTH_ACCOUNT_CREATION_GAS_ID: GasId = GasId::new(255);
+/// TIP-1000 auth account creation cost (EIP-7702 auth with nonce==0): the T1
+/// new-account cost, nothing before T1.
+fn tip1000_auth_account_creation_gas(gas_params: &GasParams, hardfork: TempoHardfork) -> u64 {
+    if hardfork.is_t1() {
+        gas_params.get(GasId::NewAccountCost)
+    } else {
+        0
+    }
+}
+
+/// Intrinsic and calldata floor gas of a transaction.
+#[derive(Clone, Copy, Debug, Default)]
+struct InitialAndFloorGas {
+    initial_regular_gas: u64,
+    floor_gas: u64,
+}
 
 // ---------------------------------------------------------------------------
 // EIP-7702 delegation helper for AA auth list
@@ -67,18 +82,18 @@ const TIP1000_AUTH_ACCOUNT_CREATION_GAS_ID: GasId = GasId::new(255);
 
 /// Lightweight EIP-7702 delegation entry for `apply_auth_list`.
 ///
-/// Implements `AuthorizationTr` with authority provided directly (no signature recovery).
-/// Used in the `apply_eip7702_auth_list` override for AA transactions where the
-/// RPC caller provides authority + delegate addresses explicitly.
+/// The authority is provided directly (no signature recovery). Used for AA
+/// transactions where the RPC caller provides authority + delegate addresses
+/// explicitly.
 struct TempoAuthDelegation {
-    authority: revm::primitives::Address,
-    delegate: revm::primitives::Address,
+    authority: Address,
+    delegate: Address,
     chain_id: U256,
     nonce: u64,
 }
 
-impl revm::context_interface::transaction::eip7702::AuthorizationTr for TempoAuthDelegation {
-    fn authority(&self) -> Option<revm::primitives::Address> {
+impl Eip7702Authorization for &TempoAuthDelegation {
+    fn authority(&self) -> Option<Address> {
         Some(self.authority)
     }
     fn chain_id(&self) -> U256 {
@@ -87,86 +102,102 @@ impl revm::context_interface::transaction::eip7702::AuthorizationTr for TempoAut
     fn nonce(&self) -> u64 {
         self.nonce
     }
-    fn address(&self) -> revm::primitives::Address {
+    fn address(&self) -> Address {
         self.delegate
     }
 }
 
-/// Tempo handler — wraps [`MainnetHandler`] with batch execution support.
-///
-/// For standard (non-batch) transactions, delegates to [`MainnetHandler`].
-/// For Tempo batch transactions (type 0x76 with `aa_calls`), executes each
-/// call atomically using journal checkpoints.
-pub struct TempoHandler<DB: revm::database::Database, INSP> {
-    _phantom: core::marker::PhantomData<(
-        TempoEvm<DB, INSP>,
-        TempoEvmError<DB::Error>,
-        EthFrame,
-    )>,
-}
-
-impl<DB: revm::database::Database, INSP> TempoHandler<DB, INSP> {
-    pub fn new() -> Self {
-        Self {
-            _phantom: core::marker::PhantomData,
-        }
+/// Returns the Tempo transaction registry for `spec`. Every transaction type
+/// runs through [`TempoHandler`] with the whole environment.
+pub fn tempo_tx_registry(spec: TempoHardfork) -> TxRegistry<TempoEvmTypes, TxResult<TempoEvmTypes>> {
+    fn whole(tx: &TempoTxEnv) -> Option<&TempoTxEnv> {
+        Some(tx)
     }
-}
-
-impl<DB: revm::database::Database, INSP> Default for TempoHandler<DB, INSP> {
-    fn default() -> Self {
-        Self::new()
+    let spec_id = SpecId::from(spec);
+    let mut registry = TxRegistry::new().with_handler(
+        0,
+        whole,
+        handler(TempoHandler::prepare, TempoHandler::execute),
+    );
+    if spec_id.enables(SpecId::BERLIN) {
+        registry.register(1, whole, handler(TempoHandler::prepare, TempoHandler::execute));
     }
+    if spec_id.enables(SpecId::LONDON) {
+        registry.register(2, whole, handler(TempoHandler::prepare, TempoHandler::execute));
+    }
+    if spec_id.enables(SpecId::PRAGUE) {
+        registry.register(4, whole, handler(TempoHandler::prepare, TempoHandler::execute));
+    }
+    registry.register(
+        crate::tempo::tx::TEMPO_TX_TYPE_ID,
+        whole,
+        handler(TempoHandler::prepare, TempoHandler::execute),
+    );
+    registry
 }
 
-impl<DB: Database, INSP> TempoHandler<DB, INSP> {
+/// Tempo handler: the standard Ethereum flow with Tempo validation, and batch
+/// execution for type 0x76 transactions with `aa_calls`.
+pub struct TempoHandler;
+
+/// Validation results the execution of a transaction uses.
+pub struct Prepared {
+    init_gas: InitialAndFloorGas,
+    eip7702_refund: u64,
+}
+
+impl TempoHandler {
+    /// Validation and pre-execution, in revm's handler order.
+    fn prepare(req: &mut TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>) -> HandlerResult<Prepared> {
+        let tx = req.envelope;
+        let evm = &mut *req.host;
+        Self::validate_env(evm, tx)?;
+        let mut init_gas = Self::validate_initial_tx_gas(evm, tx)?;
+        Self::validate_against_state_and_deduct_caller(evm, tx)?;
+        let eip7702_refund = Self::pre_execution_with_initial_gas(evm, tx, Some(&mut init_gas))?;
+        Ok(Prepared {
+            init_gas,
+            eip7702_refund,
+        })
+    }
+
+    fn execute(
+        req: TxRequest<'_, '_, TempoEvmTypes, TempoTxEnv>,
+        prepared: Prepared,
+    ) -> HandlerResult<TxResult<TempoEvmTypes>> {
+        Self::run_after_validation(req.host, req.envelope, prepared)
+    }
+
     /// Pre-execution with Tempo's inline key authorization, which may raise
-    /// `init_gas` after validation. Caller validation already ran in
-    /// [`Handler::validate`].
+    /// `init_gas` after validation. Caller validation already ran.
+    /// Returns the EIP-7702 refund.
     fn pre_execution_with_initial_gas(
-        &self,
-        evm: &mut TempoEvm<DB, INSP>,
+        evm: &mut TempoEvm<'_>,
+        tx: &TempoTxEnv,
         init_gas: Option<&mut InitialAndFloorGas>,
-    ) -> Result<PreExecutionOutput, TempoEvmError<DB::Error>> {
-        self.load_accounts(evm)?;
-        // Committed by `execution`; kept for revm's pre-execution/execution contract.
-        let checkpoint = evm.ctx_mut().journal_mut().checkpoint();
+    ) -> HandlerResult<u64> {
+        Self::load_accounts(evm, tx);
         // EIP-2780 stays disabled, so applying the authorization list charges no gas.
-        let apply_authorizations = |evm: &mut TempoEvm<DB, INSP>| {
-            self.apply_eip7702_auth_list(evm, &mut GasTracker::new(0, 0, 0))?
-                .ok_or_else(|| {
-                    EVMError::Custom(
-                        "authorization list ran out of gas with EIP-2780 disabled".into(),
-                    )
-                })
-        };
-        let t14_aa = evm.ctx().cfg.spec.is_t14() && evm.ctx().tx.tempo_fields.is_some();
+        let t14_aa = evm.config_spec_id().is_t14() && tx.tempo_fields.is_some();
         let mut eip7702_refund = if t14_aa {
             0
         } else {
-            apply_authorizations(evm)?
+            Self::apply_eip7702_auth_list(evm, tx)?
         };
 
-        validate_existing_keychain_transaction(evm)?;
+        validate_existing_keychain_transaction(evm, tx)?;
 
         // Resolve the writer-equivalent fee token once and warm its payer balance.
         // The cached result also keeps TIP-1060 accounting stable across AA calls.
-        warm_fee_token_balance(evm)?;
+        warm_fee_token_balance(evm, tx)?;
 
-        check_and_mark_expiring_nonce_if_needed(evm)?;
-        increment_2d_nonce_if_needed(evm)?;
-        set_keychain_tx_origin(evm);
-        set_channel_open_context_hash(evm);
+        check_and_mark_expiring_nonce_if_needed(evm, tx)?;
+        increment_2d_nonce_if_needed(evm, tx)?;
+        set_keychain_tx_origin(evm, tx);
+        set_channel_open_context_hash(evm, tx);
 
-        let transaction_key = evm
-            .ctx()
-            .tx
-            .tempo_fields
-            .as_ref()
-            .and_then(|fields| fields.key_id);
-        let same_tx_key_authorization_use = evm
-            .ctx()
-            .tx
+        let transaction_key = tx.tempo_fields.as_ref().and_then(|fields| fields.key_id);
+        let same_tx_key_authorization_use = tx
             .tempo_fields
             .as_ref()
             .and_then(|fields| {
@@ -183,74 +214,59 @@ impl<DB: Database, INSP> TempoHandler<DB, INSP> {
             })
             .unwrap_or(false);
 
-        apply_signed_key_authorization(evm, init_gas)?;
+        apply_signed_key_authorization(evm, tx, init_gas)?;
 
         if t14_aa {
-            eip7702_refund = apply_authorizations(evm)?;
+            eip7702_refund = Self::apply_eip7702_auth_list(evm, tx)?;
         }
-        evm.registration_logs.clear();
-        if evm.ctx().cfg.spec.is_t14() {
-            let start = evm.ctx().journal().logs().len();
-            configurable::register_and_seed_authority(evm)?;
-            evm.registration_logs = evm.ctx().journal().logs()[start..].to_vec();
+        evm.ext_mut().registration_logs.clear();
+        if evm.config_spec_id().is_t14() {
+            let start = evm.logs().len();
+            configurable::register_and_seed_authority(evm, tx)?;
+            evm.ext_mut().registration_logs = evm.logs()[start..].to_vec();
         }
 
         if let Some(key_id) = transaction_key.filter(|_| same_tx_key_authorization_use) {
             set_keychain_transaction_key(evm, key_id);
         }
 
-        Ok(PreExecutionOutput {
-            eip7702_refund,
-            checkpoint,
-        })
+        Ok(eip7702_refund)
     }
 
-    /// Runs the tail of [`Handler::run_without_catch_error`] after validation,
-    /// with `execute` being the standard or the inspector-aware execution.
+    /// Warms the accounts every transaction starts with (revm `load_accounts`).
+    fn load_accounts(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) {
+        ethereum::warm_base_accounts(evm, tx.kind());
+        ethereum::warm_access_list(evm, tx.access_list_or_empty());
+    }
+
+    /// Runs the tail of the transaction after validation.
     fn run_after_validation(
-        &mut self,
-        evm: &mut TempoEvm<DB, INSP>,
-        mut init_gas: InitialAndFloorGas,
-        execute: impl FnOnce(
-            &mut Self,
-            &mut TempoEvm<DB, INSP>,
-            JournalCheckpoint,
-            &mut GasTracker,
-        ) -> Result<Option<FrameResult>, TempoEvmError<DB::Error>>,
-    ) -> Result<ExecutionResult<revm::context::result::HaltReason>, TempoEvmError<DB::Error>> {
-        let pre_execution = self.pre_execution_with_initial_gas(evm, Some(&mut init_gas))?;
-        let mut gas = self.tx_gas(evm, &init_gas);
-        let mut exec_result =
-            if let Some(oog) = oog_frame_result_if_intrinsic_exceeds_limit(evm, &init_gas) {
+        evm: &mut TempoEvm<'_>,
+        tx: &TempoTxEnv,
+        prepared: Prepared,
+    ) -> HandlerResult<TxResult<TempoEvmTypes>> {
+        let Prepared {
+            init_gas,
+            eip7702_refund,
+        } = prepared;
+        let basefee = evm.block().basefee.saturating_to::<u64>();
+        let gas_price = U256::from(tx.effective_gas_price(Some(basefee)));
+        let chain_id = U256::from(evm.version().chain_id);
+        *evm.tx_env_mut() = TxEnv::<TempoEvmTypes> {
+            origin: tx.caller,
+            gas_price,
+            chain_id,
+            ..TxEnv::<TempoEvmTypes>::default()
+        };
+        let exec_result =
+            if let Some(oog) = oog_frame_result_if_intrinsic_exceeds_limit(tx, &init_gas) {
                 // Execution is skipped; the pre-execution changes stay applied.
-                evm.ctx_mut().journal_mut().checkpoint_commit();
                 oog
             } else {
-                execute(self, evm, pre_execution.checkpoint, &mut gas)?.ok_or_else(|| {
-                    EVMError::Custom("execution ran out of gas with EIP-2780 disabled".into())
-                })?
+                let gas = GasTracker::new(tx.gas_limit() - init_gas.initial_regular_gas);
+                Self::execution(evm, tx, gas)?
             };
-        let result_gas = self.post_execution(
-            evm,
-            &mut exec_result,
-            init_gas,
-            pre_execution.eip7702_refund as i64,
-        )?;
-        self.execution_result(evm, exec_result, result_gas)
-    }
-}
-
-impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
-    type Evm = TempoEvm<DB, INSP>;
-    type Error = TempoEvmError<DB::Error>;
-    type HaltReason = revm::context::result::HaltReason;
-
-    fn run_without_catch_error(
-        &mut self,
-        evm: &mut Self::Evm,
-    ) -> Result<ExecutionResult<Self::HaltReason>, Self::Error> {
-        let init_gas = self.validate(evm)?;
-        self.run_after_validation(evm, init_gas, Self::execution)
+        Self::post_execution(evm, tx, gas_price, exec_result, init_gas, eip7702_refund)
     }
 
     /// Validates the transaction environment for Tempo.
@@ -259,83 +275,65 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
     /// Key Tempo-specific checks:
     /// 1. Value transfer rejection (Tempo has no native token, all balances are 0)
     /// 2. AA calls structure validation (non-empty, CREATE rules)
-    #[inline]
-    fn validate_env(&self, evm: &mut Self::Evm) -> Result<(), Self::Error> {
-        use revm::context_interface::transaction::Transaction;
-
+    fn validate_env(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerResult<()> {
         // Tempo: value transfer is not allowed (all accounts have zero native balance).
         // Ported from writer: handler.rs:1243
-        if !evm.ctx().tx.value().is_zero() {
-            return Err(EVMError::Custom(
-                "value transfer not allowed on Tempo".into(),
-            ));
+        if !tx.value().is_zero() {
+            return Err(custom("value transfer not allowed on Tempo"));
         }
 
         // Tempo system transactions (from=0x0, gas_limit=0) skip all validation.
-        if is_system_tx(&evm.ctx().tx) {
+        if is_system_tx(tx) {
             return Ok(());
         }
 
         // Standard validation (chain_id, gas limits, tx type, etc.).
-        // REVM rejects nonce u64::MAX because protocol nonces are incremented after
+        // The protocol nonce cannot be u64::MAX because it is incremented after
         // execution. Expiring nonces are never incremented, so validate the rest with a
         // temporary in-range value. Before T12 the pre-execution expiring nonce check
         // still rejects the discriminator with ExpiringNonceNonceNotZero
         // (writer: handler.rs `validate_env`).
-        let is_max_expiring_nonce = evm.ctx().cfg.spec.is_t1()
-            && evm.ctx().tx.base.nonce == u64::MAX
-            && evm
-                .ctx()
-                .tx
+        let is_max_expiring_nonce = evm.config_spec_id().is_t1()
+            && tx.nonce() == u64::MAX
+            && tx
                 .tempo_fields
                 .as_ref()
                 .is_some_and(|fields| fields.nonce_key == TEMPO_EXPIRING_NONCE_KEY);
-        if is_max_expiring_nonce {
-            evm.ctx_mut().tx.base.nonce = 0;
-        }
-        let validation =
-            MainnetHandler::<Self::Evm, Self::Error, EthFrame>::default().validate_env(evm);
-        if is_max_expiring_nonce {
-            evm.ctx_mut().tx.base.nonce = u64::MAX;
-        }
-        validation?;
+        validate_tx_env(evm, tx, if is_max_expiring_nonce { 0 } else { tx.nonce() })?;
 
         // AA-specific validations.
-        if let Some(fields) = evm.ctx().tx.tempo_fields.as_ref() {
+        if let Some(fields) = tx.tempo_fields.as_ref() {
             let calls = &fields.aa_calls;
 
             // Validate calls structure (ported from writer: validate_calls).
             if calls.is_empty() {
-                return Err(EVMError::Custom("AA calls list cannot be empty".into()));
+                return Err(custom("AA calls list cannot be empty"));
             }
             let has_auth_list = !fields.auth_list.is_empty();
             let mut iter = calls.iter();
             if let Some(first) = iter.next() {
                 if has_auth_list && first.to.is_create() {
-                    return Err(EVMError::Custom(
-                        "calls cannot contain CREATE when authorization list is non-empty".into(),
+                    return Err(custom(
+                        "calls cannot contain CREATE when authorization list is non-empty",
                     ));
                 }
             }
             for call in iter {
                 if call.to.is_create() {
-                    return Err(EVMError::Custom(
-                        "only the first call in a batch can be CREATE".into(),
-                    ));
+                    return Err(custom("only the first call in a batch can be CREATE"));
                 }
             }
 
             // T3+: access-key transactions cannot start with CREATE
             // (ported from writer: handler.rs:1807-1818).
-            if evm.ctx().cfg.spec.is_t3()
+            if evm.config_spec_id().is_t3()
                 && fields.is_keychain
                 && calls.first().is_some_and(|call| call.to.is_create())
             {
-                return Err(EVMError::Transaction(
-                    TempoInvalidTransaction::CallsValidation(
-                        "access-key transactions cannot use CREATE as the first call",
-                    ),
-                ));
+                return Err(TempoInvalidTransaction::CallsValidation(
+                    "access-key transactions cannot use CREATE as the first call",
+                )
+                .into());
             }
 
             for authorization in fields
@@ -345,27 +343,25 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
             {
                 authorization
                     .signature
-                    .validate_version(evm.ctx().cfg.spec.is_t1c())
-                    .map_err(|error| EVMError::Custom(error.into()))?;
+                    .validate_version(evm.config_spec_id().is_t1c())
+                    .map_err(custom)?;
             }
             // Outer signatures are mocked for RPC simulation; there are no
             // subblock transactions, and disable_base_fee=true.
 
-            validate_signed_key_authorization(evm)?;
+            validate_signed_key_authorization(evm, tx)?;
 
             // Validate time window (ported from writer: handler.rs:1755-1782).
-            let block_ts: u64 = evm.ctx().block.timestamp.saturating_to();
+            let block_ts: u64 = evm.block().timestamp.saturating_to();
             validate_time_window(fields.valid_after, fields.valid_before, block_ts)?;
 
             // Expiring nonce (nonceKey=MAX) requires validBefore to be set.
             // Ported from writer: handler.rs validate_env expiring nonce check.
-            if evm.ctx().cfg.spec.is_t1()
+            if evm.config_spec_id().is_t1()
                 && fields.nonce_key == U256::MAX
                 && fields.valid_before.is_none()
             {
-                return Err(EVMError::Transaction(
-                    TempoInvalidTransaction::ExpiringNonceMissingValidBefore,
-                ));
+                return Err(TempoInvalidTransaction::ExpiringNonceMissingValidBefore.into());
             }
         }
 
@@ -375,20 +371,15 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
     /// Calculates initial gas costs with custom handling for AA transactions.
     ///
     /// Dispatches between standard and AA paths:
-    /// - Standard tx: delegates to MainnetHandler + TIP-1000 nonce==0 surcharge
+    /// - Standard tx: Ethereum intrinsic gas + TIP-1000 nonce==0 surcharge
     /// - AA tx (0x76 with aa_calls): custom batch gas calculation
     ///
     /// Ported from Tempo writer: crates/revm/src/handler.rs
-    #[inline]
     fn validate_initial_tx_gas(
-        &self,
-        evm: &mut Self::Evm,
-    ) -> Result<InitialAndFloorGas, Self::Error> {
-        use revm::context::result::InvalidTransaction;
-
-        let is_aa = evm
-            .ctx()
-            .tx
+        evm: &mut TempoEvm<'_>,
+        tx: &TempoTxEnv,
+    ) -> HandlerResult<InitialAndFloorGas> {
+        let is_aa = tx
             .tempo_fields
             .as_ref()
             .is_some_and(|f| !f.aa_calls.is_empty());
@@ -396,150 +387,115 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
         // Tempo system transactions (from=0x0, gas_limit=0) skip intrinsic gas validation.
         // Writer handles these in apply_pre_execution_changes with unlimited gas.
         // Leafage may encounter them in simulateTransactions when replaying block traces.
-        if is_system_tx(&evm.ctx().tx) {
+        if is_system_tx(tx) {
             return Ok(InitialAndFloorGas::default());
         }
 
-        let gas_limit = evm.ctx().tx.base.gas_limit;
+        let gas_limit = tx.gas_limit();
         let mut init_gas = if is_aa {
             // AA transaction — use batch gas calculation.
-            validate_aa_initial_tx_gas(evm)?
+            validate_aa_initial_tx_gas(evm, tx)?
         } else {
-            // Standard transaction — use GasParams::initial_tx_gas() instead of
-            // MainnetHandler (which uses hardcoded constants from SpecId, ignoring
-            // TIP-1000 overrides like tx_create_cost=500k).
+            // Standard transaction — use the version's gas parameters, which
+            // carry the TIP-1000 overrides like tx_create_cost=500k.
             // Ported from writer: handler.rs:1337
-            use revm::context_interface::transaction::{AccessListItemTr, Transaction};
-            let tx = &evm.ctx().tx.base;
-            let gas_params = &evm.ctx().cfg.gas_params;
-
-            let (acc, storage) = if tx.tx_type() != revm::context_interface::transaction::TransactionType::Legacy {
-                tx.access_list()
-                    .map(|al| {
-                        al.fold((0u64, 0u64), |(a, s), item| {
-                            (a + 1, s + item.storage_slots().count() as u64)
-                        })
-                    })
-                    .unwrap_or_default()
-            } else {
-                (0, 0)
-            };
+            let (acc, storage) = ethereum::access_list_counts(tx.access_list_or_empty());
+            let version = evm.version();
 
             // EIP-2780 is an Amsterdam feature and stays disabled on Tempo.
-            let mut init_gas = gas_params.initial_tx_gas(
+            let (initial_regular_gas, floor_gas) = ethereum::intrinsic_and_floor_gas(
+                version,
+                tx.caller,
+                tx.kind(),
                 tx.input(),
-                tx.kind().is_create(),
                 acc,
                 storage,
-                tx.authorization_list.len() as u64,
-                None,
+                tx.value(),
             );
+            let mut init_gas = InitialAndFloorGas {
+                initial_regular_gas: initial_regular_gas
+                    + ethereum::eip7702::eip7702_authorization_gas(
+                        version,
+                        tx.authorizations().len(),
+                    ),
+                floor_gas,
+            };
 
             // TIP-1000: EIP-7702 authorization_list entries with nonce==0
             // require additional auth_account_creation cost (250k gas).
-            for auth in &evm.ctx().tx.base.authorization_list {
+            let hardfork = evm.config_spec_id();
+            let gas_params = evm.version().gas_params;
+            for auth in tx.authorizations() {
                 if auth.nonce() == 0 {
                     init_gas.initial_regular_gas +=
-                        gas_params.get(TIP1000_AUTH_ACCOUNT_CREATION_GAS_ID);
+                        tip1000_auth_account_creation_gas(&gas_params, hardfork);
                 }
             }
 
             // TIP-1000: nonce == 0 requires additional new_account_cost (250k gas).
-            let hardfork = evm.ctx().cfg.spec;
-            if hardfork.is_t1() && evm.ctx().tx.base.nonce == 0 {
-                init_gas.initial_regular_gas += evm.ctx().cfg.gas_params.get(GasId::new_account_cost());
+            if hardfork.is_t1() && tx.nonce() == 0 {
+                init_gas.initial_regular_gas += gas_params.get(GasId::NewAccountCost);
             }
 
             // Re-validate gas_limit after adding surcharges.
-            if gas_limit < init_gas.initial_regular_gas {
-                return Err(EVMError::Transaction(
-                    InvalidTransaction::CallGasCostMoreThanGasLimit {
-                        gas_limit,
-                        initial_gas: init_gas.initial_regular_gas,
-                    }
-                    .into(),
-                ));
-            }
+            ethereum::validate_intrinsic_gas(gas_limit, init_gas.initial_regular_gas, 0)?;
 
             init_gas
         };
 
         // EIP-7623 floor for plain and AA transactions
         // (ported from writer: handler.rs:2134-2145).
-        if evm.ctx().cfg.is_eip7623_disabled() {
+        if !evm.feature(EvmFeatures::EIP7623) {
             init_gas.floor_gas = 0;
         }
-        if gas_limit < init_gas.floor_gas {
-            return Err(EVMError::Transaction(
-                InvalidTransaction::GasFloorMoreThanGasLimit {
-                    gas_limit,
-                    gas_floor: init_gas.floor_gas,
-                }
-                .into(),
-            ));
-        }
+        ethereum::validate_floor_gas(gas_limit, init_gas.floor_gas)?;
 
         Ok(init_gas)
     }
 
-    /// Pre-execution: standard flow + TIP-20 fee balance warm-up.
-    ///
-    /// Writer's `validate_against_state_and_deduct_caller` reads the caller's TIP-20
-    /// fee token balance through the journal (handler.rs:695), which warms the
-    /// storage slot. This affects subsequent precompile sload gas (cold 2100 → warm 100).
-    ///
-    /// Leafage doesn't need actual fee deduction, but must do the same sload to
-    /// warm the slot and match writer's gas behavior exactly.
-    #[inline]
-    fn pre_execution(
-        &self,
-        evm: &mut Self::Evm,
-        _gas: &mut GasTracker,
-    ) -> Result<Option<PreExecutionOutput>, Self::Error> {
-        self.pre_execution_with_initial_gas(evm, None).map(Some)
-    }
-
     /// Tempo keeps the account protocol nonce unchanged for CALL transactions
-    /// that use a non-zero 2D nonce key. CREATE increments it in frame creation.
+    /// that use a non-zero 2D nonce key. CREATE increments it when its frame
+    /// is created.
     ///
     /// Writer never touches native balance: fees are paid in TIP-20 through the
     /// fee manager, which RPC simulations do not charge (reth sets
     /// `disable_fee_charge`). Ported from writer: handler.rs:1034-1043, :1222-1229.
-    ///
-    /// Since revm 38 this runs in the validation phase, before `pre_execution`.
-    #[inline]
     fn validate_against_state_and_deduct_caller(
-        &self,
-        evm: &mut Self::Evm,
-        _init_and_floor_gas: &mut InitialAndFloorGas,
-    ) -> Result<(), Self::Error> {
-        use revm::context_interface::transaction::Transaction;
-
-        let uses_2d_nonce = evm
-            .ctx()
-            .tx
+        evm: &mut TempoEvm<'_>,
+        tx: &TempoTxEnv,
+    ) -> HandlerResult<()> {
+        let uses_2d_nonce = tx
             .tempo_fields
             .as_ref()
             .is_some_and(|fields| !fields.nonce_key.is_zero());
 
-        let registered_sender = if evm.ctx().cfg.spec.is_t14() {
-            let caller = evm.ctx().tx.base.caller;
-            !configurable::commitment(evm, caller)?.is_zero()
+        let registered_sender = if evm.config_spec_id().is_t14() {
+            !configurable::commitment(evm, tx.caller)?.is_zero()
         } else {
             false
         };
-        let (_, tx, cfg, journal, _, _) = evm.ctx_mut().all_mut();
-        let mut caller = journal.load_account_with_code_mut(tx.caller())?.data;
+        let eip3607 = evm.feature(EvmFeatures::EIP3607);
         // 2D and expiring nonces skip the protocol nonce check for this transaction
         // only; the EVM config is left untouched (writer: handler.rs:1032-1038).
-        pre_execution::validate_account_nonce_and_code(
-            &caller.account().info,
-            tx.nonce(),
-            cfg.is_eip3607_disabled()
-                || (registered_sender
-                    && caller.account().info.code_hash == alloy::primitives::keccak256([0xef])),
-            cfg.is_nonce_check_disabled() || uses_2d_nonce,
-        )?;
+        let nonce_check = evm.feature(EvmFeatures::NONCE_CHECK) && !uses_2d_nonce;
+        let mut caller = evm.state_mut().account(&tx.caller)?;
+        if eip3607
+            && !caller.is_empty_code_hash()
+            && !(registered_sender
+                && caller.code_hash() == alloy::primitives::keccak256([0xef]))
+        {
+            let code = caller.load_code()?;
+            if !code.is_empty() && !code.is_eip7702() {
+                return Err(HandlerError::RejectCallerWithCode);
+            }
+        }
+        if nonce_check && caller.nonce() != tx.nonce() {
+            return Err(HandlerError::InvalidNonce {
+                expected: caller.nonce(),
+                got: tx.nonce(),
+            });
+        }
+        caller.warm();
         caller.touch();
         if !uses_2d_nonce && tx.kind().is_call() {
             caller.bump_nonce();
@@ -547,37 +503,33 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
         Ok(())
     }
 
-    /// Applies EIP-7702 delegations from AA authorization list.
+    /// Applies the EIP-7702 delegations of the transaction and returns their refund.
     ///
     /// Writer: handler.rs:620-665. For AA txs (0x76), applies tempo_authorization_list
     /// entries as EIP-7702 delegations. Each entry with `authority` + `delegate` fields
-    /// sets the authority's code to `0xef0100 || delegate` in the journal.
+    /// sets the authority's code to `0xef0100 || delegate`.
     ///
     /// Entries without delegation fields (gas-only) are skipped.
     /// T1+: no refund (matching writer behavior).
-    #[inline]
-    fn apply_eip7702_auth_list(
-        &self,
-        evm: &mut Self::Evm,
-        gas: &mut GasTracker,
-    ) -> Result<Option<u64>, Self::Error> {
-        let has_aa_authorizations = evm
-            .ctx()
-            .tx
+    fn apply_eip7702_auth_list(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerResult<u64> {
+        let chain_id = evm.version().chain_id;
+        let mut refunds = AuthRefunds::new(evm.version());
+        let has_aa_authorizations = tx
             .tempo_fields
             .as_ref()
             .map(|f| !f.auth_list.is_empty())
             .unwrap_or(false);
 
         if !has_aa_authorizations {
-            let handler = MainnetHandler::<Self::Evm, Self::Error, EthFrame>::default();
-            return handler.apply_eip7702_auth_list(evm, gas);
+            if let Some(eip7702) = tx.base.as_eip7702() {
+                apply_auth_list(evm, chain_id, eip7702.authorizations(), &mut refunds)?;
+            }
+            return Ok(refunds.execution_refund);
         }
 
         // Build delegation entries from auth_list items that have authority + delegate.
-        let delegations: Vec<TempoAuthDelegation> = evm
-            .ctx()
-            .tx
+        let hardfork = evm.config_spec_id();
+        let delegations: Vec<TempoAuthDelegation> = tx
             .tempo_fields
             .as_ref()
             .unwrap()
@@ -586,12 +538,12 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
             .filter_map(|auth| {
                 // Tempo rejects keychain delegations from T0, but still charges
                 // their signature and authorization gas.
-                if evm.ctx().cfg.spec.is_t0() && auth.is_keychain {
+                if hardfork.is_t0() && auth.is_keychain {
                     return None;
                 }
                 let authority = auth.authority?;
                 let delegate = auth.delegate?;
-                let chain_id = auth.chain_id.unwrap_or(U256::from(evm.ctx().cfg.chain_id));
+                let chain_id = auth.chain_id.unwrap_or(U256::from(chain_id));
                 Some(TempoAuthDelegation {
                     authority,
                     delegate,
@@ -601,110 +553,112 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
             })
             .collect();
 
-        let chain_id = evm.ctx().cfg.chain_id;
-        let refund_per_auth = evm.ctx().cfg.gas_params.tx_eip7702_auth_refund_regular();
-
-        let refunded_accounts = revm::handler::pre_execution::apply_auth_list::<_, Self::Error>(
-            chain_id,
-            delegations.iter(),
-            evm.ctx_mut().journal_mut(),
-        )?;
+        apply_auth_list(evm, chain_id, delegations.iter(), &mut refunds)?;
 
         // TIP-1000: no refund on T1+ (matching writer handler.rs:660).
-        let hardfork = evm.ctx().cfg.spec;
         if hardfork.is_t1() {
-            return Ok(Some(0));
+            return Ok(0);
         }
-        Ok(Some(refund_per_auth.saturating_mul(refunded_accounts)))
+        Ok(refunds.execution_refund)
     }
 
-    /// Overridden execution: dispatches to batch path when `aa_calls` is present.
-    #[inline]
+    /// Dispatches to the batch path when `aa_calls` is present.
     fn execution(
-        &mut self,
-        evm: &mut Self::Evm,
-        _checkpoint: JournalCheckpoint,
-        gas: &mut GasTracker,
-    ) -> Result<Option<FrameResult>, Self::Error> {
-        // Tempo keeps the EIP-2780 runtime gas phase disabled: first-frame
-        // creation charges nothing, so the checkpoint opened in pre-execution
-        // commits immediately (writer: handler.rs `execution`).
-        evm.ctx_mut().journal_mut().checkpoint_commit();
-
-        let calls = evm
-            .ctx()
-            .tx
+        evm: &mut TempoEvm<'_>,
+        tx: &TempoTxEnv,
+        gas: GasTracker,
+    ) -> HandlerResult<MessageResult<TempoEvmTypes>> {
+        let calls = tx
             .tempo_fields
             .as_ref()
             .filter(|f| !f.aa_calls.is_empty())
-            .map(|f| f.aa_calls.clone());
+            .map(|f| f.aa_calls.as_slice());
 
-        let run_loop = |evm: &mut TempoEvm<DB, INSP>, first_frame_input| {
-            MainnetHandler::<TempoEvm<DB, INSP>, TempoEvmError<DB::Error>, EthFrame>::default()
-                .run_exec_loop(evm, first_frame_input)
-        };
         if let Some(calls) = calls {
-            execute_multi_call(evm, gas, calls, |evm, call_gas| {
-                execute_single_call(evm, call_gas, run_loop)
-            })
+            // The calls run one level below the transaction, as in the writer, so
+            // tracers nest them under one root (writer: handler.rs `execute_aa`).
+            let initial_call_depth = evm.initial_call_depth();
+            evm.set_initial_call_depth(initial_call_depth + 1);
+            let result = execute_multi_call(evm, tx, gas, calls);
+            evm.set_initial_call_depth(initial_call_depth);
+            result
         } else {
-            execute_single_call(evm, gas, run_loop)
+            execute_single_call(evm, tx.caller, tx.kind(), tx.input(), tx.value(), gas)
         }
-        .map(Some)
     }
 
-    #[inline]
+    /// Settles the gas of an executed transaction. Fees are never charged or
+    /// refunded: writer refunds through the fee manager (`collectFeePostTx`),
+    /// skipped in RPC simulations because no fee was collected.
     fn post_execution(
-        &self,
-        evm: &mut Self::Evm,
-        exec_result: &mut FrameResult,
+        evm: &mut TempoEvm<'_>,
+        tx: &TempoTxEnv,
+        gas_price: U256,
+        mut exec_result: MessageResult<TempoEvmTypes>,
         init_and_floor_gas: InitialAndFloorGas,
-        eip7702_gas_refund: i64,
-    ) -> Result<ResultGas, Self::Error> {
-        let hardfork = evm.ctx().cfg.spec;
-        if hardfork.is_t7() && exec_result.instruction_result().is_ok() {
-            super::storage_credits::apply_refund(evm, exec_result.gas_mut())?;
+        eip7702_gas_refund: u64,
+    ) -> HandlerResult<TxResult<TempoEvmTypes>> {
+        let hardfork = evm.config_spec_id();
+        if hardfork.is_t7() && exec_result.is_success() {
+            super::storage_credits::apply_refund(evm, &mut exec_result)?;
         }
 
-        if hardfork.is_t7() {
-            exec_result.gas_mut().record_refund(eip7702_gas_refund);
-        } else {
-            self.refund(evm, exec_result, eip7702_gas_refund)?;
+        exec_result
+            .gas
+            .record_refund(i64::try_from(eip7702_gas_refund).unwrap_or(i64::MAX));
+        // A net-negative refund counter refunds the full cap (writer: `settle_transaction`).
+        if exec_result.gas.refunded() < 0 {
+            exec_result.gas.set_refunded(i64::MAX);
         }
 
-        let result_gas = post_execution::build_result_gas(
-            exec_result.instruction_result().is_halt(),
-            exec_result.gas(),
-            init_and_floor_gas,
-        );
-        self.eip7623_check_gas_floor(evm, exec_result, init_and_floor_gas);
-        self.reimburse_caller(evm, exec_result)?;
-        self.reward_beneficiary(evm, exec_result)?;
-        Ok(result_gas)
+        ethereum::finalize_gas(
+            evm,
+            GasSettlement {
+                caller: tx.caller,
+                gas_price,
+                gas_limit: tx.gas_limit(),
+                floor_gas: init_and_floor_gas.floor_gas,
+                initial_state_gas: 0,
+                result: exec_result,
+            },
+        )
     }
+}
 
-    /// Writer refunds through the fee manager (`collectFeePostTx`), skipped in
-    /// RPC simulations because no fee was collected (handler.rs:1679-1746).
-    /// Native balance is never credited.
-    #[inline]
-    fn reimburse_caller(
-        &self,
-        _evm: &mut Self::Evm,
-        _exec_result: &mut FrameResult,
-    ) -> Result<(), Self::Error> {
-        Ok(())
+/// revm's `validate_tx_env` checks on the envelope; `nonce` replaces the
+/// transaction nonce for the overflow check. An AA transaction is revm's
+/// custom type, which skips the fee checks.
+fn validate_tx_env(evm: &TempoEvm<'_>, tx: &TempoTxEnv, nonce: u64) -> HandlerResult<()> {
+    let version = evm.version();
+    let ty = tx.ty();
+    let is_custom = tx.is_aa();
+    ethereum::validate_chain_id(version, tx.chain_id(), ty == 0 || is_custom)?;
+    ethereum::validate_tx_gas_limit_cap(version, tx.gas_limit())?;
+    let basefee = evm.block().basefee;
+    if !is_custom {
+        match ty {
+            0 | 1 => ethereum::validate_gas_price(
+                version,
+                U256::from(tx.max_fee_per_gas()),
+                basefee,
+            )?,
+            _ => {
+                let max_fee = U256::from(tx.max_fee_per_gas());
+                ethereum::validate_priority_fee(
+                    version,
+                    max_fee,
+                    U256::from(tx.max_priority_fee_per_gas().unwrap_or_default()),
+                )?;
+                ethereum::validate_gas_price(version, max_fee, basefee)?;
+                if ty == 4 && tx.authorizations().is_empty() {
+                    return Err(HandlerError::EmptyAuthorizationList);
+                }
+            }
+        }
     }
-
-    /// Writer: validators claim fees from the fee manager; no-op
-    /// (handler.rs:1749-1757).
-    #[inline]
-    fn reward_beneficiary(
-        &self,
-        _evm: &mut Self::Evm,
-        _exec_result: &mut FrameResult,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
+    ethereum::validate_block_gas_limit(version, tx.gas_limit(), evm.block().gas_limit)?;
+    ethereum::validate_create_initcode(version, tx.kind(), tx.input())?;
+    ethereum::validate_nonce_not_overflow(nonce)
 }
 
 // ---------------------------------------------------------------------------
@@ -717,14 +671,14 @@ impl<DB: Database, INSP> Handler for TempoHandler<DB, INSP> {
 /// - `valid_after`: block_timestamp must be >= valid_after
 /// - `valid_before`: block_timestamp must be < valid_before
 #[inline]
-fn validate_time_window<E: core::fmt::Debug>(
+fn validate_time_window(
     valid_after: Option<u64>,
     valid_before: Option<u64>,
     block_timestamp: u64,
-) -> Result<(), TempoEvmError<E>> {
+) -> HandlerResult<()> {
     if let Some(after) = valid_after {
         if block_timestamp < after {
-            return Err(EVMError::Custom(format!(
+            return Err(custom(format!(
                 "transaction not yet valid: block_timestamp ({}) < valid_after ({})",
                 block_timestamp, after
             )));
@@ -732,7 +686,7 @@ fn validate_time_window<E: core::fmt::Debug>(
     }
     if let Some(before) = valid_before {
         if block_timestamp >= before {
-            return Err(EVMError::Custom(format!(
+            return Err(custom(format!(
                 "transaction expired: block_timestamp ({}) >= valid_before ({})",
                 block_timestamp, before
             )));
@@ -740,6 +694,7 @@ fn validate_time_window<E: core::fmt::Debug>(
     }
     Ok(())
 }
+
 
 /// Resolves the transaction fee token and warms the payer's balance slot.
 ///
@@ -749,15 +704,13 @@ fn validate_time_window<E: core::fmt::Debug>(
 /// inference, single-call DEX inference, and the fallback (pathUSD, then OUSD
 /// from T13 when pathUSD cannot cover the maximum fee).
 ///
-/// The selected token is cached on [`TempoTxEnv`] before calls execute. This is
+/// The selected token is cached on the EVM before calls execute. This is
 /// required for AA batches: a prior call may update FeeManager storage, but the
 /// writer continues using the token resolved from the transaction pre-state.
 ///
 /// Returns an error if resolution or the balance read fails, matching writer's
 /// pre-execution behavior instead of executing with an incorrect fallback.
-fn warm_fee_token_balance<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-) -> Result<(), TempoEvmError<DB::Error>> {
+fn warm_fee_token_balance(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerResult<()> {
     use crate::tempo::{
         fee_token::{
             FeeTokenCandidates, max_fee_in_token_units, resolve_fallback_from_storage,
@@ -770,36 +723,30 @@ fn warm_fee_token_balance<DB: Database, INSP>(
         },
     };
 
-    evm.ctx_mut().tx.resolved_fee_token = None;
+    evm.ext_mut().resolved_fee_token = None;
 
-    let caller = evm.ctx().tx.base.caller;
-    let fee_payer = evm
-        .ctx()
-        .tx
+    let caller = tx.caller;
+    let fee_payer = tx
         .tempo_fields
         .as_ref()
         .and_then(|fields| fields.fee_payer)
         .unwrap_or(caller);
-    let hardfork = evm.ctx().cfg.spec;
-    let chain_id = evm.ctx().cfg.chain_id;
-    let candidates = FeeTokenCandidates::from_tx(&evm.ctx().tx, fee_payer, hardfork);
+    let hardfork = evm.config_spec_id();
+    let candidates = FeeTokenCandidates::from_tx(tx, fee_payer, hardfork);
     // Tempo uses a 256-bit gas payment calculation, without blob fees. Keep the
     // checked addition: a zero gas price does not imply a free nonzero-value call.
-    let tx = &evm.ctx().tx.base;
-    let max_spending = U256::from(tx.gas_limit)
-        .checked_mul(U256::from(tx.gas_price))
-        .and_then(|fee| fee.checked_add(tx.value));
-    let (gas_limit, gas_price) = (tx.gas_limit, tx.gas_price);
+    let max_spending = U256::from(tx.gas_limit())
+        .checked_mul(U256::from(tx.max_fee_per_gas()))
+        .and_then(|fee| fee.checked_add(tx.value()));
+    let (gas_limit, gas_price) = (tx.gas_limit(), tx.max_fee_per_gas());
     let mut max_fee = max_fee_in_token_units(gas_limit, gas_price);
-    let balance_check = !evm.ctx().cfg.disable_balance_check;
+    let balance_check = evm.feature(EvmFeatures::BALANCE_CHECK);
     let map_error = |error: TempoPrecompileError| match error {
-        TempoPrecompileError::Fatal(reason) => EVMError::Custom(reason),
-        error => EVMError::Custom(error.to_string()),
+        TempoPrecompileError::Fatal(reason) => custom(reason),
+        error => custom(error.to_string()),
     };
     let selected = {
-        let internals = alloy_evm::EvmInternals::from_context(evm.ctx_mut());
-        let mut storage =
-            LeafageStorageProvider::new_max_gas_with_spec(internals, chain_id, hardfork);
+        let mut storage = LeafageStorageProvider::new_max_gas(evm, hardfork);
         StorageCtx::enter(&mut storage, || {
             resolve_selected_from_storage(candidates, fee_payer)
         })
@@ -812,12 +759,7 @@ fn warm_fee_token_balance<DB: Database, INSP>(
         let mut richest = U256::ZERO;
         for &token in hardfork.fallback_fee_tokens() {
             let slot = TIP20Token::from_address_unchecked(token).balances[fee_payer].slot();
-            let balance = evm
-                .ctx_mut()
-                .journal_mut()
-                .db_mut()
-                .storage(token, slot)
-                .map_err(EVMError::Database)?;
+            let balance = evm.state_mut().storage_slot_untracked(&token, &slot)?;
             richest = richest.max(balance);
             if balance >= max_fee {
                 break;
@@ -831,35 +773,25 @@ fn warm_fee_token_balance<DB: Database, INSP>(
         }
     }
 
-    let internals = alloy_evm::EvmInternals::from_context(evm.ctx_mut());
-    let mut storage = LeafageStorageProvider::new_max_gas_with_spec(internals, chain_id, hardfork);
+    let mut storage = LeafageStorageProvider::new_max_gas(evm, hardfork);
     let fee_token = match selected {
         Some(token) => token,
         None => StorageCtx::enter(&mut storage, || {
             resolve_fallback_from_storage(fee_payer, hardfork, max_fee)
         })
         .map_err(map_error)?
-        .map_err(|insufficient| {
-            EVMError::Transaction(TempoInvalidTransaction::from(
-                revm::context::result::InvalidTransaction::LackOfFundForMaxFee {
-                    fee: Box::new(insufficient.required),
-                    balance: Box::new(insufficient.available),
-                },
-            ))
+        .map_err(|insufficient| HandlerError::InsufficientFunds {
+            fee: insufficient.required,
+            balance: insufficient.available,
         })?,
     };
     // Writer validates the prefix even for free simulation, before reading
     // the balance. Do not require currency or deployed state for a free call.
     if !is_tip20_prefix(fee_token) {
-        return Err(EVMError::Transaction(
-            TempoInvalidTransaction::FeeTokenNotTip20 { address: fee_token },
-        ));
+        return Err(TempoInvalidTransaction::FeeTokenNotTip20 { address: fee_token }.into());
     }
-    let max_spending = max_spending.ok_or_else(|| {
-        EVMError::Transaction(TempoInvalidTransaction::from(
-            revm::context::result::InvalidTransaction::OverflowPaymentInTransaction,
-        ))
-    })?;
+    let max_spending =
+        max_spending.ok_or_else(|| custom("overflow payment in transaction"))?;
     if !max_spending.is_zero() {
         // Mirror ensure_tip20_usd: both len and the short-string read matter for
         // access ordering. Long metadata is rejected without loading its tail.
@@ -874,12 +806,11 @@ fn warm_fee_token_balance<DB: Database, INSP>(
         })
         .map_err(map_error)?;
         if currency != "USD" {
-            return Err(EVMError::Transaction(
-                TempoInvalidTransaction::FeeTokenNotUsdCurrency {
-                    address: fee_token,
-                    currency,
-                },
-            ));
+            return Err(TempoInvalidTransaction::FeeTokenNotUsdCurrency {
+                address: fee_token,
+                currency,
+            }
+            .into());
         }
     }
     StorageCtx::enter(&mut storage, || {
@@ -887,7 +818,7 @@ fn warm_fee_token_balance<DB: Database, INSP>(
     })
     .map_err(map_error)?;
     drop(storage);
-    evm.ctx_mut().tx.resolved_fee_token = Some(fee_token);
+    evm.ext_mut().resolved_fee_token = Some(fee_token);
 
     Ok(())
 }
@@ -896,52 +827,46 @@ fn warm_fee_token_balance<DB: Database, INSP>(
 ///
 /// Writer performs this state transition in `validate_against_state_and_deduct_caller`.
 /// It must run before call execution so the replay marker persists even if the AA batch reverts.
-fn check_and_mark_expiring_nonce_if_needed<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-) -> Result<(), TempoEvmError<DB::Error>> {
+fn check_and_mark_expiring_nonce_if_needed(
+    evm: &mut TempoEvm<'_>,
+    tx: &TempoTxEnv,
+) -> HandlerResult<()> {
     use crate::tempo::precompile::nonce::{INonce, NonceManager};
-    use crate::tempo::precompile::{
-        LeafageStorageProvider, StorageCtx, TempoPrecompileError,
-    };
+    use crate::tempo::precompile::{LeafageStorageProvider, StorageCtx, TempoPrecompileError};
     use alloy::sol_types::SolError;
 
-    let Some(fields) = evm.ctx().tx.tempo_fields.as_ref() else {
+    let Some(fields) = tx.tempo_fields.as_ref() else {
         return Ok(());
     };
-    let hardfork = evm.ctx().cfg.spec;
+    let hardfork = evm.config_spec_id();
     if !hardfork.is_t1() || fields.nonce_key != TEMPO_EXPIRING_NONCE_KEY {
         return Ok(());
     }
 
     // TIP-1106: from T12 the nonce is an opaque discriminator committed to by the
     // signing and replay-protection hashes; before T12 it must be zero.
-    if !hardfork.is_t12() && evm.ctx().tx.base.nonce != 0 {
-        return Err(EVMError::Transaction(
-            TempoInvalidTransaction::ExpiringNonceNonceNotZero,
-        ));
+    if !hardfork.is_t12() && tx.nonce() != 0 {
+        return Err(TempoInvalidTransaction::ExpiringNonceNonceNotZero.into());
     }
 
-    let valid_before = fields.valid_before.ok_or_else(|| {
-        EVMError::Transaction(TempoInvalidTransaction::ExpiringNonceMissingValidBefore)
-    })?;
+    let valid_before = fields
+        .valid_before
+        .ok_or(TempoInvalidTransaction::ExpiringNonceMissingValidBefore)?;
     // This override applies to pre-T1B too: unsigned RPC tx_hash is zero.
     // It must not replace the identity used to seed the MPP open context.
-    let replay_hash = if let Some(id) = evm.ctx().tx.stateful_simulation_replay_id {
+    let replay_hash = if let Some(id) = tx.stateful_simulation_replay_id {
         id
     } else if hardfork.is_t1b() {
-        evm.ctx().tx.unique_tx_identifier.ok_or_else(|| {
-            EVMError::Custom("expiring nonce transaction requires a transaction identifier".into())
+        tx.unique_tx_identifier.ok_or_else(|| {
+            custom("expiring nonce transaction requires a transaction identifier")
         })?
     } else {
-        evm.ctx().tx.tx_hash
+        tx.tx_hash
     };
-    let timestamp = evm.ctx().block.timestamp.saturating_to::<u64>();
+    let timestamp = evm.block().timestamp.saturating_to::<u64>();
     let max_expiry_secs = hardfork.expiring_nonce_max_expiry_secs();
-    let chain_id = evm.ctx().cfg.chain_id;
 
-    let internals = alloy_evm::EvmInternals::from_context(evm.ctx_mut());
-    let mut storage =
-        LeafageStorageProvider::new_max_gas_with_spec(internals, chain_id, hardfork);
+    let mut storage = LeafageStorageProvider::new_max_gas(evm, hardfork);
     StorageCtx::enter(&mut storage, || {
         // Writer excludes nonce-manager bookkeeping from TIP-1060 storage credits.
         StorageCtx.set_tip1060_storage_credits(false);
@@ -949,7 +874,7 @@ fn check_and_mark_expiring_nonce_if_needed<DB: Database, INSP>(
     })
     .map_err(|error| {
         if let TempoPrecompileError::Fatal(reason) = &error {
-            return EVMError::Custom(reason.clone());
+            return custom(reason.clone());
         }
 
         let selector = error.selector();
@@ -971,7 +896,7 @@ fn check_and_mark_expiring_nonce_if_needed<DB: Database, INSP>(
         } else {
             error.to_string()
         };
-        EVMError::Transaction(TempoInvalidTransaction::NonceManagerError(reason))
+        TempoInvalidTransaction::NonceManagerError(reason).into()
     })
 }
 
@@ -980,19 +905,13 @@ fn check_and_mark_expiring_nonce_if_needed<DB: Database, INSP>(
 /// Uses the NonceManager implementation so overflow, storage errors, and the
 /// `NonceIncremented` event match writer behavior.
 #[inline]
-fn increment_2d_nonce_if_needed<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-) -> Result<(), TempoEvmError<DB::Error>> {
+fn increment_2d_nonce_if_needed(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerResult<()> {
     use crate::tempo::precompile::nonce::{INonce, NonceManager};
-    use crate::tempo::precompile::{
-        LeafageStorageProvider, StorageCtx, TempoPrecompileError,
-    };
+    use crate::tempo::precompile::{LeafageStorageProvider, StorageCtx, TempoPrecompileError};
     use alloy::sol_types::SolError;
 
-    let hardfork = evm.ctx().cfg.spec;
-    let nonce_key = evm
-        .ctx()
-        .tx
+    let hardfork = evm.config_spec_id();
+    let nonce_key = tx
         .tempo_fields
         .as_ref()
         .map(|f| f.nonce_key)
@@ -1004,70 +923,61 @@ fn increment_2d_nonce_if_needed<DB: Database, INSP>(
         return Ok(());
     }
 
-    let caller = evm.ctx().tx.base.caller;
-    let chain_id = evm.ctx().cfg.chain_id;
-    let internals = alloy_evm::EvmInternals::from_context(evm.ctx_mut());
-    let mut storage =
-        LeafageStorageProvider::new_max_gas_with_spec(internals, chain_id, hardfork);
+    let caller = tx.caller;
+    let mut storage = LeafageStorageProvider::new_max_gas(evm, hardfork);
     StorageCtx::enter(&mut storage, || {
         StorageCtx.set_tip1060_storage_credits(false);
         NonceManager::new().increment_nonce(caller, nonce_key)
     })
     .map(|_| ())
     .map_err(|error| match error {
-        TempoPrecompileError::Fatal(reason) => EVMError::Custom(reason),
+        TempoPrecompileError::Fatal(reason) => custom(reason),
         error => {
             let reason = if error.selector() == INonce::NonceOverflow::SELECTOR {
                 "Tempo Transaction nonce error: NonceOverflow(NonceOverflow)".into()
             } else {
                 error.to_string()
             };
-            EVMError::Transaction(TempoInvalidTransaction::NonceManagerError(reason))
+            TempoInvalidTransaction::NonceManagerError(reason).into()
         }
     })
 }
 
-fn set_keychain_tx_origin<DB: Database, INSP>(evm: &mut TempoEvm<DB, INSP>) {
+fn set_keychain_tx_origin(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) {
     use crate::tempo::precompile::{account_keychain::transient_slots, ACCOUNT_KEYCHAIN_ADDRESS};
-    use revm::context_interface::JournalTr;
 
-    let caller = evm.ctx().tx.base.caller;
-    let (_, tx_origin_slot) = transient_slots(evm.ctx().cfg.spec);
-    // tstore is infallible on the journal (no DB access needed).
-    evm.ctx_mut().journal_mut().tstore(
-        ACCOUNT_KEYCHAIN_ADDRESS,
-        U256::from(tx_origin_slot),
-        caller.into_word().into(),
+    let (_, tx_origin_slot) = transient_slots(evm.config_spec_id());
+    evm.state_mut().tstore(
+        &ACCOUNT_KEYCHAIN_ADDRESS,
+        &U256::from(tx_origin_slot),
+        &tx.caller.into_word().into(),
     );
 }
 
-fn set_channel_open_context_hash<DB: Database, INSP>(evm: &mut TempoEvm<DB, INSP>) {
+fn set_channel_open_context_hash(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) {
     use crate::tempo::precompile::TIP20_CHANNEL_RESERVE_ADDRESS;
-    use revm::context_interface::JournalTr;
 
-    let Some(hash) = evm.ctx().tx.unique_tx_identifier else {
+    let Some(hash) = tx.unique_tx_identifier else {
         return;
     };
-    evm.ctx_mut().journal_mut().tstore(
-        TIP20_CHANNEL_RESERVE_ADDRESS,
-        U256::from(3),
-        U256::from_be_bytes(hash.0),
+    evm.state_mut().tstore(
+        &TIP20_CHANNEL_RESERVE_ADDRESS,
+        &U256::from(3),
+        &U256::from_be_bytes(hash.0),
     );
 }
 
 /// Validates an existing access key before exposing it through transient storage.
-fn validate_existing_keychain_transaction<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-) -> Result<(), TempoEvmError<DB::Error>> {
+fn validate_existing_keychain_transaction(
+    evm: &mut TempoEvm<'_>,
+    tx: &TempoTxEnv,
+) -> HandlerResult<()> {
     use crate::tempo::precompile::account_keychain::AccountKeychain;
     use crate::tempo::precompile::{LeafageStorageProvider, StorageCtx, TempoPrecompileError};
 
-    let Some((caller, key_id, expected_sig_type, requires_admin)) = evm
-        .ctx()
-        .tx
-        .tempo_fields
-        .as_ref()
-        .and_then(|fields| {
+    let hardfork = evm.config_spec_id();
+    let Some((caller, key_id, expected_sig_type, requires_admin)) =
+        tx.tempo_fields.as_ref().and_then(|fields| {
             if !fields.is_keychain {
                 return None;
             }
@@ -1080,10 +990,10 @@ fn validate_existing_keychain_transaction<DB: Database, INSP>(
                 return None;
             }
 
-            let expected_sig_type = (evm.ctx().cfg.spec.is_t1() || fields.key_auth.is_some())
+            let expected_sig_type = (hardfork.is_t1() || fields.key_auth.is_some())
                 .then_some(tempo_sig_type_u8(fields.sig_type));
             Some((
-                evm.ctx().tx.base.caller,
+                tx.caller,
                 key_id,
                 expected_sig_type,
                 signed_authorization.is_some(),
@@ -1093,19 +1003,8 @@ fn validate_existing_keychain_transaction<DB: Database, INSP>(
         return Ok(());
     };
 
-    let timestamp = evm.ctx().block.timestamp.saturating_to::<u64>();
-    let chain_id = evm.ctx().cfg.chain_id;
-    let hardfork = evm.ctx().cfg.spec;
-    let gas_params = evm.ctx().cfg.gas_params.clone();
-    let internals = alloy_evm::EvmInternals::from_context(evm.ctx_mut());
-    let mut storage = LeafageStorageProvider::new_with_spec_and_gas_params(
-        internals,
-        u64::MAX,
-        chain_id,
-        false,
-        hardfork,
-        gas_params,
-    );
+    let timestamp = evm.block().timestamp.saturating_to::<u64>();
+    let mut storage = LeafageStorageProvider::new_max_gas(evm, hardfork);
     let validation = StorageCtx::enter(&mut storage, || {
         AccountKeychain::new().validate_keychain_authorization(
             caller,
@@ -1118,15 +1017,14 @@ fn validate_existing_keychain_transaction<DB: Database, INSP>(
 
     // Writer: handler.rs:1324-1340.
     let key = validation.map_err(|error| match error {
-        TempoPrecompileError::Fatal(reason) => EVMError::Custom(reason),
-        error => EVMError::Transaction(TempoInvalidTransaction::KeychainValidationFailed {
+        TempoPrecompileError::Fatal(reason) => custom(reason),
+        error => TempoInvalidTransaction::KeychainValidationFailed {
             reason: writer_keychain_error_debug(&error),
-        }),
+        }
+        .into(),
     })?;
     if requires_admin && !key.is_admin {
-        return Err(EVMError::Transaction(
-            TempoInvalidTransaction::AccessKeyCannotAuthorizeOtherKeys,
-        ));
+        return Err(TempoInvalidTransaction::AccessKeyCannotAuthorizeOtherKeys.into());
     }
 
     set_keychain_transaction_key(evm, key_id);
@@ -1151,10 +1049,8 @@ fn writer_keychain_error_debug(error: &crate::tempo::precompile::TempoPrecompile
 /// Stateless checks on a signed key authorization, in writer's order and with
 /// its errors (handler.rs:1838-2023, validate_env). Signature-less legacy
 /// gas-only input is not validated.
-fn validate_signed_key_authorization<DB: Database, INSP>(
-    evm: &TempoEvm<DB, INSP>,
-) -> Result<(), TempoEvmError<DB::Error>> {
-    let Some(fields) = evm.ctx().tx.tempo_fields.as_ref() else {
+fn validate_signed_key_authorization(evm: &TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerResult<()> {
+    let Some(fields) = tx.tempo_fields.as_ref() else {
         return Ok(());
     };
     let Some(signed) = fields
@@ -1164,19 +1060,20 @@ fn validate_signed_key_authorization<DB: Database, INSP>(
     else {
         return Ok(());
     };
-    let hardfork = evm.ctx().cfg.spec;
-    let chain_id = evm.ctx().cfg.chain_id;
-    let caller = evm.ctx().tx.base.caller;
+    let hardfork = evm.config_spec_id();
+    let chain_id = evm.version().chain_id;
+    let caller = tx.caller;
     let authorization = &signed.authorization;
-    let invalid = |reason: &str| {
-        EVMError::Transaction(TempoInvalidTransaction::KeychainValidationFailed {
+    let invalid = |reason: &str| -> HandlerError {
+        TempoInvalidTransaction::KeychainValidationFailed {
             reason: reason.to_string(),
-        })
+        }
+        .into()
     };
     let recover_signer = || {
-        signed.recover_signer().map_err(|_| {
-            EVMError::Transaction(TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed)
-        })
+        signed
+            .recover_signer()
+            .map_err(|_| HandlerError::from(TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed))
     };
 
     if authorization.key_type == crate::tempo::fee_payer::SignatureType::ConfigurableAccount
@@ -1190,9 +1087,7 @@ fn validate_signed_key_authorization<DB: Database, INSP>(
     if fields.is_keychain {
         same_tx_auth_use = fields.key_id == Some(authorization.key_id);
         if !same_tx_auth_use && !hardfork.is_t6() {
-            return Err(EVMError::Transaction(
-                TempoInvalidTransaction::AccessKeyCannotAuthorizeOtherKeys,
-            ));
+            return Err(TempoInvalidTransaction::AccessKeyCannotAuthorizeOtherKeys.into());
         }
         if same_tx_auth_use
             && hardfork.is_t3()
@@ -1233,23 +1128,19 @@ fn validate_signed_key_authorization<DB: Database, INSP>(
     if !hardfork.is_t6() {
         let signer = recover_signer()?;
         if signer != caller {
-            return Err(EVMError::Transaction(
-                TempoInvalidTransaction::KeyAuthorizationNotSignedByRoot {
+            return Err(TempoInvalidTransaction::KeyAuthorizationNotSignedByRoot {
                     expected: caller,
                     actual: signer,
-                },
-            ));
+                }.into());
         }
     }
 
     // T1C+ requires an exact chain ID; before that 0 is a wildcard.
     if (hardfork.is_t1c() || authorization.chain_id != 0) && authorization.chain_id != chain_id {
-        return Err(EVMError::Transaction(
-            TempoInvalidTransaction::KeyAuthorizationChainIdMismatch {
+        return Err(TempoInvalidTransaction::KeyAuthorizationChainIdMismatch {
                 expected: chain_id,
                 got: authorization.chain_id,
-            },
-        ));
+            }.into());
     }
 
     if authorization.witness.is_some() && !hardfork.is_t5() {
@@ -1314,37 +1205,33 @@ const fn tempo_sig_type_u8(signature_type: TempoSigType) -> u8 {
 /// `authorize_approve` check `transaction_key`: when it's non-zero, spending limits
 /// for that access key are enforced.
 #[inline]
-fn set_keychain_transaction_key<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-    key_id: revm::primitives::Address,
-) {
+fn set_keychain_transaction_key(evm: &mut TempoEvm<'_>, key_id: Address) {
     use crate::tempo::precompile::{account_keychain::transient_slots, ACCOUNT_KEYCHAIN_ADDRESS};
-    use revm::context_interface::JournalTr;
 
-    let (transaction_key_slot, _) = transient_slots(evm.ctx().cfg.spec);
-    evm.ctx_mut().journal_mut().tstore(
-        ACCOUNT_KEYCHAIN_ADDRESS,
-        U256::from(transaction_key_slot),
-        key_id.into_word().into(),
+    let (transaction_key_slot, _) = transient_slots(evm.config_spec_id());
+    evm.state_mut().tstore(
+        &ACCOUNT_KEYCHAIN_ADDRESS,
+        &U256::from(transaction_key_slot),
+        &key_id.into_word().into(),
     );
 }
+
 
 /// Applies a complete signed key authorization carried by an AA RPC simulation.
 /// Its stateless checks run earlier in `validate_signed_key_authorization`.
 /// Signature-less legacy objects remain gas-only and are intentionally ignored here.
-fn apply_signed_key_authorization<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
+fn apply_signed_key_authorization(
+    evm: &mut TempoEvm<'_>,
+    tx: &TempoTxEnv,
     mut init_gas: Option<&mut InitialAndFloorGas>,
-) -> Result<(), TempoEvmError<DB::Error>> {
+) -> HandlerResult<()> {
     use crate::tempo::fee_payer::SignatureType;
     use crate::tempo::precompile::account_keychain::{AccountKeychain, IAccountKeychain};
     use crate::tempo::precompile::{
         LeafageStorageProvider, PrecompileStorageProvider, StorageCtx, TempoPrecompileError,
     };
 
-    let Some(signed) = evm
-        .ctx()
-        .tx
+    let Some(signed) = tx
         .tempo_fields
         .as_ref()
         .and_then(|fields| fields.key_auth.as_ref()?.signed_authorization.clone())
@@ -1352,25 +1239,23 @@ fn apply_signed_key_authorization<DB: Database, INSP>(
         return Ok(());
     };
 
-    let hardfork = evm.ctx().cfg.spec;
-    let chain_id = evm.ctx().cfg.chain_id;
-    let caller = evm.ctx().tx.base.caller;
-    let timestamp = evm.ctx().block.timestamp.saturating_to::<u64>();
+    let hardfork = evm.config_spec_id();
+    let caller = tx.caller;
+    let timestamp = evm.block().timestamp.saturating_to::<u64>();
     let authorization = &signed.authorization;
-    let signer = signed.recover_signer().map_err(|_| {
-        EVMError::Transaction(TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed)
-    })?;
+    let signer = signed
+        .recover_signer()
+        .map_err(|_| TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed)?;
     let authorization_sig_type = signed.signature.signature_type();
 
     // T14 strips legacy admin privileges. A non-root grant signer cannot pass
     // the writer's active-admin check, including same-transaction auth-and-use.
-    if evm.ctx().cfg.spec.is_t14() && signer != caller {
-        return Err(EVMError::Transaction(
-            TempoInvalidTransaction::KeyAuthorizationNotSignedByRoot {
-                expected: caller,
-                actual: signer,
-            },
-        ));
+    if hardfork.is_t14() && signer != caller {
+        return Err(TempoInvalidTransaction::KeyAuthorizationNotSignedByRoot {
+            expected: caller,
+            actual: signer,
+        }
+        .into());
     }
     let signature_type = match authorization.key_type {
         SignatureType::Secp256k1 => IAccountKeychain::SignatureType::Secp256k1,
@@ -1416,43 +1301,32 @@ fn apply_signed_key_authorization<DB: Database, INSP>(
     let meter_t1_authorization =
         init_gas.is_some() && hardfork.is_t1() && !hardfork.is_t1b();
     let gas_limit = if meter_t1_authorization {
-        evm.ctx()
-            .tx
-            .base
-            .gas_limit
+        tx.gas_limit()
             .saturating_sub(init_gas.as_deref().unwrap().initial_regular_gas)
     } else {
         u64::MAX
     };
-    let checkpoint = meter_t1_authorization
-        .then(|| evm.ctx_mut().journal_mut().checkpoint());
+    let checkpoint = meter_t1_authorization.then(|| evm.state().checkpoint());
+    let features = evm.version().features;
 
     let provider_gas_params = if meter_t1_authorization {
-        let mut table = [0u64; 256];
-        table[GasId::sstore_set_without_load_cost().as_usize()] = evm
-            .ctx()
-            .cfg
-            .gas_params
-            .get(GasId::sstore_set_without_load_cost());
-        table[GasId::warm_storage_read_cost().as_usize()] = evm
-            .ctx()
-            .cfg
-            .gas_params
-            .get(GasId::warm_storage_read_cost());
-        GasParams::new(std::sync::Arc::new(table))
+        // Only the SSTORE set and warm read costs are metered.
+        let full = evm.version().gas_params;
+        let mut table = full;
+        for id in (0..GasId::COUNT).filter_map(GasId::from_usize) {
+            table[id] = 0;
+        }
+        for id in [GasId::SstoreSetWithoutLoadCost, GasId::WarmStorageReadCost] {
+            table[id] = full[id];
+        }
+        table
     } else {
-        evm.ctx().cfg.gas_params.clone()
+        evm.version().gas_params
     };
 
-    let internals = alloy_evm::EvmInternals::from_context(evm.ctx_mut());
-    let mut storage = LeafageStorageProvider::new_with_spec_and_gas_params(
-        internals,
-        gas_limit,
-        chain_id,
-        false,
-        hardfork,
-        provider_gas_params,
-    );
+    let mut gas = GasTracker::new(gas_limit);
+    let mut storage = LeafageStorageProvider::new(evm, &mut gas, hardfork, false);
+    storage.set_gas_params(provider_gas_params);
     storage.set_tip1060_storage_credits(false);
     let result = StorageCtx::enter(&mut storage, || -> crate::tempo::precompile::Result<()> {
         let mut keychain = AccountKeychain::new();
@@ -1523,25 +1397,22 @@ fn apply_signed_key_authorization<DB: Database, INSP>(
             if checkpoint.is_some() {
                 let init_gas = init_gas.as_deref_mut().unwrap();
                 init_gas.initial_regular_gas = init_gas.initial_regular_gas.saturating_add(gas_used);
-                evm.ctx_mut().journal_mut().checkpoint_commit();
             }
             Ok(())
         }
         Err(TempoPrecompileError::OutOfGas) if meter_t1_authorization => {
-            evm.ctx_mut()
-                .journal_mut()
-                .checkpoint_revert(checkpoint.unwrap());
+            evm.state_mut().rollback(checkpoint.unwrap(), features);
             // Execution then halts with OOG (oog_frame_result_if_intrinsic_exceeds_limit).
             init_gas.unwrap().initial_regular_gas = u64::MAX;
             Ok(())
         }
         Err(error) => {
             if let Some(checkpoint) = checkpoint {
-                evm.ctx_mut().journal_mut().checkpoint_revert(checkpoint);
+                evm.state_mut().rollback(checkpoint, features);
             }
-            if evm.ctx().cfg.spec.is_t14() {
+            if hardfork.is_t14() {
                 return Err(match error {
-                    TempoPrecompileError::Fatal(reason) => EVMError::Custom(reason),
+                    TempoPrecompileError::Fatal(reason) => custom(reason),
                     error => {
                         use alloy::sol_types::SolInterface;
                         use tempo_contracts::precompiles::AccountKeychainError;
@@ -1553,18 +1424,15 @@ fn apply_signed_key_authorization<DB: Database, INSP>(
                             }
                             _ => error.to_string(),
                         };
-                        EVMError::Transaction(TempoInvalidTransaction::KeychainPrecompileError(
-                            reason,
-                        ))
+                        TempoInvalidTransaction::KeychainPrecompileError(reason).into()
                     }
                 });
             }
-            Err(EVMError::Custom(format!(
-                "key authorization failed: {error}"
-            )))
+            Err(custom(format!("key authorization failed: {error}")))
         }
     }
 }
+
 
 const fn signature_type_to_tempo(
     signature_type: crate::tempo::fee_payer::SignatureType,
@@ -1582,7 +1450,7 @@ const fn signature_type_to_tempo(
 /// Tempo system transactions (from=0x0, gas_limit=0). An estimate can reach that shape
 /// after its reserved sponsor access is deducted, and is still validated.
 fn is_system_tx(tx: &TempoTxEnv) -> bool {
-    tx.base.caller.is_zero() && tx.base.gas_limit == 0 && !tx.gas_estimation
+    tx.caller.is_zero() && tx.gas_limit() == 0 && !tx.gas_estimation
 }
 
 /// Builds the out-of-gas result for a transaction whose intrinsic gas ended up
@@ -1591,223 +1459,162 @@ fn is_system_tx(tx: &TempoTxEnv) -> bool {
 /// its gas limit and executes no call, so a CREATE does not bump the nonce.
 ///
 /// Ported from Tempo writer: handler.rs `oog_frame_result_if_intrinsic_exceeds_limit`.
-fn oog_frame_result_if_intrinsic_exceeds_limit<DB: Database, INSP>(
-    evm: &TempoEvm<DB, INSP>,
+fn oog_frame_result_if_intrinsic_exceeds_limit(
+    tx: &TempoTxEnv,
     init_and_floor_gas: &InitialAndFloorGas,
-) -> Option<FrameResult> {
-    let gas_limit = evm.ctx().tx.base.gas_limit;
+) -> Option<MessageResult<TempoEvmTypes>> {
+    let gas_limit = tx.gas_limit();
     if gas_limit >= init_and_floor_gas.initial_regular_gas {
         return None;
     }
-    let first_kind = evm
-        .ctx()
-        .tx
-        .tempo_fields
-        .as_ref()
-        .and_then(|fields| fields.aa_calls.first())
-        .map_or(evm.ctx().tx.base.kind, |call| call.to);
-    Some(if first_kind.is_call() {
-        FrameResult::new_call_oog(gas_limit, 0..0, 0)
-    } else {
-        FrameResult::new_create_oog(gas_limit, 0)
+    Some(MessageResult::<TempoEvmTypes> {
+        stop: InstrStop::OutOfGas,
+        gas: GasTracker::from_parts(gas_limit, 0, 0),
+        ..MessageResult::<TempoEvmTypes>::default()
     })
 }
 
-/// Executes one AA sub-call against `gas` (the per-call transaction-level gas).
-///
-/// Mirrors `Handler::execution` without the EIP-2780 checkpoint handling:
-/// first frame creation, the (standard or inspector) exec loop, then
-/// `last_frame_result` to settle the frame into `gas`.
-fn execute_single_call<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-    gas: &mut GasTracker,
-    run_loop: impl FnOnce(
-        &mut TempoEvm<DB, INSP>,
-        revm::interpreter::interpreter_action::FrameInit,
-    ) -> Result<FrameResult, TempoEvmError<DB::Error>>,
-) -> Result<FrameResult, TempoEvmError<DB::Error>> {
-    let mut handler =
-        MainnetHandler::<TempoEvm<DB, INSP>, TempoEvmError<DB::Error>, EthFrame>::default();
-    // `None` only happens when the EIP-2780 runtime gas phase runs out of gas,
-    // which Tempo keeps disabled.
-    let first_frame_input = handler.first_frame_input(evm, gas)?.ok_or_else(|| {
-        EVMError::Custom("first frame creation ran out of gas with EIP-2780 disabled".into())
-    })?;
-    let mut frame_result = run_loop(evm, first_frame_input)?;
-    handler.last_frame_result(evm, &mut frame_result, gas)?;
-    Ok(frame_result)
+/// Executes one call against `gas` (the per-call transaction-level gas): the
+/// first frame, its execution, and the settlement of its gas into `gas`.
+/// A CREATE bumps the caller nonce before its frame, as revm frame creation does.
+fn execute_single_call(
+    evm: &mut TempoEvm<'_>,
+    caller: Address,
+    to: TxKind,
+    input: &Bytes,
+    value: U256,
+    mut gas: GasTracker,
+) -> HandlerResult<MessageResult<TempoEvmTypes>> {
+    let execution_gas = gas.remaining();
+    let reservoir = gas.reservoir();
+    let mut create_nonce = 0;
+    if to.is_create() {
+        let mut account = evm.state_mut().account(&caller)?;
+        create_nonce = account.nonce();
+        if !account.bump_nonce() {
+            // An exhausted creator nonce returns without executing initcode.
+            return Ok(MessageResult::<TempoEvmTypes> {
+                stop: InstrStop::Return,
+                gas,
+                ..MessageResult::<TempoEvmTypes>::default()
+            });
+        }
+    }
+    let frame =
+        ethereum::prepare_initial_frame(evm, caller, create_nonce, to, input, value, &mut gas)?;
+    Ok(ethereum::execute_initial_frame(
+        evm,
+        frame,
+        &mut gas,
+        execution_gas,
+        reservoir,
+    )?)
 }
 
 /// Executes a batch of AA calls atomically.
 ///
-/// Shared between `execution()` (non-inspect) and `inspect_execution()` (inspect).
-/// The `exec_single` closure determines how each sub-call is executed:
-/// - Non-inspect: `run_exec_loop`
-/// - Inspect: `inspect_run_exec_loop()` (inspector-aware frame loop)
-///
 /// Each sub-call gets its own transaction-level [`GasTracker`] whose limit is the
-/// batch's remaining gas (matching the temporary `tx.gas_limit`) plus the current
-/// reservoir.
-fn execute_multi_call<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-    gas: &GasTracker,
-    calls: Vec<TempoCall>,
-    exec_single: impl Fn(
-        &mut TempoEvm<DB, INSP>,
-        &mut GasTracker,
-    ) -> Result<FrameResult, TempoEvmError<DB::Error>>,
-) -> Result<FrameResult, TempoEvmError<DB::Error>> {
-    let gas_limit = evm.ctx().tx.base.gas_limit;
+/// batch's remaining gas plus the current reservoir.
+fn execute_multi_call(
+    evm: &mut TempoEvm<'_>,
+    tx: &TempoTxEnv,
+    gas: GasTracker,
+    calls: &[TempoCall],
+) -> HandlerResult<MessageResult<TempoEvmTypes>> {
+    let gas_limit = gas.remaining();
     let mut remaining_gas = gas.remaining();
     let mut reservoir = gas.reservoir();
     let mut accumulated_gas_refund: i64 = 0;
-    let mut accumulated_state_gas_spent: i64 = 0;
 
-    if let Some(frame_result) = prevalidate_keychain_call_scopes(evm, &calls, &mut remaining_gas)? {
+    if let Some(frame_result) = prevalidate_keychain_call_scopes(evm, tx, calls, &mut remaining_gas)? {
         return Ok(frame_result);
     }
 
-    let checkpoint = evm.ctx_mut().journal_mut().checkpoint();
+    let checkpoint = evm.state().checkpoint();
+    let features = evm.version().features;
 
-    let original_kind = evm.ctx().tx.base.kind;
-    let original_value = evm.ctx().tx.base.value;
-    let original_data = evm.ctx().tx.base.data.clone();
+    let mut final_result: Option<MessageResult<TempoEvmTypes>> = None;
 
-    let mut final_result: Option<FrameResult> = None;
-
-    for call in &calls {
+    for call in calls {
         // The v1.19 handler prewarms each target before entering its frame.
-        if evm.ctx().cfg.spec.is_t14() {
+        if evm.config_spec_id().is_t14() {
             if let Some(target) = call.to.to() {
-                evm.ctx_mut().journal_mut().load_account(*target)?;
+                evm.state_mut().prewarm(target);
             }
-        }
-        {
-            let tx = &mut evm.ctx_mut().tx;
-            tx.base.kind = call.to;
-            tx.base.value = call.value;
-            tx.base.data = call.input.clone();
-            tx.base.gas_limit = remaining_gas;
         }
 
         // No additional initial gas: the batch intrinsic gas was deducted upfront.
-        let mut call_gas = GasTracker::new(remaining_gas, remaining_gas, reservoir);
-        let result = exec_single(evm, &mut call_gas);
+        let call_gas = GasTracker::new_with_execution_gas_and_reservoir(remaining_gas, reservoir);
+        let mut frame_result =
+            execute_single_call(evm, tx.caller, call.to, &call.input, call.value, call_gas)?;
 
-        {
-            let tx = &mut evm.ctx_mut().tx;
-            tx.base.kind = original_kind;
-            tx.base.value = original_value;
-            tx.base.data = original_data.clone();
-            tx.base.gas_limit = gas_limit;
-        }
+        if !frame_result.is_success() {
+            evm.state_mut().rollback(checkpoint, features);
 
-        let mut frame_result = result?;
-
-        if !frame_result.instruction_result().is_ok() {
-            evm.ctx_mut().journal_mut().checkpoint_revert(checkpoint);
-
-            // After checkpoint_revert, if the first call was a CREATE using protocol nonce
-            // (nonce_key == 0), the nonce bump from make_create_frame was rolled back.
-            // Re-bump it to match writer behavior (burn the nonce even on failed CREATE).
-            // With 2D nonces (nonce_key != 0), NonceManager handles replay protection,
-            // so we don't need to burn the protocol nonce.
-            let uses_protocol_nonce = evm.ctx().tx.tempo_fields
-                    .as_ref()
-                    .map(|f| f.nonce_key.is_zero())
-                    .unwrap_or(true);
+            // The rollback also undid the nonce bump of a first CREATE that uses the
+            // protocol nonce (nonce_key == 0). Re-bump it to match writer behavior
+            // (burn the nonce even on failed CREATE). With 2D nonces, NonceManager
+            // handles replay protection, so the protocol nonce is not burned.
+            let uses_protocol_nonce = tx
+                .tempo_fields
+                .as_ref()
+                .map(|f| f.nonce_key.is_zero())
+                .unwrap_or(true);
             if uses_protocol_nonce && calls.first().map(|c| c.to.is_create()).unwrap_or(false) {
-                let caller = evm.ctx().tx.base.caller;
-                if let Ok(mut acc) = evm.ctx_mut().journal_mut().load_account_mut_skip_cold_load(caller, true) {
-                    acc.data.bump_nonce();
+                if let Ok(mut acc) = evm.state_mut().account(&tx.caller) {
+                    acc.bump_nonce();
                 }
             }
 
-            let gas_spent_by_failed = frame_result.gas().total_gas_spent();
-            let total_gas_spent = (gas_limit - remaining_gas) + gas_spent_by_failed;
-
-            let mut corrected_gas = Gas::new(gas_limit);
-            if frame_result.instruction_result().is_revert() {
-                corrected_gas.set_spent(total_gas_spent);
-            } else {
-                corrected_gas.spend_all();
-            }
-            corrected_gas.set_refund(0);
-            // The whole batch is rolled back, so no state gas remains charged and
-            // the reservoir returns to its pre-batch value (always 0 on Tempo, where
-            // EIP-8037 is disabled).
-            corrected_gas.set_reservoir(gas.reservoir());
-            *frame_result.gas_mut() = corrected_gas;
-
+            // A revert keeps its unused gas; a halt has consumed all of it. No
+            // refund remains, and the reservoir returns to its pre-batch value.
+            frame_result.gas =
+                GasTracker::from_parts(gas_limit, frame_result.gas.remaining(), gas.reservoir());
             return Ok(frame_result);
         }
 
         accumulated_gas_refund =
-            accumulated_gas_refund.saturating_add(frame_result.gas().refunded());
-        accumulated_state_gas_spent =
-            accumulated_state_gas_spent.saturating_add(frame_result.gas().state_gas_spent());
-        remaining_gas = frame_result.gas().remaining();
-        reservoir = frame_result.gas().reservoir();
+            accumulated_gas_refund.saturating_add(frame_result.gas.refunded());
+        remaining_gas = frame_result.gas.remaining();
+        reservoir = frame_result.gas.reservoir();
 
         final_result = Some(frame_result);
     }
 
-    evm.ctx_mut().journal_mut().checkpoint_commit();
+    let mut result = final_result.ok_or_else(|| custom("No calls executed in batch"))?;
 
-    let mut result = final_result
-        .ok_or_else(|| EVMError::Custom("No calls executed in batch".into()))?;
-
-    let total_gas_spent = gas_limit - remaining_gas;
-    let mut corrected_gas = Gas::new(gas_limit);
-    corrected_gas.set_spent(total_gas_spent);
-    corrected_gas.set_refund(accumulated_gas_refund);
-    corrected_gas.set_state_gas_spent(accumulated_state_gas_spent);
-    corrected_gas.set_reservoir(reservoir);
-    *result.gas_mut() = corrected_gas;
+    result.gas = GasTracker::from_parts(gas_limit, remaining_gas, reservoir);
+    result.gas.record_refund(accumulated_gas_refund);
 
     Ok(result)
 }
 
 /// Validates every AA call against the acting access key's T3+ scope tree.
-fn prevalidate_keychain_call_scopes<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
+fn prevalidate_keychain_call_scopes(
+    evm: &mut TempoEvm<'_>,
+    tx: &TempoTxEnv,
     calls: &[TempoCall],
     remaining_gas: &mut u64,
-) -> Result<Option<FrameResult>, TempoEvmError<DB::Error>> {
+) -> HandlerResult<Option<MessageResult<TempoEvmTypes>>> {
     use crate::tempo::precompile::account_keychain::AccountKeychain;
     use crate::tempo::precompile::{LeafageStorageProvider, PrecompileStorageProvider, StorageCtx};
-    use revm::interpreter::{
-        interpreter_action::{CallOutcome, CreateOutcome},
-        InstructionResult, InterpreterResult,
-    };
-    use revm::precompile::PrecompileError;
+    use evm2::precompiles::PrecompileError;
 
-    let hardfork = evm.ctx().cfg.spec;
-    let Some((account, key_id)) = evm
-        .ctx()
-        .tx
+    let hardfork = evm.config_spec_id();
+    let Some((account, key_id)) = tx
         .tempo_fields
         .as_ref()
         .filter(|fields| hardfork.is_t3() && fields.is_keychain)
-        .and_then(|fields| Some((evm.ctx().tx.base.caller, fields.key_id?)))
+        .and_then(|fields| Some((tx.caller, fields.key_id?)))
     else {
         return Ok(None);
     };
-    let Some(first_kind) = calls.first().map(|call| call.to) else {
-        return Err(EVMError::Custom("AA calls list cannot be empty".into()));
-    };
+    if calls.is_empty() {
+        return Err(custom("AA calls list cannot be empty"));
+    }
 
-    let chain_id = evm.ctx().cfg.chain_id;
-    let gas_params = evm.ctx().cfg.gas_params.clone();
-    let internals = alloy_evm::EvmInternals::from_context(evm.ctx_mut());
-    let mut storage = LeafageStorageProvider::new_with_spec_and_gas_params(
-        internals,
-        *remaining_gas,
-        chain_id,
-        false,
-        hardfork,
-        gas_params,
-    );
+    let mut gas = GasTracker::new(*remaining_gas);
+    let mut storage = LeafageStorageProvider::new(evm, &mut gas, hardfork, false);
     let validation = StorageCtx::enter(&mut storage, || {
         let keychain = AccountKeychain::new();
         for call in calls {
@@ -1829,33 +1636,28 @@ fn prevalidate_keychain_call_scopes<DB: Database, INSP>(
             Ok(None)
         }
         Err(error) => {
-            let interpreter_result = match error.into_precompile_result(gas_used, 0) {
-                Ok(output) if output.status.is_revert() => {
-                    *remaining_gas = remaining_gas.saturating_sub(output.gas_used);
-                    let mut gas = Gas::new(evm.ctx().tx.base.gas_limit);
-                    gas.set_spent(evm.ctx().tx.base.gas_limit - *remaining_gas);
-                    InterpreterResult::new(InstructionResult::Revert, output.bytes, gas)
+            let gas_limit = *remaining_gas;
+            let (stop, output, remaining) = match error.into_precompile_result() {
+                Err(PrecompileError::Revert(output)) => {
+                    *remaining_gas = remaining_gas.saturating_sub(gas_used);
+                    (InstrStop::Revert, output, *remaining_gas)
                 }
                 // `TempoPrecompileError::OutOfGas` is the only halt it produces.
-                Ok(_) => InterpreterResult::new_oog(evm.ctx().tx.base.gas_limit, 0),
-                Err(PrecompileError::Fatal(reason)) => return Err(EVMError::Custom(reason)),
-                Err(error) => return Err(EVMError::Custom(error.to_string())),
+                Err(PrecompileError::Halt(_)) => (InstrStop::OutOfGas, Bytes::new(), 0),
+                Err(PrecompileError::Fatal(reason)) => return Err(custom(reason.to_string())),
+                Err(error) => return Err(custom(error.to_string())),
+                Ok(_) => unreachable!("precompile errors cannot produce success"),
             };
-
-            if first_kind.is_call() {
-                Ok(Some(FrameResult::Call(CallOutcome::new(
-                    interpreter_result,
-                    0..0,
-                ))))
-            } else {
-                Ok(Some(FrameResult::Create(CreateOutcome::new(
-                    interpreter_result,
-                    None,
-                ))))
-            }
+            Ok(Some(MessageResult::<TempoEvmTypes> {
+                stop,
+                gas: GasTracker::from_parts(gas_limit, remaining, 0),
+                output,
+                ..MessageResult::<TempoEvmTypes>::default()
+            }))
         }
     }
 }
+
 
 /// Validates and calculates initial transaction gas for AA transactions.
 ///
@@ -1863,18 +1665,17 @@ fn prevalidate_keychain_call_scopes<DB: Database, INSP>(
 /// key auth + authorization list + 2D nonce gas) then validates gas_limit is sufficient.
 ///
 /// Ported from Tempo writer: crates/revm/src/handler.rs `validate_aa_initial_tx_gas`.
-fn validate_aa_initial_tx_gas<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-) -> Result<InitialAndFloorGas, TempoEvmError<DB::Error>> {
-    let hardfork = evm.ctx().cfg.spec;
+fn validate_aa_initial_tx_gas(
+    evm: &mut TempoEvm<'_>,
+    tx: &TempoTxEnv,
+) -> HandlerResult<InitialAndFloorGas> {
+    let hardfork = evm.config_spec_id();
 
-    let gas_params = evm.ctx().cfg.gas_params.clone();
-    let gas_limit = evm.ctx().tx.base.gas_limit;
-    let nonce = evm.ctx().tx.base.nonce;
+    let gas_params = evm.version().gas_params;
+    let gas_limit = tx.gas_limit();
+    let nonce = tx.nonce();
 
-    let tempo_fields = evm
-        .ctx()
-        .tx
+    let tempo_fields = tx
         .tempo_fields
         .as_ref()
         .expect("validate_aa_initial_tx_gas called for non-AA transaction");
@@ -1882,10 +1683,10 @@ fn validate_aa_initial_tx_gas<DB: Database, INSP>(
     let nonce_key = tempo_fields.nonce_key;
 
     // Validate initcode size for CREATE calls (EIP-3860).
-    let max_initcode_size = evm.ctx().cfg.max_initcode_size();
+    let max_initcode_size = evm.version().max_initcode_size;
     for call in &tempo_fields.aa_calls {
         if call.to.is_create() && call.input.len() > max_initcode_size {
-            return Err(EVMError::Custom(format!(
+            return Err(custom(format!(
                 "initcode size {} exceeds max {}",
                 call.input.len(),
                 max_initcode_size
@@ -1894,7 +1695,7 @@ fn validate_aa_initial_tx_gas<DB: Database, INSP>(
     }
 
     // Calculate batch intrinsic gas.
-    let mut batch_gas = calculate_aa_batch_intrinsic_gas(tempo_fields, &gas_params, evm, hardfork)?;
+    let mut batch_gas = calculate_aa_batch_intrinsic_gas(tempo_fields, &gas_params, tx, hardfork)?;
 
     // RPC preparation places the selected 2D nonce in tx.base.nonce. Use that
     // execution nonce here, not the caller's protocol nonce or a second DB read.
@@ -1904,7 +1705,7 @@ fn validate_aa_initial_tx_gas<DB: Database, INSP>(
         if nonce_key == TEMPO_EXPIRING_NONCE_KEY {
             batch_gas.initial_regular_gas += EXPIRING_NONCE_GAS;
         } else if nonce == 0 {
-            batch_gas.initial_regular_gas += gas_params.get(GasId::new_account_cost());
+            batch_gas.initial_regular_gas += gas_params.get(GasId::NewAccountCost);
         } else if !nonce_key.is_zero() {
             batch_gas.initial_regular_gas += hardfork.gas_existing_nonce_key();
         }
@@ -1927,32 +1728,19 @@ fn validate_aa_initial_tx_gas<DB: Database, INSP>(
         .aa_calls
         .first()
         .is_some_and(|c| c.to.is_create());
-    let extra = configurable::role_and_target_gas(evm)?;
+    let extra = configurable::role_and_target_gas(evm, tx)?;
     batch_gas.initial_regular_gas = batch_gas.initial_regular_gas.saturating_add(extra);
     if !nonce_key.is_zero() && first_create {
-        let caller = evm.ctx().tx.base.caller;
-        let protocol_nonce = evm
-            .ctx_mut()
-            .journal_mut()
-            .load_account(caller)?
-            .data
-            .info
-            .nonce;
+        let mut caller = evm.state_mut().account(&tx.caller)?;
+        caller.warm();
+        let protocol_nonce = caller.nonce();
         if protocol_nonce == 0 {
-            batch_gas.initial_regular_gas += gas_params.get(GasId::new_account_cost());
+            batch_gas.initial_regular_gas += gas_params.get(GasId::NewAccountCost);
         }
     }
 
     // Writer: handler.rs:2432-2440. The EIP-7623 floor is checked by the caller.
-    if gas_limit < batch_gas.initial_regular_gas {
-        return Err(EVMError::Transaction(
-            revm::context::result::InvalidTransaction::CallGasCostMoreThanGasLimit {
-                gas_limit,
-                initial_gas: batch_gas.initial_regular_gas,
-            }
-            .into(),
-        ));
-    }
+    ethereum::validate_intrinsic_gas(gas_limit, batch_gas.initial_regular_gas, 0)?;
 
     if !hardfork.is_t0() {
         batch_gas.initial_regular_gas += nonce_2d_gas;
@@ -1992,7 +1780,6 @@ fn primitive_sig_gas(
 #[inline]
 fn primitive_signature_gas(signature: &crate::tempo::fee_payer::PrimitiveSignature) -> u64 {
     use crate::tempo::fee_payer::PrimitiveSignature;
-    use revm::context_interface::cfg::gas::get_tokens_in_calldata_istanbul;
 
     match signature {
         PrimitiveSignature::Secp256k1(_) => 0,
@@ -2006,12 +1793,18 @@ fn primitive_signature_gas(signature: &crate::tempo::fee_payer::PrimitiveSignatu
 }
 
 /// Returns the standard tx token cost (4 gas per token).
-/// Matches revm's STANDARD_TOKEN_COST (context-interface/cfg/gas.rs).
 /// Note: non-zero bytes cost 16 gas each = 4 tokens * 4 gas/token.
 /// `get_tokens_in_calldata_istanbul` already converts bytes to tokens.
 #[inline]
 fn gas_params_tx_token_cost() -> u64 {
     4
+}
+
+/// Calldata tokens: one per zero byte, four per non-zero byte (EIP-2028).
+#[inline]
+fn get_tokens_in_calldata_istanbul(input: &[u8]) -> u64 {
+    let zero_bytes = input.iter().filter(|byte| **byte == 0).count() as u64;
+    zero_bytes + (input.len() as u64 - zero_bytes) * 4
 }
 
 /// Gas for AA transaction signature (may include Keychain overhead).
@@ -2127,14 +1920,14 @@ fn key_auth_gas(
     }
 
     const BUFFER: u64 = 2_000;
-    let mut sstore_cost = gas_params.get(GasId::sstore_set_without_load_cost());
+    let mut sstore_cost = gas_params.get(GasId::SstoreSetWithoutLoadCost);
     if hardfork.is_t7() {
         // Key authorization writes are charged only through intrinsic gas, so
         // add the TIP-1060 creditable portion hidden by the T7 gas table.
         sstore_cost = sstore_cost.saturating_add(245_000);
     }
-    let sload_cost =
-        gas_params.warm_storage_read_cost() + gas_params.cold_storage_additional_cost();
+    let sload_cost = gas_params.get(GasId::WarmStorageReadCost)
+        + gas_params.get(GasId::ColdStorageAdditionalCost);
 
     // T3+ stores 2 slots per spending limit (remaining + packed period meta).
     let limit_slots = if hardfork.is_t3() {
@@ -2181,27 +1974,24 @@ fn key_auth_gas(
 /// 6. Per-call calldata + CREATE costs
 /// 7. Access list costs
 /// 8. Floor gas (EIP-7623)
-fn calculate_aa_batch_intrinsic_gas<DB: Database, INSP>(
+fn calculate_aa_batch_intrinsic_gas(
     fields: &TempoTxFields,
     gas_params: &GasParams,
-    evm: &TempoEvm<DB, INSP>,
+    tx: &TempoTxEnv,
     hardfork: TempoHardfork,
-) -> Result<InitialAndFloorGas, TempoEvmError<DB::Error>> {
-    use revm::context_interface::cfg::gas::get_tokens_in_calldata_istanbul;
-    use revm::context_interface::transaction::{AccessListItemTr, Transaction};
-
+) -> HandlerResult<InitialAndFloorGas> {
     let calls = &fields.aa_calls;
     let mut gas = InitialAndFloorGas::default();
 
     // 1. Base stipend (21k).
-    gas.initial_regular_gas += gas_params.tx_base_stipend();
+    gas.initial_regular_gas += gas_params.get(GasId::TxBaseStipend);
 
     // 2. Signature verification gas.
     gas.initial_regular_gas += tempo_sig_gas(fields, hardfork);
 
     // 3. Per-call cold account access.
     let cold_account_cost =
-        gas_params.warm_storage_read_cost() + gas_params.cold_account_additional_cost();
+        gas_params.get(GasId::WarmStorageReadCost) + gas_params.cold_account_additional_cost();
     if !hardfork.is_t14() {
         gas.initial_regular_gas += cold_account_cost * calls.len().saturating_sub(1) as u64;
     }
@@ -2211,7 +2001,7 @@ fn calculate_aa_batch_intrinsic_gas<DB: Database, INSP>(
     // NOT TxEnv.authorization_list.
     let auth_list = &fields.auth_list;
     gas.initial_regular_gas +=
-        auth_list.len() as u64 * gas_params.tx_eip7702_per_empty_account_cost();
+        auth_list.len() as u64 * gas_params.get(GasId::TxEip7702PerEmptyAccountCost);
 
     for auth in auth_list {
         let auth_sig_gas = if let Some(signed) = &auth.signed_authorization {
@@ -2230,7 +2020,7 @@ fn calculate_aa_batch_intrinsic_gas<DB: Database, INSP>(
         };
         // TIP-1000: auth with nonce==0 incurs 250k account creation cost.
         if auth.nonce == 0 {
-            gas.initial_regular_gas += gas_params.get(TIP1000_AUTH_ACCOUNT_CREATION_GAS_ID);
+            gas.initial_regular_gas += tip1000_auth_account_creation_gas(gas_params, hardfork);
         }
     }
 
@@ -2265,160 +2055,28 @@ fn calculate_aa_batch_intrinsic_gas<DB: Database, INSP>(
     let mut total_tokens: u64 = 0;
     for call in calls {
         if !call.value.is_zero() {
-            return Err(EVMError::Custom(
-                "value transfer in Tempo Transaction not allowed".into(),
-            ));
+            return Err(custom("value transfer in Tempo Transaction not allowed"));
         }
         let tokens = get_tokens_in_calldata_istanbul(&call.input);
         total_tokens += tokens;
 
         if call.to.is_create() {
-            gas.initial_regular_gas += gas_params.create_cost();
-            gas.initial_regular_gas += gas_params.tx_initcode_cost(call.input.len());
+            gas.initial_regular_gas += gas_params.get(GasId::Create);
+            gas.initial_regular_gas += gas_params.get(GasId::TxInitcodeCost)
+                * evm2::utils::num_words(call.input.len()) as u64;
         }
     }
-    gas.initial_regular_gas += total_tokens * gas_params.tx_token_cost();
+    gas.initial_regular_gas += total_tokens * gas_params.get(GasId::TxTokenCost);
 
     // 7. Access list costs (from base TxEnv).
-    let tx = &evm.ctx().tx;
-    if let Some(access_list) = Transaction::access_list(tx) {
-        let (accounts, storages) = access_list.fold((0u64, 0u64), |(acc, stor), item| {
-            (acc + 1, stor + item.storage_slots().count() as u64)
-        });
-        gas.initial_regular_gas += accounts * gas_params.tx_access_list_address_cost();
-        gas.initial_regular_gas += storages * gas_params.tx_access_list_storage_key_cost();
-    }
+    let (accounts, storages) = ethereum::access_list_counts(tx.access_list_or_empty());
+    gas.initial_regular_gas += accounts * gas_params.get(GasId::TxAccessListAddressCost);
+    gas.initial_regular_gas += storages * gas_params.get(GasId::TxAccessListStorageKeyCost);
 
     // 8. Floor gas (EIP-7623).
-    gas.floor_gas = gas_params.tx_floor_cost_with_tokens(total_tokens);
+    gas.floor_gas = gas_params.tx_floor_cost_with_tokens(total_tokens, 0, 0);
 
     Ok(gas)
-}
-
-impl<DB, INSP> InspectorHandler for TempoHandler<DB, INSP>
-where
-    DB: Database,
-    INSP: Inspector<TempoContext<DB>>,
-{
-    type IT = EthInterpreter;
-
-    fn inspect_run_without_catch_error(
-        &mut self,
-        evm: &mut Self::Evm,
-    ) -> Result<ExecutionResult<Self::HaltReason>, Self::Error> {
-        let init_gas = self.validate(evm)?;
-        self.run_after_validation(evm, init_gas, Self::inspect_execution)
-    }
-
-    /// Inspector-aware execution for AA batch tracing.
-    ///
-    /// Overrides the default `inspect_execution` to dispatch AA batch calls
-    /// through `inspect_run_exec_loop` (inspector-aware frame loop), ensuring
-    /// each sub-call's opcodes are visible to the tracing inspector.
-    ///
-    /// Without this override, `inspect_run` calls the default `inspect_execution`
-    /// which only handles single-call execution — AA batch sub-calls would be
-    /// invisible to the inspector (pre_traceMany would miss inner call traces).
-    fn inspect_execution(
-        &mut self,
-        evm: &mut Self::Evm,
-        _checkpoint: JournalCheckpoint,
-        gas: &mut GasTracker,
-    ) -> Result<Option<FrameResult>, Self::Error> {
-        // See `Handler::execution`: EIP-2780 is disabled, commit the
-        // pre-execution checkpoint immediately.
-        evm.ctx_mut().journal_mut().checkpoint_commit();
-
-        let calls = evm
-            .ctx()
-            .tx
-            .tempo_fields
-            .as_ref()
-            .filter(|f| !f.aa_calls.is_empty())
-            .map(|f| f.aa_calls.clone());
-
-        let run_loop = |evm: &mut TempoEvm<DB, INSP>, first_frame_input| {
-            TempoHandler::<DB, INSP>::new().inspect_run_exec_loop(evm, first_frame_input)
-        };
-        if let Some(calls) = calls {
-            // AA batch: each sub-call goes through inspector-aware execution.
-            execute_multi_call(evm, gas, calls, |evm, call_gas| {
-                execute_single_call(evm, call_gas, run_loop)
-            })
-        } else {
-            execute_single_call(evm, gas, run_loop)
-        }
-        .map(Some)
-    }
-}
-
-impl<DB, INSP> ExecuteEvm for TempoEvm<DB, INSP>
-where
-    DB: Database,
-{
-    type ExecutionResult = ExecutionResult;
-    type State = EvmState;
-    type Error = TempoEvmError<DB::Error>;
-    type Tx = TempoTxEnv;
-    type Block = BlockEnv;
-
-    fn set_block(&mut self, block: Self::Block) {
-        // Wrap BlockEnv into TempoBlockEnv (millis_part defaults to 0).
-        use crate::tempo::block::TempoBlockEnv;
-        self.inner.ctx.block = TempoBlockEnv {
-            inner: block,
-            timestamp_millis_part: 0,
-        };
-    }
-
-    fn transact_one(&mut self, tx: Self::Tx) -> Result<Self::ExecutionResult, Self::Error> {
-        self.inner.ctx.set_tx(tx);
-        TempoHandler::new().run(self)
-    }
-
-    fn finalize(&mut self) -> Self::State {
-        self.inner.finalize()
-    }
-
-    fn replay(&mut self) -> Result<ResultAndState, Self::Error> {
-        TempoHandler::new().run(self).map(|result| {
-            let state = self.finalize();
-            ResultAndState::new(result, state)
-        })
-    }
-}
-
-impl<DB, INSP> ExecuteCommitEvm for TempoEvm<DB, INSP>
-where
-    DB: Database + DatabaseCommit,
-{
-    fn commit(&mut self, state: Self::State) {
-        self.inner.ctx.db_mut().commit(state);
-    }
-}
-
-impl<DB, INSP> InspectEvm for TempoEvm<DB, INSP>
-where
-    DB: Database,
-    INSP: Inspector<TempoContext<DB>>,
-{
-    type Inspector = INSP;
-
-    fn set_inspector(&mut self, inspector: Self::Inspector) {
-        self.inner.set_inspector(inspector);
-    }
-
-    fn inspect_one_tx(&mut self, tx: Self::Tx) -> Result<Self::ExecutionResult, Self::Error> {
-        self.inner.ctx.set_tx(tx);
-        TempoHandler::new().inspect_run(self)
-    }
-}
-
-impl<DB, INSP> InspectCommitEvm for TempoEvm<DB, INSP>
-where
-    DB: Database + DatabaseCommit,
-    INSP: Inspector<TempoContext<DB>>,
-{
 }
 
 #[cfg(test)]

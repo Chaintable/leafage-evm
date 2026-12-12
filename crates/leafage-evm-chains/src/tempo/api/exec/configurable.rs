@@ -11,24 +11,26 @@ use crate::tempo::{
     },
     tx::QuorumSignature,
 };
-use alloy::primitives::Address;
-use revm::handler::PrecompileProvider;
-use revm::primitives::AddressSet;
+use evm2::precompile::PrecompileProvider;
+use std::collections::HashSet;
 use tempo_primitives::transaction::ConfigurableAccountStateError;
 
-pub(super) fn commitment<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
+pub(super) fn commitment(
+    evm: &mut TempoEvm<'_>,
     account: Address,
-) -> Result<alloy::primitives::B256, TempoEvmError<DB::Error>> {
-    commitment::read(
-        &mut alloy_evm::EvmInternals::from_context(evm.ctx_mut()),
-        account,
-    )
-    .map_err(|error| EVMError::Custom(error.to_string()))
+) -> HandlerResult<alloy::primitives::B256> {
+    commitment::read(evm, account).map_err(|error| custom(error.to_string()))
 }
 
-pub(super) fn invalid<E>(reason: impl Into<String>) -> TempoEvmError<E> {
-    EVMError::Transaction(TempoInvalidTransaction::ConfigurableAccount(reason.into()))
+pub(super) fn invalid(reason: impl Into<String>) -> HandlerError {
+    TempoInvalidTransaction::ConfigurableAccount(reason.into()).into()
+}
+
+/// Loads and warms `address`, returning its info.
+fn load_account(evm: &mut TempoEvm<'_>, address: Address) -> HandlerResult<evm2::AccountInfo> {
+    let mut account = evm.state_mut().account(&address)?;
+    account.warm();
+    Ok(account.get().cloned().unwrap_or_default())
 }
 
 fn signing_roles(fields: &TempoTxFields) -> [Option<&QuorumSignature>; 2] {
@@ -42,13 +44,10 @@ fn signing_roles(fields: &TempoTxFields) -> [Option<&QuorumSignature>; 2] {
     ]
 }
 
-pub(super) fn role_and_target_gas<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-) -> Result<u64, TempoEvmError<DB::Error>> {
-    let tx = &evm.ctx().tx;
+pub(super) fn role_and_target_gas(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerResult<u64> {
     let fields = tx.tempo_fields.as_ref().expect("AA validation");
     let roles = signing_roles(fields);
-    let spec = evm.ctx().cfg.spec;
+    let spec = evm.config_spec_id();
     if !spec.is_t14() {
         return if roles.iter().all(Option::is_none) {
             Ok(0)
@@ -58,10 +57,10 @@ pub(super) fn role_and_target_gas<DB: Database, INSP>(
             ))
         };
     }
-    let caller = tx.base.caller;
+    let caller = tx.caller;
     let parent_is_delegating = fields.is_keychain;
     let first_create = fields.aa_calls.first().is_some_and(|c| c.to.is_create());
-    let pays_protocol_nonce = fields.nonce_key.is_zero() && tx.base.nonce == 0;
+    let pays_protocol_nonce = fields.nonce_key.is_zero() && tx.nonce() == 0;
     let pays_create = !fields.nonce_key.is_zero() && first_create;
     let grant = fields
         .key_auth
@@ -72,9 +71,7 @@ pub(super) fn role_and_target_gas<DB: Database, INSP>(
         .filter(|s| s.signature.configurable().is_none())
         .map(|s| s.recover_signer())
         .transpose()
-        .map_err(|_| {
-            EVMError::Transaction(TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed)
-        })?;
+        .map_err(|_| TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed)?;
     let payer = fields
         .has_fee_payer_signature
         .then_some(fields.fee_payer)
@@ -97,23 +94,19 @@ pub(super) fn role_and_target_gas<DB: Database, INSP>(
         .filter_map(|c| c.to.to().copied())
         .collect();
     let initial = fields.aa_calls.first().and_then(|c| c.to.to().copied());
-    let mut warm = <crate::tempo::api::TempoPrecompiles as PrecompileProvider<TempoContext<DB>>>
-        ::warm_addresses(&evm.inner.precompiles).clone();
+    let mut warm: HashSet<Address> =
+        PrecompileProvider::<TempoEvmTypes>::addresses(&crate::tempo::api::TempoPrecompiles::new(spec))
+            .into_iter()
+            .collect();
     warm.insert(caller);
     warm.extend(initial);
-    warm.extend(tx.base.access_list.0.iter().map(|item| item.address));
-    let mut charged = AddressSet::default();
+    warm.extend(tx.access_list_or_empty().iter().map(|item| item.address));
+    let mut charged = HashSet::new();
     let mut gas = 0;
-    let cost = evm.ctx().cfg.gas_params.get(GasId::new_account_cost());
+    let cost = evm.version().gas_params.get(GasId::NewAccountCost);
     if parent_is_delegating {
         let commitment = commitment(evm, caller)?;
-        let code = evm
-            .ctx_mut()
-            .journal_mut()
-            .load_account(caller)?
-            .data
-            .info
-            .code_hash;
+        let code = load_account(evm, caller)?.code_hash;
         if !commitment.is_zero() && !valid_account_code(code, commitment) {
             return Err(invalid(format!("invalid configurable account {caller}")));
         }
@@ -124,7 +117,7 @@ pub(super) fn role_and_target_gas<DB: Database, INSP>(
             return Err(invalid(format!("invalid configurable account {address}")));
         }
         let stored = commitment(evm, address)?;
-        let acc = &evm.ctx_mut().journal_mut().load_account(address)?.data.info;
+        let acc = &load_account(evm, address)?;
         if !valid_account_code(acc.code_hash, stored) {
             return Err(invalid(format!("invalid configurable account {address}")));
         }
@@ -163,7 +156,7 @@ pub(super) fn role_and_target_gas<DB: Database, INSP>(
     ] {
         if let Some(address) = address {
             let stored = commitment(evm, address)?;
-            evm.ctx_mut().journal_mut().load_account(address)?;
+            load_account(evm, address)?;
             let cold = warm.insert(address);
             if charged.insert(address) && address != caller {
                 gas += if cold { 2600 } else { 100 };
@@ -176,7 +169,7 @@ pub(super) fn role_and_target_gas<DB: Database, INSP>(
         }
     }
     if let Some(address) = grant_key.filter(|a| *a != caller && !charged.contains(a)) {
-        evm.ctx_mut().journal_mut().load_account(address)?;
+        load_account(evm, address)?;
         gas += if warm.insert(address) { 2600 } else { 100 };
     }
     // The first call is part of the base stipend. A first CREATE has no
@@ -187,12 +180,12 @@ pub(super) fn role_and_target_gas<DB: Database, INSP>(
     Ok(gas)
 }
 
-pub(super) fn register_and_seed_authority<DB: Database, INSP>(
-    evm: &mut TempoEvm<DB, INSP>,
-) -> Result<(), TempoEvmError<DB::Error>> {
-    let caller = evm.ctx().tx.base.caller;
+pub(super) fn register_and_seed_authority(
+    evm: &mut TempoEvm<'_>,
+    tx: &TempoTxEnv,
+) -> HandlerResult<()> {
+    let caller = tx.caller;
     let registered_caller = !commitment(evm, caller)?.is_zero();
-    let tx = &evm.ctx().tx;
     let fields = tx.tempo_fields.as_ref();
     let keychain = fields.is_some_and(|f| f.is_keychain);
     let outer = fields.and_then(|f| f.configurable_signature.as_ref());
@@ -201,7 +194,7 @@ pub(super) fn register_and_seed_authority<DB: Database, INSP>(
     } else {
         Address::ZERO
     };
-    let eligibility = if !tx.base.authorization_list.is_empty()
+    let eligibility = if !tx.authorizations().is_empty()
         || fields.is_some_and(|f| !f.auth_list.is_empty())
     {
         UpgradeEligibility::HasAuthorizationList
@@ -214,13 +207,8 @@ pub(super) fn register_and_seed_authority<DB: Database, INSP>(
         .map(signing_roles)
         .unwrap_or([None, None])
         .map(|s| s.cloned());
-    let chain_id = evm.ctx().cfg.chain_id;
-    let spec = evm.ctx().cfg.spec;
-    let mut provider = LeafageStorageProvider::new_max_gas_with_spec(
-        alloy_evm::EvmInternals::from_context(evm.ctx_mut()),
-        chain_id,
-        spec,
-    );
+    let spec = evm.config_spec_id();
+    let mut provider = LeafageStorageProvider::new_max_gas(evm, spec);
     provider.set_tip1060_storage_credits(false);
     StorageCtx::enter(&mut provider, || {
         let mut contract = ConfigurableAccount::new();
@@ -229,5 +217,5 @@ pub(super) fn register_and_seed_authority<DB: Database, INSP>(
         }
         contract.set_authority(caller, direct, eligibility)
     })
-    .map_err(|e| EVMError::Custom(e.to_string()))
+    .map_err(|e| custom(e.to_string()))
 }

@@ -307,6 +307,11 @@ impl<'evm, 'gas, 'db, T: EvmTypes> LeafageStorageProvider<'evm, 'gas, 'db, T> {
         )
     }
 
+    /// Charges gas with `gas_params` instead of the EVM version's.
+    pub fn set_gas_params(&mut self, gas_params: GasParams) {
+        self.gas_params = gas_params;
+    }
+
     fn with_gas(
         evm: &'evm mut Evm<'db, T>,
         gas: ProviderGas<'gas>,
