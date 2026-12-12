@@ -5,6 +5,7 @@
 //! [`EvmStorageRead`] so a storage miss for one of those slots reads the row the
 //! writer projected for the account at the selected block. A missing row reads as
 //! zero, as for any storage slot. Other reads pass through unchanged.
+use evm2::{bytecode::Bytecode, AccountInfo};
 use leafage_evm_chains::tempo::commitment;
 use leafage_evm_storage::{BlockContext, BlockIndex, Evm2State, EvmStorageRead, StateDB};
 use leafage_evm_types::{BlockId, BlockInfo, BlockStorageDiff, H256, U256};
@@ -43,11 +44,11 @@ pub(crate) struct TempoStateDB<S>(S);
 impl<S: StateDB<Evm2State>> StateDB<Evm2State> for TempoStateDB<S> {
     type Error = S::Error;
 
-    fn basic(&self, address: H256) -> Result<Option<evm2::AccountInfo>, Self::Error> {
+    fn basic(&self, address: H256) -> Result<Option<AccountInfo>, Self::Error> {
         self.0.basic(address)
     }
 
-    fn code_by_hash(&self, code_hash: H256) -> Result<evm2::bytecode::Bytecode, Self::Error> {
+    fn code_by_hash(&self, code_hash: H256) -> Result<Bytecode, Self::Error> {
         self.0.code_by_hash(code_hash)
     }
 
@@ -62,11 +63,11 @@ impl<S: StateDB<Evm2State>> StateDB<Evm2State> for TempoStateDB<S> {
         self.0.block_hash(number)
     }
 
-    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<evm2::AccountInfo>>, Self::Error> {
+    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<AccountInfo>>, Self::Error> {
         self.0.basic_many(addresses)
     }
 
-    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<evm2::bytecode::Bytecode>, Self::Error> {
+    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytecode>, Self::Error> {
         self.0.code_by_hash_many(code_hashes)
     }
 

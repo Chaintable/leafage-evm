@@ -4575,7 +4575,7 @@ mod tests {
             alloy::primitives::B256::repeat_byte(0x97),
         );
         let fields = evm.tx.tempo_fields.clone().unwrap();
-        let gas_params = evm.version().gas_params.clone();
+        let gas_params = evm.version().gas_params;
         let base = calculate_aa_batch_intrinsic_gas(
             &fields,
             &gas_params,

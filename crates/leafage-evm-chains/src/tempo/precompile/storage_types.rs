@@ -1,7 +1,7 @@
 //! Storable type system for EVM storage (leafage-evm adaptation).
 //!
 //! Ported from Tempo's `storage/types/` and `storage/packing.rs`. These are mostly
-//! pure computation (keccak256 slot calculation, bit packing) with minimal revm dependency.
+//! pure computation (keccak256 slot calculation, bit packing).
 //!
 //! Provides:
 //! - [`Layout`], [`LayoutCtx`] -- storage layout descriptors
@@ -870,14 +870,12 @@ impl StorableType for Address {
 impl FromWord for Address {
     #[inline]
     fn to_word(&self) -> U256 {
-        use revm::interpreter::instructions::utility::IntoU256;
-        (*self).into_u256()
+        U256::from_be_bytes(self.into_word().0)
     }
 
     #[inline]
     fn from_word(word: U256) -> Result<Self> {
-        use revm::interpreter::instructions::utility::IntoAddress;
-        Ok(word.into_address())
+        Ok(Address::from_word(alloy::primitives::B256::from(word.to_be_bytes())))
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use alloy::primitives::{address, bytes, Address, Signature, B256, U256};
 use leafage_evm_chains::tempo::{fee_payer as fp, precompile::storage_types::StorageKey};
-use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
+use evm2::{bytecode::Bytecode, evm::InMemoryDB, AccountInfo};
 use serde_json::{json, Value};
 
 const CALLER: Address = address!("1111111111111111111111111111111111111111");
@@ -9,10 +9,10 @@ const DELEGATE: Address = address!("1111111111111111111111111111111111111112");
 const AUTHORITY: Address = address!("6008858e353d5cdf21b8ae9b6bf248630db38445");
 const TOKEN: Address = address!("20c0000000000000000000000000000000000000");
 
-fn block() -> BlockEnv {
-    BlockEnv {
+fn block() -> BlockEnvExt {
+    BlockEnvExt {
         timestamp: U256::from(1_788_743_086u64),
-        gas_limit: 100_000_000,
+        gas_limit: alloy::primitives::U256::from(100_000_000u64),
         ..Default::default()
     }
 }
@@ -38,38 +38,36 @@ fn review_high_s_authorization_and_sponsor_are_not_accepted() {
     let mut db = InMemoryDB::default();
     let code = Bytecode::new_legacy(bytes!("602a60005260206000f3"));
     db.insert_account_info(
-        DELEGATE,
-        AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+        &DELEGATE,
+        AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code)),
     );
-    let result = tests::review_api()
-        .transact(
-            &block(),
+    let result = tests::transact_at(
+        &tests::review_api(),
+        &block(),
+        db.clone(),
+        tx(
+            json!({
+                "from":CALLER,"to":AUTHORITY,"gas":"0x1e8480","aaAuthorizationList":[auth]
+            }),
             &db,
-            tx(
-                json!({
-                    "from":CALLER,"to":AUTHORITY,"gas":"0x1e8480","aaAuthorizationList":[auth]
-                }),
-                &db,
-            ),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
     assert!(result.is_success());
     assert!(
-        result.output().unwrap().is_empty(),
+        result.output.is_empty(),
         "high-S authorization must be skipped"
     );
 
     let mut json = request();
     json["feePayerSignature"] = json!({"r":"0x1","s":high_s,"yParity":"0x1"});
-    let error = tests::review_api()
-        .create_txn_env(
-            &Default::default(),
-            &block(),
-            serde_json::from_value(json).unwrap(),
-            &db,
-            4217,
-        )
-        .unwrap_err();
+    let error = tests::create_tx(
+        &tests::review_api(),
+        &block(),
+        serde_json::from_value(json).unwrap(),
+        db.clone(),
+    )
+    .unwrap_err();
     assert!(error
         .message()
         .contains("fee payer signature recovery failed"));
@@ -81,16 +79,14 @@ fn authorization() -> Value {
     json!({"chainId":"0x0","address":DELEGATE,"nonce":"0x0","signature":signature})
 }
 
-fn tx(request: Value, db: &InMemoryDB) -> TempoTxEnv {
-    tests::review_api()
-        .create_txn_env(
-            &Default::default(),
-            &block(),
-            serde_json::from_value(request).unwrap(),
-            db,
-            4217,
-        )
-        .unwrap()
+fn tx(request: Value, db: &InMemoryDB) -> Recovered<TempoTxEnv> {
+    tests::create_tx(
+        &tests::review_api(),
+        &block(),
+        serde_json::from_value(request).unwrap(),
+        db.clone(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -99,38 +95,30 @@ fn review_sponsor_warms_its_own_balance_and_controls_allowance() {
     let mut db = InMemoryDB::default();
     let marker = Bytecode::new_legacy(bytes!("ef"));
     db.insert_account_info(
-        TOKEN,
-        AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), marker),
+        &TOKEN,
+        AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), Some(marker)),
     );
-    db.insert_account_storage(TOKEN, CALLER.mapping_slot(U256::from(9)), U256::from(2500))
-        .unwrap();
+    db.insert_account_storage(&TOKEN, &CALLER.mapping_slot(U256::from(9)), &U256::from(2500));
     let mut json = request();
-    let plain = api.transact(&block(), &db, tx(json.clone(), &db)).unwrap();
-    assert_eq!(plain.gas().tx_gas_used(), 271_644);
+    let plain = tests::transact_at(&api, &block(), db.clone(), tx(json.clone(), &db)).unwrap();
+    assert_eq!(plain.tx_gas_used(), 271_644);
     json["feePayerSignature"] = signature();
     // A signed sponsor takes precedence over the nonstandard legacy override.
     json["feePayer"] = json!(CALLER);
     let sponsored = tx(json.clone(), &db);
     let payer = sponsored.tempo_fields.as_ref().unwrap().fee_payer.unwrap();
     assert_ne!(payer, CALLER);
-    let result = api.transact(&block(), &db, sponsored).unwrap();
-    assert_eq!(result.gas().tx_gas_used(), 273_644);
-    assert_eq!(result.output(), plain.output());
+    let result = tests::transact_at(&api, &block(), db.clone(), sponsored).unwrap();
+    assert_eq!(result.tx_gas_used(), 273_644);
+    assert_eq!(result.output, plain.output);
 
     json["maxFeePerGas"] = json!("0xe8d4a51000"); // 1e12
     let request: CallRequest = serde_json::from_value(json).unwrap();
-    let sponsored = api
-        .create_txn_env(&Default::default(), &block(), request.clone(), &db, 4217)
-        .unwrap();
+    let sponsored = tests::create_tx(&api, &block(), request.clone(), db.clone()).unwrap();
     let payer = sponsored.tempo_fields.as_ref().unwrap().fee_payer.unwrap();
-    db.insert_account_storage(
-        TOKEN,
-        payer.mapping_slot(U256::from(9)),
-        U256::from(123_456),
-    )
-    .unwrap();
+    db.insert_account_storage(&TOKEN, &payer.mapping_slot(U256::from(9)), &U256::from(123_456));
     assert_eq!(
-        api.gas_allowance(&request, &sponsored, &db, &block())
+        tests::gas_allowance_at(&api, &block(), db.clone(), &request, &sponsored)
             .unwrap(),
         123_456
     );
@@ -203,14 +191,14 @@ fn review_sponsor_hash_commits_to_original_complete_request() {
     .unwrap();
     let mut db = InMemoryDB::default();
     db.insert_account_info(
-        CALLER,
+        &CALLER,
         AccountInfo {
             nonce: 99,
             ..Default::default()
         },
     );
     let resolved = tx(json.clone(), &db)
-        .tempo_fields
+        .into_inner().tempo_fields
         .unwrap()
         .fee_payer
         .unwrap();
@@ -225,18 +213,18 @@ fn review_sponsor_hash_commits_to_original_complete_request() {
         let mut modified = json.clone();
         modified.as_object_mut().unwrap().remove(field);
         assert_ne!(
-            tx(modified, &db).tempo_fields.unwrap().fee_payer.unwrap(),
+            tx(modified, &db).into_inner().tempo_fields.unwrap().fee_payer.unwrap(),
             expected,
             "{field}"
         );
     }
     json.as_object_mut().unwrap().remove("nonceKey");
     let normalized = tx(json.clone(), &db);
-    assert_eq!(normalized.base.nonce, 99);
+    assert_eq!(normalized.nonce(), 99);
     assert_eq!(
-        normalized.tempo_fields.unwrap().fee_payer,
+        normalized.into_inner().tempo_fields.unwrap().fee_payer,
         tx(json, &InMemoryDB::default())
-            .tempo_fields
+            .into_inner().tempo_fields
             .unwrap()
             .fee_payer,
         "state-derived simulation nonce must not change the signed payer"
@@ -336,16 +324,14 @@ fn review_pre_t5_signed_witness_is_rejected_by_execution() {
     let api = tests::review_api();
     let db = InMemoryDB::default();
     // The official handler validates signed authorizations; the RPC layer does not.
-    let tx = api
-        .create_txn_env(
-            &Default::default(),
-            &block,
-            serde_json::from_value(json.clone()).unwrap(),
-            &db,
-            4217,
-        )
-        .unwrap();
-    let error = api.transact(&block, &db, tx).unwrap_err().to_rpc_error();
+    let tx = tests::create_tx(
+        &api,
+        &block,
+        serde_json::from_value(json.clone()).unwrap(),
+        db.clone(),
+    )
+    .unwrap();
+    let error = api.rpc_error(&tests::transact_at(&api, &block, db.clone(), tx).unwrap_err());
     // Writer output on lihe-dev.
     assert_eq!(error.code(), -32603, "{error:?}");
     assert_eq!(
@@ -357,15 +343,13 @@ fn review_pre_t5_signed_witness_is_rejected_by_execution() {
         .as_object_mut()
         .unwrap()
         .remove("signature");
-    let error = api
-        .create_txn_env(
-            &Default::default(),
-            &block,
-            serde_json::from_value(json).unwrap(),
-            &db,
-            4217,
-        )
-        .unwrap_err();
+    let error = tests::create_tx(
+        &api,
+        &block,
+        serde_json::from_value(json).unwrap(),
+        db.clone(),
+    )
+    .unwrap_err();
     assert_eq!(error.code(), -32602);
 }
 
@@ -423,16 +407,14 @@ fn review_key_authorization_errors_follow_writer_order() {
                 }
             }
         });
-        let tx = api
-            .create_txn_env(
-                &Default::default(),
-                &block,
-                serde_json::from_value(request).unwrap(),
-                &db,
-                4217,
-            )
-            .unwrap();
-        let error = api.transact(&block, &db, tx).unwrap_err().to_rpc_error();
+        let tx = tests::create_tx(
+            &api,
+            &block,
+            serde_json::from_value(request).unwrap(),
+            db.clone(),
+        )
+        .unwrap();
+        let error = api.rpc_error(&tests::transact_at(&api, &block, db.clone(), tx).unwrap_err());
         assert_eq!(error.code(), -32603, "{error:?}");
         assert_eq!(error.message(), expected);
     }
@@ -445,18 +427,17 @@ fn review_missing_sponsor_nonce_uses_state_nonce() {
     let payer = Address::from_public_key(sponsor.verifying_key());
     let mut db = InMemoryDB::default();
     db.insert_account_info(
-        CALLER,
+        &CALLER,
         AccountInfo {
             nonce: 7,
             ..Default::default()
         },
     );
     db.insert_account_storage(
-        NONCE_PRECOMPILE_ADDRESS,
-        U256::from(8).mapping_slot(CALLER.mapping_slot(U256::ZERO)),
-        U256::from(3),
-    )
-    .unwrap();
+        &NONCE_PRECOMPILE_ADDRESS,
+        &U256::from(8).mapping_slot(CALLER.mapping_slot(U256::ZERO)),
+        &U256::from(3),
+    );
     // Account nonce, 2D NonceManager nonce and expiring nonce, as the sponsor signed them.
     for (nonce_key, nonce) in [(U256::ZERO, 7), (U256::from(8), 3), (U256::MAX, 0)] {
         let hash = fp::fee_payer_signature_hash(
@@ -490,7 +471,7 @@ fn review_missing_sponsor_nonce_uses_state_nonce() {
         if !nonce_key.is_zero() {
             json["nonceKey"] = json!(nonce_key);
         }
-        let fields = tx(json, &db).tempo_fields.unwrap();
+        let fields = tx(json, &db).into_inner().tempo_fields.unwrap();
         assert_eq!(fields.fee_payer, Some(payer), "nonceKey {nonce_key}");
     }
 }
@@ -514,14 +495,14 @@ fn review_signed_authorizations_skip_invalid_recovery_nonce_chain_and_code() {
         let mut db = InMemoryDB::default();
         let code = Bytecode::new_legacy(bytes!("602a60005260206000f3"));
         db.insert_account_info(
-            DELEGATE,
-            AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+            &DELEGATE,
+            AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code)),
         );
         match case {
             "invalid-signature" => auth["signature"]["r"] = json!("0x0"),
             "wrong-chain" => auth["chainId"] = json!("0x1"),
             "wrong-nonce" => db.insert_account_info(
-                AUTHORITY,
+                &AUTHORITY,
                 AccountInfo {
                     nonce: 1,
                     ..Default::default()
@@ -530,8 +511,8 @@ fn review_signed_authorizations_skip_invalid_recovery_nonce_chain_and_code() {
             "has-code" => {
                 let code = Bytecode::new_legacy(bytes!("00"));
                 db.insert_account_info(
-                    AUTHORITY,
-                    AccountInfo::new(U256::ZERO, 0, code.hash_slow(), code),
+                    &AUTHORITY,
+                    AccountInfo::new(U256::ZERO, 0, code.hash_slow(), Some(code)),
                 );
             }
             "keychain" => {
@@ -552,15 +533,15 @@ fn review_signed_authorizations_skip_invalid_recovery_nonce_chain_and_code() {
             json!({"from":CALLER,"to":target,"gas":"0x1e8480","aaAuthorizationList":[auth]}),
             &db,
         );
-        let result = api.transact(&block(), &db, tx).unwrap();
+        let result = tests::transact_at(&api, &block(), db.clone(), tx).unwrap();
         assert!(result.is_success(), "{case}");
         if case == "valid" {
             assert_eq!(
-                result.output().unwrap().as_ref(),
+                result.output.as_ref(),
                 U256::from(42).to_be_bytes::<32>()
             );
         } else {
-            assert!(result.output().unwrap().is_empty(), "{case}");
+            assert!(result.output.is_empty(), "{case}");
         }
     }
     for missing in ["chainId", "address", "nonce"] {
@@ -577,14 +558,14 @@ fn review_signed_authorizations_skip_invalid_recovery_nonce_chain_and_code() {
     let mut db = InMemoryDB::default();
     let code = Bytecode::new_legacy(bytes!("602a60005260206000f3"));
     db.insert_account_info(
-        DELEGATE,
-        AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+        &DELEGATE,
+        AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code)),
     );
-    let result = api.transact(&block(), &db, tx(json!({
+    let result = tests::transact_at(&api, &block(), db.clone(), tx(json!({
         "from":CALLER,"to":AUTHORITY,"gas":"0x1e8480","aaAuthorizationList":[auth],
         "authorizationList":[{"chainId":"0x0","address":DELEGATE,"nonce":"0x0","r":"0x1","s":"0x1","yParity":"0x0"}]
     }), &db)).unwrap();
-    assert!(result.output().unwrap().is_empty());
+    assert!(result.output.is_empty());
 }
 
 #[test]
@@ -611,20 +592,20 @@ fn review_real_authorization_signature_gas_and_keychain_versions() {
         let mut auth = authorization();
         auth["signature"] = signature;
         let db = InMemoryDB::default();
-        let result = api
-            .transact(
-                &block(),
+        let result = tests::transact_at(
+            &api,
+            &block(),
+            db.clone(),
+            tx(
+                json!({
+                    "from":CALLER,"to":DELEGATE,"gas":"0x1e8480","aaAuthorizationList":[auth]
+                }),
                 &db,
-                tx(
-                    json!({
-                        "from":CALLER,"to":DELEGATE,"gas":"0x1e8480","aaAuthorizationList":[auth]
-                    }),
-                    &db,
-                ),
-            )
-            .unwrap();
-        let base = *baseline.get_or_insert(result.gas().tx_gas_used());
-        assert_eq!(result.gas().tx_gas_used(), base + extra);
+            ),
+        )
+        .unwrap();
+        let base = *baseline.get_or_insert(result.tx_gas_used());
+        assert_eq!(result.tx_gas_used(), base + extra);
     }
     for (version, timestamp, accepted) in [
         ("v1", 1_773_327_599, true),
@@ -641,11 +622,9 @@ fn review_real_authorization_signature_gas_and_keychain_versions() {
             json!({"from":CALLER,"to":DELEGATE,"gas":"0x1e8480","aaAuthorizationList":[auth]}),
         )
         .unwrap();
-        let tx = api
-            .create_txn_env(&Default::default(), &block, request, &db, 4217)
-            .unwrap();
+        let tx = tests::create_tx(&api, &block, request, db.clone()).unwrap();
         assert_eq!(
-            api.transact(&block, &db, tx).is_ok(),
+            tests::transact_at(&api, &block, db.clone(), tx).is_ok(),
             accepted,
             "{version}/{timestamp}"
         );
@@ -654,10 +633,19 @@ fn review_real_authorization_signature_gas_and_keychain_versions() {
 
 #[test]
 fn review_malformed_tempo_fields_rejected_only_by_tempo() {
-    use crate::api_impl::api_impl::NoneEvmCustomConfig;
-    let mainnet = ApiImpl::<_, leafage_evm_types::MainnetSpecId, NoneEvmCustomConfig>::new(
+    use crate::api_impl::evm2::api_impl::NoneEvmCustomConfig;
+    let mainnet = ApiImpl::<_, evm2::SpecId, NoneEvmCustomConfig>::new(
         (),
-        revm::context::CfgEnv::new_with_spec(leafage_evm_types::MainnetSpecId::CANCUN),
+        ChainCfg {
+            spec: evm2::SpecId::CANCUN,
+            chain_id: 1,
+            tx_gas_limit_cap: None,
+            enabled_features: evm2::EvmFeatures::empty(),
+            disabled_features: evm2::EvmFeatures::empty(),
+            max_code_size: None,
+            max_initcode_size: None,
+            max_blobs_per_tx: None,
+        },
         None,
         None,
         None,
@@ -689,8 +677,7 @@ fn review_malformed_tempo_fields_rejected_only_by_tempo() {
         let mut json = request();
         json[field] = value;
         let request: CallRequest = serde_json::from_value(json).unwrap();
-        let error = tests::review_api()
-            .create_txn_env(&Default::default(), &block(), request.clone(), &db, 4217)
+        let error = tests::create_tx(&tests::review_api(), &block(), request.clone(), db.clone())
             .unwrap_err();
         assert_eq!(
             error.code(),
@@ -703,14 +690,12 @@ fn review_malformed_tempo_fields_rejected_only_by_tempo() {
             error.message()
         );
         // Other chains ignore Tempo-named fields, as they did before Tempo validation.
-        mainnet
-            .create_txn_env(&Default::default(), &block(), request, &db, 4217)
-            .unwrap();
+        tests::create_tx(&mainnet, &block(), request, db.clone()).unwrap();
     }
 }
 
-fn t14_block() -> BlockEnv {
-    BlockEnv {
+fn t14_block() -> BlockEnvExt {
+    BlockEnvExt {
         timestamp: U256::from(1_796_742_000u64),
         ..block()
     }
@@ -726,32 +711,33 @@ fn t14_witness(owner: Address) -> Value {
     json!({"config": config, "approvals":[{"owner":owner,"keyType":"secp256k1"}]})
 }
 
-fn t14_tx(request: Value, db: &InMemoryDB) -> RpcResult<TempoTxEnv> {
-    tests::review_api().create_txn_env(
-        &Default::default(),
+fn t14_tx(request: Value, db: &InMemoryDB) -> RpcResult<Recovered<TempoTxEnv>> {
+    tests::create_tx(
+        &tests::review_api(),
         &t14_block(),
         serde_json::from_value(request).unwrap(),
-        db,
-        4217,
+        db.clone(),
     )
 }
 
 fn stored_commitment(db: &InMemoryDB, account: Address) -> B256 {
     use leafage_evm_chains::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
-    use revm::DatabaseRef;
-    db.storage_ref(CONFIGURABLE_ACCOUNT_ADDRESS, commitment::slot(account))
-        .unwrap()
-        .into()
+    DynDatabase::get_storage(
+        &mut db.clone(),
+        &CONFIGURABLE_ACCOUNT_ADDRESS,
+        &commitment::slot(account),
+    )
+    .unwrap()
+    .into()
 }
 
 fn set_commitment(db: &mut InMemoryDB, account: Address, value: B256) {
     use leafage_evm_chains::tempo::{commitment, precompile::CONFIGURABLE_ACCOUNT_ADDRESS};
     db.insert_account_storage(
-        CONFIGURABLE_ACCOUNT_ADDRESS,
-        commitment::slot(account),
-        value.into(),
-    )
-    .unwrap();
+        &CONFIGURABLE_ACCOUNT_ADDRESS,
+        &commitment::slot(account),
+        &value.into(),
+    );
 }
 
 pub(super) fn t14_registered_request(db: &InMemoryDB) -> (Address, B256, Value) {
@@ -761,7 +747,7 @@ pub(super) fn t14_registered_request(db: &InMemoryDB) -> (Address, B256, Value) 
     });
     let sig = t14_tx(args.clone(), db)
         .unwrap()
-        .tempo_fields
+        .into_inner().tempo_fields
         .unwrap()
         .configurable_signature
         .unwrap();
@@ -770,21 +756,25 @@ pub(super) fn t14_registered_request(db: &InMemoryDB) -> (Address, B256, Value) 
     (caller, sig.config_commitment(), args)
 }
 
-fn t14_commit(
-    db: &mut InMemoryDB,
-    args: Value,
-) -> Result<ExecutionResult<revm::context_interface::result::HaltReason>, String> {
+fn t14_commit(db: &mut InMemoryDB, args: Value) -> Result<TxResult<TempoEvmTypes>, String> {
+    use leafage_evm_chains::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS;
+    // On chain the precompile carries code 0xef; evm2 reads the storage of an
+    // absent account as zero.
+    if db.account_info(&CONFIGURABLE_ACCOUNT_ADDRESS).is_none() {
+        let marker = Bytecode::new_legacy(bytes!("ef"));
+        db.insert_account_info(
+            &CONFIGURABLE_ACCOUNT_ADDRESS,
+            AccountInfo::new(U256::ZERO, 0, marker.hash_slow(), Some(marker)),
+        );
+    }
     let tx = t14_tx(args, db).map_err(|err| err.to_string())?;
-    tests::review_api()
-        .inspect_tx_commit(
-            &t14_block(),
-            db,
-            TracingInspectorConfig::default(),
-            |_| (),
-            tx,
-        )
-        .map(|(result, ())| result)
-        .map_err(|err| err.to_string())
+    let api = tests::review_api();
+    let mut evm = api.new_evm(t14_block(), db.clone());
+    let (result, ()) = api
+        .inspect_tx_commit(&mut evm, TracingInspectorConfig::default(), |_| (), tx)
+        .map_err(|err| err.to_string())?;
+    tests::commit_into(db, &evm);
+    Ok(result)
 }
 
 #[test]
@@ -793,10 +783,10 @@ fn t14_estimation_probes_discard_initial_registration() {
     let (caller, _, args) = t14_registered_request(&db);
     let api = tests::review_api();
     let mut tx = t14_tx(args, &db).unwrap();
-    tx.set_gas_estimation();
-    let first = api.transact(&t14_block(), &db, tx.clone()).unwrap();
+    tx.inner_mut().set_gas_estimation();
+    let first = tests::transact_at(&api, &t14_block(), db.clone(), tx.clone()).unwrap();
     assert!(first.is_success(), "{first:?}");
-    let second = api.transact(&t14_block(), &db, tx).unwrap();
+    let second = tests::transact_at(&api, &t14_block(), db.clone(), tx).unwrap();
     assert_eq!(first.tx_gas_used(), second.tx_gas_used());
     assert_eq!(stored_commitment(&db, caller), B256::ZERO);
 }
@@ -808,24 +798,24 @@ fn t14_registration_and_log_survive_reverted_user_batch() {
     let (caller, expected, args) = t14_registered_request(&db);
     let revert = Bytecode::new_legacy(bytes!("60006000fd"));
     db.insert_account_info(
-        Address::repeat_byte(0x91),
-        AccountInfo::new(U256::ZERO, 1, revert.hash_slow(), revert),
+        &Address::repeat_byte(0x91),
+        AccountInfo::new(U256::ZERO, 1, revert.hash_slow(), Some(revert)),
     );
     let result = t14_commit(&mut db, args).unwrap();
     assert!(
-        matches!(result, ExecutionResult::Revert { .. }),
+        result.is_revert(),
         "{result:?}"
     );
     assert_eq!(stored_commitment(&db, caller), expected);
     assert_eq!(
-        revm::DatabaseRef::basic_ref(&db, caller)
+        DynDatabase::get_account(&mut db.clone(), &caller)
             .unwrap()
             .unwrap()
             .code_hash,
         alloy::primitives::keccak256([0xef])
     );
-    assert_eq!(result.logs().len(), 1);
-    let event = &result.logs()[0];
+    assert_eq!(result.logs.len(), 1);
+    let event = &result.logs[0];
     assert_eq!(event.address, CONFIGURABLE_ACCOUNT_ADDRESS);
     assert_eq!(
         event.topics(),
@@ -878,7 +868,7 @@ fn t14_committed_rotation_changes_the_next_transactions_witness() {
     rotate["data"] = json!(t14_rotation(new_owner));
     let result = t14_commit(&mut db, rotate).unwrap();
     assert!(result.is_success(), "{result:?}");
-    assert_eq!(result.logs().len(), 2);
+    assert_eq!(result.logs.len(), 2);
     let next = stored_commitment(&db, caller);
     assert_ne!(next, initial);
     let stale_error = t14_commit(&mut db, args.clone()).unwrap_err();
@@ -897,7 +887,7 @@ fn t14_committed_rotation_changes_the_next_transactions_witness() {
         json!({"config":config,"approvals":[{"owner":new_owner,"keyType":"secp256k1"}]});
     let result = t14_commit(&mut db, refreshed).unwrap();
     assert!(result.is_success(), "{result:?}");
-    assert!(result.logs().is_empty());
+    assert!(result.logs.is_empty());
     assert_eq!(stored_commitment(&db, caller), next);
 }
 
@@ -913,7 +903,7 @@ fn t14_unsigned_sender_skips_retirement_but_grant_sponsor_and_delegate_do_not() 
     });
     let signer = t14_tx(grant_request.clone(), &probe)
         .unwrap()
-        .tempo_fields
+        .into_inner().tempo_fields
         .unwrap()
         .key_auth
         .unwrap()
@@ -927,7 +917,7 @@ fn t14_unsigned_sender_skips_retirement_but_grant_sponsor_and_delegate_do_not() 
     sponsor_request["feePayerSignature"] = signature();
     let payer = t14_tx(sponsor_request.clone(), &probe)
         .unwrap()
-        .tempo_fields
+        .into_inner().tempo_fields
         .unwrap()
         .fee_payer
         .unwrap();
@@ -942,8 +932,8 @@ fn t14_unsigned_sender_skips_retirement_but_grant_sponsor_and_delegate_do_not() 
         set_commitment(&mut db, addr, B256::repeat_byte(1));
         let marker = Bytecode::new_legacy(bytes!("ef"));
         db.insert_account_info(
-            addr,
-            AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), marker),
+            &addr,
+            AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), Some(marker)),
         );
         let err = t14_commit(&mut db, request).unwrap_err();
         assert!(

@@ -1089,14 +1089,22 @@ mod signed_request_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_impl::evm2::core::Tx;
+    use evm2::evm::{EmptyDB, InMemoryDB};
+    use evm2::EvmFeatures;
     use leafage_evm_chains::tempo::precompile::VALIDATOR_CONFIG_V2_ADDRESS;
-    use revm::database::EmptyDB;
 
     pub(super) fn review_api() -> TempoApiImpl<()> {
-        let mut cfg = revm::context::CfgEnv::new_with_spec(TempoHardfork::T10);
-        cfg.chain_id = 4217;
-        cfg.disable_balance_check = true;
-        cfg.disable_base_fee = true;
+        let cfg = ChainCfg {
+            spec: TempoHardfork::T10,
+            chain_id: 4217,
+            tx_gas_limit_cap: None,
+            enabled_features: EvmFeatures::empty(),
+            disabled_features: EvmFeatures::BALANCE_CHECK | EvmFeatures::BASE_FEE_CHECK,
+            max_code_size: None,
+            max_initcode_size: None,
+            max_blobs_per_tx: None,
+        };
         ApiImpl::new(
             (),
             cfg,
@@ -1114,6 +1122,67 @@ mod tests {
         )
     }
 
+    /// `create_txn_env` over `db` at `block`.
+    pub(super) fn create_tx<E: EvmExecutor>(
+        api: &E,
+        block: &BlockEnvExt,
+        request: CallRequest,
+        db: impl DynDatabase + 'static,
+    ) -> RpcResult<Recovered<Tx<E>>> {
+        api.create_txn_env(&Default::default(), request, &mut api.new_evm(*block, db))
+    }
+
+    /// `transact` over `db` at `block`.
+    pub(super) fn transact_at<E: EvmExecutor>(
+        api: &E,
+        block: &BlockEnvExt,
+        db: impl DynDatabase + 'static,
+        tx: Recovered<Tx<E>>,
+    ) -> HandlerResult<TxResult<E::Types>> {
+        api.transact(&mut api.new_evm(*block, db), tx)
+    }
+
+    /// `inspect_tx_commit` over `db` at `block`.
+    pub(super) fn inspect_at<E: EvmExecutor, R>(
+        api: &E,
+        block: &BlockEnvExt,
+        db: impl DynDatabase + 'static,
+        inspector_cfg: TracingInspectorConfig,
+        inspector_collect: impl FnOnce(TracingInspector) -> R,
+        tx: Recovered<Tx<E>>,
+    ) -> HandlerResult<(TxResult<E::Types>, R)> {
+        let mut evm = api.new_evm(*block, db);
+        api.inspect_tx_commit(&mut evm, inspector_cfg, inspector_collect, tx)
+    }
+
+    /// `gas_allowance` over `db` at `block`.
+    pub(super) fn gas_allowance_at<E: GasFeeHandler>(
+        api: &E,
+        block: &BlockEnvExt,
+        db: impl DynDatabase + 'static,
+        request: &CallRequest,
+        tx: &Recovered<Tx<E>>,
+    ) -> RpcResult<u64> {
+        api.gas_allowance(request, tx, &mut api.new_evm(*block, db))
+    }
+
+    /// Writes the state `evm` committed back to `db`.
+    pub(super) fn commit_into<T: evm2::EvmTypes>(db: &mut InMemoryDB, evm: &evm2::Evm<'_, T>) {
+        let cache = &evm.overlay_db().cache;
+        for (address, info) in &cache.accounts {
+            if let Some(info) = info {
+                let mut info = info.clone();
+                info.code = cache.contracts.get(&info.code_hash).cloned();
+                db.insert_account_info(address, info);
+            }
+        }
+        for (address, storage) in &cache.storage {
+            for (key, value) in storage.slots.iter() {
+                db.insert_account_storage(address, key, value);
+            }
+        }
+    }
+
     fn review_request(field: &str, value: serde_json::Value) -> CallRequest {
         let mut json = serde_json::json!({
             "from": "0x1111111111111111111111111111111111111111",
@@ -1127,11 +1196,11 @@ mod tests {
     #[test]
     fn review_signed_aa_authorization_executes_delegate() {
         use alloy::primitives::{address, bytes, U256};
-        use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
+        use evm2::{bytecode::Bytecode, evm::InMemoryDB, AccountInfo};
         let api = review_api();
-        let block = BlockEnv {
+        let block = BlockEnvExt {
             timestamp: U256::from(1_788_743_086u64),
-            gas_limit: 100_000_000,
+            gas_limit: alloy::primitives::U256::from(100_000_000u64),
             ..Default::default()
         };
         let authority = address!("6008858e353d5cdf21b8ae9b6bf248630db38445");
@@ -1149,16 +1218,14 @@ mod tests {
             let mut db = InMemoryDB::default();
             let code = Bytecode::new_legacy(bytes!("602a60005260206000f3"));
             db.insert_account_info(
-                delegate,
-                AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+                &delegate,
+                AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code)),
             );
-            let tx = api
-                .create_txn_env(&Default::default(), &block, request, &db, 4217)
-                .unwrap();
-            let result = api.transact(&block, &db, tx).unwrap();
+            let tx = create_tx(&api, &block, request, db.clone()).unwrap();
+            let result = transact_at(&api, &block, db.clone(), tx).unwrap();
             assert!(result.is_success());
             assert_eq!(
-                result.output().unwrap().as_ref(),
+                result.output.as_ref(),
                 U256::from(42).to_be_bytes::<32>()
             );
         }
@@ -1169,9 +1236,9 @@ mod tests {
     #[test]
     fn review_access_key_create_first_call_returns_official_error() {
         let api = review_api();
-        let block = BlockEnv {
+        let block = BlockEnvExt {
             timestamp: alloy::primitives::U256::from(1_788_743_086u64),
-            gas_limit: 100_000_000,
+            gas_limit: alloy::primitives::U256::from(100_000_000u64),
             ..Default::default()
         };
         let request: CallRequest = serde_json::from_value(serde_json::json!({
@@ -1181,10 +1248,8 @@ mod tests {
         }))
         .unwrap();
         let db = EmptyDB::default();
-        let tx = api
-            .create_txn_env(&Default::default(), &block, request, db, 4217)
-            .unwrap();
-        let error = api.transact(&block, db, tx).unwrap_err().to_rpc_error();
+        let tx = create_tx(&api, &block, request, db).unwrap();
+        let error = api.rpc_error(&transact_at(&api, &block, db, tx).unwrap_err());
         assert_eq!(error.code(), -32603, "{error:?}");
         assert_eq!(
             error.message(),
@@ -1195,9 +1260,9 @@ mod tests {
     #[test]
     fn review_invalid_fee_payer_signature_is_rejected() {
         let api = review_api();
-        let block = BlockEnv {
+        let block = BlockEnvExt {
             timestamp: alloy::primitives::U256::from(1_788_743_086u64),
-            gas_limit: 100_000_000,
+            gas_limit: alloy::primitives::U256::from(100_000_000u64),
             ..Default::default()
         };
         let request = review_request(
@@ -1206,23 +1271,15 @@ mod tests {
                 "r":"0x0","s":"0x0","yParity":"0x0"
             }),
         );
-        assert!(api
-            .create_txn_env(
-                &Default::default(),
-                &block,
-                request,
-                EmptyDB::default(),
-                4217
-            )
-            .is_err());
+        assert!(create_tx(&api, &block, request, EmptyDB::default()).is_err());
     }
 
     #[test]
     fn review_single_field_requests_preserve_aa_semantics() {
         let api = review_api();
-        let block = BlockEnv {
+        let block = BlockEnvExt {
             timestamp: alloy::primitives::U256::from(1_788_743_086u64),
-            gas_limit: 100_000_000,
+            gas_limit: alloy::primitives::U256::from(100_000_000u64),
             ..Default::default()
         };
         for (field, value) in [
@@ -1239,21 +1296,19 @@ mod tests {
             ("validAfter", serde_json::json!(1)),
             ("validBefore", serde_json::json!(1_888_743_086u64)),
         ] {
-            let tx = api
-                .create_txn_env(
-                    &Default::default(),
-                    &block,
-                    review_request(field, value),
-                    EmptyDB::default(),
-                    4217,
-                )
-                .unwrap();
+            let tx = create_tx(
+                &api,
+                &block,
+                review_request(field, value),
+                EmptyDB::default(),
+            )
+            .unwrap();
             assert!(tx.tempo_fields.is_some(), "{field} must select AA");
             assert_eq!(tx.tempo_fields.as_ref().unwrap().aa_calls.len(), 1);
             if field == "keyType" {
-                let result = api.transact(&block, EmptyDB::default(), tx).unwrap();
+                let result = transact_at(&api, &block, EmptyDB::default(), tx).unwrap();
                 assert!(result.is_success());
-                assert_eq!(result.gas().tx_gas_used(), 276_000);
+                assert_eq!(result.tx_gas_used(), 276_000);
             }
         }
         for (field, value, expected) in [
@@ -1264,32 +1319,25 @@ mod tests {
             ),
             ("validBefore", serde_json::json!("0x1"), "expired"),
         ] {
-            let tx = api
-                .create_txn_env(
-                    &Default::default(),
-                    &block,
-                    review_request(field, value),
-                    EmptyDB::default(),
-                    4217,
-                )
-                .unwrap();
-            let error = api.transact(&block, EmptyDB::default(), tx).unwrap_err();
+            let tx = create_tx(
+                &api,
+                &block,
+                review_request(field, value),
+                EmptyDB::default(),
+            )
+            .unwrap();
+            let error = transact_at(&api, &block, EmptyDB::default(), tx).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
         let token = "0x1111111111111111111111111111111111111112";
-        let tx = api
-            .create_txn_env(
-                &Default::default(),
-                &block,
-                review_request("feeToken", serde_json::json!(token)),
-                EmptyDB::default(),
-                4217,
-            )
-            .unwrap();
-        let error = api
-            .transact(&block, EmptyDB::default(), tx)
-            .unwrap_err()
-            .to_rpc_error();
+        let tx = create_tx(
+            &api,
+            &block,
+            review_request("feeToken", serde_json::json!(token)),
+            EmptyDB::default(),
+        )
+        .unwrap();
+        let error = api.rpc_error(&transact_at(&api, &block, EmptyDB::default(), tx).unwrap_err());
         assert_eq!(error.code(), -32003);
         let data: serde_json::Value = serde_json::from_str(error.data().unwrap().get()).unwrap();
         assert_eq!(
@@ -1301,44 +1349,40 @@ mod tests {
     #[test]
     fn inner_call_input_takes_precedence_over_data() {
         let api = review_api();
-        let block = BlockEnv {
+        let block = BlockEnvExt {
             timestamp: alloy::primitives::U256::from(1_788_743_086u64),
-            gas_limit: 100_000_000,
+            gas_limit: alloy::primitives::U256::from(100_000_000u64),
             ..Default::default()
         };
         let call = serde_json::json!([{
             "to":"0x1111111111111111111111111111111111111113","data":"0xaaaa","input":"0xbbbb"
         }]);
-        let tx = api
-            .create_txn_env(
-                &Default::default(),
-                &block,
-                review_request("calls", call),
-                EmptyDB::default(),
-                4217,
-            )
-            .unwrap();
+        let tx = create_tx(
+            &api,
+            &block,
+            review_request("calls", call),
+            EmptyDB::default(),
+        )
+        .unwrap();
         let aa_calls = &tx.tempo_fields.as_ref().unwrap().aa_calls;
         assert_eq!(aa_calls[0].input.as_ref(), [0xbb, 0xbb]);
 
         // Only the outer request rejects conflicting input and data.
         let mut outer = review_request("data", serde_json::json!("0xaaaa"));
         outer.input.input = Some(alloy::primitives::bytes!("bbbb"));
-        let error = api
-            .create_txn_env(&Default::default(), &block, outer, EmptyDB::default(), 4217)
-            .unwrap_err();
+        let error = create_tx(&api, &block, outer, EmptyDB::default()).unwrap_err();
         assert_eq!(error.code(), -32602);
     }
 
     #[test]
     fn zero_gas_price_call_sees_zero_basefee() {
         use alloy::primitives::{address, bytes, U256};
-        use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
+        use evm2::{bytecode::Bytecode, evm::InMemoryDB, AccountInfo};
         let api = review_api();
-        let block = BlockEnv {
+        let block = BlockEnvExt {
             timestamp: U256::from(1_788_743_086u64),
-            gas_limit: 100_000_000,
-            basefee: 1_000,
+            gas_limit: alloy::primitives::U256::from(100_000_000u64),
+            basefee: alloy::primitives::U256::from(1_000u64),
             ..Default::default()
         };
         let target = address!("1111111111111111111111111111111111111112");
@@ -1346,8 +1390,8 @@ mod tests {
         // BASEFEE PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
         let code = Bytecode::new_legacy(bytes!("4860005260206000f3"));
         db.insert_account_info(
-            target,
-            AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code),
+            &target,
+            AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code)),
         );
         // A priced call needs a USD fee token (default pathUSD) with a caller balance.
         {
@@ -1355,17 +1399,19 @@ mod tests {
             let token = address!("20c0000000000000000000000000000000000000");
             let marker = Bytecode::new_legacy(bytes!("ef"));
             db.insert_account_info(
-                token,
-                AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), marker),
+                &token,
+                AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), Some(marker)),
             );
             let mut currency = [0u8; 32];
             currency[..3].copy_from_slice(b"USD");
             currency[31] = 6;
-            db.insert_account_storage(token, U256::from(4), U256::from_be_bytes(currency))
-                .unwrap();
+            db.insert_account_storage(&token, &U256::from(4), &U256::from_be_bytes(currency));
             let caller = address!("1111111111111111111111111111111111111111");
-            db.insert_account_storage(token, caller.mapping_slot(U256::from(9)), U256::MAX >> 1)
-                .unwrap();
+            db.insert_account_storage(
+                &token,
+                &caller.mapping_slot(U256::from(9)),
+                &(U256::MAX >> 1),
+            );
         }
         for (field, value, expected) in [
             ("value", serde_json::json!("0x0"), 0u64),
@@ -1375,48 +1421,42 @@ mod tests {
             ("maxPriorityFeePerGas", serde_json::json!("0x0"), 1_000),
         ] {
             let request = review_request(field, value);
-            let tx = api
-                .create_txn_env(&Default::default(), &block, request.clone(), &db, 4217)
-                .unwrap();
-            let result = api.transact(&block, &db, tx).unwrap();
+            let tx = create_tx(&api, &block, request.clone(), db.clone()).unwrap();
+            let result = transact_at(&api, &block, db.clone(), tx).unwrap();
             assert_eq!(
-                result.output().unwrap().as_ref(),
+                result.output.as_ref(),
                 U256::from(expected).to_be_bytes::<32>(),
                 "transact {field}"
             );
-            let tx = api
-                .create_txn_env(&Default::default(), &block, request, &db, 4217)
-                .unwrap();
-            let (result, _) = api
-                .inspect_tx_commit(
-                    &block,
-                    db.clone(),
-                    TracingInspectorConfig::default_parity(),
-                    |_| (),
-                    tx,
-                )
-                .unwrap();
+            let tx = create_tx(&api, &block, request, db.clone()).unwrap();
+            let (result, _) = inspect_at(
+                &api,
+                &block,
+                db.clone(),
+                TracingInspectorConfig::default_parity(),
+                |_| (),
+                tx,
+            )
+            .unwrap();
             assert_eq!(
-                result.output().unwrap().as_ref(),
+                result.output.as_ref(),
                 U256::from(expected).to_be_bytes::<32>(),
                 "inspect_tx_commit {field}"
             );
         }
 
         // reth's estimate path keeps the block basefee for zero-priced requests.
-        let mut tx = api
-            .create_txn_env(
-                &Default::default(),
-                &block,
-                review_request("gasPrice", serde_json::json!("0x0")),
-                &db,
-                4217,
-            )
-            .unwrap();
-        tx.set_gas_estimation();
-        let result = api.transact(&block, &db, tx).unwrap();
+        let mut tx = create_tx(
+            &api,
+            &block,
+            review_request("gasPrice", serde_json::json!("0x0")),
+            db.clone(),
+        )
+        .unwrap();
+        tx.inner_mut().set_gas_estimation();
+        let result = transact_at(&api, &block, db.clone(), tx).unwrap();
         assert_eq!(
-            result.output().unwrap().as_ref(),
+            result.output.as_ref(),
             U256::from(1_000u64).to_be_bytes::<32>(),
             "estimation keeps basefee"
         );
@@ -1458,9 +1498,9 @@ mod tests {
     fn test_vcv2_injector_t2_injects_code_for_missing_account() {
         // EmptyDB returns None for all accounts
         let db = EmptyDB::default();
-        let injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_700); // T2+
+        let mut injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_700); // T2+
 
-        let info = injector.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
+        let info = injector.get_account(&VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
         assert!(info.is_some(), "VCV2 should have info at T2");
         let acc = info.unwrap();
         assert!(!acc.is_empty_code_hash(), "VCV2 should have code at T2");
@@ -1473,39 +1513,39 @@ mod tests {
 
     #[test]
     fn vcv2_marker_injection_keeps_existing_account_and_storage() {
-        use revm::database::{in_memory_db::CacheDB, InMemoryDB};
-        use revm::primitives::U256;
-        use revm::state::AccountInfo;
+        use alloy::primitives::U256;
+        use evm2::AccountInfo;
 
         let slot = U256::from(1);
         let mut inner = InMemoryDB::default();
         inner.insert_account_info(
-            VALIDATOR_CONFIG_V2_ADDRESS,
+            &VALIDATOR_CONFIG_V2_ADDRESS,
             AccountInfo {
                 nonce: 3,
                 ..Default::default()
             },
         );
         inner
-            .insert_account_storage(VALIDATOR_CONFIG_V2_ADDRESS, slot, U256::from(42))
-            .unwrap();
-        let mut db = CacheDB::new(inner);
-        let block = BlockEnv {
+            .insert_account_storage(&VALIDATOR_CONFIG_V2_ADDRESS, &slot, &U256::from(42));
+        let block = BlockEnvExt {
             timestamp: U256::from(1_774_965_700u64), // T2+
             ..Default::default()
         };
-        review_api()
-            .apply_pre_execution_changes(alloy::consensus::Header::default(), &block, &mut db)
+        let api = review_api();
+        let mut evm = api.new_evm(block, inner);
+        api.apply_pre_execution_changes(alloy::consensus::Header::default(), &mut evm)
             .unwrap();
 
-        let info = db.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap().unwrap();
+        let (code, nonce) = {
+            let mut info = evm.state_mut().account(&VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
+            (info.load_code().unwrap(), info.nonce())
+        };
+        assert_eq!(code.original_byte_slice(), &[0xef][..]);
+        assert_eq!(nonce, 3, "nonce should be preserved");
         assert_eq!(
-            info.code.as_ref().map(|c| c.original_byte_slice()),
-            Some(&[0xef][..])
-        );
-        assert_eq!(info.nonce, 3, "nonce should be preserved");
-        assert_eq!(
-            db.storage_ref(VALIDATOR_CONFIG_V2_ADDRESS, slot).unwrap(),
+            evm.state_mut()
+                .storage_slot_untracked(&VALIDATOR_CONFIG_V2_ADDRESS, &slot)
+                .unwrap(),
             U256::from(42),
             "storage should survive the marker injection"
         );
@@ -1514,33 +1554,33 @@ mod tests {
     #[test]
     fn test_vcv2_injector_pre_t2_no_injection() {
         let db = EmptyDB::default();
-        let injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_599); // pre-T2
+        let mut injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_599); // pre-T2
 
-        let info = injector.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
+        let info = injector.get_account(&VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
         assert!(info.is_none(), "VCV2 should be None pre-T2 on EmptyDB");
     }
 
     #[test]
     fn test_vcv2_injector_other_address_passthrough() {
         let db = EmptyDB::default();
-        let injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_700); // T2+
-        let other = revm::primitives::Address::with_last_byte(0x42);
+        let mut injector = Vcv2CodeInjector::new(db, 4217, 1_774_965_700); // T2+
+        let other = alloy::primitives::Address::with_last_byte(0x42);
 
-        let info = injector.basic_ref(other).unwrap();
+        let info = injector.get_account(&other).unwrap();
         assert!(info.is_none(), "other address should still be None");
     }
 
     #[test]
     fn test_vcv2_injector_existing_account_with_code_untouched() {
-        use revm::database::in_memory_db::CacheDB;
-        use revm::state::AccountInfo;
-        use revm::bytecode::Bytecode;
+        use evm2::evm::CacheDB;
+        use evm2::AccountInfo;
+        use evm2::bytecode::Bytecode;
 
         let mut db = CacheDB::new(EmptyDB::default());
         // Pre-populate VCV2 with existing code
         let existing_code = Bytecode::new_legacy(alloy::primitives::Bytes::from_static(&[0xfe]));
         db.insert_account_info(
-            VALIDATOR_CONFIG_V2_ADDRESS,
+            &VALIDATOR_CONFIG_V2_ADDRESS,
             AccountInfo {
                 code_hash: existing_code.hash_slow(),
                 code: Some(existing_code.clone()),
@@ -1549,13 +1589,13 @@ mod tests {
             },
         );
 
-        let injector = Vcv2CodeInjector::new(&db, 4217, 1_774_965_700); // T2+
-        let info = injector.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
+        let mut injector = Vcv2CodeInjector::new(&mut db, 4217, 1_774_965_700); // T2+
+        let info = injector.get_account(&VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
         let acc = info.unwrap();
         assert_eq!(acc.nonce, 5, "nonce should be preserved");
         assert_eq!(
-            acc.code.as_ref().map(|c| c.original_byte_slice()),
-            Some(&[0xfe][..]),
+            acc.code_hash,
+            existing_code.hash_slow(),
             "existing code should NOT be overwritten"
         );
     }
@@ -1648,21 +1688,21 @@ mod tests {
 
     #[test]
     fn test_vcv2_injector_existing_empty_account_gets_code() {
-        use revm::database::in_memory_db::CacheDB;
-        use revm::state::AccountInfo;
+        use evm2::evm::CacheDB;
+        use evm2::AccountInfo;
 
         let mut db = CacheDB::new(EmptyDB::default());
         // VCV2 exists in DB but without code (pipeline state)
         db.insert_account_info(
-            VALIDATOR_CONFIG_V2_ADDRESS,
+            &VALIDATOR_CONFIG_V2_ADDRESS,
             AccountInfo {
                 nonce: 1,
                 ..Default::default()
             },
         );
 
-        let injector = Vcv2CodeInjector::new(&db, 4217, 1_774_965_700); // T2+
-        let info = injector.basic_ref(VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
+        let mut injector = Vcv2CodeInjector::new(&mut db, 4217, 1_774_965_700); // T2+
+        let info = injector.get_account(&VALIDATOR_CONFIG_V2_ADDRESS).unwrap();
         let acc = info.unwrap();
         assert_eq!(acc.nonce, 1, "nonce should be preserved");
         assert_eq!(

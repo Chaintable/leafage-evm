@@ -3668,7 +3668,7 @@ mod tests {
 
     #[test]
     fn transaction_call_scope_checks_target_selector_and_recipient() {
-        use revm::primitives::TxKind;
+        use alloy::primitives::TxKind;
 
         let account = Address::repeat_byte(0xd1);
         let key_id = Address::repeat_byte(0xd2);

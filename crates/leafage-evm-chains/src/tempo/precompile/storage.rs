@@ -320,7 +320,7 @@ impl<'evm, 'gas, 'db, T: EvmTypes> LeafageStorageProvider<'evm, 'gas, 'db, T> {
     ) -> Self {
         let version = evm.version();
         Self {
-            gas_params: version.gas_params.clone(),
+            gas_params: version.gas_params,
             chain_id: version.chain_id,
             evm,
             gas,
