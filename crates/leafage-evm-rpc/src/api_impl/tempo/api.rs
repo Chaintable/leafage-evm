@@ -1,25 +1,29 @@
-use crate::api_impl::core::{
-    ApiCore, EvmExecutor, GasFeeHandler, GetTransactionError, ToJsonRpcError, TxSetter,
+use crate::api_impl::evm2::api_impl::ApiImpl;
+use crate::api_impl::evm2::core::{
+    ApiCore, ChainCfg, Evm, EvmExecutor, GasFeeHandler, Spec, ToJsonRpcError, Tx, TxSetter,
 };
+use crate::api_impl::evm2::mainnet::evm::create_mainnet_txn_env;
 use crate::error::{database_rpc_err, invalid_params_rpc_err, rpc_error_with_code};
-use revm::context::Transaction as TransactionTrait;
-use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
-use crate::api_impl::ApiImpl;
-use alloy_evm::EvmEnv;
+use alloy::consensus::transaction::Recovered;
+use alloy::consensus::Transaction as _;
+use evm2::config::ExecutionConfig;
+use evm2::env::BlockEnvExt;
+use evm2::evm::{DbResult, DynDatabase};
+use evm2::precompile::PrecompileProvider;
+use evm2::registry::{HandlerResult, TxRegistry};
+use evm2::TxResult;
+use evm2_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use jsonrpsee::core::RpcResult;
-use leafage_evm_chains::tempo::tx::{configurable::TempoQuorumWitness, TempoTxEnv};
-use leafage_evm_chains::tempo::{TempoEvm, TempoInvalidTransaction};
+use leafage_evm_chains::tempo::block::TempoBlockEnv;
 use leafage_evm_chains::tempo::hardfork::TempoHardfork;
+use leafage_evm_chains::tempo::tx::{configurable::TempoQuorumWitness, TempoTxEnv};
+use leafage_evm_chains::tempo::{
+    tempo_tx_registry, TempoEvmTypes, TempoInvalidTransaction, TempoPrecompiles,
+};
 use leafage_evm_types::{
-    BlockEnv, BlockInfo, CallRequest, DebankErrorCode, TempoCallExtension, TempoKeyAuthGasInfo,
+    BlockInfo, CallRequest, DebankErrorCode, TempoCallExtension, TempoKeyAuthGasInfo,
     TempoPrimitiveSignatureInfo,
 };
-use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
-use revm::database::WrapDatabaseRef;
-use revm::inspector::NoOpInspector;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
-use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
-use std::fmt::Debug;
 
 /// DB wrapper that injects `0xef` bytecode for ValidatorConfigV2 at T2+ blocks.
 ///
@@ -43,24 +47,16 @@ impl<DB> Vcv2CodeInjector<DB> {
     }
 }
 
-impl<DB: DatabaseCommit> DatabaseCommit for Vcv2CodeInjector<DB> {
-    fn commit(&mut self, changes: revm::state::EvmState) {
-        self.inner.commit(changes);
-    }
-}
-
-impl<DB: DatabaseRef> DatabaseRef for Vcv2CodeInjector<DB> {
-    type Error = DB::Error;
-
-    fn basic_ref(
-        &self,
-        address: revm::primitives::Address,
-    ) -> Result<Option<revm::state::AccountInfo>, Self::Error> {
-        let mut info = self.inner.basic_ref(address)?;
+impl<DB: DynDatabase> DynDatabase for Vcv2CodeInjector<DB> {
+    fn get_account(
+        &mut self,
+        address: &alloy::primitives::Address,
+    ) -> DbResult<Option<evm2::AccountInfo>> {
+        let mut info = self.inner.get_account(address)?;
         if self.is_t2
-            && address == leafage_evm_chains::tempo::precompile::VALIDATOR_CONFIG_V2_ADDRESS
+            && *address == leafage_evm_chains::tempo::precompile::VALIDATOR_CONFIG_V2_ADDRESS
         {
-            let code = revm::bytecode::Bytecode::new_legacy(
+            let code = evm2::bytecode::Bytecode::new_legacy(
                 alloy::primitives::Bytes::from_static(&[0xef]),
             );
             let acc = info.get_or_insert_with(Default::default);
@@ -72,23 +68,26 @@ impl<DB: DatabaseRef> DatabaseRef for Vcv2CodeInjector<DB> {
         Ok(info)
     }
 
-    fn code_by_hash_ref(
-        &self,
-        code_hash: revm::primitives::B256,
-    ) -> Result<revm::bytecode::Bytecode, Self::Error> {
-        self.inner.code_by_hash_ref(code_hash)
+    fn get_code_by_hash(
+        &mut self,
+        code_hash: &alloy::primitives::B256,
+    ) -> DbResult<evm2::bytecode::Bytecode> {
+        self.inner.get_code_by_hash(code_hash)
     }
 
-    fn storage_ref(
-        &self,
-        address: revm::primitives::Address,
-        index: revm::primitives::U256,
-    ) -> Result<revm::primitives::U256, Self::Error> {
-        self.inner.storage_ref(address, index)
+    fn get_storage(
+        &mut self,
+        address: &alloy::primitives::Address,
+        index: &alloy::primitives::U256,
+    ) -> DbResult<alloy::primitives::U256> {
+        self.inner.get_storage(address, index)
     }
 
-    fn block_hash_ref(&self, number: u64) -> Result<revm::primitives::B256, Self::Error> {
-        self.inner.block_hash_ref(number)
+    fn get_block_hash(
+        &mut self,
+        number: &alloy::primitives::U256,
+    ) -> DbResult<alloy::primitives::B256> {
+        self.inner.get_block_hash(number)
     }
 }
 
@@ -109,9 +108,9 @@ struct TempoCallParams {
 type TempoApiImpl<DB> = ApiImpl<DB, TempoHardfork, TempoEvmCustomConfig>;
 
 impl<DB> TempoApiImpl<DB> {
-    fn cfg_for_call(&self, block_env: &BlockEnv) -> revm::context::CfgEnv<TempoHardfork> {
+    fn cfg_for_call(&self, block_env: &BlockEnvExt) -> ChainCfg<TempoHardfork> {
         let mut cfg = self.evm_cfg.cfg.clone();
-        // RPC zero means unlimited, not a literal zero REVM validation cap.
+        // RPC zero means unlimited, not a literal zero validation cap.
         // With no explicit cap, use Tempo's fork instead of Ethereum Osaka's.
         cfg.tx_gas_limit_cap = Some(match cfg.tx_gas_limit_cap {
             Some(0) => u64::MAX,
@@ -131,10 +130,12 @@ impl<DB> TempoApiImpl<DB> {
     /// reth's TxEnv gas price is the effective price (min(maxFee, basefee + tip) for
     /// 1559/AA); Leafage stores maxFee there, so compare the effective price instead.
     /// reth's estimate path does not lower the basefee, so estimation runs keep it.
-    fn block_env_for_call(block_env: &BlockEnv, tx: &TempoTxEnv) -> BlockEnv {
-        let mut block_env = block_env.clone();
-        if !tx.gas_estimation && tx.effective_gas_price(block_env.basefee as u128) == 0 {
-            block_env.basefee = 0;
+    fn block_env_for_call(block_env: &TempoBlockEnv, tx: &TempoTxEnv) -> TempoBlockEnv {
+        let mut block_env = *block_env;
+        if !tx.gas_estimation
+            && tx.effective_gas_price(Some(block_env.basefee.saturating_to())) == 0
+        {
+            block_env.basefee = alloy::primitives::U256::ZERO;
         }
         block_env
     }
@@ -143,7 +144,6 @@ impl<DB> TempoApiImpl<DB> {
 impl ToJsonRpcError for TempoInvalidTransaction {
     fn to_rpc_error(&self) -> jsonrpsee::types::ErrorObjectOwned {
         match self {
-            TempoInvalidTransaction::EthInvalidTransaction(error) => error.to_rpc_error(),
             TempoInvalidTransaction::FeeTokenNotTip20 { address } => {
                 jsonrpsee::types::ErrorObjectOwned::owned(
                     -32003,
@@ -182,15 +182,6 @@ impl ToJsonRpcError for TempoInvalidTransaction {
             | TempoInvalidTransaction::FeePayerSignatureRecoveryFailed => {
                 rpc_error_with_code(-32603, format!("Revm error: {self}"))
             }
-        }
-    }
-}
-
-impl GetTransactionError for TempoInvalidTransaction {
-    fn get_transaction_error(&self) -> Option<InvalidTransaction> {
-        match self {
-            Self::EthInvalidTransaction(error) => Some(error.clone()),
-            _ => None,
         }
     }
 }
@@ -508,11 +499,9 @@ fn resolve_fee_payer(
 /// The cold account access of a fee payer, which T14 reads to check its root key.
 const SPONSOR_ACCESS_GAS: u64 = 2_600;
 
-fn reject_pending_sponsor<E>(tx: &TempoTxEnv) -> Result<(), EVMError<E, TempoInvalidTransaction>> {
+fn reject_pending_sponsor(tx: &TempoTxEnv) -> HandlerResult<()> {
     if tx.pending_sponsor.is_some() && !tx.gas_estimation {
-        return Err(EVMError::Transaction(
-            TempoInvalidTransaction::FeePayerSignatureRecoveryFailed,
-        ));
+        return Err(TempoInvalidTransaction::FeePayerSignatureRecoveryFailed.into());
     }
     Ok(())
 }
@@ -520,10 +509,10 @@ fn reject_pending_sponsor<E>(tx: &TempoTxEnv) -> Result<(), EVMError<E, TempoInv
 /// Registration happens before the first call frame, so its events are placed first
 /// under the root trace, where the trace conversion reports them.
 fn prepend_root_logs(
-    arena: &mut revm_inspectors::tracing::CallTraceArena,
+    arena: &mut evm2_inspectors::tracing::CallTraceArena,
     logs: Vec<alloy::primitives::Log>,
 ) {
-    use revm_inspectors::tracing::types::{CallLog, TraceMemberOrder};
+    use evm2_inspectors::tracing::types::{CallLog, TraceMemberOrder};
     let Some(root) = arena.nodes_mut().first_mut() else {
         return;
     };
@@ -545,22 +534,53 @@ impl<DB> EvmExecutor for TempoApiImpl<DB>
 where
     DB: Sync + Send + 'static,
 {
-    type Tx = TempoTxEnv;
+    type Types = TempoEvmTypes;
     type TransactionError = TempoInvalidTransaction;
-    type EvmHaltReason = HaltReason;
 
-    fn create_txn_env<StateDB: DatabaseRef>(
+    /// The hardfork comes from the block timestamp, not the configured spec.
+    fn evm_config(&self, block_env: &BlockEnvExt) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
+        let spec = TempoHardfork::for_chain(
+            self.evm_cfg.cfg.chain_id,
+            block_env.timestamp.saturating_to(),
+        );
+        let mut version = leafage_evm_chains::tempo::gas_params::version(spec);
+        self.cfg_for_call(block_env).apply(&mut version);
+        (spec, ExecutionConfig::for_spec_and_version(spec, version))
+    }
+
+    fn tx_registry(&self, spec: Spec<Self>) -> TxRegistry<Self::Types, TxResult<Self::Types>> {
+        tempo_tx_registry(spec)
+    }
+
+    fn precompiles(&self, spec: Spec<Self>) -> Box<dyn PrecompileProvider<Self::Types>> {
+        Box::new(TempoPrecompiles::new(spec))
+    }
+
+    fn new_evm(&self, block_env: BlockEnvExt, db: impl DynDatabase + 'static) -> Evm<Self> {
+        let (spec, config) = self.evm_config(&block_env);
+        let ts: u64 = block_env.timestamp.saturating_to();
+        let db = Vcv2CodeInjector::new(db, self.evm_cfg.cfg.chain_id, ts);
+        evm2::Evm::new_with_execution_config(
+            config,
+            spec,
+            block_env.with_ext(Default::default()),
+            self.tx_registry(spec),
+            db,
+            self.precompiles(spec),
+        )
+    }
+
+    fn create_txn_env(
         &self,
         _block: &BlockInfo,
-        block_env: &BlockEnv,
         mut request: CallRequest,
-        db: StateDB,
-        chain_id: u64,
-    ) -> RpcResult<Self::Tx> {
+        evm: &mut Evm<Self>,
+    ) -> RpcResult<Recovered<Tx<Self>>> {
+        use alloy::primitives::TxKind;
         use leafage_evm_chains::tempo::tx::{
             TempoCall, TempoKeyAuthGas, TempoSigType, TempoTxFields,
         };
-        use revm::primitives::TxKind;
+        let chain_id = self.evm_cfg.cfg.chain_id;
 
         let TempoCallParams {
             tx: mut te,
@@ -582,7 +602,7 @@ where
         // Extract Tempo-specific fields before consuming the request.
         let hardfork = TempoHardfork::for_chain(
             self.evm_cfg.cfg.chain_id,
-            block_env.timestamp.saturating_to(),
+            evm.block().timestamp.saturating_to(),
         );
         // v1.19 writer: a T14 estimate drops the placeholder of a sponsor not chosen yet
         // and reserves its account access instead.
@@ -627,21 +647,22 @@ where
             if te.fee_payer_signature.is_none() || request.inner.nonce.is_none() {
                 use leafage_evm_chains::tempo::precompile::storage_types::StorageKey;
                 use leafage_evm_chains::tempo::precompile::NONCE_PRECOMPILE_ADDRESS;
-                let nonce = if nk == revm::primitives::U256::MAX && hardfork.is_t1() {
+                let nonce = if nk == alloy::primitives::U256::MAX && hardfork.is_t1() {
                     0u64 // required before T12; unsigned requests keep 0 from T12
                 } else {
                     let caller = request.inner.from.unwrap_or_default();
-                    let slot = caller.mapping_slot(revm::primitives::U256::ZERO);
+                    let slot = caller.mapping_slot(alloy::primitives::U256::ZERO);
                     let slot = nk.mapping_slot(slot);
-                    db.storage_ref(NONCE_PRECOMPILE_ADDRESS, slot)
+                    evm.state_mut()
+                        .storage_slot_untracked(&NONCE_PRECOMPILE_ADDRESS, &slot)
                         .map(|v| v.saturating_to::<u64>())
                         .map_err(|error| database_rpc_err(error.to_string()))?
                 };
                 request.inner.nonce = Some(nonce);
             }
         } else if te.fee_payer_signature.is_some() && request.inner.nonce.is_none() {
-            let nonce = db
-                .basic_ref(request.inner.from.unwrap_or_default())
+            let nonce = evm
+                .read_account_info(&request.inner.from.unwrap_or_default())
                 .map_err(|error| database_rpc_err(error.to_string()))?
                 .map(|account| account.nonce)
                 .unwrap_or_default();
@@ -734,12 +755,9 @@ where
         // that differs from the account nonce won't trip NonceTooLow/High.
         let aa_nonce = nonce_key.filter(|nk| !nk.is_zero()).and(request.inner.nonce);
 
-        // Build standard TxEnv.
-        let mut base =
-            create_mainnet_txn_env(block_env, self.evm_cfg.cfg.clone(), request, db, chain_id)?;
-        if let Some(nonce) = aa_nonce {
-            base.nonce = nonce;
-        }
+        // Build the standard envelope.
+        let (base, caller) =
+            create_mainnet_txn_env(&self.evm_cfg.cfg, request, evm, chain_id)?.into_parts();
 
         // Match TempoTransactionRequest::has_aa_fields, including fields that
         // can select AA without an explicit calls list or nonce key.
@@ -824,11 +842,11 @@ where
                 .collect();
 
             // Writer appends outer to/value/input as the last call (compat.rs:158-163).
-            if let Some(to) = base.kind.to() {
+            if let Some(to) = base.to() {
                 aa_calls.push(TempoCall {
-                    to: TxKind::Call(*to),
-                    value: base.value,
-                    input: base.data.clone(),
+                    to: TxKind::Call(to),
+                    value: base.value(),
+                    input: base.input().clone(),
                 });
             }
 
@@ -856,139 +874,113 @@ where
             None
         };
 
-        Ok(TempoTxEnv {
+        let mut tx = TempoTxEnv {
+            caller,
             base,
             tempo_fields,
-            resolved_fee_token: None,
-            tx_hash: revm::primitives::B256::ZERO,
+            tx_hash: alloy::primitives::B256::ZERO,
             stateful_simulation_replay_id: None,
             unique_tx_identifier: Some(
                 leafage_evm_chains::tempo::tx::RPC_SIMULATION_UNIQUE_TX_IDENTIFIER,
             ),
             gas_estimation: false,
             pending_sponsor,
-        })
+        };
+        if let Some(nonce) = aa_nonce {
+            tx.set_nonce(nonce);
+        }
+        Ok(Recovered::new_unchecked(tx, caller))
     }
 
-    fn apply_pre_execution_changes<StateDB>(
+    fn apply_pre_execution_changes(
         &self,
         _header: impl alloy::consensus::BlockHeader,
-        block_env: &BlockEnv,
-        state: &mut StateDB,
-    ) -> RpcResult<()>
-    where
-        StateDB: revm::DatabaseCommit + revm::DatabaseRef + core::fmt::Debug,
-        StateDB::Error: Sync + Send + 'static,
-    {
+        evm: &mut Evm<Self>,
+    ) -> RpcResult<()> {
         use leafage_evm_chains::tempo::hardfork::TempoHardfork;
         use leafage_evm_chains::tempo::precompile::VALIDATOR_CONFIG_V2_ADDRESS;
 
         // T2: inject 0xef bytecode into ValidatorConfigV2 if not already present.
         // Writer does this in apply_pre_execution_changes at T2 activation.
         // Pipeline may not sync this code change, so we inject it on every T2+ call.
-        let ts: u64 = block_env.timestamp.saturating_to();
+        let ts: u64 = evm.block().timestamp.saturating_to();
         if TempoHardfork::for_chain(self.evm_cfg.cfg.chain_id, ts).is_t2() {
-            let info = state
-                .basic_ref(VALIDATOR_CONFIG_V2_ADDRESS)
-                .map_err(|error| database_rpc_err(error.to_string()))?
-                .unwrap_or_default();
-            if info.is_empty_code_hash() {
-                use revm::bytecode::Bytecode;
-                use revm::state::Account;
-                // Like writer's deploy_precompile_at_boundary: keep the account info
-                // and storage, install the marker and only touch the account.
-                let code = Bytecode::new_legacy(alloy::primitives::Bytes::from_static(&[0xef]));
-                let mut acc = Account::from(info);
-                acc.info.code_hash = code.hash_slow();
-                acc.info.code = Some(code);
-                acc.mark_touch();
-                let mut changes = revm::state::EvmState::default();
-                changes.insert(VALIDATOR_CONFIG_V2_ADDRESS, acc);
-                state.commit(changes);
+            let state = evm.state_mut();
+            let injected = {
+                let mut account = state
+                    .account(&VALIDATOR_CONFIG_V2_ADDRESS)
+                    .map_err(|error| database_rpc_err(error.to_string()))?;
+                let empty = account.is_empty_code_hash();
+                if empty {
+                    use evm2::bytecode::Bytecode;
+                    // Like writer's deploy_precompile_at_boundary: keep the account info
+                    // and storage, install the marker and only touch the account.
+                    let code =
+                        Bytecode::new_legacy(alloy::primitives::Bytes::from_static(&[0xef]));
+                    account.set_code(code.hash_slow(), code);
+                }
+                empty
+            };
+            if injected {
+                state.commit_transaction();
             }
+            state.clear_transaction_state();
         }
         Ok(())
     }
 
-    fn transact<StateDB: DatabaseRef + Debug>(
+    fn transact(
         &self,
-        block_env: &BlockEnv,
-        state: StateDB,
-        tx: Self::Tx,
-    ) -> Result<
-        ExecutionResult<Self::EvmHaltReason>,
-        EVMError<StateDB::Error, Self::TransactionError>,
-    >
-    where
-        StateDB::Error: Sync + Send + 'static,
-    {
-        let evm_env = EvmEnv::new(
-            self.cfg_for_call(block_env),
-            Self::block_env_for_call(block_env, &tx),
-        );
-        let ts: u64 = block_env.timestamp.saturating_to();
-        let db = Vcv2CodeInjector::new(state, self.evm_cfg.cfg.chain_id, ts);
-        let wrap_database_ref = WrapDatabaseRef(db);
+        evm: &mut Evm<Self>,
+        tx: Recovered<Tx<Self>>,
+    ) -> HandlerResult<TxResult<Self::Types>> {
         reject_pending_sponsor(&tx)?;
-        let mut evm = TempoEvm::new(evm_env, wrap_database_ref, NoOpInspector {}, false);
-        evm.transact(tx).map(|res| res.result.into())
+        let block = *evm.block();
+        evm.set_block(Self::block_env_for_call(&block, &tx));
+        let res = evm.call_tx(&tx);
+        evm.set_block(block);
+        res
     }
 
-    fn inspect_tx_commit<StateDB, R, F>(
+    fn inspect_tx_commit<R, F>(
         &self,
-        block_env: &BlockEnv,
-        state: StateDB,
+        evm: &mut Evm<Self>,
         inspector_cfg: TracingInspectorConfig,
         inspector_collect: F,
-        tx: Self::Tx,
-    ) -> Result<
-        (ExecutionResult<Self::EvmHaltReason>, R),
-        EVMError<StateDB::Error, Self::TransactionError>,
-    >
+        tx: Recovered<Tx<Self>>,
+    ) -> HandlerResult<(TxResult<Self::Types>, R)>
     where
-        StateDB: DatabaseCommit + DatabaseRef + Debug,
-        StateDB::Error: Sync + Send + 'static,
         F: FnOnce(TracingInspector) -> R,
     {
-        let evm_env = EvmEnv::new(
-            self.cfg_for_call(block_env),
-            Self::block_env_for_call(block_env, &tx),
-        );
-        let ts: u64 = block_env.timestamp.saturating_to();
-        let db = Vcv2CodeInjector::new(state, self.evm_cfg.cfg.chain_id, ts);
-        let wrap_database_ref = WrapDatabaseRef(db);
         let mut inspector = TracingInspector::new(inspector_cfg);
         let is_aa = tx.tempo_fields.is_some();
-        let caller = tx.base.caller;
+        let caller = tx.caller;
         reject_pending_sponsor(&tx)?;
-        let (res, registration_logs) = {
-            let mut evm = TempoEvm::new(evm_env, wrap_database_ref, &mut inspector, true);
-            let res = evm.inspect_tx_commit(tx)?;
-            (res, evm.registration_logs().to_vec())
-        };
-        prepend_root_logs(inspector.traces_mut(), registration_logs);
+        let block = *evm.block();
+        evm.set_block(Self::block_env_for_call(&block, &tx));
+        let res = evm
+            .transact_with_inspector(&tx, &mut inspector)
+            .map(|executed| executed.commit());
+        evm.set_block(block);
+        let res = res?;
+        prepend_root_logs(
+            inspector.traces_mut(),
+            evm.ext().registration_logs.clone(),
+        );
         if is_aa {
             // AA subcalls start below the batch checkpoint, leaving a synthetic
             // inspector root whose caller is not initialized by a call hook.
             inspector.set_transaction_caller(caller);
         }
-        Ok((res.into(), inspector_collect(inspector)))
+        Ok((res, inspector_collect(inspector)))
     }
-
 }
 
 impl<DB> GasFeeHandler for TempoApiImpl<DB>
 where
     DB: Sync + Send + 'static,
 {
-
-    type Tx = TempoTxEnv;
-
-    fn consensus_tx_gas_limit_cap(
-        &self,
-        _spec: revm::primitives::hardfork::SpecId,
-        block_env: &BlockEnv,
-    ) -> u64 {
+    fn consensus_tx_gas_limit_cap(&self, _spec: Spec<Self>, block_env: &BlockEnvExt) -> u64 {
         TempoHardfork::for_chain(
             self.evm_cfg.cfg.chain_id,
             block_env.timestamp.saturating_to(),
@@ -999,17 +991,12 @@ where
     }
 
     /// The sponsor access reserved by a T14 estimate, added to the final result.
-    fn estimate_l1_overhead<StateDB>(
+    fn estimate_l1_overhead(
         &self,
         _block: &BlockInfo,
-        _block_env: &BlockEnv,
-        tx: Self::Tx,
-        _state: &StateDB,
-    ) -> u64
-    where
-        StateDB: DatabaseRef + Debug,
-        StateDB::Error: Sync + Send + 'static,
-    {
+        tx: Recovered<Tx<Self>>,
+        _evm: &mut Evm<Self>,
+    ) -> u64 {
         tx.pending_sponsor.map_or(0, |_| SPONSOR_ACCESS_GAS)
     }
 
@@ -1017,25 +1004,25 @@ where
         Some(leafage_evm_chains::tempo::VIRTUAL_BALANCE)
     }
 
-    fn gas_allowance<StateDB: DatabaseRef>(
+    fn gas_allowance(
         &self,
         _request: &CallRequest,
-        tx: &Self::Tx,
-        db: &StateDB,
-        block_env: &BlockEnv,
+        tx: &Recovered<Tx<Self>>,
+        evm: &mut Evm<Self>,
     ) -> RpcResult<u64> {
         let payer = tx
             .tempo_fields
             .as_ref()
             .and_then(|fields| fields.fee_payer)
-            .unwrap_or(tx.caller());
+            .unwrap_or(tx.caller);
+        let timestamp = evm.block().timestamp.saturating_to::<u64>();
         Ok(
             leafage_evm_chains::tempo::precompile::tempo_caller_gas_allowance(
-                db,
+                &mut *evm,
                 tx,
                 payer,
-                tx.gas_price(),
-                block_env.timestamp.saturating_to::<u64>(),
+                tx.max_fee_per_gas(),
+                timestamp,
                 self.evm_cfg.cfg.chain_id,
             )
             .unwrap_or(u64::MAX),
@@ -1045,7 +1032,7 @@ where
 
 impl TxSetter for TempoTxEnv {
     fn set_gas_limit(&mut self, gas_limit: u64) {
-        self.base.gas_limit = gas_limit;
+        TempoTxEnv::set_gas_limit(self, gas_limit);
     }
 
     fn set_gas_estimation(&mut self) {
@@ -1055,7 +1042,7 @@ impl TxSetter for TempoTxEnv {
             .pending_sponsor
             .is_some_and(|sponsor| sponsor.explicit_gas)
         {
-            self.base.gas_limit = self.base.gas_limit.saturating_sub(SPONSOR_ACCESS_GAS);
+            TempoTxEnv::set_gas_limit(self, self.gas_limit().saturating_sub(SPONSOR_ACCESS_GAS));
         }
     }
 

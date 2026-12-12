@@ -176,6 +176,16 @@ impl From<TempoHardfork> for evm2::SpecId {
     }
 }
 
+/// The node still builds every chain's settings as a revm `CfgEnv`, whose spec
+/// must convert to a revm spec.
+///
+/// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+impl From<TempoHardfork> for revm::primitives::hardfork::SpecId {
+    fn from(_: TempoHardfork) -> Self {
+        Self::OSAKA
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
