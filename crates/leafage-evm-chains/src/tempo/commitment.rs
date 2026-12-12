@@ -2,13 +2,14 @@
 //!
 //! Natively the commitment is an account field. Here it is journaled storage of the
 //! ConfigurableAccount precompile, one slot per account, so frame reverts, failed
-//! batches, committed simulations and discarded calls follow the revm journal.
+//! batches, committed simulations and discarded calls follow the evm2 state journal.
 //!
 //! The writer stores each commitment under `(NAMESPACE, keccak256(account))`. A
 //! storage miss for a slot read here is resolved by [`projected_key`] in the state
 //! layer below the EVM cache.
 use alloy::primitives::{b256, keccak256, Address, B256, U256};
-use alloy_evm::{EvmInternals, EvmInternalsError};
+use evm2::{DatabaseError, LoadError};
+use evm2::{Evm, EvmTypes};
 use std::cell::Cell;
 use tempo_contracts::precompiles::CONFIGURABLE_ACCOUNT_ADDRESS as ADDRESS;
 
@@ -31,39 +32,56 @@ pub fn slot(account: Address) -> U256 {
     U256::from_be_slice(account.as_slice())
 }
 
-pub fn read(internals: &mut EvmInternals<'_>, account: Address) -> Result<B256, EvmInternalsError> {
-    access(internals, account, |internals| {
-        Ok(internals.sload(ADDRESS, slot(account))?.data.into())
+pub fn read<T: EvmTypes>(evm: &mut Evm<'_, T>, account: Address) -> Result<B256, DatabaseError> {
+    access(evm, account, |evm| {
+        let mut precompile = evm.state_mut().account(&ADDRESS)?;
+        let (slot, _) = precompile
+            .storage()
+            .into_slot_with_skip_and_warm(slot(account), false)
+            .map_err(load_error)?;
+        Ok(slot.current().into())
     })
 }
 
-pub fn write(
-    internals: &mut EvmInternals<'_>,
+pub fn write<T: EvmTypes>(
+    evm: &mut Evm<'_, T>,
     account: Address,
     value: B256,
-) -> Result<(), EvmInternalsError> {
-    access(internals, account, |internals| {
+) -> Result<(), DatabaseError> {
+    access(evm, account, |evm| {
+        let mut precompile = evm.state_mut().account(&ADDRESS)?;
         // A touched account is committed with its storage.
-        internals.touch_account(ADDRESS)?;
-        internals.sstore(ADDRESS, slot(account), value.into())?;
+        precompile.touch();
+        let (mut slot, _) = precompile
+            .storage()
+            .into_slot_with_skip_and_warm(slot(account), false)
+            .map_err(load_error)?;
+        slot.write(value.into());
         Ok(())
     })
 }
 
+fn load_error(error: LoadError) -> DatabaseError {
+    match error {
+        LoadError::Database(error) => error,
+        LoadError::ColdLoadSkipped => unreachable!("cold-load skipping is disabled"),
+    }
+}
+
 /// Runs `f` with `account`'s slot loadable. Natively the commitment is an account
 /// field, so the access leaves the precompile account cold if it was.
-fn access<T>(
-    internals: &mut EvmInternals<'_>,
+fn access<T: EvmTypes, R>(
+    evm: &mut Evm<'_, T>,
     account: Address,
-    f: impl FnOnce(&mut EvmInternals<'_>) -> Result<T, EvmInternalsError>,
-) -> Result<T, EvmInternalsError> {
-    let was_cold = internals.load_account_mut(ADDRESS)?.is_cold;
+    f: impl FnOnce(&mut Evm<'_, T>) -> Result<R, DatabaseError>,
+) -> Result<R, DatabaseError> {
+    let was_cold = !evm.state_mut().account(&ADDRESS)?.is_warm();
     let result = {
         let _loading = Loading::new(account);
-        f(internals)
+        f(evm)
     };
     if was_cold {
-        internals.load_account_mut(ADDRESS)?.data.unsafe_mark_cold();
+        evm.state_mut().set_account_warm(&ADDRESS, false);
     }
     result
 }

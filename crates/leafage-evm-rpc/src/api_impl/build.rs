@@ -2,7 +2,6 @@ use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
 use super::mainnet::trace::EthPipeline;
-use super::tempo::api::TempoEvmCustomConfig;
 use super::token_collector::TokenCollector;
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
@@ -466,38 +465,15 @@ where
             MultiChainCfgEnv::Hemi(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
-            MultiChainCfgEnv::Tempo(env) => {
-                // Tempo: set virtual balance placeholder (no native token).
-                // Writer returns this for all eth_getBalance calls.
-                let mut api_impl = ApiImpl::new(
-                    super::tempo::storage::TempoStorage(self.db),
-                    env,
-                    Some(TempoEvmCustomConfig),
-                    self.ovm_address.clone(),
-                    self.historical_client.clone(),
-                    self.historical_height,
-                    is_archive,
-                    normalize_state_key,
-                    version.clone(),
-                    estimate_gas_buffer,
-                    self.token_collector.clone(),
-                    exec_limiter.clone(),
-                    state_read_limiter.clone(),
-                );
-                api_impl.evm_cfg.zksync = self.cfg.is_zksync();
-                api_impl.upstream_client = self.upstream_client.clone();
-                api_impl.forward_simulate = self.forward_simulate;
-                api_impl.forward_estimategas = self.forward_estimategas;
-                api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
-                api_impl.rpc_block_zero = self.rpc_block_zero;
-                let api = Api::new(api_impl);
-                warmup_api(
-                    &api,
-                    self.replay_blocks.take(),
-                    self.warmup_erc20_addresses.take(),
-                )
-                .await;
-                register_api(&mut rpc_module, api)?;
+            // Served by the evm2 entry, see `runs_on_evm2`.
+            MultiChainCfgEnv::Tempo(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "chain {} is not served by the revm entry",
+                        self.cfg.chain_id()
+                    ),
+                ));
             }
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)

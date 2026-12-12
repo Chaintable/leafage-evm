@@ -2,15 +2,31 @@
 
 use std::collections::HashMap;
 
-use alloy::primitives::{Address, LogData, B256, U256};
-use revm::context_interface::cfg::{gas_params::GasId, GasParams};
-use revm::interpreter::{SStoreResult, StateLoad};
-use revm::state::{AccountInfo, Bytecode};
+use alloy::primitives::{Address, Bytes, LogData, B256, U256};
+use evm2::bytecode::Bytecode;
+use evm2::evm::{SLoad, SStore};
+use evm2::precompiles::{PrecompileError, PrecompileResult};
+use evm2::version::{GasId, GasParams};
+use evm2::AccountInfo;
 
 use super::error::{Result, TempoPrecompileError};
-use super::storage::{JournalCheckpoint, PrecompileStorageProvider};
+use super::storage::{PrecompileStorageProvider, StateCheckpoint};
 use super::storage_credits::{account_storage_write, AccountingError, StorageCreditsBackend};
 use crate::tempo::hardfork::TempoHardfork;
+
+/// Returns whether a precompile call reverted.
+pub(crate) fn is_revert(result: &PrecompileResult) -> bool {
+    matches!(result, Err(PrecompileError::Revert(_)))
+}
+
+/// Returns the output of a successful or reverted precompile call.
+pub(crate) fn output_bytes(result: &PrecompileResult) -> Bytes {
+    match result {
+        Ok(output) => Bytes::copy_from_slice(output.bytes()),
+        Err(PrecompileError::Revert(bytes)) => bytes.clone(),
+        Err(error) => panic!("expected success or revert, got {error:?}"),
+    }
+}
 
 #[derive(Clone)]
 struct Snapshot {
@@ -37,10 +53,22 @@ pub(crate) struct TestStorageProvider {
     gas_limit: u64,
     gas_remaining: u64,
     gas_refunded: i64,
+    gas_params: GasParams,
     tip1060_storage_credits_enabled: bool,
     tip1060_storage_credit_minting_enabled: bool,
     sload_count: u64,
     sstore_count: u64,
+}
+
+/// OSAKA gas parameters with the T7 storage-credit SSTORE overrides.
+fn test_gas_params(spec: TempoHardfork) -> GasParams {
+    let mut params = evm2::Version::new(evm2::SpecId::OSAKA).gas_params;
+    if spec.is_t7() {
+        params[GasId::SstoreSetWithoutLoadCost] = 5_000;
+        params[GasId::SstoreSetRefund] = 5_000;
+        params[GasId::SstoreClearingSlotRefund] = 0;
+    }
+    params
 }
 
 impl TestStorageProvider {
@@ -61,6 +89,7 @@ impl TestStorageProvider {
             gas_limit: u64::MAX,
             gas_remaining: u64::MAX,
             gas_refunded: 0,
+            gas_params: test_gas_params(spec),
             tip1060_storage_credits_enabled: spec.is_t7(),
             tip1060_storage_credit_minting_enabled: true,
             sload_count: 0,
@@ -118,6 +147,7 @@ impl TestStorageProvider {
 
     pub(crate) fn set_spec(&mut self, spec: TempoHardfork) {
         self.spec = spec;
+        self.gas_params = test_gas_params(spec);
         self.tip1060_storage_credits_enabled = spec.is_t7();
     }
 
@@ -191,13 +221,12 @@ impl PrecompileStorageProvider for TestStorageProvider {
         let present_value = self.storage(address, key);
         self.storage.insert((address, key), value);
         if self.tip1060_storage_credits_enabled {
-            let result = StateLoad {
-                data: SStoreResult {
-                    original_value: present_value,
-                    present_value,
-                    new_value: value,
-                },
+            let result = SStore {
+                original_value: present_value,
+                present_value,
+                new_value: value,
                 is_cold: false,
+                _non_exhaustive: (),
             };
             account_storage_write(self, address, Some(key), &result).map_err(|error| match error {
                 AccountingError::OutOfGas => TempoPrecompileError::OutOfGas,
@@ -255,7 +284,7 @@ impl PrecompileStorageProvider for TestStorageProvider {
         self.tip1060_storage_credit_minting_enabled = enabled;
     }
 
-    fn checkpoint(&mut self) -> JournalCheckpoint {
+    fn checkpoint(&mut self) -> StateCheckpoint {
         let journal_i = self.snapshots.len();
         self.snapshots.push(Snapshot {
             storage: self.storage.clone(),
@@ -263,20 +292,16 @@ impl PrecompileStorageProvider for TestStorageProvider {
             accounts: self.accounts.clone(),
             events: self.events.clone(),
         });
-        JournalCheckpoint {
-            log_i: 0,
-            journal_i,
-            selfdestructed_i: 0,
-        }
+        StateCheckpoint::new(journal_i, 0)
     }
 
-    fn checkpoint_commit(&mut self, checkpoint: JournalCheckpoint) {
-        assert_eq!(checkpoint.journal_i, self.snapshots.len() - 1);
+    fn checkpoint_commit(&mut self, checkpoint: StateCheckpoint) {
+        assert_eq!(checkpoint.journal_len(), self.snapshots.len() - 1);
         self.snapshots.pop();
     }
 
-    fn checkpoint_revert(&mut self, checkpoint: JournalCheckpoint) {
-        assert_eq!(checkpoint.journal_i, self.snapshots.len() - 1);
+    fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint) {
+        assert_eq!(checkpoint.journal_len(), self.snapshots.len() - 1);
         let snapshot = self.snapshots.pop().expect("checkpoint snapshot exists");
         self.storage = snapshot.storage;
         self.transient = snapshot.transient;
@@ -286,16 +311,8 @@ impl PrecompileStorageProvider for TestStorageProvider {
 }
 
 impl StorageCreditsBackend for TestStorageProvider {
-    fn gas_params(&self) -> GasParams {
-        let mut params = GasParams::new_spec(revm::primitives::hardfork::SpecId::OSAKA);
-        if self.spec.is_t7() {
-            params.override_gas([
-                (GasId::sstore_set_without_load_cost(), 5_000),
-                (GasId::sstore_set_refund(), 5_000),
-                (GasId::sstore_clearing_slot_refund(), 0),
-            ]);
-        }
-        params
+    fn gas_params(&self) -> &GasParams {
+        &self.gas_params
     }
 
     fn remaining_gas(&self) -> u64 {
@@ -315,10 +332,11 @@ impl StorageCreditsBackend for TestStorageProvider {
         address: Address,
         key: U256,
         _skip_cold: bool,
-    ) -> core::result::Result<StateLoad<U256>, AccountingError> {
-        Ok(StateLoad {
-            data: self.storage(address, key),
+    ) -> core::result::Result<SLoad, AccountingError> {
+        Ok(SLoad {
+            value: self.storage(address, key),
             is_cold: false,
+            _non_exhaustive: (),
         })
     }
 
@@ -327,16 +345,15 @@ impl StorageCreditsBackend for TestStorageProvider {
         address: Address,
         key: U256,
         value: U256,
-    ) -> core::result::Result<StateLoad<SStoreResult>, AccountingError> {
+    ) -> core::result::Result<SStore, AccountingError> {
         let present_value = self.storage(address, key);
         self.storage.insert((address, key), value);
-        Ok(StateLoad {
-            data: SStoreResult {
-                original_value: present_value,
-                present_value,
-                new_value: value,
-            },
+        Ok(SStore {
+            original_value: present_value,
+            present_value,
+            new_value: value,
             is_cold: false,
+            _non_exhaustive: (),
         })
     }
 

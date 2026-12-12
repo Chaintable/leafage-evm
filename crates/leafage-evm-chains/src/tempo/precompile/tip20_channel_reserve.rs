@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use alloy::primitives::{aliases::U96, keccak256, Address, Bytes, B256, U256};
 use alloy::sol_types::{SolCall, SolError, SolInterface, SolValue};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 
 use super::address_registry::AddressRegistry;
 use super::error::{Result, TempoPrecompileError};
@@ -158,7 +158,7 @@ impl TIP20ChannelReserve {
     pub fn initialize(&mut self) -> Result<()> {
         self.storage.set_code(
             self.address,
-            revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef])),
+            evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef])),
         )
     }
 
@@ -802,11 +802,10 @@ impl Precompile for TIP20ChannelReserve {
                 .get(..4)
                 .and_then(|s| s.try_into().ok())
                 .unwrap_or([0; 4]);
-            return unknown_selector(selector, 0);
+            return unknown_selector(selector);
         }
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         let spec = self.storage.spec();
@@ -913,6 +912,7 @@ mod tests {
     use alloy::primitives::address;
 
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::test_utils::TestStorageProvider;
     use crate::tempo::precompile::tip20::{IRolesAuth, ISSUER_ROLE};
@@ -1030,9 +1030,8 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T4);
         let output = StorageCtx::enter(&mut provider, || {
             TIP20ChannelReserve::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
     }
 
     #[test]
@@ -1214,11 +1213,10 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T6);
         let output = StorageCtx::enter(&mut provider, || {
             TIP20ChannelReserve::new().call(&calldata, Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
         assert_eq!(
-            output.bytes.as_ref(),
+            output_bytes(&output).as_ref(),
             super::super::UnknownFunctionSelector {
                 selector: selector.into(),
             }

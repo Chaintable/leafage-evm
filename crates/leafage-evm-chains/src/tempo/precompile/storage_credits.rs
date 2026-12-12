@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, U256};
 use alloy::sol_types::{SolError, SolInterface};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
-use revm::{
-    context_interface::cfg::GasParams,
-    interpreter::{Gas, Host, SStoreResult, StateLoad},
+use evm2::{
+    evm::{SLoad, SStore},
+    precompiles::{PrecompileHalt, PrecompileResult},
+    version::{GasId, GasParams},
 };
 
 use super::error::{Result, TempoPrecompileError};
@@ -89,7 +89,7 @@ pub(crate) enum AccountingError {
 
 /// Minimal state and gas interface shared by opcode and precompile SSTORE paths.
 pub(crate) trait StorageCreditsBackend {
-    fn gas_params(&self) -> GasParams;
+    fn gas_params(&self) -> &GasParams;
     fn remaining_gas(&self) -> u64;
     fn charge_gas(&mut self, gas: u64) -> core::result::Result<(), AccountingError>;
     fn sload_raw(
@@ -97,13 +97,13 @@ pub(crate) trait StorageCreditsBackend {
         address: Address,
         key: U256,
         skip_cold: bool,
-    ) -> core::result::Result<StateLoad<U256>, AccountingError>;
+    ) -> core::result::Result<SLoad, AccountingError>;
     fn sstore_raw(
         &mut self,
         address: Address,
         key: U256,
         value: U256,
-    ) -> core::result::Result<StateLoad<SStoreResult>, AccountingError>;
+    ) -> core::result::Result<SStore, AccountingError>;
     fn tload_raw(&mut self, address: Address, key: U256) -> U256;
     fn tstore_raw(&mut self, address: Address, key: U256, value: U256);
 
@@ -123,25 +123,28 @@ pub(crate) fn account_storage_write<B: StorageCreditsBackend>(
     backend: &mut B,
     owner: Address,
     key: Option<U256>,
-    state_load: &StateLoad<SStoreResult>,
+    state_load: &SStore,
 ) -> core::result::Result<(), AccountingError> {
-    let present_zero = state_load.data.present_value.is_zero();
-    let new_zero = state_load.data.new_value.is_zero();
+    let present_zero = state_load.present_is_zero();
+    let new_zero = state_load.new_is_zero();
     if present_zero == new_zero || owner == STORAGE_CREDITS_ADDRESS {
         return Ok(());
     }
 
-    let gas_params = backend.gas_params();
-    backend.charge_gas(gas_params.warm_storage_read_cost())?;
+    let warm_read_cost = backend.gas_params().get(GasId::WarmStorageReadCost);
+    let additional_cold_cost = backend.gas_params().get(GasId::ColdStorageAdditionalCost);
+    let reset_cost = backend
+        .gas_params()
+        .get(GasId::SstoreResetWithoutColdLoadCost);
+    backend.charge_gas(warm_read_cost)?;
 
     let account_slot = StorageCredits::slot(owner);
-    let additional_cold_cost = gas_params.cold_storage_additional_cost();
     let skip_cold = backend.remaining_gas() < additional_cold_cost;
     let credit_load = backend.sload_raw(STORAGE_CREDITS_ADDRESS, account_slot, skip_cold)?;
     if credit_load.is_cold {
         backend.charge_gas(additional_cold_cost)?;
     }
-    let mut credit = u64::try_from(credit_load.data).map_err(|_| AccountingError::Fatal)?;
+    let mut credit = u64::try_from(credit_load.value).map_err(|_| AccountingError::Fatal)?;
 
     let mut balance_changed = false;
     if !present_zero && new_zero {
@@ -188,88 +191,12 @@ pub(crate) fn account_storage_write<B: StorageCreditsBackend>(
     if balance_changed {
         let credit_store =
             backend.sstore_raw(STORAGE_CREDITS_ADDRESS, account_slot, U256::from(credit))?;
-        if credit_store.data.new_values_changes_present()
-            && credit_store.data.is_original_eq_present()
-        {
-            backend.charge_gas(gas_params.sstore_reset_without_cold_load_cost())?;
+        if !credit_store.is_noop() && credit_store.is_clean() {
+            backend.charge_gas(reset_cost)?;
         }
     }
 
     Ok(())
-}
-
-struct OpcodeStorageCreditsBackend<'a, H> {
-    host: &'a mut H,
-    gas: &'a mut Gas,
-}
-
-impl<H: Host> StorageCreditsBackend for OpcodeStorageCreditsBackend<'_, H> {
-    fn gas_params(&self) -> GasParams {
-        self.host.gas_params().clone()
-    }
-
-    fn remaining_gas(&self) -> u64 {
-        self.gas.remaining()
-    }
-
-    fn charge_gas(&mut self, gas: u64) -> core::result::Result<(), AccountingError> {
-        self.gas
-            .record_regular_cost(gas)
-            .then_some(())
-            .ok_or(AccountingError::OutOfGas)
-    }
-
-    fn sload_raw(
-        &mut self,
-        address: Address,
-        key: U256,
-        skip_cold: bool,
-    ) -> core::result::Result<StateLoad<U256>, AccountingError> {
-        self.host
-            .load_account_info_skip_cold_load(address, false, false)
-            .map_err(|_| AccountingError::Fatal)?;
-        self.host
-            .sload_skip_cold_load(address, key, skip_cold)
-            .map_err(|error| match error {
-                revm::context_interface::host::LoadError::ColdLoadSkipped => {
-                    AccountingError::OutOfGas
-                }
-                revm::context_interface::host::LoadError::DBError => AccountingError::Fatal,
-            })
-    }
-
-    fn sstore_raw(
-        &mut self,
-        address: Address,
-        key: U256,
-        value: U256,
-    ) -> core::result::Result<StateLoad<SStoreResult>, AccountingError> {
-        self.host
-            .sstore_skip_cold_load(address, key, value, false)
-            .map_err(|_| AccountingError::Fatal)
-    }
-
-    fn tload_raw(&mut self, address: Address, key: U256) -> U256 {
-        self.host.tload(address, key)
-    }
-
-    fn tstore_raw(&mut self, address: Address, key: U256, value: U256) {
-        self.host.tstore(address, key, value);
-    }
-}
-
-pub(crate) fn account_opcode_storage_write<H: Host>(
-    host: &mut H,
-    gas: &mut Gas,
-    owner: Address,
-    state_load: &StateLoad<SStoreResult>,
-) -> core::result::Result<(), AccountingError> {
-    account_storage_write(
-        &mut OpcodeStorageCreditsBackend { host, gas },
-        owner,
-        None,
-        state_load,
-    )
 }
 
 impl TryFrom<U256> for TransientState {
@@ -477,12 +404,11 @@ impl Precompile for StorageCredits {
                 .get(..4)
                 .and_then(|bytes| bytes.try_into().ok())
                 .unwrap_or([0; 4]);
-            return unknown_selector(selector, 0);
+            return unknown_selector(selector);
         }
 
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         dispatch_call(
@@ -522,6 +448,7 @@ impl Precompile for StorageCredits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use alloy::primitives::FixedBytes;
     use alloy::sol_types::{SolCall, SolError};
 
@@ -568,9 +495,8 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T6);
         let output = StorageCtx::enter(&mut provider, || {
             StorageCredits::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
     }
 
     #[test]
@@ -584,11 +510,10 @@ mod tests {
             let mut provider = TestStorageProvider::new(TempoHardfork::T7);
             let output = StorageCtx::enter(&mut provider, || {
                 StorageCredits::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
+            });
 
-            assert!(output.status.is_revert());
-            let error = UnknownFunctionSelector::abi_decode(&output.bytes).unwrap();
+            assert!(is_revert(&output));
+            let error = UnknownFunctionSelector::abi_decode(&output_bytes(&output)).unwrap();
             assert_eq!(error.selector, FixedBytes::new(selector));
         }
     }
@@ -601,10 +526,9 @@ mod tests {
                 &IStorageCredits::balanceOfCall::SELECTOR,
                 Address::ZERO,
             )
-        })
-        .unwrap();
+        });
 
-        assert!(output.status.is_revert());
-        assert!(output.bytes.is_empty());
+        assert!(is_revert(&output));
+        assert!(output_bytes(&output).is_empty());
     }
 }

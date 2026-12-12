@@ -5,15 +5,16 @@
 //! [`EvmStorageRead`] so a storage miss for one of those slots reads the row the
 //! writer projected for the account at the selected block. A missing row reads as
 //! zero, as for any storage slot. Other reads pass through unchanged.
+use evm2::{bytecode::Bytecode, AccountInfo};
 use leafage_evm_chains::tempo::commitment;
-use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
-use leafage_evm_types::{AccountInfo, BlockId, BlockInfo, BlockStorageDiff, Bytecode, H256, U256};
+use leafage_evm_storage::{BlockContext, BlockIndex, Evm2State, EvmStorageRead, StateDB};
+use leafage_evm_types::{BlockId, BlockInfo, BlockStorageDiff, H256, U256};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TempoStorage<T>(pub T);
 
-impl<T: EvmStorageRead> EvmStorageRead for TempoStorage<T> {
+impl<T: EvmStorageRead<Evm2State>> EvmStorageRead<Evm2State> for TempoStorage<T> {
     type Error = T::Error;
     type StateDB = TempoStateDB<T::StateDB>;
 
@@ -40,7 +41,7 @@ impl<T: BlockIndex> BlockIndex for TempoStorage<T> {
 #[derive(Clone, Debug)]
 pub(crate) struct TempoStateDB<S>(S);
 
-impl<S: StateDB> StateDB for TempoStateDB<S> {
+impl<S: StateDB<Evm2State>> StateDB<Evm2State> for TempoStateDB<S> {
     type Error = S::Error;
 
     fn basic(&self, address: H256) -> Result<Option<AccountInfo>, Self::Error> {

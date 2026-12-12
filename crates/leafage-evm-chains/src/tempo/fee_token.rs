@@ -50,7 +50,7 @@ impl FeeTokenCandidates {
     pub(crate) fn from_tx(tx: &TempoTxEnv, fee_payer: Address, spec: TempoHardfork) -> Self {
         let explicit = tx.fee_token();
 
-        let preference_update = if !tx.is_aa() && fee_payer == tx.base.caller {
+        let preference_update = if !tx.is_aa() && fee_payer == tx.caller {
             tx.calls().next().and_then(|(kind, input)| {
                 (kind.to() == Some(&TIP_FEE_MANAGER_ADDRESS))
                     .then(|| IFeeManager::setUserTokenCall::abi_decode(input).ok())
@@ -66,7 +66,7 @@ impl FeeTokenCandidates {
             .next()
             .and_then(|(kind, _)| kind.to().copied())
             .filter(|target| {
-                (!tx.is_aa() || fee_payer == tx.base.caller)
+                (!tx.is_aa() || fee_payer == tx.caller)
                     && tx.calls().all(|(kind, input)| {
                         kind.to() == Some(target) && is_tip20_fee_inference_call(spec, input)
                     })
@@ -238,22 +238,19 @@ mod tests {
 
     fn base_tx(caller: Address, to: Address, input: Bytes) -> TempoTxEnv {
         TempoTxEnv {
-            base: revm::context::TxEnv {
-                caller,
-                kind: TxKind::Call(to),
-                data: input,
+            caller,
+            base: evm2::ethereum::TxEnvelope::Legacy(alloy::consensus::TxLegacy {
+                to: TxKind::Call(to),
+                input,
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         }
     }
 
     fn aa_tx(caller: Address, calls: Vec<TempoCall>) -> TempoTxEnv {
         TempoTxEnv {
-            base: revm::context::TxEnv {
-                caller,
-                ..Default::default()
-            },
+            caller,
             tempo_fields: Some(TempoTxFields {
                 aa_calls: calls,
                 ..Default::default()

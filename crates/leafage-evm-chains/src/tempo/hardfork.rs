@@ -167,11 +167,21 @@ impl TryFrom<OfficialHardfork> for TempoHardfork {
     }
 }
 
-impl From<TempoHardfork> for revm::primitives::hardfork::SpecId {
+impl From<TempoHardfork> for evm2::SpecId {
     fn from(_: TempoHardfork) -> Self {
         // Tempo keeps Osaka EVM semantics for every Tempo hardfork. The
         // Ethereum built-in precompile set is selected independently in
-        // TempoEvm::new: Prague before T1C, Osaka from T1C onward.
+        // TempoPrecompiles: Prague before T1C, Osaka from T1C onward.
+        Self::OSAKA
+    }
+}
+
+/// The node still builds every chain's settings as a revm `CfgEnv`, whose spec
+/// must convert to a revm spec.
+///
+/// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+impl From<TempoHardfork> for revm::primitives::hardfork::SpecId {
+    fn from(_: TempoHardfork) -> Self {
         Self::OSAKA
     }
 }
@@ -537,7 +547,7 @@ mod tests {
 
     #[test]
     fn every_tempo_hardfork_uses_osaka_evm_spec() {
-        use revm::primitives::hardfork::SpecId;
+        use evm2::SpecId;
 
         for hardfork in [
             TempoHardfork::Genesis,

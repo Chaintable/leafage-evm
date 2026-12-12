@@ -1,12 +1,10 @@
 pub mod configurable;
 pub use tempo_primitives::transaction::ConfigurableAccountSignature as QuorumSignature;
 
-use alloy::primitives::keccak256;
-use revm::{
-    context::TxEnv,
-    context_interface::transaction::Transaction,
-    primitives::{Address, Bytes, TxKind, B256, U256},
-};
+use alloy::consensus::{Transaction, TxLegacy};
+use alloy::eips::{eip2718::Typed2718, eip2930::AccessList, eip7702::SignedAuthorization};
+use alloy::primitives::{keccak256, Address, Bytes, ChainId, TxKind, B256, U256};
+use evm2::ethereum::TxEnvelope;
 
 use crate::tempo::fee_payer::{SignedKeyAuthorization, TempoSignedAuthorization};
 
@@ -154,20 +152,21 @@ pub struct TempoTxFields {
     pub valid_before: Option<u64>,
 }
 
-/// Tempo transaction environment wrapping the standard [`TxEnv`].
+/// Tempo AA transaction type.
+pub const TEMPO_TX_TYPE_ID: u8 = 0x76;
+
+/// Tempo transaction environment wrapping a standard Ethereum envelope.
 ///
 /// For non-batch transactions `tempo_fields` is `None` and all behaviour
-/// is identical to a plain `TxEnv`.
-#[derive(Clone, Debug, Default)]
+/// is identical to the plain envelope. For AA transactions `base` holds the
+/// envelope fields (chain id, nonce, gas, fees, access list) and the outer call.
+#[derive(Clone, Debug)]
 pub struct TempoTxEnv {
-    pub base: TxEnv,
+    /// Transaction sender.
+    pub caller: Address,
+    pub base: TxEnvelope,
     /// Present only for type-0x76 batch transactions.
     pub tempo_fields: Option<TempoTxFields>,
-    /// Fee token resolved from the transaction and pre-state before execution.
-    ///
-    /// This is populated during pre-execution so TIP-1060 accounting uses the
-    /// same token even if an earlier AA call mutates FeeManager storage.
-    pub resolved_fee_token: Option<Address>,
     /// Transaction hash used by pre-T1B expiring nonce replay protection.
     pub tx_hash: B256,
     /// Sender-scoped transaction identifier used by ChannelReserve.open().
@@ -181,6 +180,26 @@ pub struct TempoTxEnv {
     /// A T14 request carrying the all-zero `feePayerSignature` of a sponsor not chosen
     /// yet. Only gas estimation accepts it.
     pub pending_sponsor: Option<PendingSponsor>,
+}
+
+impl Default for TempoTxEnv {
+    fn default() -> Self {
+        Self {
+            caller: Address::ZERO,
+            base: TxEnvelope::Legacy(TxLegacy {
+                // Calls the zero address with the EIP-7825 cap, like a default revm TxEnv.
+                to: TxKind::Call(Address::ZERO),
+                gas_limit: 1 << 24,
+                ..Default::default()
+            }),
+            tempo_fields: None,
+            tx_hash: B256::ZERO,
+            unique_tx_identifier: None,
+            stateful_simulation_replay_id: None,
+            gas_estimation: false,
+            pending_sponsor: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -217,6 +236,43 @@ impl TempoTxEnv {
         aa_calls.chain(base_call)
     }
 
+    /// The EIP-7702 authorizations of a standard transaction.
+    pub(crate) fn authorizations(&self) -> &[SignedAuthorization] {
+        self.base.authorization_list().unwrap_or_default()
+    }
+
+    /// The access list, empty for a legacy transaction.
+    pub(crate) fn access_list_or_empty(&self) -> &AccessList {
+        static EMPTY: AccessList = AccessList(Vec::new());
+        self.base.access_list().unwrap_or(&EMPTY)
+    }
+
+    /// Sets the gas limit of the envelope.
+    pub fn set_gas_limit(&mut self, gas_limit: u64) {
+        match &mut self.base {
+            TxEnvelope::Legacy(tx) => tx.gas_limit = gas_limit,
+            TxEnvelope::Eip2930(tx) => tx.gas_limit = gas_limit,
+            TxEnvelope::Eip1559(tx) => tx.gas_limit = gas_limit,
+            TxEnvelope::Eip4844(tx) => {
+                AsMut::<alloy::consensus::TxEip4844>::as_mut(tx).gas_limit = gas_limit
+            }
+            TxEnvelope::Eip7702(tx) => tx.gas_limit = gas_limit,
+        }
+    }
+
+    /// Sets the nonce of the envelope.
+    pub fn set_nonce(&mut self, nonce: u64) {
+        match &mut self.base {
+            TxEnvelope::Legacy(tx) => tx.nonce = nonce,
+            TxEnvelope::Eip2930(tx) => tx.nonce = nonce,
+            TxEnvelope::Eip1559(tx) => tx.nonce = nonce,
+            TxEnvelope::Eip4844(tx) => {
+                AsMut::<alloy::consensus::TxEip4844>::as_mut(tx).nonce = nonce
+            }
+            TxEnvelope::Eip7702(tx) => tx.nonce = nonce,
+        }
+    }
+
     /// Assigns a deterministic per-entry identifier for a stateful RPC batch.
     ///
     /// Stateful batches must distinguish nonce replay entries because their
@@ -230,7 +286,7 @@ impl TempoTxEnv {
         preimage.extend_from_slice(DOMAIN);
         preimage.extend_from_slice(block_hash.as_slice());
         preimage.extend_from_slice(&index.to_be_bytes());
-        preimage.extend_from_slice(self.base.caller.as_slice());
+        preimage.extend_from_slice(self.caller.as_slice());
 
         let identifier = keccak256(preimage);
         self.stateful_simulation_replay_id = Some(identifier);
@@ -238,67 +294,34 @@ impl TempoTxEnv {
 }
 
 // ---------------------------------------------------------------------------
-// revm Transaction trait – delegates everything to `self.base`
+// alloy Transaction trait – delegates everything to `self.base`
 // ---------------------------------------------------------------------------
 
-impl Transaction for TempoTxEnv {
-    type AccessListItem<'a> = <TxEnv as Transaction>::AccessListItem<'a>;
-    type Authorization<'a> = <TxEnv as Transaction>::Authorization<'a>;
+impl Typed2718 for TempoTxEnv {
+    fn ty(&self) -> u8 {
+        if self.tempo_fields.is_some() {
+            TEMPO_TX_TYPE_ID
+        } else {
+            self.base.ty()
+        }
+    }
+}
 
-    fn tx_type(&self) -> u8 {
-        self.base.tx_type()
+impl Transaction for TempoTxEnv {
+    fn chain_id(&self) -> Option<ChainId> {
+        self.base.chain_id()
     }
 
-    fn caller(&self) -> Address {
-        self.base.caller()
+    fn nonce(&self) -> u64 {
+        self.base.nonce()
     }
 
     fn gas_limit(&self) -> u64 {
         self.base.gas_limit()
     }
 
-    fn value(&self) -> U256 {
-        self.base.value()
-    }
-
-    fn input(&self) -> &Bytes {
-        self.base.input()
-    }
-
-    fn nonce(&self) -> u64 {
-        Transaction::nonce(&self.base)
-    }
-
-    fn kind(&self) -> TxKind {
-        self.base.kind()
-    }
-
-    fn chain_id(&self) -> Option<u64> {
-        self.base.chain_id()
-    }
-
-    fn gas_price(&self) -> u128 {
+    fn gas_price(&self) -> Option<u128> {
         self.base.gas_price()
-    }
-
-    fn access_list(&self) -> Option<impl Iterator<Item = Self::AccessListItem<'_>>> {
-        self.base.access_list()
-    }
-
-    fn blob_versioned_hashes(&self) -> &[B256] {
-        self.base.blob_versioned_hashes()
-    }
-
-    fn max_fee_per_blob_gas(&self) -> u128 {
-        self.base.max_fee_per_blob_gas()
-    }
-
-    fn authorization_list_len(&self) -> usize {
-        self.base.authorization_list_len()
-    }
-
-    fn authorization_list(&self) -> impl Iterator<Item = Self::Authorization<'_>> {
-        self.base.authorization_list()
     }
 
     fn max_fee_per_gas(&self) -> u128 {
@@ -309,8 +332,48 @@ impl Transaction for TempoTxEnv {
         self.base.max_priority_fee_per_gas()
     }
 
-    fn effective_gas_price(&self, base_fee: u128) -> u128 {
+    fn max_fee_per_blob_gas(&self) -> Option<u128> {
+        self.base.max_fee_per_blob_gas()
+    }
+
+    fn priority_fee_or_price(&self) -> u128 {
+        self.base.priority_fee_or_price()
+    }
+
+    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
         self.base.effective_gas_price(base_fee)
+    }
+
+    fn is_dynamic_fee(&self) -> bool {
+        self.base.is_dynamic_fee()
+    }
+
+    fn kind(&self) -> TxKind {
+        self.base.kind()
+    }
+
+    fn is_create(&self) -> bool {
+        self.base.is_create()
+    }
+
+    fn value(&self) -> U256 {
+        self.base.value()
+    }
+
+    fn input(&self) -> &Bytes {
+        self.base.input()
+    }
+
+    fn access_list(&self) -> Option<&AccessList> {
+        self.base.access_list()
+    }
+
+    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
+        self.base.blob_versioned_hashes()
+    }
+
+    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
+        self.base.authorization_list()
     }
 }
 
@@ -332,11 +395,11 @@ mod tests {
     #[test]
     fn test_tempo_tx_env_delegates() {
         let tx = TempoTxEnv {
-            base: TxEnv {
-                tx_type: 0x76,
+            caller: Address::ZERO,
+            base: TxEnvelope::Legacy(TxLegacy {
                 gas_limit: 1_000_000,
                 ..Default::default()
-            },
+            }),
             tempo_fields: Some(TempoTxFields {
                 aa_calls: vec![TempoCall {
                     to: TxKind::Create,
@@ -346,14 +409,13 @@ mod tests {
                 nonce_key: U256::ZERO,
                 ..Default::default()
             }),
-            resolved_fee_token: None,
             tx_hash: B256::ZERO,
             stateful_simulation_replay_id: None,
             unique_tx_identifier: Some(RPC_SIMULATION_UNIQUE_TX_IDENTIFIER),
             gas_estimation: false,
             pending_sponsor: None,
         };
-        assert_eq!(tx.tx_type(), 0x76);
+        assert_eq!(tx.ty(), 0x76);
         assert_eq!(tx.gas_limit(), 1_000_000);
         assert_eq!(tx.tempo_fields.as_ref().unwrap().aa_calls.len(), 1);
     }
@@ -363,13 +425,13 @@ mod tests {
         let block_hash = B256::repeat_byte(0x11);
         let caller = Address::repeat_byte(0x22);
         let mut first = TempoTxEnv::default();
-        first.base.caller = caller;
+        first.caller = caller;
         first.tx_hash = B256::repeat_byte(0x31);
         first.unique_tx_identifier = Some(RPC_SIMULATION_UNIQUE_TX_IDENTIFIER);
         first.set_stateful_simulation_context(block_hash, 7);
 
         let mut same = TempoTxEnv::default();
-        same.base.caller = caller;
+        same.caller = caller;
         same.unique_tx_identifier = Some(RPC_SIMULATION_UNIQUE_TX_IDENTIFIER);
         same.set_stateful_simulation_context(block_hash, 7);
         assert_eq!(
@@ -383,7 +445,7 @@ mod tests {
         );
 
         let mut next = TempoTxEnv::default();
-        next.base.caller = caller;
+        next.caller = caller;
         next.set_stateful_simulation_context(block_hash, 8);
         assert_ne!(
             next.stateful_simulation_replay_id,
@@ -391,12 +453,175 @@ mod tests {
         );
 
         let mut other_caller = TempoTxEnv::default();
-        other_caller.base.caller = Address::repeat_byte(0x23);
+        other_caller.caller = Address::repeat_byte(0x23);
         other_caller.set_stateful_simulation_context(block_hash, 7);
         assert_ne!(
             other_caller.stateful_simulation_replay_id,
             first.stateful_simulation_replay_id
         );
         assert_ne!(first.stateful_simulation_replay_id, Some(B256::ZERO));
+    }
+}
+
+/// Test transaction with the fields and defaults of revm's `TxEnv`, converted into
+/// a [`TempoTxEnv`]. `tx_type` selects the envelope; an AA transaction uses an
+/// EIP-1559 envelope when it sets a priority fee, otherwise a legacy one.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct TestTxEnv {
+    pub tx_type: u8,
+    pub caller: Address,
+    pub gas_limit: u64,
+    pub gas_price: u128,
+    pub kind: TxKind,
+    pub value: U256,
+    pub data: Bytes,
+    pub nonce: u64,
+    pub chain_id: Option<u64>,
+    pub access_list: AccessList,
+    pub gas_priority_fee: Option<u128>,
+    pub authorization_list: Vec<SignedAuthorization>,
+}
+
+#[cfg(test)]
+impl Default for TestTxEnv {
+    fn default() -> Self {
+        Self {
+            tx_type: 0,
+            caller: Address::ZERO,
+            gas_limit: 1 << 24,
+            gas_price: 0,
+            kind: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            nonce: 0,
+            chain_id: Some(1),
+            access_list: AccessList::default(),
+            gas_priority_fee: None,
+            authorization_list: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl TestTxEnv {
+    pub(crate) fn envelope(self) -> TxEnvelope {
+        let chain_id = self.chain_id.unwrap_or_default();
+        let eip1559 = || alloy::consensus::TxEip1559 {
+            chain_id,
+            nonce: self.nonce,
+            gas_limit: self.gas_limit,
+            max_fee_per_gas: self.gas_price,
+            max_priority_fee_per_gas: self.gas_priority_fee.unwrap_or_default(),
+            to: self.kind,
+            value: self.value,
+            access_list: self.access_list.clone(),
+            input: self.data.clone(),
+        };
+        match self.tx_type {
+            1 => TxEnvelope::Eip2930(alloy::consensus::TxEip2930 {
+                chain_id,
+                nonce: self.nonce,
+                gas_price: self.gas_price,
+                gas_limit: self.gas_limit,
+                to: self.kind,
+                value: self.value,
+                access_list: self.access_list,
+                input: self.data,
+            }),
+            2 => TxEnvelope::Eip1559(eip1559()),
+            TEMPO_TX_TYPE_ID if self.gas_priority_fee.is_some() => TxEnvelope::Eip1559(eip1559()),
+            4 => TxEnvelope::Eip7702(evm2::ethereum::LazyTxEip7702::from(alloy::consensus::TxEip7702 {
+                chain_id,
+                nonce: self.nonce,
+                gas_limit: self.gas_limit,
+                max_fee_per_gas: self.gas_price,
+                max_priority_fee_per_gas: self.gas_priority_fee.unwrap_or_default(),
+                to: self.kind.to().copied().unwrap_or_default(),
+                value: self.value,
+                access_list: self.access_list,
+                authorization_list: self.authorization_list,
+                input: self.data,
+            })),
+            _ => TxEnvelope::Legacy(TxLegacy {
+                chain_id: self.chain_id,
+                nonce: self.nonce,
+                gas_price: self.gas_price,
+                gas_limit: self.gas_limit,
+                to: self.kind,
+                value: self.value,
+                input: self.data,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<TestTxEnv> for TempoTxEnv {
+    fn from(tx: TestTxEnv) -> Self {
+        Self {
+            caller: tx.caller,
+            base: tx.envelope(),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+impl TestTxEnv {
+    fn of(tx: &TempoTxEnv) -> Self {
+        let base = &tx.base;
+        Self {
+            tx_type: base.ty(),
+            caller: tx.caller,
+            gas_limit: base.gas_limit(),
+            gas_price: base.gas_price().unwrap_or_else(|| base.max_fee_per_gas()),
+            kind: base.kind(),
+            value: base.value(),
+            data: base.input().clone(),
+            nonce: base.nonce(),
+            chain_id: base.chain_id(),
+            access_list: base.access_list().cloned().unwrap_or_default(),
+            gas_priority_fee: base.max_priority_fee_per_gas(),
+            authorization_list: base.authorization_list().map(<[_]>::to_vec).unwrap_or_default(),
+        }
+    }
+}
+
+/// Edits the envelope as a [`TestTxEnv`]; the envelope is rebuilt on drop.
+#[cfg(test)]
+pub(crate) struct TestBaseMut<'a> {
+    tx: &'a mut TempoTxEnv,
+    base: TestTxEnv,
+}
+
+#[cfg(test)]
+impl TempoTxEnv {
+    pub(crate) fn base_mut(&mut self) -> TestBaseMut<'_> {
+        let base = TestTxEnv::of(self);
+        TestBaseMut { tx: self, base }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestBaseMut<'_> {
+    type Target = TestTxEnv;
+    fn deref(&self) -> &TestTxEnv {
+        &self.base
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for TestBaseMut<'_> {
+    fn deref_mut(&mut self) -> &mut TestTxEnv {
+        &mut self.base
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBaseMut<'_> {
+    fn drop(&mut self) {
+        self.tx.caller = self.base.caller;
+        self.tx.base = self.base.clone().envelope();
     }
 }

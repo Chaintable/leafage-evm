@@ -1,9 +1,10 @@
 use super::*;
-use crate::{api_impl::core::Api, DebankApiServer};
+use crate::{api_impl::evm2::core::Api, DebankApiServer};
 use alloy::primitives::{address, keccak256, Address, Signature, B256, U256};
 use leafage_evm_chains::tempo::{fee_payer as fp, precompile::storage_types::StorageKey};
-use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
-use leafage_evm_types::{BlockId, BlockStorageDiff, Bytecode};
+use evm2::bytecode::Bytecode;
+use leafage_evm_storage::{BlockContext, BlockIndex, Evm2State, EvmStorageRead, StateDB};
+use leafage_evm_types::{BlockId, BlockStorageDiff};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -17,13 +18,13 @@ use std::{
 #[derive(Clone, Debug, Default)]
 struct EstimateState {
     block: BlockInfo,
-    accounts: HashMap<B256, revm::state::AccountInfo>,
+    accounts: HashMap<B256, evm2::AccountInfo>,
     storage: HashMap<(B256, B256), U256>,
 }
 
-impl StateDB for EstimateState {
+impl StateDB<Evm2State> for EstimateState {
     type Error = Infallible;
-    fn basic(&self, address: B256) -> Result<Option<revm::state::AccountInfo>, Self::Error> {
+    fn basic(&self, address: B256) -> Result<Option<evm2::AccountInfo>, Self::Error> {
         Ok(self.accounts.get(&address).cloned())
     }
     fn code_by_hash(&self, _: B256) -> Result<Bytecode, Self::Error> {
@@ -55,7 +56,7 @@ impl BlockIndex for EstimateState {
         Ok(Some(self.block.clone()))
     }
 }
-impl EvmStorageRead for EstimateState {
+impl EvmStorageRead<Evm2State> for EstimateState {
     type Error = Infallible;
     type StateDB = Self;
     fn state_at(&self, _: BlockId) -> Result<Option<Self>, Self::Error> {
@@ -190,7 +191,7 @@ async fn review_signed_sponsor_estimate_dispatch_uses_state_nonce_without_fallba
     db.block.header.gas_limit = 100_000_000;
     db.accounts.insert(
         keccak256(caller),
-        revm::state::AccountInfo {
+        evm2::AccountInfo {
             nonce: 7,
             ..Default::default()
         },
@@ -198,7 +199,7 @@ async fn review_signed_sponsor_estimate_dispatch_uses_state_nonce_without_fallba
     let marker = Bytecode::new_legacy(alloy::primitives::bytes!("ef"));
     db.accounts.insert(
         keccak256(token),
-        revm::state::AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), marker),
+        evm2::AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), Some(marker)),
     );
     // A paid request must carry canonical USD metadata, not only the token marker.
     let mut currency = [0u8; 32];
@@ -420,6 +421,13 @@ fn t14_state() -> EstimateState {
     db.block.header.timestamp = 1_796_742_000;
     db.block.header.gas_limit = 100_000_000;
     db.block.header.hash = B256::repeat_byte(0xa0);
+    // On chain the precompile carries code 0xef; evm2 reads the storage of an
+    // absent account as zero.
+    let code = Bytecode::new_legacy(alloy::primitives::bytes!("ef"));
+    db.accounts.insert(
+        keccak256(leafage_evm_chains::tempo::precompile::CONFIGURABLE_ACCOUNT_ADDRESS),
+        evm2::AccountInfo::new(U256::ZERO, 0, code.hash_slow(), Some(code)),
+    );
     db
 }
 
@@ -463,7 +471,7 @@ async fn t14_commitment_reads_the_projected_row_of_the_selected_state() {
         db.block.header.timestamp = timestamp;
         db.accounts.insert(
             keccak256(account),
-            revm::state::AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code.clone()),
+            evm2::AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code.clone())),
         );
         if projected {
             db.storage
@@ -494,7 +502,7 @@ async fn t14_unspecified_fee_payer_reserves_cold_access_within_the_request_gas_l
     let mut db = t14_state();
     db.accounts.insert(
         keccak256(caller),
-        revm::state::AccountInfo {
+        evm2::AccountInfo {
             nonce: 1,
             ..Default::default()
         },
@@ -558,7 +566,7 @@ async fn t14_simulation_puts_registration_events_on_the_root_trace() {
     let emit = Bytecode::new_legacy(alloy::primitives::bytes!("5f5fa03615600b575f5ffd5b00"));
     db.accounts.insert(
         keccak256(event_contract),
-        revm::state::AccountInfo::new(U256::ZERO, 1, emit.hash_slow(), emit),
+        evm2::AccountInfo::new(U256::ZERO, 1, emit.hash_slow(), Some(emit)),
     );
     let module = t14_rpc(db);
     let (_, _, args) = t14_registered_request(&Default::default());
