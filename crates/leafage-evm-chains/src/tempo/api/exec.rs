@@ -637,8 +637,8 @@ impl TempoHandler {
 }
 
 /// revm's `validate_tx_env` checks on the envelope; `nonce` replaces the
-/// transaction nonce for the overflow check. An AA transaction is revm's
-/// custom type, which skips the fee checks.
+/// transaction nonce for the overflow check. An AA transaction's fees are
+/// checked as the writer's `prepare_aa` does.
 fn validate_tx_env(evm: &TempoEvm<'_>, tx: &TempoTxEnv, nonce: u64) -> HandlerResult<()> {
     let version = evm.version();
     let ty = tx.ty();
@@ -646,7 +646,13 @@ fn validate_tx_env(evm: &TempoEvm<'_>, tx: &TempoTxEnv, nonce: u64) -> HandlerRe
     ethereum::validate_chain_id(version, tx.chain_id(), ty == 0 || is_custom)?;
     ethereum::validate_tx_gas_limit_cap(version, tx.gas_limit())?;
     let basefee = evm.block().basefee;
-    if !is_custom {
+    if is_custom {
+        let max_fee = U256::from(tx.max_fee_per_gas());
+        let priority_fee = U256::from(tx.max_priority_fee_per_gas().unwrap_or_default());
+        ethereum::validate_priority_fee(version, max_fee, priority_fee)?;
+        let gas_price = ethereum::effective_gas_price(max_fee, priority_fee, basefee);
+        ethereum::validate_gas_price(version, gas_price, basefee)?;
+    } else {
         match ty {
             0 | 1 => ethereum::validate_gas_price(
                 version,
@@ -3778,6 +3784,32 @@ mod tests {
         assert!(warm.is_warm(&tx.caller));
         assert!(warm.is_warm(&first));
         assert!(!warm.is_warm(&last));
+    }
+
+    #[test]
+    fn validate_env_rejects_aa_priority_fee_above_max_fee() {
+        use crate::tempo::tx::TempoCall;
+        use alloy::primitives::TxKind;
+
+        for (priority_fee, rejected) in [(2, true), (1, false)] {
+            let mut tx = make_aa_tx_for_validate(vec![TempoCall {
+                to: TxKind::Call(Address::repeat_byte(0x21)),
+                ..Default::default()
+            }]);
+            {
+                let mut base = tx.base_mut();
+                base.tx_type = 2;
+                base.gas_price = 1;
+                base.gas_priority_fee = Some(priority_fee);
+            }
+            let mut evm = make_evm_with_spec(TempoHardfork::T12);
+            let result = TempoHandler::validate_env(&mut evm.evm, &tx);
+            assert_eq!(
+                matches!(result, Err(HandlerError::PriorityFeeGreaterThanMaxFee)),
+                rejected,
+                "{priority_fee}: {result:?}"
+            );
+        }
     }
 
     #[test]
