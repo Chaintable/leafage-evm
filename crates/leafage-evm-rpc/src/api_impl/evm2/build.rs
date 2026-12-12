@@ -1,4 +1,4 @@
-use super::api_impl::ApiImpl;
+use super::api_impl::{ApiImpl, NoneEvmCustomConfig};
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
@@ -330,12 +330,10 @@ where
         }
 
         match self.cfg.clone() {
-            #[cfg(test)]
-            MultiChainCfgEnv::Test(env) => {
-                run_chain_setup!(env, None::<tests::TestChain>)
+            MultiChainCfgEnv::Mainnet(env) => {
+                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
-            MultiChainCfgEnv::Mainnet(_)
-            | MultiChainCfgEnv::Hyper(_)
+            MultiChainCfgEnv::Hyper(_)
             | MultiChainCfgEnv::Zksync(_)
             | MultiChainCfgEnv::Arc(_)
             | MultiChainCfgEnv::Arbitrum(_)
@@ -464,18 +462,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_impl::evm2::core::test_executor::NoTransactionError;
-    use crate::api_impl::evm2::core::{ChainCfg, EvmExecutor, GasFeeHandler, Spec, Tx};
-    use alloy::consensus::transaction::Recovered;
-    use alloy::consensus::TxLegacy;
-    use alloy::primitives::{keccak256, TxKind};
-    use evm2::config::ExecutionConfig;
-    use evm2::ethereum::TxEnvelope;
-    use evm2::precompile::PrecompileProvider;
-    use evm2::registry::TxRegistry;
-    use evm2::{BaseEvmTypes, Precompiles, SpecId, TxResult, Version};
+    use alloy::primitives::keccak256;
     use jsonrpsee::core::client::ClientT;
-    use jsonrpsee::core::RpcResult;
     use jsonrpsee::rpc_params;
     use leafage_evm_storage::{
         EvmStorageWrite, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
@@ -483,77 +471,11 @@ mod tests {
     };
     use leafage_evm_types::{
         Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, BsrbContext, BsrbRead,
-        BsrbRequest, Bytes, CallRequest, CfgEnv, MainnetSpecId, NewAccount, NewCode, H256, U256,
+        BsrbRequest, Bytes, CfgEnv, MainnetSpecId, NewAccount, NewCode, H256, U256,
     };
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::sync::Arc;
-
-    /// The custom config of the test chain, an Ethereum chain on evm2.
-    pub(super) struct TestChain;
-
-    impl<DB: Sync + Send + 'static> EvmExecutor for ApiImpl<DB, SpecId, TestChain> {
-        type Types = BaseEvmTypes;
-        type TransactionError = NoTransactionError;
-
-        fn evm_config(
-            &self,
-            _block_env: &evm2::env::BlockEnvExt,
-        ) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
-            let cfg = &self.evm_cfg.cfg;
-            let mut version = Version::new(cfg.spec);
-            cfg.apply(&mut version);
-            (
-                cfg.spec,
-                ExecutionConfig::for_spec_and_version(cfg.spec, version),
-            )
-        }
-
-        fn tx_registry(&self, spec: Spec<Self>) -> TxRegistry<Self::Types, TxResult<Self::Types>> {
-            evm2::ethereum::ethereum_tx_registry(spec)
-        }
-
-        fn precompiles(&self, spec: Spec<Self>) -> Box<dyn PrecompileProvider<Self::Types>> {
-            Box::new(Precompiles::base(spec))
-        }
-
-        /// A legacy transaction, as the revm mainnet entry builds for a
-        /// request with no fee fields.
-        fn create_txn_env(
-            &self,
-            block: &BlockInfo,
-            request: CallRequest,
-            evm: &mut crate::api_impl::evm2::core::Evm<Self>,
-        ) -> RpcResult<Recovered<Tx<Self>>> {
-            let request = request.inner;
-            let caller = request.from.unwrap_or_default();
-            let nonce = evm
-                .read_account_info(&caller)
-                .map_err(|e| crate::error::database_rpc_err(e.to_string()))?
-                .map(|account| account.nonce)
-                .unwrap_or_default();
-            let cap = self
-                .evm_cfg
-                .cfg
-                .tx_gas_limit_cap
-                .filter(|&cap| cap != 0)
-                .unwrap_or(block.header.gas_limit);
-            let tx = TxLegacy {
-                chain_id: Some(self.evm_cfg.cfg.chain_id),
-                nonce,
-                gas_price: request.gas_price.unwrap_or_default(),
-                gas_limit: request.gas.map_or(cap, |gas| gas.min(cap)),
-                to: request.to.unwrap_or(TxKind::Create),
-                value: request.value.unwrap_or_default(),
-                input: request.input.into_input().unwrap_or_default(),
-            };
-            Ok(Recovered::new_unchecked(TxEnvelope::Legacy(tx), caller))
-        }
-    }
-
-    impl<DB: Sync + Send + 'static> GasFeeHandler for ApiImpl<DB, SpecId, TestChain> {}
-
-    impl<DB: Sync + Send + 'static> ApiCore for ApiImpl<DB, SpecId, TestChain> {}
 
     fn block_info(number: u64, hash: H256, parent_hash: H256) -> BlockInfo {
         let mut info = BlockInfo {
@@ -687,16 +609,7 @@ mod tests {
     async fn evm2_builder_serves_like_revm_builder() {
         let (evm2_tree, evm2_path) = tree::<Evm2State>("evm2");
         let (revm_tree, revm_path) = tree::<RevmState>("revm");
-        let mut cfg = ChainCfg::from(mainnet_cfg());
-        let evm2_cfg = ChainCfg {
-            spec: SpecId::OSAKA,
-            chain_id: cfg.chain_id,
-            tx_gas_limit_cap: cfg.tx_gas_limit_cap.take(),
-            disabled_features: cfg.disabled_features,
-            max_code_size: None,
-            max_initcode_size: None,
-            max_blobs_per_tx: None,
-        };
+        let revm_cfg = crate::api_impl::MultiChainCfgEnv::Mainnet(mainnet_cfg());
 
         let serve = |addr: &str| {
             (
@@ -706,18 +619,15 @@ mod tests {
             )
         };
         let (evm2_addr, timeout, version) = serve(&free_addr());
-        let evm2 = ApiBuilder::new(evm2_tree, MultiChainCfgEnv::Test(evm2_cfg))
+        let evm2 = ApiBuilder::new(evm2_tree, revm_cfg.clone().try_into().unwrap())
             .build_and_run(&evm2_addr, 100, timeout, false, false, version, 100, 1024)
             .await
             .unwrap();
         let (revm_addr, timeout, version) = serve(&free_addr());
-        let revm = crate::api_impl::ApiBuilder::new(
-            revm_tree,
-            crate::api_impl::MultiChainCfgEnv::Mainnet(mainnet_cfg()),
-        )
-        .build_and_run(&revm_addr, 100, timeout, false, false, version, 100, 1024)
-        .await
-        .unwrap();
+        let revm = crate::api_impl::ApiBuilder::new(revm_tree, revm_cfg)
+            .build_and_run(&revm_addr, 100, timeout, false, false, version, 100, 1024)
+            .await
+            .unwrap();
 
         let client = |addr: &str| {
             jsonrpsee::http_client::HttpClientBuilder::default()
@@ -810,7 +720,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn unmigrated_chain_is_rejected() {
         let (tree, path) = tree::<Evm2State>("unmigrated");
-        let res = ApiBuilder::new(tree, MultiChainCfgEnv::Mainnet(mainnet_cfg().into()))
+        let res = ApiBuilder::new(tree, MultiChainCfgEnv::Hyper(mainnet_cfg().into()))
             .build_and_run(
                 &free_addr(),
                 100,

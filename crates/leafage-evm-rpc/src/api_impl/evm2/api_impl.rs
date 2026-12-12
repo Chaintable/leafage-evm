@@ -152,6 +152,9 @@ where
 }
 
 /// A transaction evm2 rejected, with revm's `InvalidTransaction` texts.
+///
+/// TODO: the texts match revm's one to one; drop the `Display` and `Debug`
+/// rewrites if the messages need not match revm.
 pub(crate) struct InvalidTransaction<'a>(pub &'a HandlerError);
 
 impl std::fmt::Display for InvalidTransaction<'_> {

@@ -408,25 +408,57 @@ impl MultiChainCfgEnv {
 
 /// Whether `cfg`'s chain is served by the evm2 entry. A chain's migration
 /// adds it here.
+///
+/// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
 pub fn runs_on_evm2(_cfg: &MultiChainCfgEnv) -> bool {
     false
 }
 
 // The node builds revm settings; the evm2 entry takes them converted.
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
 impl<SpecId> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
     fn from(cfg: CfgEnv<SpecId>) -> Self {
         let mut disabled_features = EvmFeatures::empty();
-        disabled_features.set(EvmFeatures::BALANCE_CHECK, cfg.disable_balance_check);
+        // With the balance check off, evm2 tops the caller up to the most the
+        // tx can cost, so the upfront charge never fails. Without fee charging
+        // there is nothing to pay, so no top-up either.
+        disabled_features.set(
+            EvmFeatures::BALANCE_CHECK,
+            cfg.disable_balance_check || cfg.disable_fee_charge,
+        );
+        disabled_features.set(EvmFeatures::BALANCE_TOP_UP, cfg.disable_fee_charge);
+        disabled_features.set(EvmFeatures::FEE_CHARGE, cfg.disable_fee_charge);
         disabled_features.set(EvmFeatures::EIP3607, cfg.disable_eip3607);
         disabled_features.set(
             EvmFeatures::BLOCK_GAS_LIMIT_CHECK,
             cfg.disable_block_gas_limit,
         );
         disabled_features.set(EvmFeatures::BASE_FEE_CHECK, cfg.disable_base_fee);
+        // revm is built without `optional_priority_fee_check`, so both keep
+        // the priority fee check.
+        disabled_features.set(EvmFeatures::TX_CHAIN_ID_CHECK, !cfg.tx_chain_id_check);
+        disabled_features.set(EvmFeatures::NONCE_CHECK, cfg.disable_nonce_check);
+        disabled_features.set(EvmFeatures::EIP3541, cfg.disable_eip3541);
+        disabled_features.set(EvmFeatures::EIP7623, cfg.disable_eip7623);
+        disabled_features.set(EvmFeatures::EIP7708, cfg.amsterdam_eip7708_disabled);
+        disabled_features.set(
+            EvmFeatures::EIP8246,
+            cfg.amsterdam_eip8246_delayed_clear_disabled,
+        );
+        // revm switches these two on or off by setting, not only by spec.
+        let mut enabled_features = EvmFeatures::empty();
+        for (feature, enabled) in [
+            (EvmFeatures::EIP8037, cfg.enable_amsterdam_eip8037),
+            (EvmFeatures::EIP2780, cfg.enable_amsterdam_eip2780),
+        ] {
+            enabled_features.set(feature, enabled);
+            disabled_features.set(feature, !enabled);
+        }
         Self {
             spec: cfg.spec,
             chain_id: cfg.chain_id,
             tx_gas_limit_cap: cfg.tx_gas_limit_cap,
+            enabled_features,
             disabled_features,
             max_code_size: cfg.limit_contract_code_size,
             // revm doubles the code size limit when no initcode limit is set.
@@ -440,13 +472,14 @@ impl<SpecId> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
 }
 
 // Chains with no evm2 settings yet fail to convert.
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
 impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
     type Error = std::io::Error;
 
     fn try_from(cfg: MultiChainCfgEnv) -> Result<Self, Self::Error> {
         use MultiChainCfgEnv as Revm;
         Ok(match cfg {
-            Revm::Mainnet(cfg) => Self::Mainnet(cfg.into()),
+            Revm::Mainnet(cfg) => Self::Mainnet(ChainCfg::from(cfg).map_spec(evm2_spec)),
             Revm::Hyper(cfg) => Self::Hyper(cfg.into()),
             Revm::Zksync(cfg) => Self::Zksync(cfg.into()),
             Revm::Arc((cfg, custom)) => Self::Arc((cfg.into(), custom)),
@@ -471,6 +504,31 @@ impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
             Revm::Tempo(cfg) => Self::Tempo(cfg.into()),
             Revm::Citrea(cfg) => Self::Citrea(cfg.into()),
         })
+    }
+}
+
+/// revm and evm2 name the same Ethereum forks.
+///
+/// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+fn evm2_spec(spec: MainnetSpecId) -> evm2::SpecId {
+    use evm2::SpecId as Evm2;
+    use MainnetSpecId as Revm;
+    match spec {
+        Revm::FRONTIER => Evm2::FRONTIER,
+        Revm::HOMESTEAD => Evm2::HOMESTEAD,
+        Revm::TANGERINE => Evm2::TANGERINE,
+        Revm::SPURIOUS_DRAGON => Evm2::SPURIOUS_DRAGON,
+        Revm::BYZANTIUM => Evm2::BYZANTIUM,
+        Revm::PETERSBURG => Evm2::PETERSBURG,
+        Revm::ISTANBUL => Evm2::ISTANBUL,
+        Revm::BERLIN => Evm2::BERLIN,
+        Revm::LONDON => Evm2::LONDON,
+        Revm::MERGE => Evm2::MERGE,
+        Revm::SHANGHAI => Evm2::SHANGHAI,
+        Revm::CANCUN => Evm2::CANCUN,
+        Revm::PRAGUE => Evm2::PRAGUE,
+        Revm::OSAKA => Evm2::OSAKA,
+        Revm::AMSTERDAM => Evm2::AMSTERDAM,
     }
 }
 
