@@ -1557,11 +1557,9 @@ fn execute_multi_call(
     let mut final_result: Option<MessageResult<TempoEvmTypes>> = None;
 
     for call in calls {
-        // The v1.19 handler prewarms each target before entering its frame.
-        if evm.config_spec_id().is_t14() {
-            if let Some(target) = call.to.to() {
-                evm.state_mut().prewarm(target);
-            }
+        // The writer prewarms each target before entering its frame.
+        if let Some(target) = call.to.to() {
+            evm.state_mut().prewarm(target);
         }
 
         // No additional initial gas: the batch intrinsic gas was deducted upfront.
@@ -3784,6 +3782,28 @@ mod tests {
         assert!(warm.is_warm(&tx.caller));
         assert!(warm.is_warm(&first));
         assert!(!warm.is_warm(&last));
+    }
+
+    #[test]
+    fn batch_prewarms_every_call_target_before_t14() {
+        use crate::tempo::tx::TempoCall;
+        use alloy::primitives::TxKind;
+
+        let targets = [Address::repeat_byte(0x21), Address::repeat_byte(0x22)];
+        let calls: Vec<TempoCall> = targets
+            .iter()
+            .map(|target| TempoCall {
+                to: TxKind::Call(*target),
+                ..Default::default()
+            })
+            .collect();
+        let tx = make_aa_tx_for_validate(calls.clone());
+        let mut evm = make_evm_with_spec(TempoHardfork::T12);
+        let result =
+            execute_multi_call(&mut evm.evm, &tx, GasTracker::new(1_000_000), &calls).unwrap();
+        assert!(result.is_success());
+        let warm = evm.evm.state().prewarm_set();
+        assert!(targets.iter().all(|target| warm.is_warm(target)));
     }
 
     #[test]
