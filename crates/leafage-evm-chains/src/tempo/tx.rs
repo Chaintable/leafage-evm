@@ -266,7 +266,9 @@ impl TempoTxEnv {
             TxEnvelope::Legacy(tx) => tx.nonce = nonce,
             TxEnvelope::Eip2930(tx) => tx.nonce = nonce,
             TxEnvelope::Eip1559(tx) => tx.nonce = nonce,
-            TxEnvelope::Eip4844(tx) => AsMut::<alloy::consensus::TxEip4844>::as_mut(tx).nonce = nonce,
+            TxEnvelope::Eip4844(tx) => {
+                AsMut::<alloy::consensus::TxEip4844>::as_mut(tx).nonce = nonce
+            }
             TxEnvelope::Eip7702(tx) => tx.nonce = nonce,
         }
     }

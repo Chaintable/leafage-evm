@@ -94,10 +94,11 @@ pub(super) fn role_and_target_gas(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> Ha
         .filter_map(|c| c.to.to().copied())
         .collect();
     let initial = fields.aa_calls.first().and_then(|c| c.to.to().copied());
-    let mut warm: HashSet<Address> =
-        PrecompileProvider::<TempoEvmTypes>::addresses(&crate::tempo::api::TempoPrecompiles::new(spec))
-            .into_iter()
-            .collect();
+    let mut warm: HashSet<Address> = PrecompileProvider::<TempoEvmTypes>::addresses(
+        &crate::tempo::api::TempoPrecompiles::new(spec),
+    )
+    .into_iter()
+    .collect();
     warm.insert(caller);
     warm.extend(initial);
     warm.extend(tx.access_list_or_empty().iter().map(|item| item.address));

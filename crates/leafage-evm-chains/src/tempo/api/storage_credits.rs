@@ -251,16 +251,23 @@ mod tests {
         credit_balance: u64,
     ) -> CacheDB<EmptyDB> {
         let mut db = CacheDB::new(EmptyDB::default());
-        db.insert_account_info(&contract, AccountInfo {
+        db.insert_account_info(
+            &contract,
+            AccountInfo {
                 code_hash: bytecode.hash_slow(),
                 code: Some(bytecode),
                 ..Default::default()
-            });
+            },
+        );
         if !initial_slot.is_zero() {
             db.insert_account_storage(&contract, &U256::ZERO, &initial_slot);
         }
         if credit_balance > 0 {
-            db.insert_account_storage(&STORAGE_CREDITS_ADDRESS, &StorageCredits::slot(contract), &U256::from(credit_balance));
+            db.insert_account_storage(
+                &STORAGE_CREDITS_ADDRESS,
+                &StorageCredits::slot(contract),
+                &U256::from(credit_balance),
+            );
         }
         db
     }
@@ -314,12 +321,15 @@ mod tests {
         let amount = U256::from(1_000);
         let marker = Bytecode::new_legacy(vec![0xef].into());
         let mut db = CacheDB::new(EmptyDB::default());
-        db.insert_account_info(&token, AccountInfo {
+        db.insert_account_info(
+            &token,
+            AccountInfo {
                 code_hash: marker.hash_slow(),
                 code: Some(marker),
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
         db.insert_account_storage(&token, &U256::from(7), &(U256::ONE << 160));
         db.insert_account_storage(&token, &U256::from(8), &(amount + U256::ONE));
         db.insert_account_storage(&token, &sender.mapping_slot(U256::from(9)), &amount);

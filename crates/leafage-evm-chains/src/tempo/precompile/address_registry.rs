@@ -361,6 +361,7 @@ mod tests {
     use crate::tempo::precompile::test_utils::TestStorageProvider;
     use alloy::primitives::address;
     use alloy::sol_types::SolCall;
+    use evm2::evm::EmptyDB;
     use std::collections::HashMap;
 
     /// In-memory `StorageOps` for unit-testing the Storable layout. No journaling,
@@ -447,7 +448,7 @@ mod tests {
         }
         .abi_encode();
 
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T2, 4217, || {
+        let result = with_read_only_storage_ctx(&mut EmptyDB::default(), TempoHardfork::T2, 4217, || {
             AddressRegistry::new().call(&calldata, Address::ZERO)
         });
 
@@ -458,7 +459,7 @@ mod tests {
     #[test]
     fn t3_resolve_recipient_non_virtual_returns_input() {
         let eoa = address!("0x1234567890123456789012345678901234567890");
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
+        let result = with_read_only_storage_ctx(&mut EmptyDB::default(), TempoHardfork::T3, 4217, || {
             AddressRegistry::new().resolve_recipient(eoa)
         });
         assert_eq!(result.unwrap(), eoa);
@@ -467,7 +468,7 @@ mod tests {
     #[test]
     fn t3_resolve_recipient_unregistered_virtual_reverts() {
         let virt = Address::new_virtual(MasterId::ZERO, UserTag::ZERO);
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
+        let result = with_read_only_storage_ctx(&mut EmptyDB::default(), TempoHardfork::T3, 4217, || {
             AddressRegistry::new().resolve_recipient(virt)
         });
         assert!(matches!(result, Err(TempoPrecompileError::Revert(_))));
@@ -476,7 +477,7 @@ mod tests {
     #[test]
     fn t3_resolve_virtual_address_view_returns_zero_for_non_virtual() {
         let eoa = address!("0x1234567890123456789012345678901234567890");
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
+        let result = with_read_only_storage_ctx(&mut EmptyDB::default(), TempoHardfork::T3, 4217, || {
             AddressRegistry::new().resolve_virtual_address(eoa)
         });
         assert_eq!(result.unwrap(), Address::ZERO);
@@ -485,7 +486,7 @@ mod tests {
     #[test]
     fn t3_resolve_virtual_address_view_returns_zero_for_unregistered() {
         let virt = Address::new_virtual(MasterId::ZERO, UserTag::ZERO);
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
+        let result = with_read_only_storage_ctx(&mut EmptyDB::default(), TempoHardfork::T3, 4217, || {
             AddressRegistry::new().resolve_virtual_address(virt)
         });
         assert_eq!(result.unwrap(), Address::ZERO);
@@ -494,7 +495,7 @@ mod tests {
     #[test]
     fn pre_t3_resolve_recipient_returns_literal_virtual() {
         let virt = Address::new_virtual(MasterId::ZERO, UserTag::ZERO);
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T2, 4217, || {
+        let result = with_read_only_storage_ctx(&mut EmptyDB::default(), TempoHardfork::T2, 4217, || {
             AddressRegistry::new().resolve_recipient(virt)
         });
         // Pre-T3: returns the literal virtual address (no resolution attempted).

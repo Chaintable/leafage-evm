@@ -109,7 +109,9 @@ impl Eip7702Authorization for &TempoAuthDelegation {
 
 /// Returns the Tempo transaction registry for `spec`. Every transaction type
 /// runs through [`TempoHandler`] with the whole environment.
-pub fn tempo_tx_registry(spec: TempoHardfork) -> TxRegistry<TempoEvmTypes, TxResult<TempoEvmTypes>> {
+pub fn tempo_tx_registry(
+    spec: TempoHardfork,
+) -> TxRegistry<TempoEvmTypes, TxResult<TempoEvmTypes>> {
     fn whole(tx: &TempoTxEnv) -> Option<&TempoTxEnv> {
         Some(tx)
     }
@@ -1073,7 +1075,9 @@ fn validate_signed_key_authorization(evm: &TempoEvm<'_>, tx: &TempoTxEnv) -> Han
     let recover_signer = || {
         signed
             .recover_signer()
-            .map_err(|_| HandlerError::from(TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed))
+            .map_err(|_| {
+                HandlerError::from(TempoInvalidTransaction::KeyAuthorizationSignatureRecoveryFailed)
+            })
     };
 
     if authorization.key_type == crate::tempo::fee_payer::SignatureType::ConfigurableAccount
@@ -1526,7 +1530,9 @@ fn execute_multi_call(
     let mut reservoir = gas.reservoir();
     let mut accumulated_gas_refund: i64 = 0;
 
-    if let Some(frame_result) = prevalidate_keychain_call_scopes(evm, tx, calls, &mut remaining_gas)? {
+    if let Some(frame_result) =
+        prevalidate_keychain_call_scopes(evm, tx, calls, &mut remaining_gas)?
+    {
         return Ok(frame_result);
     }
 
@@ -2083,7 +2089,8 @@ fn calculate_aa_batch_intrinsic_gas(
 mod tests {
     use super::*;
     use crate::tempo::api::test_env::{
-        tempo_error, test_evm, test_evm_with_spec, SeededAccounts, TestCfg, TestEnv, TestTransact,
+        account as loaded_account, slot as pending_slot, tempo_error, test_evm,
+        test_evm_with_spec, SeededAccounts, TestCfg, TestEnv, TestTransact,
     };
     use crate::tempo::block::TempoBlockEnv;
     use crate::tempo::tx::TestTxEnv;
@@ -2371,11 +2378,14 @@ mod tests {
         evm.state_mut().commit_transaction();
         evm.state_mut().clear_transaction_state();
         let code = Bytecode::new_raw(Multicall3::DEPLOYED_BYTECODE.clone());
-        cache_db(&mut evm).insert_account_info(&MULTICALL3_ADDRESS, AccountInfo {
+        cache_db(&mut evm).insert_account_info(
+            &MULTICALL3_ADDRESS,
+            AccountInfo {
                 code_hash: code.hash_slow(),
                 code: Some(code),
                 ..Default::default()
-            });
+            },
+        );
 
         // The holder signs with the access key; Multicall3 calls burnAt(holder, amount).
         let bridge_burn = |amount: u64, allow_failure: bool, nonce: u64| {
@@ -2693,7 +2703,8 @@ mod tests {
         });
         validate_existing_keychain_transaction(&mut evm.evm, &evm.tx)
             .expect("existing admin transaction key validates");
-        apply_signed_key_authorization(&mut evm.evm, &evm.tx, None).expect("admin authorizes child");
+        apply_signed_key_authorization(&mut evm.evm, &evm.tx, None)
+            .expect("admin authorizes child");
         assert_eq!(key_status(&mut evm, root, child), (true, false));
     }
 
@@ -2850,7 +2861,11 @@ mod tests {
             // CALL bumps the protocol nonce before execution; CREATE never
             // reaches frame creation.
             let expected_nonce = if to.is_call() { 1 } else { 0 };
-            assert_eq!(crate::tempo::api::test_env::account(&result.pending_state, root).nonce, expected_nonce, "{to:?}");
+            assert_eq!(
+                loaded_account(&result.pending_state, root).nonce,
+                expected_nonce,
+                "{to:?}"
+            );
         }
     }
 
@@ -2979,7 +2994,12 @@ mod tests {
             for aa in [false, true] {
                 // Registration captures the fork at construction; changing
                 // cfg.spec afterwards does not install the T5 MPP precompile.
-                let mut evm = make_cached_evm(spec, true, spec.as_official().mainnet_activation_timestamp().unwrap()).evm;
+                let mut evm = make_cached_evm(
+                    spec,
+                    true,
+                    spec.as_official().mainnet_activation_timestamp().unwrap(),
+                )
+                .evm;
                 {
                     let mut storage = LeafageStorageProvider::new_max_gas(&mut evm, spec);
                     StorageCtx::enter(&mut storage, || {
@@ -3114,7 +3134,12 @@ mod tests {
         let base = address!("0x20c00000000000000000000000000000000000a1");
         let amount = 100_000_000u128;
         for spec in [TempoHardfork::T4, TempoHardfork::T5, TempoHardfork::T11] {
-            let mut evm = make_cached_evm(spec, true, spec.as_official().mainnet_activation_timestamp().unwrap()).evm;
+            let mut evm = make_cached_evm(
+                spec,
+                true,
+                spec.as_official().mainnet_activation_timestamp().unwrap(),
+            )
+            .evm;
             {
                 let mut storage = LeafageStorageProvider::new_max_gas(&mut evm, spec);
                 StorageCtx::enter(&mut storage, || {
@@ -3282,12 +3307,16 @@ mod tests {
         let mut evm = make_evm();
         let (transaction_key_slot, _) = transient_slots(TempoHardfork::default());
 
-        let before = evm.state_mut().tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(transaction_key_slot));
+        let before = evm
+            .state_mut()
+            .tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(transaction_key_slot));
         assert_eq!(before, U256::ZERO, "transaction_key should be zero before set");
 
         set_keychain_transaction_key(&mut evm.evm, key_id);
 
-        let after = evm.state_mut().tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(transaction_key_slot));
+        let after = evm
+            .state_mut()
+            .tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(transaction_key_slot));
         let expected: U256 = key_id.into_word().into();
         assert_eq!(after, expected, "transaction_key should equal key_id after set");
     }
@@ -3350,7 +3379,8 @@ mod tests {
             });
 
             if let Some(key) = key {
-                                let mut storage = LeafageStorageProvider::new_max_gas(&mut evm.evm, TempoHardfork::T6);
+                let mut storage =
+                    LeafageStorageProvider::new_max_gas(&mut evm.evm, TempoHardfork::T6);
                 StorageCtx::enter(&mut storage, || {
                     let mut keychain = AccountKeychain::new();
                     keychain.keys[caller][key_id].write(key)
@@ -3363,7 +3393,9 @@ mod tests {
             assert_eq!(result.is_ok(), should_accept, "{name}: {result:?}");
 
             let (transaction_key_slot, _) = transient_slots(TempoHardfork::T6);
-            let transaction_key = evm.state_mut().tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(transaction_key_slot));
+            let transaction_key = evm
+                .state_mut()
+                .tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(transaction_key_slot));
             assert_eq!(
                 transaction_key,
                 if should_accept {
@@ -3399,7 +3431,7 @@ mod tests {
             ..Default::default()
         });
 
-                let mut storage = LeafageStorageProvider::new_max_gas(&mut evm.evm, TempoHardfork::T4);
+        let mut storage = LeafageStorageProvider::new_max_gas(&mut evm.evm, TempoHardfork::T4);
         StorageCtx::enter(&mut storage, || {
             let mut keychain = AccountKeychain::new();
             keychain.set_tx_origin(caller)?;
@@ -3473,7 +3505,9 @@ mod tests {
         let (transaction_key_slot, _) = transient_slots(TempoHardfork::default());
         // No key_id → set_keychain_transaction_key not called
         // Verify the active slot stays zero
-        let val = evm.state_mut().tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(transaction_key_slot));
+        let val = evm
+            .state_mut()
+            .tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(transaction_key_slot));
         assert_eq!(val, U256::ZERO, "transaction_key should be zero when key_id absent");
     }
 
@@ -3496,8 +3530,12 @@ mod tests {
             set_keychain_tx_origin(&mut evm.evm, &evm.tx);
             set_keychain_transaction_key(&mut evm.evm, key_id);
 
-            let transaction_key = evm.state_mut().tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(expected_slots.0));
-            let tx_origin = evm.state_mut().tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(expected_slots.1));
+            let transaction_key = evm
+                .state_mut()
+                .tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(expected_slots.0));
+            let tx_origin = evm
+                .state_mut()
+                .tload(&ACCOUNT_KEYCHAIN_ADDRESS, &U256::from(expected_slots.1));
             assert_eq!(transaction_key, U256::from_be_bytes(key_id.into_word().0));
             assert_eq!(tx_origin, U256::from_be_bytes(caller.into_word().0));
         }
@@ -4015,7 +4053,8 @@ mod tests {
             });
             let mut evm = make_evm_with_spec(spec);
             evm.tx = tx;
-            match TempoHandler::validate_env(&mut evm.evm, &evm.tx).map_err(|e| tempo_error(&e).cloned()) {
+            let result = TempoHandler::validate_env(&mut evm.evm, &evm.tx);
+            match result.map_err(|e| tempo_error(&e).cloned()) {
                 Err(Some(error)) => assert_eq!(error, expected, "{spec:?}"),
                 other => panic!("{spec:?}: expected {expected:?}, got {other:?}"),
             }
@@ -4033,7 +4072,8 @@ mod tests {
             key_id: Some(Address::repeat_byte(0x42)),
             ..Default::default()
         });
-        match validate_existing_keychain_transaction(&mut evm.evm, &evm.tx).map_err(|e| tempo_error(&e).cloned()) {
+        let result = validate_existing_keychain_transaction(&mut evm.evm, &evm.tx);
+        match result.map_err(|e| tempo_error(&e).cloned()) {
             Err(Some(TempoInvalidTransaction::KeychainValidationFailed { reason })) => {
                 assert_eq!(reason, "AccountKeychainError(KeyNotFound(KeyNotFound))")
             }
@@ -4148,8 +4188,10 @@ mod tests {
             .unwrap();
         assert!(result.result.is_success(), "{:?}", result.result);
 
-        let nonce_state =
-            |key: U256| crate::tempo::api::test_env::slot(&result.pending_state, NONCE_PRECOMPILE_ADDRESS, key).unwrap();
+        let nonce_state = |key: U256| {
+            pending_slot(&result.pending_state, NONCE_PRECOMPILE_ADDRESS, key)
+                .unwrap()
+        };
         let seen_slot = replay_hash.mapping_slot(U256::ONE);
         let ring_slot = U256::ZERO.mapping_slot(U256::from(2));
         assert_eq!(
@@ -4165,7 +4207,7 @@ mod tests {
             U256::ONE,
         );
         assert!(
-            crate::tempo::api::test_env::slot(
+            pending_slot(
                 &result.pending_state,
                 STORAGE_CREDITS_ADDRESS,
                 StorageCredits::slot(NONCE_PRECOMPILE_ADDRESS),
@@ -4173,7 +4215,14 @@ mod tests {
             .is_none_or(|value| value.is_zero()),
             "nonce-manager bookkeeping must not mint TIP-1060 storage credits",
         );
-        assert_eq!(crate::tempo::api::test_env::account(&result.pending_state, Address::with_last_byte(0x91)).nonce, 0);
+        assert_eq!(
+            loaded_account(
+                &result.pending_state,
+                Address::with_last_byte(0x91)
+            )
+            .nonce,
+            0
+        );
     }
 
     #[test]
@@ -4203,7 +4252,14 @@ mod tests {
                 result.result
             );
             // The discriminator never bumps the account nonce.
-            assert_eq!(crate::tempo::api::test_env::account(&result.pending_state, Address::with_last_byte(0x91)).nonce, 0);
+            assert_eq!(
+                loaded_account(
+                    &result.pending_state,
+                    Address::with_last_byte(0x91)
+                )
+                .nonce,
+                0
+            );
         }
     }
 
@@ -4238,10 +4294,16 @@ mod tests {
         let ring_slot = U256::ZERO.mapping_slot(U256::from(2));
         let seen_slot = old_hash.mapping_slot(U256::ONE);
         let mut evm = make_cached_evm_with_spec(TempoHardfork::T11);
-        cache_db(&mut evm.evm)
-            .insert_account_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot, &U256::from_be_bytes(old_hash.0));
-        cache_db(&mut evm.evm)
-            .insert_account_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot, &U256::from(1_770_908_600u64));
+        cache_db(&mut evm.evm).insert_account_storage(
+            &NONCE_PRECOMPILE_ADDRESS,
+            &ring_slot,
+            &U256::from_be_bytes(old_hash.0),
+        );
+        cache_db(&mut evm.evm).insert_account_storage(
+            &NONCE_PRECOMPILE_ADDRESS,
+            &seen_slot,
+            &U256::from(1_770_908_600u64),
+        );
 
         let error = evm
             .transact_detached(expiring_nonce_tx(
@@ -4274,7 +4336,7 @@ mod tests {
 
         let slot = U256::MAX.mapping_slot(caller.mapping_slot(U256::ZERO));
         assert_eq!(
-            crate::tempo::api::test_env::slot(&result.pending_state, NONCE_PRECOMPILE_ADDRESS, slot).unwrap(),
+            pending_slot(&result.pending_state, NONCE_PRECOMPILE_ADDRESS, slot).unwrap(),
             U256::ONE,
         );
         assert!(result.result.logs.iter().any(|log| {
@@ -4357,11 +4419,14 @@ mod tests {
         for spec in [TempoHardfork::T1A, TempoHardfork::T1B, TempoHardfork::T11] {
             for stateful in [false, true] {
                 let mut evm = make_cached_evm_with_spec(spec);
-                cache_db(&mut evm.evm).insert_account_info(&target, AccountInfo {
+                cache_db(&mut evm.evm).insert_account_info(
+                    &target,
+                    AccountInfo {
                         code_hash: code.hash_slow(),
                         code: Some(code.clone()),
                         ..Default::default()
-                    });
+                    },
+                );
                 let mut tx = expiring_nonce_tx(1_770_908_500 + 30, B256::repeat_byte(0x96));
                 if stateful {
                     tx.set_stateful_simulation_context(B256::repeat_byte(0x71), 0);
@@ -4416,11 +4481,11 @@ mod tests {
             .transact_detached(regular_2d_nonce_tx(TxKind::Call(Address::with_last_byte(0xa2))))
             .unwrap();
         assert!(result.result.is_success(), "{:?}", result.result);
-        assert_eq!(crate::tempo::api::test_env::account(&result.pending_state, caller).nonce, 0);
+        assert_eq!(loaded_account(&result.pending_state, caller).nonce, 0);
 
         let slot = nonce_key.mapping_slot(caller.mapping_slot(U256::ZERO));
         assert_eq!(
-            crate::tempo::api::test_env::slot(&result.pending_state, NONCE_PRECOMPILE_ADDRESS, slot).unwrap(),
+            pending_slot(&result.pending_state, NONCE_PRECOMPILE_ADDRESS, slot).unwrap(),
             U256::ONE,
         );
         assert!(result.result.logs.iter().any(|log| {
@@ -4437,7 +4502,7 @@ mod tests {
         let mut evm = make_cached_evm_with_spec(TempoHardfork::T11);
         let result = evm.transact_detached(regular_2d_nonce_tx(TxKind::Create)).unwrap();
         assert!(result.result.is_success(), "{:?}", result.result);
-        assert_eq!(crate::tempo::api::test_env::account(&result.pending_state, caller).nonce, 1);
+        assert_eq!(loaded_account(&result.pending_state, caller).nonce, 1);
     }
 
     #[test]
@@ -4448,10 +4513,13 @@ mod tests {
         let caller = Address::with_last_byte(0xa1);
         let mut fresh = make_cached_evm_with_spec(TempoHardfork::T11);
         let mut existing = make_cached_evm_with_spec(TempoHardfork::T11);
-        cache_db(&mut existing.evm).insert_account_info(&caller, AccountInfo {
+        cache_db(&mut existing.evm).insert_account_info(
+            &caller,
+            AccountInfo {
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
 
         let mut tx = regular_2d_nonce_tx(TxKind::Create);
         tx.base_mut().nonce = 1;
@@ -4459,7 +4527,8 @@ mod tests {
         existing.tx = tx;
 
         let fresh_gas = TempoHandler::validate_initial_tx_gas(&mut fresh.evm, &fresh.tx).unwrap();
-        let existing_gas = TempoHandler::validate_initial_tx_gas(&mut existing.evm, &existing.tx).unwrap();
+        let existing_gas =
+            TempoHandler::validate_initial_tx_gas(&mut existing.evm, &existing.tx).unwrap();
         assert_eq!(
             fresh_gas.initial_regular_gas - existing_gas.initial_regular_gas,
             fresh.version().gas_params.get(GasId::NewAccountCost),
@@ -4474,10 +4543,13 @@ mod tests {
         let caller = Address::with_last_byte(0xa1);
         let mut fresh = make_cached_evm_with_spec(TempoHardfork::T11);
         let mut existing = make_cached_evm_with_spec(TempoHardfork::T11);
-        cache_db(&mut existing.evm).insert_account_info(&caller, AccountInfo {
+        cache_db(&mut existing.evm).insert_account_info(
+            &caller,
+            AccountInfo {
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
 
         let mut tx = regular_2d_nonce_tx(TxKind::Create);
         let fields = tx.tempo_fields.as_mut().unwrap();
@@ -4487,7 +4559,8 @@ mod tests {
         existing.tx = tx;
 
         let fresh_gas = TempoHandler::validate_initial_tx_gas(&mut fresh.evm, &fresh.tx).unwrap();
-        let existing_gas = TempoHandler::validate_initial_tx_gas(&mut existing.evm, &existing.tx).unwrap();
+        let existing_gas =
+            TempoHandler::validate_initial_tx_gas(&mut existing.evm, &existing.tx).unwrap();
         assert_eq!(
             fresh_gas.initial_regular_gas - existing_gas.initial_regular_gas,
             fresh.version().gas_params.get(GasId::NewAccountCost),
@@ -4764,7 +4837,10 @@ mod tests {
         // Before: nonce should be 0
         let slot = caller.mapping_slot(U256::ZERO);
         let slot = nonce_key.mapping_slot(slot);
-        let before = evm.state_mut().storage_slot(&NONCE_PRECOMPILE_ADDRESS, slot).map(|r| r.current().saturating_to::<u64>())
+        let before = evm
+            .state_mut()
+            .storage_slot(&NONCE_PRECOMPILE_ADDRESS, slot)
+            .map(|r| r.current().saturating_to::<u64>())
             .unwrap_or(0);
         assert_eq!(before, 0, "nonce should be 0 before increment");
 
@@ -4772,7 +4848,10 @@ mod tests {
         increment_2d_nonce_if_needed(&mut evm.evm, &evm.tx).unwrap();
 
         // After: nonce should be 1
-        let after = evm.state_mut().storage_slot(&NONCE_PRECOMPILE_ADDRESS, slot).map(|r| r.current().saturating_to::<u64>())
+        let after = evm
+            .state_mut()
+            .storage_slot(&NONCE_PRECOMPILE_ADDRESS, slot)
+            .map(|r| r.current().saturating_to::<u64>())
             .unwrap_or(0);
         assert_eq!(after, 1, "nonce should be 1 after increment");
     }
@@ -4887,7 +4966,8 @@ mod tests {
         if hf.is_t7() {
             sstore_cost += 245_000;
         }
-        let sload_cost = gp.get(GasId::WarmStorageReadCost) + gp.get(GasId::ColdStorageAdditionalCost);
+        let sload_cost =
+            gp.get(GasId::WarmStorageReadCost) + gp.get(GasId::ColdStorageAdditionalCost);
         sig_gas + sload_cost + sstore_cost * (1 + limit_slots) + BUFFER + scope_extra
     }
 
@@ -5173,7 +5253,8 @@ mod tests {
             hardfork,
         );
         let sload =
-            gas_params.get(GasId::WarmStorageReadCost) + gas_params.get(GasId::ColdStorageAdditionalCost);
+            gas_params.get(GasId::WarmStorageReadCost)
+                + gas_params.get(GasId::ColdStorageAdditionalCost);
         assert_eq!(with - without, sload + KEY_AUTH_EXTRA_EVENT_BUFFER);
     }
 

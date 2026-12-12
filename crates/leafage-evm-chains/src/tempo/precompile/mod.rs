@@ -733,7 +733,11 @@ mod tests {
         let mut db = CacheDB::new(EmptyDB::default());
         db.insert_account_storage(&inferred, &U256::from(4), &short_currency(b"EUR"));
         db.insert_account_storage(&inferred, &payer.mapping_slot(U256::from(9)), &U256::from(77));
-        db.insert_account_storage(&DEFAULT_FEE_TOKEN, &payer.mapping_slot(U256::from(9)), &U256::from(9));
+        db.insert_account_storage(
+            &DEFAULT_FEE_TOKEN,
+            &payer.mapping_slot(U256::from(9)),
+            &U256::from(9),
+        );
 
         let allowance = |db: &mut CacheDB<EmptyDB>| {
             tempo_caller_gas_allowance(db, &tx, payer, 1_000_000_000_000, 1_782_223_200, 4217)
@@ -769,7 +773,11 @@ mod tests {
         let allowance = |path_usd_balance: u64, ousd_balance: u64, timestamp: u64| {
             let mut db = CacheDB::new(EmptyDB::default());
             for (token, balance) in [(path_usd, path_usd_balance), (ousd, ousd_balance)] {
-                db.insert_account_storage(&token, &payer.mapping_slot(U256::from(9)), &U256::from(balance));
+                db.insert_account_storage(
+                    &token,
+                    &payer.mapping_slot(U256::from(9)),
+                    &U256::from(balance),
+                );
             }
             tempo_caller_gas_allowance(&mut db, &tx, payer, 1_000_000_000_000, timestamp, 4217)
         };

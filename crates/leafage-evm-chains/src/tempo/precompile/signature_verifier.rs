@@ -395,10 +395,11 @@ mod tests {
     use crate::tempo::precompile::UnknownFunctionSelector;
     use alloy::primitives::{FixedBytes, Signature};
     use alloy::sol_types::{SolCall, SolError};
+    use evm2::evm::EmptyDB;
 
     fn run_with_spec<F: FnOnce() -> R, R>(spec: TempoHardfork, f: F) -> R {
         // Stateless precompile — EmptyDB is fine.
-        with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), spec, 4217, f)
+        with_read_only_storage_ctx(&mut EmptyDB::default(), spec, 4217, f)
     }
 
     #[test]

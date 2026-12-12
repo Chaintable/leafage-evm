@@ -162,7 +162,10 @@ pub struct TempoEvmExt {
 }
 
 /// The execution config of `spec`: Tempo's gas schedule on `chain_id`.
-pub fn tempo_execution_config(spec: TempoHardfork, chain_id: u64) -> ExecutionConfig<TempoEvmTypes> {
+pub fn tempo_execution_config(
+    spec: TempoHardfork,
+    chain_id: u64,
+) -> ExecutionConfig<TempoEvmTypes> {
     let mut version = crate::tempo::gas_params::version(spec);
     version.chain_id = chain_id;
     ExecutionConfig::for_spec_and_version(spec, version)
@@ -300,7 +303,10 @@ const fn ethereum_precompile_spec(hardfork: TempoHardfork) -> SpecId {
 pub(crate) mod test_env {
     use super::*;
     use alloy::consensus::transaction::Recovered;
-    use evm2::EvmFeatures;
+    use alloy::primitives::{keccak256, Bytes, B256, U256};
+    use evm2::bytecode::Bytecode;
+    use evm2::evm::{DbResult, PendingState};
+    use evm2::{AccountInfo, EvmFeatures};
 
     #[derive(Clone, Debug)]
     pub(crate) struct TestCfg {
@@ -362,31 +368,31 @@ pub(crate) mod test_env {
     pub(crate) struct SeededAccounts<D>(pub D);
 
     impl<D: DynDatabase + SeededStorage> DynDatabase for SeededAccounts<D> {
-        fn get_account(&mut self, address: &Address) -> evm2::evm::DbResult<Option<evm2::AccountInfo>> {
+        fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
             let account = self.0.get_account(address)?;
             if account.is_some() || !self.0.has_storage(address) {
                 return Ok(account);
             }
-            let code = evm2::bytecode::Bytecode::new_raw(alloy::primitives::Bytes::from_static(&[0xef]));
-            Ok(Some(evm2::AccountInfo {
+            let code = Bytecode::new_raw(Bytes::from_static(&[0xef]));
+            Ok(Some(AccountInfo {
                 code_hash: code.hash_slow(),
                 code: Some(code),
                 ..Default::default()
             }))
         }
 
-        fn get_code_by_hash(&mut self, code_hash: &alloy::primitives::B256) -> evm2::evm::DbResult<evm2::bytecode::Bytecode> {
-            if *code_hash == alloy::primitives::keccak256([0xef]) {
-                return Ok(evm2::bytecode::Bytecode::new_raw(alloy::primitives::Bytes::from_static(&[0xef])));
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<Bytecode> {
+            if *code_hash == keccak256([0xef]) {
+                return Ok(Bytecode::new_raw(Bytes::from_static(&[0xef])));
             }
             self.0.get_code_by_hash(code_hash)
         }
 
-        fn get_storage(&mut self, address: &Address, key: &alloy::primitives::U256) -> evm2::evm::DbResult<alloy::primitives::U256> {
+        fn get_storage(&mut self, address: &Address, key: &U256) -> DbResult<U256> {
             self.0.get_storage(address, key)
         }
 
-        fn get_block_hash(&mut self, number: &alloy::primitives::U256) -> evm2::evm::DbResult<alloy::primitives::B256> {
+        fn get_block_hash(&mut self, number: &U256) -> DbResult<B256> {
             self.0.get_block_hash(number)
         }
     }
@@ -432,14 +438,14 @@ pub(crate) mod test_env {
     }
 
     /// Current value of a slot the transaction loaded or wrote.
-    pub(crate) fn slot(state: &evm2::evm::PendingState, address: Address, key: alloy::primitives::U256) -> Option<alloy::primitives::U256> {
+    pub(crate) fn slot(state: &PendingState, address: Address, key: U256) -> Option<U256> {
         let changes = state.account_changes_for(&address)?;
         changes.storage.slots.get(&key).map(|slot| slot.value.current)
     }
 
     /// Info of an account the transaction loaded. An absent account reads as empty,
     /// as revm reported it.
-    pub(crate) fn account(state: &evm2::evm::PendingState, address: Address) -> evm2::AccountInfo {
+    pub(crate) fn account(state: &PendingState, address: Address) -> AccountInfo {
         assert!(state.account_changes_for(&address).is_some(), "{address} was not loaded");
         state.account_info(&address).cloned().unwrap_or_default()
     }
@@ -490,7 +496,7 @@ pub(crate) mod test_env {
 mod tests {
     use super::*;
     use super::test_env::{
-        slot, test_evm, TestCfg, TestEnv, TestTransact,
+        account as loaded_account, slot, test_evm, TestCfg, TestEnv, TestTransact,
     };
     use crate::tempo::block::TempoBlockEnv;
     use crate::tempo::tx::TestTxEnv;
@@ -535,11 +541,14 @@ mod tests {
         let account = Address::repeat_byte(0x45);
         let code = Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         let mut db = CacheDB::new(EmptyDB::default());
-        db.insert_account_info(&account, AccountInfo {
+        db.insert_account_info(
+            &account,
+            AccountInfo {
                 code_hash: code.hash_slow(),
                 code: Some(code),
                 ..Default::default()
-            });
+            },
+        );
         let data = Shim::onERC721ReceivedCall {
             operator: Address::ZERO,
             from: Address::ZERO,
@@ -566,7 +575,11 @@ mod tests {
             (1796742000, B256::repeat_byte(1), true),
         ] {
             let mut db = db.clone();
-            db.insert_account_storage(&CONFIGURABLE_ACCOUNT_ADDRESS, &commitment::slot(account), &value.into());
+            db.insert_account_storage(
+                &CONFIGURABLE_ACCOUNT_ADDRESS,
+                &commitment::slot(account),
+                &value.into(),
+            );
             let mut evm = test_evm(make_env(timestamp), db);
             let result = evm.transact_detached(tx.clone()).unwrap().result;
             assert_eq!(result.is_success(), active, "{result:?}");
@@ -596,13 +609,20 @@ mod tests {
             (delegate, Bytecode::new_legacy(Bytes::from_static(&[0xef]))),
             (delegator, Bytecode::new_eip7702(delegate)),
         ] {
-            db.insert_account_info(&address, AccountInfo {
+            db.insert_account_info(
+                &address,
+                AccountInfo {
                     code_hash: code.hash_slow(),
                     code: Some(code),
                     ..Default::default()
-                });
+                },
+            );
         }
-        db.insert_account_storage(&CONFIGURABLE_ACCOUNT_ADDRESS, &commitment::slot(delegate), &B256::repeat_byte(1).into());
+        db.insert_account_storage(
+            &CONFIGURABLE_ACCOUNT_ADDRESS,
+            &commitment::slot(delegate),
+            &B256::repeat_byte(1).into(),
+        );
         let tx = TempoTxEnv {
             ..TestTxEnv {
                 caller: Address::repeat_byte(0xc1),
@@ -654,11 +674,14 @@ mod tests {
                 Bytecode::new_legacy(Bytes::from_static(&[0xef])),
             ),
         ] {
-            db.insert_account_info(&address, AccountInfo {
+            db.insert_account_info(
+                &address,
+                AccountInfo {
                     code_hash: code.hash_slow(),
                     code: Some(code),
                     ..Default::default()
-                });
+                },
+            );
         }
         let tx = TempoTxEnv {
             ..TestTxEnv {
@@ -708,11 +731,14 @@ mod tests {
         let reject = Address::repeat_byte(0x72);
         let mut db = CacheDB::new(EmptyDB::default());
         let reject_code = Bytecode::new_legacy(Bytes::from_static(&[0x5f, 0x5f, 0xfd]));
-        db.insert_account_info(&reject, AccountInfo {
+        db.insert_account_info(
+            &reject,
+            AccountInfo {
                 code_hash: reject_code.hash_slow(),
                 code: Some(reject_code),
                 ..Default::default()
-            });
+            },
+        );
         let upgrade = TempoCall {
             to: TxKind::Call(CONFIGURABLE_ACCOUNT_ADDRESS),
             value: U256::ZERO,
@@ -960,11 +986,14 @@ mod tests {
 
         let make_db = || {
             let mut db = CacheDB::new(EmptyDB::default());
-            db.insert_account_info(&contract_addr, evm2::AccountInfo {
+            db.insert_account_info(
+                &contract_addr,
+                evm2::AccountInfo {
                     code_hash: bytecode.hash_slow(),
                     code: Some(bytecode.clone()),
                     ..Default::default()
-                });
+                },
+            );
             db
         };
 
@@ -1084,18 +1113,25 @@ mod tests {
         let amount = U256::from(1_000u64);
         let marker = Bytecode::new_legacy(vec![0xef].into());
         let mut db = CacheDB::new(EmptyDB::default());
-        db.insert_account_info(&DEFAULT_FEE_TOKEN, AccountInfo {
+        db.insert_account_info(
+            &DEFAULT_FEE_TOKEN,
+            AccountInfo {
                 code_hash: marker.hash_slow(),
                 code: Some(marker),
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
         db.insert_account_storage(&DEFAULT_FEE_TOKEN, &U256::from(7), &(U256::ONE << 160));
         db.insert_account_storage(&DEFAULT_FEE_TOKEN, &U256::from(8), &(amount * U256::from(3)));
         // A non-zero recipient balance keeps the transfer from creating a slot
         // that would settle the minted credit.
         for owner in [caller, sponsor, recipient] {
-            db.insert_account_storage(&DEFAULT_FEE_TOKEN, &owner.mapping_slot(U256::from(9)), &amount);
+            db.insert_account_storage(
+                &DEFAULT_FEE_TOKEN,
+                &owner.mapping_slot(U256::from(9)),
+                &amount,
+            );
         }
 
         let mut calldata = vec![0xa9, 0x05, 0x9c, 0xbb];
@@ -1146,7 +1182,11 @@ mod tests {
         currency[..3].copy_from_slice(b"USD");
         currency[31] = 6;
         let mut db = CacheDB::new(EmptyDB::default());
-        db.insert_account_storage(&DEFAULT_FEE_TOKEN, &U256::from(4), &U256::from_be_bytes(currency));
+        db.insert_account_storage(
+            &DEFAULT_FEE_TOKEN,
+            &U256::from(4),
+            &U256::from_be_bytes(currency),
+        );
 
         for (aa, nonce_key, bumped_nonce) in [
             (false, U256::ZERO, 1),
@@ -1165,7 +1205,7 @@ mod tests {
             let mut evm = test_evm(env, db.clone());
             let result = evm.transact_detached(tx).unwrap();
             assert!(result.result.is_success(), "{:?}", result.result);
-            let caller_info = &crate::tempo::api::test_env::account(&result.pending_state, caller);
+            let caller_info = &loaded_account(&result.pending_state, caller);
             assert_eq!(caller_info.balance, U256::ZERO, "aa={aa} nonce_key={nonce_key}");
             assert_eq!(caller_info.nonce, bumped_nonce, "aa={aa} nonce_key={nonce_key}");
             assert!(
@@ -1205,10 +1245,13 @@ mod tests {
         ] {
             for aa in [false, true] {
                 let mut db = CacheDB::new(EmptyDB::default());
-                db.insert_account_info(&authority, AccountInfo {
+                db.insert_account_info(
+                    &authority,
+                    AccountInfo {
                         nonce: 1,
                         ..Default::default()
-                    });
+                    },
+                );
                 let mut tx = crate::tempo::tx::TempoTxEnv::default();
                 tx.caller = Address::repeat_byte(0x11);
                 tx.base_mut().kind = TxKind::Call(delegate);
@@ -1237,7 +1280,7 @@ mod tests {
                 let result = evm.transact_detached(tx).unwrap();
                 assert!(result.result.is_success());
                 assert_eq!(
-                    crate::tempo::api::test_env::account(&result.pending_state, authority).nonce, 2,
+                    loaded_account(&result.pending_state, authority).nonce, 2,
                     "authorization must apply"
                 );
                 assert_eq!(
@@ -1520,12 +1563,15 @@ mod tests {
         let mut db = CacheDB::new(evm2::evm::EmptyDB::default());
 
         // TIP20 must have code to be "initialized" (code_hash != EMPTY)
-        db.insert_account_info(&tip20_addr, AccountInfo {
+        db.insert_account_info(
+            &tip20_addr,
+            AccountInfo {
                 code_hash: Bytecode::new_legacy(vec![0xef].into()).hash_slow(),
                 code: Some(Bytecode::new_legacy(vec![0xef].into())),
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
 
         // Slot 7: transfer_policy_id = 1 (ALLOW_ALL) packed at byte offset 20.
         // Packed storage uses little-endian bit layout: value << (offset * 8).
@@ -1635,12 +1681,15 @@ mod tests {
         let mut db = CacheDB::new(evm2::evm::EmptyDB::default());
 
         // TIP20 must have code (initialized)
-        db.insert_account_info(&tip20_addr, evm2::AccountInfo {
+        db.insert_account_info(
+            &tip20_addr,
+            evm2::AccountInfo {
                 code_hash: evm2::bytecode::Bytecode::new_legacy(vec![0xef].into()).hash_slow(),
                 code: Some(evm2::bytecode::Bytecode::new_legacy(vec![0xef].into())),
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
 
         // Slot 7: transfer_policy_id = 2 (custom policy, not builtin) packed at byte offset 20.
         let policy_id: u64 = 2;
@@ -1648,12 +1697,15 @@ mod tests {
         db.insert_account_storage(&tip20_addr, &U256::from(7), &slot7_value);
 
         // TIP403Registry must have code (initialized)
-        db.insert_account_info(&TIP403_REGISTRY_ADDRESS, evm2::AccountInfo {
+        db.insert_account_info(
+            &TIP403_REGISTRY_ADDRESS,
+            evm2::AccountInfo {
                 code_hash: evm2::bytecode::Bytecode::new_legacy(vec![0xef].into()).hash_slow(),
                 code: Some(evm2::bytecode::Bytecode::new_legacy(vec![0xef].into())),
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
 
         // policy_id_counter (slot 0) = 3 (policies 0,1,2 exist)
         db.insert_account_storage(&TIP403_REGISTRY_ADDRESS, &U256::from(0), &U256::from(3));
@@ -1665,7 +1717,11 @@ mod tests {
         let mut policy_data_bytes = [0u8; 32];
         policy_data_bytes[31] = 0; // WHITELIST
         policy_data_bytes[30] = 0x01; // admin = Address::with_last_byte(0x01)
-        db.insert_account_storage(&TIP403_REGISTRY_ADDRESS, &policy_record_slot, &U256::from_be_bytes(policy_data_bytes));
+        db.insert_account_storage(
+            &TIP403_REGISTRY_ADDRESS,
+            &policy_record_slot,
+            &U256::from_be_bytes(policy_data_bytes),
+        );
 
         // policy_set[2][sender] = false (NOT whitelisted → denied)
         // Slot: keccak256(abi.encode(sender, keccak256(abi.encode(2, 2))))
@@ -1842,12 +1898,15 @@ mod tests {
         let mut db = CacheDB::new(evm2::evm::EmptyDB::default());
 
         // AccountKeychain must have code (initialized)
-        db.insert_account_info(&ACCOUNT_KEYCHAIN_ADDRESS, evm2::AccountInfo {
+        db.insert_account_info(
+            &ACCOUNT_KEYCHAIN_ADDRESS,
+            evm2::AccountInfo {
                 code_hash: evm2::bytecode::Bytecode::new_legacy(vec![0xef].into()).hash_slow(),
                 code: Some(evm2::bytecode::Bytecode::new_legacy(vec![0xef].into())),
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
 
         // Build an authorize_key call. expiry=0 so pre-T2 hits ExpiryInPast after
         // admin check succeeds. keyId is nonzero to avoid ZeroPublicKey error.
@@ -1931,12 +1990,15 @@ mod tests {
         // --- Set up CacheDB with TIP20 state ---
         let mut db = CacheDB::new(evm2::evm::EmptyDB::default());
 
-        db.insert_account_info(&tip20_addr, AccountInfo {
+        db.insert_account_info(
+            &tip20_addr,
+            AccountInfo {
                 code_hash: Bytecode::new_legacy(vec![0xef].into()).hash_slow(),
                 code: Some(Bytecode::new_legacy(vec![0xef].into())),
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
 
         // Slot 7: transfer_policy_id = 1 (ALLOW_ALL) packed at byte offset 20.
         let slot7_value = U256::from(1u64) << 160;
@@ -2143,7 +2205,9 @@ mod tests {
 
         // WITH pre-warm: insert VCV2 into CacheDB before EVM construction
         let mut db2 = CacheDB::new(evm2::evm::EmptyDB::default());
-        db2.insert_account_info(&vcv2, evm2::AccountInfo {
+        db2.insert_account_info(
+            &vcv2,
+            evm2::AccountInfo {
                 code_hash: evm2::bytecode::Bytecode::new_legacy(
                     alloy::primitives::Bytes::from_static(&[0xef]),
                 )
@@ -2153,7 +2217,8 @@ mod tests {
                 )),
                 nonce: 1,
                 ..Default::default()
-            });
+            },
+        );
         let mut evm2 = test_evm(make_env(1_774_965_700), db2);
         let gas_warm = evm2
             .transact_detached(make_tx(calldata))

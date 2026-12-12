@@ -2043,6 +2043,7 @@ mod tests {
             function setAllowedCalls(address keyId, bytes calldata scopes) external;
         }
     }
+    use evm2::evm::EmptyDB;
 
     fn unrestricted_restrictions() -> IAccountKeychain::KeyRestrictions {
         IAccountKeychain::KeyRestrictions {
@@ -2556,7 +2557,10 @@ mod tests {
                         malformed.extend(trailing);
                         let output = keychain.call(&malformed, account);
                         assert!(is_revert(&output));
-                        assert!(output_bytes(&output).is_empty(), "selector must reach ABI decoding");
+                        assert!(
+                            output_bytes(&output).is_empty(),
+                            "selector must reach ABI decoding"
+                        );
                     }
                     Ok(())
                 })
@@ -2775,7 +2779,10 @@ mod tests {
             )?;
             let rejected = keychain.call(&withdrawn, account);
             assert!(is_revert(&rejected));
-            assert_unknown_selector(&output_bytes(&rejected), IWithdrawnKeychain::setAllowedCallsCall::SELECTOR);
+            assert_unknown_selector(
+                &output_bytes(&rejected),
+                IWithdrawnKeychain::setAllowedCallsCall::SELECTOR,
+            );
             let before = keychain.get_allowed_calls(IAccountKeychain::getAllowedCallsCall { account, keyId: key_id })?;
             assert!(!before.isScoped);
 
@@ -2843,7 +2850,10 @@ mod tests {
                 let output = keychain
                     .call(&calldata, Address::repeat_byte(0xa3));
                 assert!(is_revert(&output));
-                assert_unknown_selector(&output_bytes(&output), IWithdrawnKeychain::setAllowedCallsCall::SELECTOR);
+                assert_unknown_selector(
+                    &output_bytes(&output),
+                    IWithdrawnKeychain::setAllowedCallsCall::SELECTOR,
+                );
             }
         });
     }
@@ -2862,11 +2872,21 @@ mod tests {
                 AccountKeychain::new().call(&calldata, Address::repeat_byte(0xb2))
             });
             if out_of_gas {
-                assert!(matches!(result, Err(evm2::precompiles::PrecompileError::Halt(evm2::precompiles::PrecompileHalt::OutOfGas))));
+                assert!(matches!(
+                    result,
+                    Err(evm2::precompiles::PrecompileError::Halt(
+                        evm2::precompiles::PrecompileHalt::OutOfGas
+                    ))
+                ));
             } else {
                 let output = result;
                 assert!(is_revert(&output));
-                assert_eq!(crate::tempo::precompile::storage::PrecompileStorageProvider::gas_used(&provider), input_gas);
+                assert_eq!(
+                    crate::tempo::precompile::storage::PrecompileStorageProvider::gas_used(
+                        &provider
+                    ),
+                    input_gas
+                );
                 assert_unknown_selector(
                     &output_bytes(&output),
                     IWithdrawnKeychain::setAllowedCallsCall::SELECTOR,
@@ -3420,7 +3440,8 @@ mod tests {
         // before any storage probe.
         let mut kc = AccountKeychain::new();
         let rules = one_transfer_rule_with_recipient();
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(),
+        let result = with_read_only_storage_ctx(
+            &mut EmptyDB::default(),
             TempoHardfork::T4,
             4217,
             || kc.validate_selector_rules(non_tip20_addr(), &rules),
@@ -3434,7 +3455,8 @@ mod tests {
         // TIP-20 token, but the format check still passes.
         let mut kc = AccountKeychain::new();
         let rules = one_transfer_rule_with_recipient();
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(),
+        let result = with_read_only_storage_ctx(
+            &mut EmptyDB::default(),
             TempoHardfork::T4,
             4217,
             || kc.validate_selector_rules(tip20_addr(), &rules),
@@ -3448,7 +3470,8 @@ mod tests {
         // (`TIP20Factory::is_tip20`) sees no code at `tip20_addr` → rejected.
         let mut kc = AccountKeychain::new();
         let rules = one_transfer_rule_with_recipient();
-        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(),
+        let result = with_read_only_storage_ctx(
+            &mut EmptyDB::default(),
             TempoHardfork::T3,
             4217,
             || kc.validate_selector_rules(tip20_addr(), &rules),
@@ -3633,7 +3656,8 @@ mod tests {
         }];
 
         for hardfork in [TempoHardfork::T3, TempoHardfork::T4] {
-            let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(),
+            let result = with_read_only_storage_ctx(
+                &mut EmptyDB::default(),
                 hardfork,
                 4217,
                 || kc.validate_selector_rules(non_tip20_addr(), &rules),

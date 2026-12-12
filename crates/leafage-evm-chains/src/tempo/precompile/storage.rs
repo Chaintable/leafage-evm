@@ -1245,7 +1245,7 @@ mod tests {
         let addr = address!("0x1111111111111111111111111111111111111111");
         let reader = ContractStorageReader::new(addr);
         let value =
-            with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
+            with_read_only_storage_ctx(&mut EmptyDB::default(), TempoHardfork::T3, 4217, || {
                 reader.load(U256::from(42u8))
             })
             .unwrap();
@@ -1263,14 +1263,21 @@ mod tests {
         let key = U256::from(42);
         for spec in [TempoHardfork::T11, TempoHardfork::T12] {
             let mut evm =
-                crate::tempo::api::new_tempo_evm(spec, 4217, TempoBlockEnv::default(), EmptyDB::default());
+                crate::tempo::api::new_tempo_evm(
+                    spec,
+                    4217,
+                    TempoBlockEnv::default(),
+                    EmptyDB::default(),
+                );
             let call_stipend = evm.version().gas_params.get(evm2::version::GasId::CallStipend);
-            let mut with_gas =
-                |gas: u64, f: &mut dyn FnMut(&mut LeafageStorageProvider<'_, '_, '_, TempoEvmTypes>)| {
-                    let mut tracker = GasTracker::new(gas);
-                    let mut provider = LeafageStorageProvider::new(&mut evm, &mut tracker, spec, false);
-                    f(&mut provider);
-                };
+            let mut with_gas = |gas: u64,
+                                f: &mut dyn FnMut(
+                &mut LeafageStorageProvider<'_, '_, '_, TempoEvmTypes>,
+            )| {
+                let mut tracker = GasTracker::new(gas);
+                let mut provider = LeafageStorageProvider::new(&mut evm, &mut tracker, spec, false);
+                f(&mut provider);
+            };
 
             with_gas(u64::MAX, &mut |p| p.sstore(address, key, U256::ONE).unwrap());
             with_gas(call_stipend, &mut |p| {

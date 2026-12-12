@@ -6,8 +6,8 @@ pub const VIRTUAL_BALANCE: alloy::primitives::U256 = alloy::primitives::uint!(
 
 pub mod api;
 pub use api::{
-    build_tempo_evm, new_tempo_evm, tempo_execution_config, tempo_tx_registry, TempoEvmExt, TempoEvmTypes,
-    TempoInvalidTransaction, TempoPrecompiles,
+    build_tempo_evm, new_tempo_evm, tempo_execution_config, tempo_tx_registry, TempoEvmExt,
+    TempoEvmTypes, TempoInvalidTransaction, TempoPrecompiles,
 };
 
 pub mod address;

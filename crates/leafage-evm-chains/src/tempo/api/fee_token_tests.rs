@@ -4,7 +4,9 @@ use crate::tempo::precompile::{TIP_FEE_MANAGER_ADDRESS, storage_types::StorageKe
 use crate::tempo::precompile::{fee_manager::IFeeManager, tip20::ITIP20};
 use alloy::primitives::{Address, B256, TxKind, address};
 use alloy::sol_types::SolCall;
-use crate::tempo::api::test_env::{test_evm_with_spec, SeededAccounts, SeededStorage, TestCfg, TestEnv};
+use crate::tempo::api::test_env::{
+    test_evm_with_spec, SeededAccounts, SeededStorage, TestCfg, TestEnv,
+};
 use crate::tempo::block::TempoBlockEnv;
 use crate::tempo::tx::TestTxEnv;
 use evm2::evm::{CacheDB, DbResult, DynDatabase, EmptyDB};
