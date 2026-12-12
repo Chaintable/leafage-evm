@@ -643,6 +643,8 @@ mod tests {
     /// The node's revm settings carry over to the evm2 version: skipped
     /// checks, chain id, gas cap, and revm's initcode limit of twice the
     /// code size limit.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
     #[test]
     fn chain_cfg_applies_revm_settings() {
         let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
@@ -655,6 +657,8 @@ mod tests {
         ChainCfg::from(cfg).apply(&mut version);
 
         assert!(!version.features.contains(EvmFeatures::BALANCE_CHECK));
+        assert!(version.features.contains(EvmFeatures::BALANCE_TOP_UP));
+        assert!(version.features.contains(EvmFeatures::FEE_CHARGE));
         assert!(!version.features.contains(EvmFeatures::BASE_FEE_CHECK));
         assert!(version.features.contains(EvmFeatures::EIP3607));
         assert!(version
@@ -665,6 +669,63 @@ mod tests {
         assert_eq!(version.max_code_size, 0xc000);
         assert_eq!(version.max_initcode_size, 0x18000);
         assert_eq!(version.max_blobs_per_tx, usize::MAX);
+
+        // With fee charging off revm also skips the balance check.
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+        cfg.disable_fee_charge = true;
+        let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
+        ChainCfg::from(cfg).apply(&mut version);
+        assert!(!version.features.contains(EvmFeatures::FEE_CHARGE));
+        assert!(!version.features.contains(EvmFeatures::BALANCE_CHECK));
+        assert!(!version.features.contains(EvmFeatures::BALANCE_TOP_UP));
+
+        // The other checks and EIP switches.
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+        cfg.tx_chain_id_check = false;
+        cfg.disable_nonce_check = true;
+        cfg.disable_eip3541 = true;
+        cfg.disable_eip7623 = true;
+        cfg.enable_amsterdam_eip8037 = true;
+        cfg.enable_amsterdam_eip2780 = true;
+        let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
+        ChainCfg::from(cfg).apply(&mut version);
+        for feature in [
+            EvmFeatures::TX_CHAIN_ID_CHECK,
+            EvmFeatures::NONCE_CHECK,
+            EvmFeatures::EIP3541,
+            EvmFeatures::EIP7623,
+        ] {
+            assert!(!version.features.contains(feature), "{feature:?}");
+        }
+        assert!(version.features.contains(EvmFeatures::EIP8037));
+        assert!(version.features.contains(EvmFeatures::EIP2780));
+
+        // Amsterdam with its switchable EIPs off.
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::AMSTERDAM);
+        cfg.enable_amsterdam_eip8037 = false;
+        cfg.enable_amsterdam_eip2780 = false;
+        cfg.amsterdam_eip7708_disabled = true;
+        cfg.amsterdam_eip8246_delayed_clear_disabled = true;
+        let mut version = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+        ChainCfg::from(cfg).apply(&mut version);
+        for feature in [
+            EvmFeatures::EIP8037,
+            EvmFeatures::EIP2780,
+            EvmFeatures::EIP7708,
+            EvmFeatures::EIP8246,
+        ] {
+            assert!(!version.features.contains(feature), "{feature:?}");
+        }
+
+        // Default settings keep the spec's features.
+        for (revm, evm2) in [
+            (MainnetSpecId::OSAKA, evm2::SpecId::OSAKA),
+            (MainnetSpecId::AMSTERDAM, evm2::SpecId::AMSTERDAM),
+        ] {
+            let mut version = evm2::Version::new(evm2);
+            ChainCfg::from(CfgEnv::new_with_spec(revm)).apply(&mut version);
+            assert_eq!(version.features, evm2::Version::new(evm2).features);
+        }
 
         // Without size limits the spec's own limits stay.
         let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
