@@ -12,7 +12,7 @@ use alloy::{
     primitives::{Address, B256, KECCAK256_EMPTY, U256},
     sol_types::SolInterface,
 };
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult, Precompiles};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 use tempo_contracts::precompiles::{
     ConfigurableAccountError, ConfigurableAccountEvent, IConfigurableAccount,
     CONFIGURABLE_ACCOUNT_ADDRESS,
@@ -28,8 +28,10 @@ pub fn valid_account(account: Address, spec: TempoHardfork) -> bool {
         && !account.is_virtual()
         && !account.is_precompile(spec)
         && account.zone_portal_id().is_none()
-        && !Precompiles::new(revm::primitives::hardfork::SpecId::from(spec).into())
-            .contains(&account)
+        && !evm2::evm::precompile::PrecompileProvider::<evm2::BaseEvmTypes>::contains(
+            &evm2::precompiles::Precompiles::base(evm2::SpecId::from(spec)),
+            &account,
+        )
 }
 
 pub struct ConfigurableAccount {
@@ -345,7 +347,7 @@ impl From<ConfigurableAccountConfigError> for TempoPrecompileError {
 impl Precompile for ConfigurableAccount {
     fn call(&mut self, calldata: &[u8], sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
         use IConfigurableAccount::IConfigurableAccountCalls as Calls;
         dispatch_call(

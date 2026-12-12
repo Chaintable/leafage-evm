@@ -167,11 +167,11 @@ impl TryFrom<OfficialHardfork> for TempoHardfork {
     }
 }
 
-impl From<TempoHardfork> for revm::primitives::hardfork::SpecId {
+impl From<TempoHardfork> for evm2::SpecId {
     fn from(_: TempoHardfork) -> Self {
         // Tempo keeps Osaka EVM semantics for every Tempo hardfork. The
         // Ethereum built-in precompile set is selected independently in
-        // TempoEvm::new: Prague before T1C, Osaka from T1C onward.
+        // TempoPrecompiles: Prague before T1C, Osaka from T1C onward.
         Self::OSAKA
     }
 }
@@ -537,7 +537,7 @@ mod tests {
 
     #[test]
     fn every_tempo_hardfork_uses_osaka_evm_spec() {
-        use revm::primitives::hardfork::SpecId;
+        use evm2::SpecId;
 
         for hardfork in [
             TempoHardfork::Genesis,

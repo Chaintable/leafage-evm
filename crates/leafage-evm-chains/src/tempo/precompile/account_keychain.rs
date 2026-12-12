@@ -27,7 +27,7 @@ use std::collections::HashSet;
 
 use alloy::primitives::{keccak256, Address, Bytes, FixedBytes, B256, U256};
 use alloy::sol_types::{SolCall, SolError, SolInterface};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 
 use super::error::{Result, TempoPrecompileError};
 use super::storage::StorageOps;
@@ -580,7 +580,7 @@ impl AccountKeychain {
     }
 
     fn __initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)?;
         Ok(())
     }
@@ -1212,7 +1212,7 @@ impl AccountKeychain {
         &self,
         account: Address,
         key_id: Address,
-        to: &revm::primitives::TxKind,
+        to: &alloy::primitives::TxKind,
         input: &[u8],
     ) -> Result<()> {
         if key_id.is_zero() || !self.storage.spec().is_t3() {
@@ -1220,8 +1220,8 @@ impl AccountKeychain {
         }
 
         let target = match to {
-            revm::primitives::TxKind::Call(target) => *target,
-            revm::primitives::TxKind::Create => return Err(err_call_not_allowed()),
+            alloy::primitives::TxKind::Call(target) => *target,
+            alloy::primitives::TxKind::Create => return Err(err_call_not_allowed()),
         };
         let key_hash = Self::spending_limit_key(account, key_id);
 
@@ -1915,8 +1915,7 @@ impl ContractStorage for AccountKeychain {
 impl Precompile for AccountKeychain {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         let selector = calldata
@@ -1924,7 +1923,7 @@ impl Precompile for AccountKeychain {
             .and_then(|bytes| bytes.try_into().ok())
             .unwrap_or_default();
         if selector_is_disabled(self.storage.spec(), selector) {
-            return unknown_selector(selector, self.storage.gas_used());
+            return unknown_selector(selector);
         }
 
         dispatch_call(
@@ -1946,7 +1945,7 @@ impl Precompile for AccountKeychain {
                         return err_legacy_authorize_key_selector_changed(
                             IAccountKeychain::authorizeKey_1Call::SELECTOR,
                         )
-                        .into_precompile_result(self.storage.gas_used(), 0);
+                        .into_precompile_result();
                     }
                     mutate_void(call, msg_sender, |sender, c| self.authorize_key(sender, c))
                 }

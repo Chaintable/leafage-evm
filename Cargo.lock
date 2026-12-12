@@ -5663,6 +5663,8 @@ dependencies = [
  "curve25519-dalek-ng",
  "ed25519-consensus",
  "elliptic-curve 0.13.8",
+ "evm2 1.0.0",
+ "evm2-macros 1.0.0",
  "k256 0.13.4",
  "leafage-evm-types",
  "libloading",

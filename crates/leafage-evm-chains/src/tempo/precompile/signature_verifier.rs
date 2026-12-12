@@ -17,7 +17,7 @@
 
 use alloy::primitives::{Address, Bytes, B256};
 use alloy::sol_types::{SolCall, SolError, SolInterface};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileError, PrecompileHalt, PrecompileResult};
 
 use super::error::{Result, TempoPrecompileError};
 use super::account_keychain::AccountKeychain;
@@ -324,12 +324,11 @@ impl Precompile for SignatureVerifier {
             } else {
                 [0; 4]
             };
-            return unknown_selector(selector, 0);
+            return unknown_selector(selector);
         }
 
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         if calldata.len() > MAX_CALLDATA_LEN
@@ -341,10 +340,8 @@ impl Precompile for SignatureVerifier {
                 .iter()
                 .any(|selector| calldata.starts_with(selector)))
         {
-            return Ok(revm::precompile::PrecompileOutput::revert(
-                self.storage.gas_used(),
+            return Err(PrecompileError::Revert(
                 ISignatureVerifier::InvalidFormat {}.abi_encode().into(),
-                0,
             ));
         }
 

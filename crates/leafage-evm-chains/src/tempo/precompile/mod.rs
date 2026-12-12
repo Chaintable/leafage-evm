@@ -49,8 +49,7 @@ pub use storage_types::{
 
 use alloy::primitives::{Address, Bytes};
 use alloy::sol_types::{SolCall, SolError};
-use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileError, PrecompileHalt, PrecompileResult};
 
 // Official address/error definitions only; activation and dispatch remain local.
 pub use tempo_contracts::precompiles::{
@@ -172,74 +171,6 @@ alloy::sol! {
     error StaticCallNotAllowed();
 }
 
-// ===========================================================================
-// tempo_precompile! macro
-// ===========================================================================
-
-/// Creates a `DynPrecompile` wrapper for a Tempo precompile.
-///
-/// This macro:
-/// 1. Rejects DELEGATECALL (not direct call)
-/// 2. Sets up the `LeafageStorageProvider` with the precompile's gas budget
-/// 3. Enters the `StorageCtx` scope
-/// 4. Executes the precompile logic within that scope
-///
-/// Usage:
-/// ```ignore
-/// tempo_precompile!("TipFeeManager", chain_id, |input| { TipFeeManager::new() })
-/// ```
-#[macro_export]
-macro_rules! tempo_precompile {
-    ($id:expr, $chain_id:expr, |$input:ident| $impl:expr) => {{
-        let chain_id = $chain_id;
-        alloy_evm::precompiles::DynPrecompile::new_stateful(
-            revm::precompile::PrecompileId::Custom($id.into()),
-            move |$input| {
-                let reservoir = $input.reservoir;
-                if !$input.is_direct_call() {
-                    return Ok(revm::precompile::PrecompileOutput::revert(
-                        0,
-                        $crate::tempo::precompile::DelegateCallNotAllowed {}
-                            .abi_encode()
-                            .into(),
-                        reservoir,
-                    ));
-                }
-                let mut storage =
-                    $crate::tempo::precompile::LeafageStorageProvider::new(
-                        $input.internals,
-                        $input.gas,
-                        chain_id,
-                        $input.is_static,
-                    );
-                $crate::tempo::precompile::StorageCtx::enter(&mut storage, || {
-                    let result = $impl.call($input.data, $input.caller);
-                    // Fill gas accounting from the storage context
-                    let refund = if $crate::tempo::precompile::StorageCtx.spec().is_t4() {
-                        $crate::tempo::precompile::StorageCtx.gas_refunded()
-                    } else {
-                        0
-                    };
-                    // Persist refund for TempoPrecompiles::run() to drain.
-                    $crate::tempo::precompile::storage::set_last_precompile_refund(refund);
-                    result.map(|mut output| {
-                        output.gas_used =
-                            $crate::tempo::precompile::StorageCtx.gas_used();
-                        // Since revm 37 the precompile provider folds `gas_refunded`
-                        // into the frame's gas. Like the writer, only a successful
-                        // T4+ call propagates its SSTORE refund (0 before T4).
-                        output.gas_refunded = if output.is_success() { refund } else { 0 };
-                        // Tempo precompiles never charge EIP-8037 state gas, so the
-                        // reservoir is handed back unchanged.
-                        output.reservoir = reservoir;
-                        output
-                    })
-                })
-            },
-        )
-    }};
-}
-
 // Re-export for use in macro
 pub use alloy::sol_types::SolError as _SolError;
 
@@ -250,13 +181,13 @@ pub use alloy::sol_types::SolError as _SolError;
 /// Dispatches a parameterless view call, encoding the return via `T`.
 #[inline]
 pub fn metadata<T: SolCall>(f: impl FnOnce() -> Result<T::Return>) -> PrecompileResult {
-    f().into_precompile_result(0, 0, |ret| T::abi_encode_returns(&ret).into())
+    f().into_precompile_result(|ret| T::abi_encode_returns(&ret).into())
 }
 
 /// Dispatches a read-only call with decoded arguments, encoding the return via `T`.
 #[inline]
 pub fn view<T: SolCall>(call: T, f: impl FnOnce(T) -> Result<T::Return>) -> PrecompileResult {
-    f(call).into_precompile_result(0, 0, |ret| T::abi_encode_returns(&ret).into())
+    f(call).into_precompile_result(|ret| T::abi_encode_returns(&ret).into())
 }
 
 /// Rejects a state-mutating call made in a static context: pre-T12 with a
@@ -265,16 +196,11 @@ pub fn view<T: SolCall>(call: T, f: impl FnOnce(T) -> Result<T::Return>) -> Prec
 #[inline]
 fn reject_static_call() -> PrecompileResult {
     if !StorageCtx.spec().is_t12() {
-        return Ok(PrecompileOutput::revert(
-            0,
+        return Err(PrecompileError::Revert(
             StaticCallNotAllowed {}.abi_encode().into(),
-            0,
         ));
     }
-    Ok(PrecompileOutput::halt(
-        PrecompileHalt::other_static("state change during static call"),
-        0,
-    ))
+    Err(PrecompileHalt::Other("state change during static call".into()).into())
 }
 
 /// Dispatches a state-mutating call that returns ABI-encoded data.
@@ -289,7 +215,7 @@ pub fn mutate<T: SolCall>(
     if StorageCtx.is_static() {
         return reject_static_call();
     }
-    f(sender, call).into_precompile_result(0, 0, |ret| T::abi_encode_returns(&ret).into())
+    f(sender, call).into_precompile_result(|ret| T::abi_encode_returns(&ret).into())
 }
 
 /// Dispatches a state-mutating call that returns no data.
@@ -304,19 +230,7 @@ pub fn mutate_void<T: SolCall>(
     if StorageCtx.is_static() {
         return reject_static_call();
     }
-    f(sender, call).into_precompile_result(0, 0, |()| Bytes::new())
-}
-
-/// Fills gas accounting fields on a [`PrecompileOutput`] from the storage context.
-///
-/// Only `gas_used` is filled: `tempo_precompile!` sets the refund and the reservoir.
-#[inline]
-pub fn fill_precompile_output(
-    mut output: PrecompileOutput,
-    storage: &StorageCtx,
-) -> PrecompileOutput {
-    output.gas_used = storage.gas_used();
-    output
+    f(sender, call).into_precompile_result(|()| Bytes::new())
 }
 
 pub fn dispatch_call<T>(
@@ -329,204 +243,94 @@ pub fn dispatch_call<T>(
 
     if calldata.len() < 4 {
         if !storage.spec().is_t1() {
-            return Ok(PrecompileOutput::halt(
-                PrecompileHalt::other_static("Invalid input: missing function selector"),
-                0,
-            ));
+            return Err(PrecompileHalt::Other(
+                "Invalid input: missing function selector".into(),
+            )
+            .into());
         }
-        return Ok(fill_precompile_output(
-            PrecompileOutput::revert(0, Bytes::new(), 0),
-            &storage,
-        ));
+        return Err(PrecompileError::Revert(Bytes::new()));
     }
 
     let selector = calldata[..4]
         .try_into()
         .expect("calldata length checked above");
     if !valid_selector(selector) {
-        return unknown_selector(selector, storage.gas_used())
-            .map(|res| fill_precompile_output(res, &storage));
+        return unknown_selector(selector);
     }
 
     let result = decode(calldata);
 
     match result {
-        Ok(call) => f(call).map(|res| fill_precompile_output(res, &storage)),
+        Ok(call) => f(call),
         Err(alloy::sol_types::Error::UnknownSelector { selector, .. }) => {
-            unknown_selector(*selector, storage.gas_used())
-                .map(|res| fill_precompile_output(res, &storage))
+            unknown_selector(*selector)
         }
-        Err(_) => Ok(fill_precompile_output(
-            PrecompileOutput::revert(0, Bytes::new(), 0),
-            &storage,
-        )),
+        Err(_) => Err(PrecompileError::Revert(Bytes::new())),
     }
 }
 
-pub fn unknown_selector(selector: [u8; 4], gas: u64) -> PrecompileResult {
-    TempoPrecompileError::UnknownFunctionSelector(selector).into_precompile_result(gas, 0)
+pub fn unknown_selector(selector: [u8; 4]) -> PrecompileResult {
+    TempoPrecompileError::UnknownFunctionSelector(selector).into_precompile_result()
 }
 
 // ===========================================================================
 // Precompile registration
 // ===========================================================================
 
-/// Registers all Tempo precompiles into the given [`PrecompilesMap`].
+/// Runs one Tempo precompile call inside an entered [`StorageCtx`].
+pub type TempoPrecompileCall = fn(Address, &[u8], Address) -> PrecompileResult;
+
+/// Returns the Tempo precompile installed at `address` for the active hardfork.
 ///
-/// Uses [`set_precompile_lookup`] to install a closure that matches addresses to
-/// the appropriate Tempo precompile. TIP-20 tokens use prefix matching; all other
-/// precompiles use exact address matching.
-///
-/// `spec` is the active hardfork — T3+ precompiles (signature_verifier,
-/// address_registry) are only registered when `spec >= T3`, matching the writer's
-/// behaviour where their addresses behave as plain EOAs prior to T3.
-///
-/// Each precompile is wrapped via the [`tempo_precompile!`] macro which handles
-/// DELEGATECALL rejection, `LeafageStorageProvider` setup, and gas accounting.
-pub fn extend_tempo_precompiles(
-    precompiles: &mut PrecompilesMap,
-    chain_id: u64,
+/// TIP-20 tokens use prefix matching; all other precompiles use exact address
+/// matching. Hardfork-gated precompiles (for example signature_verifier and
+/// address_registry before T3) are absent, so their addresses behave as plain
+/// accounts like on the writer.
+pub fn tempo_precompile(
+    address: &Address,
     spec: crate::tempo::hardfork::TempoHardfork,
-) {
-    precompiles.set_precompile_lookup(move |address: &Address| {
-        if tip20::is_tip20_prefix(*address) {
-            Some(create_tip20_precompile(*address, chain_id))
-        } else if *address == CONFIGURABLE_ACCOUNT_ADDRESS && spec.is_t14() {
-            Some(tempo_precompile!(
-                "ConfigurableAccount",
-                chain_id,
-                |_input| configurable_account::ConfigurableAccount::new()
-            ))
-        } else if *address == TIP20_FACTORY_ADDRESS {
-            Some(create_tip20_factory_precompile(chain_id))
-        } else if *address == TIP403_REGISTRY_ADDRESS {
-            Some(create_tip403_registry_precompile(chain_id))
-        } else if *address == TIP_FEE_MANAGER_ADDRESS {
-            Some(create_fee_manager_precompile(chain_id))
-        } else if *address == STABLECOIN_DEX_ADDRESS {
-            Some(create_stablecoin_dex_precompile(chain_id))
-        } else if *address == NONCE_PRECOMPILE_ADDRESS {
-            Some(create_nonce_precompile(chain_id))
-        } else if *address == VALIDATOR_CONFIG_ADDRESS {
-            Some(create_validator_config_precompile(chain_id))
-        } else if *address == ACCOUNT_KEYCHAIN_ADDRESS {
-            Some(create_account_keychain_precompile(chain_id))
-        } else if *address == VALIDATOR_CONFIG_V2_ADDRESS {
-            Some(create_validator_config_v2_precompile(chain_id))
-        } else if *address == SIGNATURE_VERIFIER_ADDRESS && spec.is_t3() {
-            Some(create_signature_verifier_precompile(chain_id))
-        } else if *address == ADDRESS_REGISTRY_ADDRESS && spec.is_t3() {
-            Some(create_address_registry_precompile(chain_id))
-        } else if *address == TIP20_CHANNEL_RESERVE_ADDRESS && spec.is_t5() {
-            Some(create_tip20_channel_reserve_precompile(chain_id))
-        } else if *address == RECEIVE_POLICY_GUARD_ADDRESS && spec.is_t6() {
-            Some(create_receive_policy_guard_precompile(chain_id))
-        } else if *address == STORAGE_CREDITS_ADDRESS && spec.is_t7() {
-            Some(create_storage_credits_precompile(chain_id))
-        } else if *address == CURRENT_COMMITTEE_ADDRESS && spec.is_t8() {
-            Some(create_current_committee_precompile(chain_id))
-        } else if *address == ZONE_FACTORY_ADDRESS && spec.is_t10() {
-            Some(create_zone_factory_precompile(chain_id))
-        } else {
-            None
-        }
-    });
-}
-
-fn create_tip20_precompile(address: Address, chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("TIP20", chain_id, |input| {
-        tip20::TIP20Token::from_address_unchecked(address)
-    })
-}
-
-fn create_tip20_factory_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("TIP20Factory", chain_id, |input| {
-        tip20_factory::TIP20Factory::new()
-    })
-}
-
-fn create_tip403_registry_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("TIP403Registry", chain_id, |input| {
-        tip403_registry::TIP403Registry::new()
-    })
-}
-
-fn create_fee_manager_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("TipFeeManager", chain_id, |input| {
-        fee_manager::TipFeeManager::new()
-    })
-}
-
-fn create_stablecoin_dex_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("StablecoinDEX", chain_id, |input| {
-        stablecoin_dex::StablecoinDEX::new()
-    })
-}
-
-fn create_nonce_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("NonceManager", chain_id, |input| {
-        nonce::NonceManager::new()
-    })
-}
-
-fn create_validator_config_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("ValidatorConfig", chain_id, |input| {
-        validator_config::ValidatorConfig::new()
-    })
-}
-
-fn create_account_keychain_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("AccountKeychain", chain_id, |input| {
-        account_keychain::AccountKeychain::new()
-    })
-}
-
-fn create_validator_config_v2_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("ValidatorConfigV2", chain_id, |input| {
-        validator_config_v2::ValidatorConfigV2::new()
-    })
-}
-
-fn create_signature_verifier_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("SignatureVerifier", chain_id, |input| {
-        signature_verifier::SignatureVerifier::new()
-    })
-}
-
-fn create_address_registry_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("AddressRegistry", chain_id, |input| {
-        address_registry::AddressRegistry::new()
-    })
-}
-
-fn create_tip20_channel_reserve_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("TIP20ChannelReserve", chain_id, |input| {
-        tip20_channel_reserve::TIP20ChannelReserve::new()
-    })
-}
-
-fn create_receive_policy_guard_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("ReceivePolicyGuard", chain_id, |input| {
-        receive_policy_guard::ReceivePolicyGuard::new()
-    })
-}
-
-fn create_storage_credits_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("StorageCredits", chain_id, |input| {
-        storage_credits::StorageCredits::new()
-    })
-}
-
-fn create_current_committee_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("CurrentCommittee", chain_id, |input| {
-        current_committee::CurrentCommittee::new()
-    })
-}
-
-fn create_zone_factory_precompile(chain_id: u64) -> DynPrecompile {
-    tempo_precompile!("ZoneFactory", chain_id, |input| {
-        zone_factory::ZoneFactory::new()
-    })
+) -> Option<TempoPrecompileCall> {
+    if tip20::is_tip20_prefix(*address) {
+        Some(|address, data, caller| {
+            tip20::TIP20Token::from_address_unchecked(address).call(data, caller)
+        })
+    } else if *address == CONFIGURABLE_ACCOUNT_ADDRESS && spec.is_t14() {
+        Some(|_, data, caller| configurable_account::ConfigurableAccount::new().call(data, caller))
+    } else if *address == TIP20_FACTORY_ADDRESS {
+        Some(|_, data, caller| tip20_factory::TIP20Factory::new().call(data, caller))
+    } else if *address == TIP403_REGISTRY_ADDRESS {
+        Some(|_, data, caller| tip403_registry::TIP403Registry::new().call(data, caller))
+    } else if *address == TIP_FEE_MANAGER_ADDRESS {
+        Some(|_, data, caller| fee_manager::TipFeeManager::new().call(data, caller))
+    } else if *address == STABLECOIN_DEX_ADDRESS {
+        Some(|_, data, caller| stablecoin_dex::StablecoinDEX::new().call(data, caller))
+    } else if *address == NONCE_PRECOMPILE_ADDRESS {
+        Some(|_, data, caller| nonce::NonceManager::new().call(data, caller))
+    } else if *address == VALIDATOR_CONFIG_ADDRESS {
+        Some(|_, data, caller| validator_config::ValidatorConfig::new().call(data, caller))
+    } else if *address == ACCOUNT_KEYCHAIN_ADDRESS {
+        Some(|_, data, caller| account_keychain::AccountKeychain::new().call(data, caller))
+    } else if *address == VALIDATOR_CONFIG_V2_ADDRESS {
+        Some(|_, data, caller| validator_config_v2::ValidatorConfigV2::new().call(data, caller))
+    } else if *address == SIGNATURE_VERIFIER_ADDRESS && spec.is_t3() {
+        Some(|_, data, caller| signature_verifier::SignatureVerifier::new().call(data, caller))
+    } else if *address == ADDRESS_REGISTRY_ADDRESS && spec.is_t3() {
+        Some(|_, data, caller| address_registry::AddressRegistry::new().call(data, caller))
+    } else if *address == TIP20_CHANNEL_RESERVE_ADDRESS && spec.is_t5() {
+        Some(|_, data, caller| {
+            tip20_channel_reserve::TIP20ChannelReserve::new().call(data, caller)
+        })
+    } else if *address == RECEIVE_POLICY_GUARD_ADDRESS && spec.is_t6() {
+        Some(|_, data, caller| receive_policy_guard::ReceivePolicyGuard::new().call(data, caller))
+    } else if *address == STORAGE_CREDITS_ADDRESS && spec.is_t7() {
+        Some(|_, data, caller| storage_credits::StorageCredits::new().call(data, caller))
+    } else if *address == CURRENT_COMMITTEE_ADDRESS && spec.is_t8() {
+        Some(|_, data, caller| current_committee::CurrentCommittee::new().call(data, caller))
+    } else if *address == ZONE_FACTORY_ADDRESS && spec.is_t10() {
+        Some(|_, data, caller| zone_factory::ZoneFactory::new().call(data, caller))
+    } else {
+        None
+    }
 }
 
 // ===========================================================================
@@ -548,17 +352,15 @@ pub(crate) const TEMPO_GAS_PRICE_SCALING_FACTOR: alloy::primitives::U256 =
 ///
 /// Returns `fee_token_balance * SCALING_FACTOR / gas_price`.
 /// Returns `None` if gas_price is 0 or on any storage read error.
-pub fn tempo_caller_gas_allowance<DB: revm::DatabaseRef>(
-    db: &DB,
+pub fn tempo_caller_gas_allowance(
+    state: impl storage::ReadOnlyState,
     tx: &crate::tempo::tx::TempoTxEnv,
     payer: alloy::primitives::Address,
     gas_price: u128,
     timestamp: u64,
     chain_id: u64,
-) -> Option<u64>
-where
-    DB::Error: core::fmt::Debug,
-{
+) -> Option<u64> {
+    use alloy::consensus::Transaction;
     use crate::tempo::{
         fee_token::{max_fee_in_token_units, resolve_from_storage, FeeTokenCandidates},
         hardfork::TempoHardfork,
@@ -571,9 +373,9 @@ where
     let spec = TempoHardfork::for_chain(chain_id, timestamp);
 
     let candidates = FeeTokenCandidates::from_tx(tx, payer, spec);
-    let max_fee = max_fee_in_token_units(tx.base.gas_limit, gas_price);
+    let max_fee = max_fee_in_token_units(tx.gas_limit(), gas_price);
     let balance = storage::with_read_only_storage_ctx(
-        db,
+        state,
         spec,
         chain_id,
         || -> Result<alloy::primitives::U256> {

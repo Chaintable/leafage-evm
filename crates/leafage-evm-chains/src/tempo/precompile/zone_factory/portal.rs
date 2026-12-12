@@ -4,7 +4,7 @@
 //! constructor-equivalent state consumed by the shared Solidity implementation.
 
 use alloy::primitives::{Address, B256, Bytes, U256, hex};
-use revm::state::Bytecode;
+use evm2::bytecode::Bytecode;
 
 use super::{IZoneFactory, IZonePortal, revert};
 use crate::tempo::precompile::error::Result;

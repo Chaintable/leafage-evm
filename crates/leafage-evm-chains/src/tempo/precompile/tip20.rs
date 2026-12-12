@@ -37,7 +37,7 @@
 
 use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy::sol_types::{SolCall, SolError, SolInterface, SolValue};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 use std::sync::LazyLock;
 
 use super::error::{Result, TempoPrecompileError};
@@ -306,7 +306,7 @@ impl TIP20Token {
     }
 
     fn __initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)?;
         Ok(())
     }
@@ -2082,8 +2082,7 @@ impl TIP20Call {
 impl Precompile for TIP20Token {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         // Ensure that the token is initialized (has bytecode). Like official, a failed
@@ -2091,17 +2090,17 @@ impl Precompile for TIP20Token {
         let initialized = match self.is_initialized() {
             Ok(initialized) => initialized,
             Err(_) if !self.storage.spec().is_t4() => false,
-            Err(err) => return err.into_precompile_result(self.storage.gas_used(), 0),
+            Err(err) => return err.into_precompile_result(),
         };
         if !initialized {
             return TempoPrecompileError::Revert(ITIP20::Uninitialized {}.abi_encode().into())
-                .into_precompile_result(self.storage.gas_used(), 0);
+                .into_precompile_result();
         }
 
         // Fork-gated selectors are rejected before ABI decode, like official `dispatch!`.
         if let Some(&selector) = calldata.first_chunk::<4>() {
             if selector_is_disabled(self.storage.spec(), selector) {
-                return unknown_selector(selector, self.storage.gas_used());
+                return unknown_selector(selector);
             }
         }
 
