@@ -4,8 +4,20 @@
 use crate::api_impl::zksync_era::executor::SimulateEraTransactionResult;
 use alloy::primitives::{Address, B256, U256};
 use evm2::evm::DynDatabase;
+use evm2::registry::HandlerResult;
+use evm2::{EvmTypes, TxResult};
 
 pub(crate) use crate::api_impl::zksync_era::bootloader;
+
+pub(crate) fn execute_era_call<T: EvmTypes, DB: DynDatabase>(
+    _db: &mut DB,
+    _caller: Address,
+    _to: Option<Address>,
+    _data: &[u8],
+    _gas_limit: u64,
+) -> HandlerResult<TxResult<T>> {
+    unimplemented!("zkSync calls on evm2")
+}
 
 pub(crate) fn simulate_era_transaction<DB: DynDatabase>(
     _db: DB,

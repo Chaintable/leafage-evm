@@ -1,4 +1,4 @@
-use super::api_impl::ApiImpl;
+use super::api_impl::{ApiImpl, NoneEvmCustomConfig};
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
@@ -330,12 +330,10 @@ where
         }
 
         match self.cfg.clone() {
-            #[cfg(test)]
-            MultiChainCfgEnv::Test(env) => {
-                run_chain_setup!(env, None::<tests::TestChain>)
+            MultiChainCfgEnv::Mainnet(env) => {
+                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
-            MultiChainCfgEnv::Mainnet(_)
-            | MultiChainCfgEnv::Hyper(_)
+            MultiChainCfgEnv::Hyper(_)
             | MultiChainCfgEnv::Zksync(_)
             | MultiChainCfgEnv::Arc(_)
             | MultiChainCfgEnv::Arbitrum(_)
@@ -464,18 +462,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_impl::evm2::core::test_executor::NoTransactionError;
-    use crate::api_impl::evm2::core::{ChainCfg, EvmExecutor, GasFeeHandler, Spec, Tx};
-    use alloy::consensus::transaction::Recovered;
-    use alloy::consensus::TxLegacy;
-    use alloy::primitives::{keccak256, TxKind};
-    use evm2::config::ExecutionConfig;
-    use evm2::ethereum::TxEnvelope;
-    use evm2::precompile::PrecompileProvider;
-    use evm2::registry::TxRegistry;
-    use evm2::{BaseEvmTypes, Precompiles, SpecId, TxResult, Version};
+    use alloy::primitives::keccak256;
     use jsonrpsee::core::client::ClientT;
-    use jsonrpsee::core::RpcResult;
     use jsonrpsee::rpc_params;
     use leafage_evm_storage::{
         EvmStorageWrite, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
@@ -483,77 +471,11 @@ mod tests {
     };
     use leafage_evm_types::{
         Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, BsrbContext, BsrbRead,
-        BsrbRequest, Bytes, CallRequest, CfgEnv, MainnetSpecId, NewAccount, NewCode, H256, U256,
+        BsrbRequest, Bytes, CfgEnv, MainnetSpecId, NewAccount, NewCode, H256, U256,
     };
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::sync::Arc;
-
-    /// The custom config of the test chain, an Ethereum chain on evm2.
-    pub(super) struct TestChain;
-
-    impl<DB: Sync + Send + 'static> EvmExecutor for ApiImpl<DB, SpecId, TestChain> {
-        type Types = BaseEvmTypes;
-        type TransactionError = NoTransactionError;
-
-        fn evm_config(
-            &self,
-            _block_env: &evm2::env::BlockEnvExt,
-        ) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
-            let cfg = &self.evm_cfg.cfg;
-            let mut version = Version::new(cfg.spec);
-            cfg.apply(&mut version);
-            (
-                cfg.spec,
-                ExecutionConfig::for_spec_and_version(cfg.spec, version),
-            )
-        }
-
-        fn tx_registry(&self, spec: Spec<Self>) -> TxRegistry<Self::Types, TxResult<Self::Types>> {
-            evm2::ethereum::ethereum_tx_registry(spec)
-        }
-
-        fn precompiles(&self, spec: Spec<Self>) -> Box<dyn PrecompileProvider<Self::Types>> {
-            Box::new(Precompiles::base(spec))
-        }
-
-        /// A legacy transaction, as the revm mainnet entry builds for a
-        /// request with no fee fields.
-        fn create_txn_env(
-            &self,
-            block: &BlockInfo,
-            request: CallRequest,
-            evm: &mut crate::api_impl::evm2::core::Evm<Self>,
-        ) -> RpcResult<Recovered<Tx<Self>>> {
-            let request = request.inner;
-            let caller = request.from.unwrap_or_default();
-            let nonce = evm
-                .read_account_info(&caller)
-                .map_err(|e| crate::error::database_rpc_err(e.to_string()))?
-                .map(|account| account.nonce)
-                .unwrap_or_default();
-            let cap = self
-                .evm_cfg
-                .cfg
-                .tx_gas_limit_cap
-                .filter(|&cap| cap != 0)
-                .unwrap_or(block.header.gas_limit);
-            let tx = TxLegacy {
-                chain_id: Some(self.evm_cfg.cfg.chain_id),
-                nonce,
-                gas_price: request.gas_price.unwrap_or_default(),
-                gas_limit: request.gas.map_or(cap, |gas| gas.min(cap)),
-                to: request.to.unwrap_or(TxKind::Create),
-                value: request.value.unwrap_or_default(),
-                input: request.input.into_input().unwrap_or_default(),
-            };
-            Ok(Recovered::new_unchecked(TxEnvelope::Legacy(tx), caller))
-        }
-    }
-
-    impl<DB: Sync + Send + 'static> GasFeeHandler for ApiImpl<DB, SpecId, TestChain> {}
-
-    impl<DB: Sync + Send + 'static> ApiCore for ApiImpl<DB, SpecId, TestChain> {}
 
     fn block_info(number: u64, hash: H256, parent_hash: H256) -> BlockInfo {
         let mut info = BlockInfo {
@@ -564,6 +486,7 @@ mod tests {
         info.inner.header.inner.number = number;
         info.inner.header.inner.parent_hash = parent_hash;
         info.inner.header.inner.gas_limit = 30_000_000;
+        info.inner.header.inner.excess_blob_gas = Some(0);
         info
     }
 
@@ -580,6 +503,11 @@ mod tests {
     const BOB: Address = Address::repeat_byte(0x22);
     const COUNTER: Address = Address::repeat_byte(0x33);
     const REVERTER: Address = Address::repeat_byte(0x44);
+    /// An account too poor to pay most fees.
+    const CAROL: Address = Address::repeat_byte(0x55);
+    const BALANCE_READER: Address = Address::repeat_byte(0x66);
+    const BLOBHASH_READER: Address = Address::repeat_byte(0x77);
+    const COINBASE_READER: Address = Address::repeat_byte(0x88);
 
     /// A state tree over a new database: genesis holds the test accounts,
     /// and blocks 1 and 2 are applied the way the updater applies them.
@@ -599,8 +527,22 @@ mod tests {
         ]);
         // revert(0, 0)
         let reverter = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+        // return balance(caller)
+        let balance_reader = Bytes::from_static(&[0x33, 0x31, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        // return blobhash(0)
+        let blobhash_reader = Bytes::from_static(&[0x5f, 0x49, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        // return balance(coinbase)
+        let coinbase_reader = Bytes::from_static(&[0x41, 0x31, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        let history = alloy::eips::eip2935::HISTORY_STORAGE_CODE.clone();
         let mut genesis = BlockStorageDiff::default();
-        for code in [&counter, &reverter] {
+        for code in [
+            &counter,
+            &reverter,
+            &balance_reader,
+            &blobhash_reader,
+            &coinbase_reader,
+            &history,
+        ] {
             genesis.new_codes.push(NewCode {
                 code_hash: keccak256(code),
                 code: code.clone(),
@@ -610,6 +552,20 @@ mod tests {
             account(ALICE, 10u64.pow(18), None),
             account(COUNTER, 0, Some(&counter)),
             account(REVERTER, 0, Some(&reverter)),
+            account(CAROL, 1_000, None),
+            account(BALANCE_READER, 0, Some(&balance_reader)),
+            account(BLOBHASH_READER, 0, Some(&blobhash_reader)),
+            account(COINBASE_READER, 0, Some(&coinbase_reader)),
+            account(
+                delegation(0).recover_authority().unwrap(),
+                10u64.pow(18),
+                None,
+            ),
+            account(
+                alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS,
+                0,
+                Some(&history),
+            ),
         ]);
         StateDBWrapper(
             db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
@@ -670,6 +626,54 @@ mod tests {
         listener.local_addr().unwrap().to_string()
     }
 
+    /// An authorization delegating its signer to COUNTER. r = s = 1 is a
+    /// valid signature, so each chain id has its own signer: the signer of
+    /// chain id 0 exists at genesis, the signer of chain id 1 does not.
+    fn delegation(chain_id: u64) -> alloy::eips::eip7702::SignedAuthorization {
+        alloy::eips::eip7702::SignedAuthorization::new_unchecked(
+            alloy::eips::eip7702::Authorization {
+                chain_id: U256::from(chain_id),
+                address: COUNTER,
+                nonce: 0,
+            },
+            0,
+            U256::from(1),
+            U256::from(1),
+        )
+    }
+
+    /// Requests that fail checks revm settings can skip: a wrong chain id,
+    /// a gas limit below the EIP-7623 floor, and code starting with 0xEF.
+    fn skippable_check_requests() -> [(&'static str, jsonrpsee::core::params::ArrayParams); 3] {
+        [
+            (
+                "eth_call",
+                rpc_params![
+                    json!({"from": ALICE, "to": COUNTER, "chainId": "0x2"}),
+                    "latest"
+                ],
+            ),
+            (
+                "eth_call",
+                rpc_params![
+                    json!({
+                        "from": ALICE, "to": BOB, "gas": "0x59d8",
+                        "data": format!("0x{}", "ff".repeat(100)),
+                    }),
+                    "latest"
+                ],
+            ),
+            (
+                "eth_call",
+                // return 0xef as the runtime code
+                rpc_params![
+                    json!({"from": ALICE, "data": "0x60ef5f5360015ff3"}),
+                    "latest"
+                ],
+            ),
+        ]
+    }
+
     fn mainnet_cfg() -> CfgEnv<MainnetSpecId> {
         let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
         cfg.disable_balance_check = true;
@@ -681,50 +685,113 @@ mod tests {
         cfg
     }
 
-    /// The same requests to an Ethereum chain served by the evm2 builder and
-    /// by the revm builder return the same responses.
+    type Client = jsonrpsee::http_client::HttpClient;
+
+    /// An evm2 builder and a revm builder serving Ethereum mainnet over the
+    /// same state with the same settings.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+    struct Pair {
+        evm2: (Client, ServerHandle, std::path::PathBuf),
+        revm: (Client, ServerHandle, std::path::PathBuf),
+    }
+
+    impl Pair {
+        async fn serve(label: &str, cfg: CfgEnv<MainnetSpecId>) -> Self {
+            let (evm2_tree, evm2_path) = tree::<Evm2State>(&format!("{label}-evm2"));
+            let (revm_tree, revm_path) = tree::<RevmState>(&format!("{label}-revm"));
+            let revm_cfg = crate::api_impl::MultiChainCfgEnv::Mainnet(cfg);
+
+            let serve = |addr: &str| {
+                (
+                    addr.to_string(),
+                    Duration::from_secs(10),
+                    "build-test".to_string(),
+                )
+            };
+            let (evm2_addr, timeout, version) = serve(&free_addr());
+            let evm2 = ApiBuilder::new(evm2_tree, revm_cfg.clone().try_into().unwrap())
+                .build_and_run(&evm2_addr, 100, timeout, false, false, version, 100, 1024)
+                .await
+                .unwrap();
+            let (revm_addr, timeout, version) = serve(&free_addr());
+            let revm = crate::api_impl::ApiBuilder::new(revm_tree, revm_cfg)
+                .build_and_run(&revm_addr, 100, timeout, false, false, version, 100, 1024)
+                .await
+                .unwrap();
+
+            let client = |addr: &str| {
+                jsonrpsee::http_client::HttpClientBuilder::default()
+                    .build(format!("http://{addr}"))
+                    .unwrap()
+            };
+            Self {
+                evm2: (client(&evm2_addr), evm2, evm2_path),
+                revm: (client(&revm_addr), revm, revm_path),
+            }
+        }
+
+        /// Sends `params` to both builders, checks they return the same
+        /// response, and returns it.
+        async fn compare(
+            &self,
+            method: &str,
+            params: jsonrpsee::core::params::ArrayParams,
+        ) -> Result<Value, String> {
+            let random_ids = matches!(method, "simulateTransactions" | "pre_traceMany");
+            let send = |client: &Client, params| {
+                let client = client.clone();
+                async move {
+                    client
+                        .request::<Value, _>(method, params)
+                        .await
+                        .map(|mut value| {
+                            normalize(&mut value, random_ids.then(HashMap::new).as_mut());
+                            value
+                        })
+                        .map_err(|e| e.to_string())
+                }
+            };
+            let evm2_res = send(&self.evm2.0, params.clone()).await;
+            let revm_res = send(&self.revm.0, params).await;
+            assert_eq!(evm2_res, revm_res, "{method}");
+            evm2_res
+        }
+
+        /// [`Self::compare`] for a request that must succeed, with every
+        /// transaction of a simulation succeeding too.
+        async fn expect_ok(
+            &self,
+            method: &str,
+            params: jsonrpsee::core::params::ArrayParams,
+        ) -> Value {
+            let res = self.compare(method, params).await;
+            let value = res.unwrap_or_else(|e| panic!("{method}: {e}"));
+            if method == "simulateTransactions" {
+                assert_eq!(value["stats"]["success"], json!(true), "{value}");
+                for result in value["results"].as_array().unwrap() {
+                    assert_eq!(result["code"], json!(0), "{value}");
+                }
+            }
+            value
+        }
+
+        fn stop(self) {
+            for (_, server, path) in [self.evm2, self.revm] {
+                server.stop().unwrap();
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    /// The same requests to Ethereum mainnet served by the evm2 builder and
+    /// by the revm builder return the same responses, except for the known
+    /// differences checked at the end.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
     #[tokio::test(flavor = "multi_thread")]
     async fn evm2_builder_serves_like_revm_builder() {
-        let (evm2_tree, evm2_path) = tree::<Evm2State>("evm2");
-        let (revm_tree, revm_path) = tree::<RevmState>("revm");
-        let mut cfg = ChainCfg::from(mainnet_cfg());
-        let evm2_cfg = ChainCfg {
-            spec: SpecId::OSAKA,
-            chain_id: cfg.chain_id,
-            tx_gas_limit_cap: cfg.tx_gas_limit_cap.take(),
-            disabled_features: cfg.disabled_features,
-            max_code_size: None,
-            max_initcode_size: None,
-            max_blobs_per_tx: None,
-        };
-
-        let serve = |addr: &str| {
-            (
-                addr.to_string(),
-                Duration::from_secs(10),
-                "build-test".to_string(),
-            )
-        };
-        let (evm2_addr, timeout, version) = serve(&free_addr());
-        let evm2 = ApiBuilder::new(evm2_tree, MultiChainCfgEnv::Test(evm2_cfg))
-            .build_and_run(&evm2_addr, 100, timeout, false, false, version, 100, 1024)
-            .await
-            .unwrap();
-        let (revm_addr, timeout, version) = serve(&free_addr());
-        let revm = crate::api_impl::ApiBuilder::new(
-            revm_tree,
-            crate::api_impl::MultiChainCfgEnv::Mainnet(mainnet_cfg()),
-        )
-        .build_and_run(&revm_addr, 100, timeout, false, false, version, 100, 1024)
-        .await
-        .unwrap();
-
-        let client = |addr: &str| {
-            jsonrpsee::http_client::HttpClientBuilder::default()
-                .build(format!("http://{addr}"))
-                .unwrap()
-        };
-        let (evm2_client, revm_client) = (client(&evm2_addr), client(&revm_addr));
+        let pair = Pair::serve("mainnet", mainnet_cfg()).await;
 
         let transfer = json!({"from": ALICE, "to": BOB, "value": "0x1"});
         let count = json!({"from": ALICE, "to": COUNTER});
@@ -748,6 +815,37 @@ mod tests {
             }
             .encode(),
         );
+        let blob_hash = json!(format!("0x01{}", "ab".repeat(31)));
+        let dynamic_fee =
+            json!({"maxFeePerGas": "0x64", "maxPriorityFeePerGas": "0x1", "gas": "0xc350"});
+        let with = |base: &Value, extra: &Value| {
+            let mut v = base.clone();
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let read_balance = |from: Address| json!({"from": from, "to": BALANCE_READER});
+        let blob = json!({
+            "blobVersionedHashes": [blob_hash],
+            "maxFeePerBlobGas": "0xa",
+        });
+        let authorization = json!({"authorizationList": [{
+            "chainId": "0x1", "address": BOB, "nonce": "0x0",
+            "yParity": "0x0", "r": "0x1", "s": "0x1",
+        }]});
+        let history_read = json!({
+            "from": ALICE,
+            "to": alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS,
+            "data": format!("0x{:064x}", 2),
+        });
+        let delegate = json!({"authorizationList": [delegation(1)]});
+        let call_authority =
+            json!({"from": ALICE, "to": delegation(1).recover_authority().unwrap()});
+        let existing = delegation(0).recover_authority().unwrap();
+        let access_list =
+            json!({"accessList": [{"address": COUNTER, "storageKeys": [H256::ZERO]}]});
+        let create = json!({"from": ALICE, "data": "0x00"});
         let requests = [
             ("eth_chainId", rpc_params![]),
             ("eth_blockNumber", rpc_params![]),
@@ -756,7 +854,6 @@ mod tests {
             ("getAddressCode", rpc_params![COUNTER]),
             ("getStorageAt", rpc_params![COUNTER, "0x0"]),
             ("eth_call", rpc_params![count.clone(), "latest"]),
-            ("eth_call", rpc_params![revert.clone(), "latest"]),
             (
                 "contractMultiCall",
                 rpc_params![vec![
@@ -769,7 +866,6 @@ mod tests {
             ),
             ("estimateGas", rpc_params![transfer.clone()]),
             ("estimateGas", rpc_params![count.clone()]),
-            ("estimateGas", rpc_params![revert.clone()]),
             (
                 "simulateTransactions",
                 rpc_params![vec![transfer.clone(), count.clone(), count.clone()]],
@@ -779,38 +875,306 @@ mod tests {
                 rpc_params![vec![count.clone(), revert.clone()], "latest"],
             ),
             ("blockx_stateReadBatch", rpc_params![state_reads]),
+            // Each transaction type.
+            (
+                "eth_call",
+                rpc_params![with(&count, &dynamic_fee), "latest"],
+            ),
+            (
+                "eth_call",
+                rpc_params![with(&count, &access_list), "latest"],
+            ),
+            (
+                "eth_call",
+                rpc_params![
+                    with(
+                        &with(&json!({"from": ALICE, "to": BLOBHASH_READER}), &blob),
+                        &dynamic_fee
+                    ),
+                    "latest"
+                ],
+            ),
+            (
+                "eth_call",
+                rpc_params![with(&count, &authorization), "latest"],
+            ),
+            ("estimateGas", rpc_params![with(&count, &dynamic_fee)]),
+            (
+                "estimateGas",
+                rpc_params![with(&with(&count, &blob), &dynamic_fee)],
+            ),
+            ("estimateGas", rpc_params![with(&count, &authorization)]),
+            (
+                "pre_traceMany",
+                rpc_params![
+                    vec![with(&count, &dynamic_fee), with(&count, &authorization)],
+                    "latest"
+                ],
+            ),
+            // The caller's balance after the upfront charge: a max fee above
+            // the paid price, a value above the balance, and a fee and value
+            // the caller cannot pay.
+            (
+                "eth_call",
+                rpc_params![with(&read_balance(ALICE), &dynamic_fee), "latest"],
+            ),
+            (
+                "eth_call",
+                rpc_params![
+                    with(&read_balance(CAROL), &json!({"value": "0x1388"})),
+                    "latest"
+                ],
+            ),
+            (
+                "eth_call",
+                rpc_params![
+                    with(
+                        &read_balance(CAROL),
+                        &json!({"value": "0x1f4", "gasPrice": "0xa", "gas": "0xc350"})
+                    ),
+                    "latest"
+                ],
+            ),
+            // No priority fee: revm prices the transaction at its max fee.
+            (
+                "eth_call",
+                rpc_params![
+                    with(
+                        &read_balance(ALICE),
+                        &json!({"maxFeePerGas": "0x64", "gas": "0xc350"})
+                    ),
+                    "latest"
+                ],
+            ),
+            // State and block overrides.
+            (
+                "eth_call",
+                rpc_params![
+                    with(&read_balance(CAROL), &dynamic_fee),
+                    "latest",
+                    json!({CAROL.to_string(): {"balance": "0x1000000"}}),
+                    json!({"baseFee": "0x2"})
+                ],
+            ),
+            (
+                "contractMultiCall",
+                rpc_params![
+                    vec![with(&read_balance(CAROL), &dynamic_fee), count.clone()],
+                    Value::Null,
+                    json!({"number": "0x5"}),
+                    json!({CAROL.to_string(): {"balance": "0x1000000"}})
+                ],
+            ),
+            // Blob hashes without a blob fee make a non-blob transaction,
+            // whose BLOBHASH reads zero.
+            (
+                "eth_call",
+                rpc_params![
+                    json!({"from": ALICE, "to": BLOBHASH_READER, "blobVersionedHashes": [blob_hash]}),
+                    "latest"
+                ],
+            ),
+            // EIP-2935: a block override runs the parent-hash write first.
+            (
+                "simulateTransactions",
+                rpc_params![
+                    vec![history_read.clone()],
+                    Value::Null,
+                    json!({"number": "0x3"})
+                ],
+            ),
+            // The blob fee on top of the execution fee.
+            (
+                "eth_call",
+                rpc_params![
+                    with(&with(&read_balance(ALICE), &blob), &dynamic_fee),
+                    "latest"
+                ],
+            ),
+            // The refund of unused gas and the beneficiary's tip, read by the
+            // next transactions.
+            (
+                "simulateTransactions",
+                rpc_params![
+                    vec![
+                        with(&count, &dynamic_fee),
+                        read_balance(ALICE),
+                        json!({"from": ALICE, "to": COINBASE_READER})
+                    ],
+                    Value::Null,
+                    json!({"baseFee": "0x2"})
+                ],
+            ),
+            // A contract creation.
+            ("eth_call", rpc_params![create.clone(), "latest"]),
+            ("estimateGas", rpc_params![create.clone()]),
+            // The delegation stays for the next transaction.
+            (
+                "simulateTransactions",
+                rpc_params![vec![
+                    with(&call_authority, &delegate),
+                    call_authority.clone()
+                ]],
+            ),
+            // An existing signer refunds part of the authorization cost.
+            (
+                "simulateTransactions",
+                rpc_params![vec![
+                    with(
+                        &json!({"from": ALICE, "to": existing}),
+                        &json!({
+                            "authorizationList": [delegation(0)],
+                            "maxFeePerGas": "0x64", "maxPriorityFeePerGas": "0x1",
+                        })
+                    ),
+                    read_balance(ALICE)
+                ]],
+            ),
+            // The access list's gas.
+            ("estimateGas", rpc_params![with(&count, &access_list)]),
+            (
+                "simulateTransactions",
+                rpc_params![vec![with(&count, &access_list), count.clone()]],
+            ),
         ];
         for (method, params) in requests {
-            let random_ids = matches!(method, "simulateTransactions" | "pre_traceMany");
-            let send = |client: &jsonrpsee::http_client::HttpClient, params| {
-                let client = client.clone();
-                async move {
-                    client
-                        .request::<Value, _>(method, params)
-                        .await
-                        .map(|mut value| {
-                            normalize(&mut value, random_ids.then(HashMap::new).as_mut());
-                            value
-                        })
-                        .map_err(|e| e.to_string())
-                }
-            };
-            let evm2_res = send(&evm2_client, params.clone()).await;
-            let revm_res = send(&revm_client, params).await;
-            assert_eq!(evm2_res, revm_res, "{method}");
+            pair.expect_ok(method, params).await;
         }
+        let failures = [
+            ("eth_call", rpc_params![revert.clone(), "latest"]),
+            ("estimateGas", rpc_params![revert.clone()]),
+        ];
+        for (method, params) in failures.into_iter().chain(skippable_check_requests()) {
+            let res = pair.compare(method, params).await;
+            assert!(res.is_err(), "{method}: {res:?}");
+        }
+        // The delegated signer runs COUNTER's code.
+        let res = pair
+            .compare(
+                "eth_call",
+                rpc_params![with(&call_authority, &delegate), "latest"],
+            )
+            .await;
+        assert_eq!(res, Ok(json!(format!("0x{:064x}", 1))));
 
-        evm2.stop().unwrap();
-        revm.stop().unwrap();
-        let _ = std::fs::remove_dir_all(evm2_path);
-        let _ = std::fs::remove_dir_all(revm_path);
+        // Known differences. With a fee the caller cannot pay, evm2 tops the
+        // balance up to the most the transaction can cost (gas limit times
+        // max fee, plus blob gas times max blob fee) and then charges the
+        // paid price; revm charges what it can and leaves zero.
+        let blob_gas = 131_072u64;
+        for (request, evm2_balance) in [
+            (
+                with(&read_balance(CAROL), &dynamic_fee),
+                50_000 * 100 - 50_000,
+            ),
+            (
+                with(&with(&read_balance(CAROL), &blob), &dynamic_fee),
+                50_000 * 100 + blob_gas * 10 - 50_000 - blob_gas,
+            ),
+        ] {
+            for (client, balance) in [(&pair.evm2.0, evm2_balance), (&pair.revm.0, 0)] {
+                let res = client
+                    .request::<Value, _>("eth_call", rpc_params![request.clone(), "latest"])
+                    .await;
+                assert_eq!(res.unwrap(), json!(format!("0x{balance:064x}")));
+            }
+        }
+        // A blob or set-code request with no recipient is rejected; revm runs
+        // it as a contract creation.
+        for (extra, expected) in [
+            (
+                with(&blob, &dynamic_fee),
+                "blob transaction is a create transaction",
+            ),
+            (
+                authorization.clone(),
+                "EIP-7702 authorization list has invalid fields",
+            ),
+        ] {
+            let mut request = with(&create, &extra);
+            // Leave room for the creation's intrinsic gas.
+            request.as_object_mut().unwrap().remove("gas");
+            let err = pair
+                .evm2
+                .0
+                .request::<Value, _>("eth_call", rpc_params![request.clone(), "latest"])
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+            pair.revm
+                .0
+                .request::<Value, _>("eth_call", rpc_params![request, "latest"])
+                .await
+                .unwrap();
+        }
+        pair.stop();
+    }
+
+    /// With fee charging off both builders skip the balance check, leave the
+    /// caller's balance as it is, and pay no refund or tip.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evm2_builder_without_fee_charge_serves_like_revm_builder() {
+        let mut cfg = mainnet_cfg();
+        cfg.disable_balance_check = false;
+        cfg.disable_fee_charge = true;
+        let pair = Pair::serve("no-fee", cfg).await;
+
+        let read_balance = |from: Address| {
+            json!({
+                "from": from, "to": BALANCE_READER,
+                "maxFeePerGas": "0x64", "maxPriorityFeePerGas": "0x1", "gas": "0xc350",
+            })
+        };
+        let res = pair
+            .compare("eth_call", rpc_params![read_balance(ALICE), "latest"])
+            .await;
+        assert_eq!(res, Ok(json!(format!("0x{:064x}", 10u64.pow(18)))));
+        for (method, params) in [
+            // A fee the caller cannot pay.
+            ("eth_call", rpc_params![read_balance(CAROL), "latest"]),
+            (
+                "simulateTransactions",
+                rpc_params![
+                    vec![
+                        read_balance(ALICE),
+                        read_balance(ALICE),
+                        json!({"from": ALICE, "to": COINBASE_READER})
+                    ],
+                    Value::Null,
+                    json!({"baseFee": "0x2"})
+                ],
+            ),
+        ] {
+            pair.expect_ok(method, params).await;
+        }
+        pair.stop();
+    }
+
+    /// With the chain id, EIP-7623 and EIP-3541 checks off both builders
+    /// serve the requests these checks reject.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evm2_builder_without_skippable_checks_serves_like_revm_builder() {
+        let mut cfg = mainnet_cfg();
+        cfg.tx_chain_id_check = false;
+        cfg.disable_eip7623 = true;
+        cfg.disable_eip3541 = true;
+        let pair = Pair::serve("no-checks", cfg).await;
+        for (method, params) in skippable_check_requests() {
+            pair.expect_ok(method, params).await;
+        }
+        pair.stop();
     }
 
     /// A chain the evm2 entry does not serve fails to build.
     #[tokio::test(flavor = "multi_thread")]
     async fn unmigrated_chain_is_rejected() {
         let (tree, path) = tree::<Evm2State>("unmigrated");
-        let res = ApiBuilder::new(tree, MultiChainCfgEnv::Mainnet(mainnet_cfg().into()))
+        let res = ApiBuilder::new(tree, MultiChainCfgEnv::Hyper(mainnet_cfg().into()))
             .build_and_run(
                 &free_addr(),
                 100,
