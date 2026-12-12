@@ -237,7 +237,16 @@ impl TempoHandler {
 
     /// Warms the accounts every transaction starts with (revm `load_accounts`).
     fn load_accounts(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) {
-        ethereum::warm_base_accounts(evm, tx.kind());
+        // An AA transaction warms its caller and first call target instead
+        // (writer: handler.rs `warm_aa_accounts`).
+        let to = match tx.tempo_fields.as_ref().and_then(|f| f.aa_calls.first()) {
+            Some(call) => {
+                evm.state_mut().prewarm(&tx.caller);
+                call.to
+            }
+            None => tx.kind(),
+        };
+        ethereum::warm_base_accounts(evm, to);
         ethereum::warm_access_list(evm, tx.access_list_or_empty());
     }
 
@@ -3744,6 +3753,31 @@ mod tests {
             }
             .into()
         }
+    }
+
+    #[test]
+    fn load_accounts_warms_aa_caller_and_first_call_target() {
+        use crate::tempo::tx::TempoCall;
+        use alloy::primitives::TxKind;
+
+        let first = Address::repeat_byte(0x21);
+        let last = Address::repeat_byte(0x22);
+        let tx = make_aa_tx_for_validate(vec![
+            TempoCall {
+                to: TxKind::Call(first),
+                ..Default::default()
+            },
+            TempoCall {
+                to: TxKind::Call(last),
+                ..Default::default()
+            },
+        ]);
+        let mut evm = make_evm_with_spec(TempoHardfork::T12);
+        TempoHandler::load_accounts(&mut evm.evm, &tx);
+        let warm = evm.evm.state().prewarm_set();
+        assert!(warm.is_warm(&tx.caller));
+        assert!(warm.is_warm(&first));
+        assert!(!warm.is_warm(&last));
     }
 
     #[test]
