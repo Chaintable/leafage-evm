@@ -448,6 +448,7 @@ impl Precompile for StorageCredits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use alloy::primitives::FixedBytes;
     use alloy::sol_types::{SolCall, SolError};
 
@@ -494,9 +495,8 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T6);
         let output = StorageCtx::enter(&mut provider, || {
             StorageCredits::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
     }
 
     #[test]
@@ -510,11 +510,10 @@ mod tests {
             let mut provider = TestStorageProvider::new(TempoHardfork::T7);
             let output = StorageCtx::enter(&mut provider, || {
                 StorageCredits::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
+            });
 
-            assert!(output.status.is_revert());
-            let error = UnknownFunctionSelector::abi_decode(&output.bytes).unwrap();
+            assert!(is_revert(&output));
+            let error = UnknownFunctionSelector::abi_decode(&output_bytes(&output)).unwrap();
             assert_eq!(error.selector, FixedBytes::new(selector));
         }
     }
@@ -527,10 +526,9 @@ mod tests {
                 &IStorageCredits::balanceOfCall::SELECTOR,
                 Address::ZERO,
             )
-        })
-        .unwrap();
+        });
 
-        assert!(output.status.is_revert());
-        assert!(output.bytes.is_empty());
+        assert!(is_revert(&output));
+        assert!(output_bytes(&output).is_empty());
     }
 }

@@ -486,6 +486,7 @@ pub fn portal_address(zone_id: u32) -> Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::PATH_USD_ADDRESS;
     use crate::tempo::precompile::StorageKey;
@@ -1215,11 +1216,10 @@ mod tests {
             initialize_token(TOKEN, "Token", "TOK", "USD")?;
             let mut factory = factory_with_owner(OWNER)?;
             let owner = factory
-                .call(&IZoneFactory::ownerCall {}.abi_encode(), Address::ZERO)
-                .unwrap();
-            assert!(owner.is_success());
+                .call(&IZoneFactory::ownerCall {}.abi_encode(), Address::ZERO);
+            assert!(owner.is_ok());
             assert_eq!(
-                IZoneFactory::ownerCall::abi_decode_returns(&owner.bytes).unwrap(),
+                IZoneFactory::ownerCall::abi_decode_returns(&output_bytes(&owner)).unwrap(),
                 OWNER
             );
 
@@ -1236,8 +1236,8 @@ mod tests {
                 .abi_encode(),
                 IZoneFactory::transferOwnershipCall { newOwner: ADMIN }.abi_encode(),
             ] {
-                let output = factory.call(&calldata, OWNER).unwrap();
-                assert!(output.is_success());
+                let output = factory.call(&calldata, OWNER);
+                assert!(output.is_ok());
             }
             assert_eq!(factory.next_zone_id()?, 2);
             assert_eq!(factory.owner()?, ADMIN);
@@ -1251,9 +1251,8 @@ mod tests {
                 &IZoneFactory::transferOwnershipCall { newOwner: ADMIN }.abi_encode(),
                 OWNER,
             )
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
-        super::super::StaticCallNotAllowed::abi_decode(&output.bytes).unwrap();
+        });
+        assert!(is_revert(&output));
+        super::super::StaticCallNotAllowed::abi_decode(&output_bytes(&output)).unwrap();
     }
 }

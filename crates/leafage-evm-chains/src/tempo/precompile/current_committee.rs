@@ -112,6 +112,7 @@ impl Precompile for CurrentCommittee {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use alloy::sol_types::SolCall;
 
     use crate::tempo::hardfork::TempoHardfork;
@@ -142,13 +143,12 @@ mod tests {
         StorageCtx::enter(&mut provider, || {
             let mut committee = CurrentCommittee::new();
             let unauthorized = committee
-                .call(&call.abi_encode(), Address::repeat_byte(1))
-                .unwrap();
-            assert!(unauthorized.status.is_revert());
-            ICurrentCommittee::Unauthorized::abi_decode(&unauthorized.bytes).unwrap();
+                .call(&call.abi_encode(), Address::repeat_byte(1));
+            assert!(is_revert(&unauthorized));
+            ICurrentCommittee::Unauthorized::abi_decode(&output_bytes(&unauthorized)).unwrap();
 
-            let system = committee.call(&call.abi_encode(), Address::ZERO).unwrap();
-            assert!(system.is_success());
+            let system = committee.call(&call.abi_encode(), Address::ZERO);
+            assert!(system.is_ok());
 
             let members = committee.get_committee_members()?;
             assert_eq!(members.epoch, call.epoch);
@@ -206,9 +206,8 @@ mod tests {
 
         let output = StorageCtx::enter(&mut provider, || {
             CurrentCommittee::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
+        });
 
-        assert!(output.status.is_revert());
+        assert!(is_revert(&output));
     }
 }

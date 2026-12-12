@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 
-use alloy::primitives::{Address, LogData, B256, U256};
+use alloy::primitives::{Address, Bytes, LogData, B256, U256};
 use evm2::bytecode::Bytecode;
 use evm2::evm::{SLoad, SStore};
+use evm2::precompiles::{PrecompileError, PrecompileResult};
 use evm2::version::{GasId, GasParams};
 use evm2::AccountInfo;
 
@@ -12,6 +13,20 @@ use super::error::{Result, TempoPrecompileError};
 use super::storage::{PrecompileStorageProvider, StateCheckpoint};
 use super::storage_credits::{account_storage_write, AccountingError, StorageCreditsBackend};
 use crate::tempo::hardfork::TempoHardfork;
+
+/// Returns whether a precompile call reverted.
+pub(crate) fn is_revert(result: &PrecompileResult) -> bool {
+    matches!(result, Err(PrecompileError::Revert(_)))
+}
+
+/// Returns the output of a successful or reverted precompile call.
+pub(crate) fn output_bytes(result: &PrecompileResult) -> Bytes {
+    match result {
+        Ok(output) => Bytes::copy_from_slice(output.bytes()),
+        Err(PrecompileError::Revert(bytes)) => bytes.clone(),
+        Err(error) => panic!("expected success or revert, got {error:?}"),
+    }
+}
 
 #[derive(Clone)]
 struct Snapshot {

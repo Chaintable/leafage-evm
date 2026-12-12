@@ -965,6 +965,30 @@ impl<DB: evm2::evm::DatabaseRef + ?Sized> ReadOnlyState for &DB {
     }
 }
 
+#[cfg(test)]
+impl<ExtDB: evm2::evm::DynDatabase> ReadOnlyState for &mut evm2::evm::CacheDB<ExtDB> {
+    fn account(&mut self, address: Address) -> Result<Option<AccountInfo>> {
+        evm2::evm::DynDatabase::get_account(*self, &address)
+            .map_err(|e| TempoPrecompileError::Fatal(format!("basic_ref: {e:?}")))
+    }
+
+    fn storage(&mut self, address: Address, key: U256) -> Result<U256> {
+        evm2::evm::DynDatabase::get_storage(*self, &address, &key)
+            .map_err(|e| TempoPrecompileError::Fatal(format!("storage_ref: {e:?}")))
+    }
+}
+
+#[cfg(test)]
+impl ReadOnlyState for &mut evm2::evm::EmptyDB {
+    fn account(&mut self, _address: Address) -> Result<Option<AccountInfo>> {
+        Ok(None)
+    }
+
+    fn storage(&mut self, _address: Address, _key: U256) -> Result<U256> {
+        Ok(U256::ZERO)
+    }
+}
+
 /// Reads through the EVM's accepted state without warming or journaling anything.
 impl<T: EvmTypes> ReadOnlyState for &mut Evm<'_, T> {
     fn account(&mut self, address: Address) -> Result<Option<AccountInfo>> {
@@ -1221,7 +1245,7 @@ mod tests {
         let addr = address!("0x1111111111111111111111111111111111111111");
         let reader = ContractStorageReader::new(addr);
         let value =
-            with_read_only_storage_ctx(&EmptyDB::default(), TempoHardfork::T3, 4217, || {
+            with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
                 reader.load(U256::from(42u8))
             })
             .unwrap();
@@ -1231,27 +1255,22 @@ mod tests {
     // Mirrors official v1.16.0 storage/evm.rs `test_sstore_reentrancy_sentry_blocks_dirty_write`.
     #[test]
     fn sstore_stipend_sentry_blocks_dirty_write_from_t12() {
-        use crate::tempo::api::TempoEvm;
-        use alloy_evm::{EvmEnv, EvmInternals};
-        use revm::context::{BlockEnv, CfgEnv};
-        use revm::database::CacheDB;
-        use revm::inspector::NoOpInspector;
+        use crate::tempo::api::TempoEvmTypes;
+        use crate::tempo::block::TempoBlockEnv;
+        use evm2::interpreter::GasTracker;
 
         let address = address!("0x5555555555555555555555555555555555555555");
         let key = U256::from(42);
         for spec in [TempoHardfork::T11, TempoHardfork::T12] {
-            let mut cfg = CfgEnv::new_with_spec(spec);
-            cfg.chain_id = 4217;
-            let env = EvmEnv::new(cfg, BlockEnv::default());
             let mut evm =
-                TempoEvm::new(env, CacheDB::new(EmptyDB::default()), NoOpInspector, false);
-            let call_stipend = evm.inner.ctx.cfg.gas_params.call_stipend();
-            let mut with_gas = |gas: u64, f: &mut dyn FnMut(&mut LeafageStorageProvider<'_>)| {
-                let internals = EvmInternals::from_context(&mut evm.inner.ctx);
-                let mut provider =
-                    LeafageStorageProvider::new_with_spec(internals, gas, 4217, false, spec);
-                f(&mut provider);
-            };
+                crate::tempo::api::new_tempo_evm(spec, 4217, TempoBlockEnv::default(), EmptyDB::default());
+            let call_stipend = evm.version().gas_params.get(evm2::version::GasId::CallStipend);
+            let mut with_gas =
+                |gas: u64, f: &mut dyn FnMut(&mut LeafageStorageProvider<'_, '_, '_, TempoEvmTypes>)| {
+                    let mut tracker = GasTracker::new(gas);
+                    let mut provider = LeafageStorageProvider::new(&mut evm, &mut tracker, spec, false);
+                    f(&mut provider);
+                };
 
             with_gas(u64::MAX, &mut |p| p.sstore(address, key, U256::ONE).unwrap());
             with_gas(call_stipend, &mut |p| {

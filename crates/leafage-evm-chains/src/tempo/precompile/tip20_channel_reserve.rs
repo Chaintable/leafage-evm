@@ -912,6 +912,7 @@ mod tests {
     use alloy::primitives::address;
 
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::test_utils::TestStorageProvider;
     use crate::tempo::precompile::tip20::{IRolesAuth, ISSUER_ROLE};
@@ -1029,9 +1030,8 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T4);
         let output = StorageCtx::enter(&mut provider, || {
             TIP20ChannelReserve::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
     }
 
     #[test]
@@ -1213,11 +1213,10 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T6);
         let output = StorageCtx::enter(&mut provider, || {
             TIP20ChannelReserve::new().call(&calldata, Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
         assert_eq!(
-            output.bytes.as_ref(),
+            output_bytes(&output).as_ref(),
             super::super::UnknownFunctionSelector {
                 selector: selector.into(),
             }

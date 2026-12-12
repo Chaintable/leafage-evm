@@ -355,12 +355,12 @@ impl Precompile for AddressRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::storage::with_read_only_storage_ctx;
     use crate::tempo::precompile::test_utils::TestStorageProvider;
     use alloy::primitives::address;
     use alloy::sol_types::SolCall;
-    use revm::database::EmptyDB;
     use std::collections::HashMap;
 
     /// In-memory `StorageOps` for unit-testing the Storable layout. No journaling,
@@ -447,18 +447,18 @@ mod tests {
         }
         .abi_encode();
 
-        let result = with_read_only_storage_ctx(&EmptyDB::default(), TempoHardfork::T2, 4217, || {
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T2, 4217, || {
             AddressRegistry::new().call(&calldata, Address::ZERO)
         });
 
-        let output = result.expect("call ok");
-        assert!(output.status.is_revert(), "pre-T3 must revert");
+        let output = result;
+        assert!(is_revert(&output), "pre-T3 must revert");
     }
 
     #[test]
     fn t3_resolve_recipient_non_virtual_returns_input() {
         let eoa = address!("0x1234567890123456789012345678901234567890");
-        let result = with_read_only_storage_ctx(&EmptyDB::default(), TempoHardfork::T3, 4217, || {
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
             AddressRegistry::new().resolve_recipient(eoa)
         });
         assert_eq!(result.unwrap(), eoa);
@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn t3_resolve_recipient_unregistered_virtual_reverts() {
         let virt = Address::new_virtual(MasterId::ZERO, UserTag::ZERO);
-        let result = with_read_only_storage_ctx(&EmptyDB::default(), TempoHardfork::T3, 4217, || {
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
             AddressRegistry::new().resolve_recipient(virt)
         });
         assert!(matches!(result, Err(TempoPrecompileError::Revert(_))));
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn t3_resolve_virtual_address_view_returns_zero_for_non_virtual() {
         let eoa = address!("0x1234567890123456789012345678901234567890");
-        let result = with_read_only_storage_ctx(&EmptyDB::default(), TempoHardfork::T3, 4217, || {
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
             AddressRegistry::new().resolve_virtual_address(eoa)
         });
         assert_eq!(result.unwrap(), Address::ZERO);
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn t3_resolve_virtual_address_view_returns_zero_for_unregistered() {
         let virt = Address::new_virtual(MasterId::ZERO, UserTag::ZERO);
-        let result = with_read_only_storage_ctx(&EmptyDB::default(), TempoHardfork::T3, 4217, || {
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T3, 4217, || {
             AddressRegistry::new().resolve_virtual_address(virt)
         });
         assert_eq!(result.unwrap(), Address::ZERO);
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn pre_t3_resolve_recipient_returns_literal_virtual() {
         let virt = Address::new_virtual(MasterId::ZERO, UserTag::ZERO);
-        let result = with_read_only_storage_ctx(&EmptyDB::default(), TempoHardfork::T2, 4217, || {
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(), TempoHardfork::T2, 4217, || {
             AddressRegistry::new().resolve_recipient(virt)
         });
         // Pre-T3: returns the literal virtual address (no resolution attempted).
@@ -522,17 +522,15 @@ mod tests {
 
         let pre_t5 = StorageCtx::enter(&mut provider, || {
             AddressRegistry::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(pre_t5.status.is_revert());
+        });
+        assert!(is_revert(&pre_t5));
 
         provider.set_spec(TempoHardfork::T5);
         let t5 = StorageCtx::enter(&mut provider, || {
             AddressRegistry::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(t5.is_success());
-        assert!(bool::abi_decode(&t5.bytes).unwrap());
+        });
+        assert!(t5.is_ok());
+        assert!(bool::abi_decode(&output_bytes(&t5)).unwrap());
     }
 
     #[test]
@@ -542,11 +540,10 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T4);
         let output = StorageCtx::enter(&mut provider, || {
             AddressRegistry::new().call(&calldata, Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
         assert_eq!(
-            output.bytes.as_ref(),
+            output_bytes(&output).as_ref(),
             super::super::UnknownFunctionSelector {
                 selector: selector.into(),
             }

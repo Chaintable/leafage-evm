@@ -1,10 +1,10 @@
 pub mod configurable;
 pub use tempo_primitives::transaction::ConfigurableAccountSignature as QuorumSignature;
 
-use alloy::consensus::{Transaction, TxLegacy, TxEip1559, TxEip2930};
+use alloy::consensus::{Transaction, TxLegacy};
 use alloy::eips::{eip2718::Typed2718, eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy::primitives::{keccak256, Address, Bytes, ChainId, TxKind, B256, U256};
-use evm2::ethereum::{LazyTxEip7702, TxEnvelope};
+use evm2::ethereum::TxEnvelope;
 
 use crate::tempo::fee_payer::{SignedKeyAuthorization, TempoSignedAuthorization};
 
@@ -271,28 +271,6 @@ impl TempoTxEnv {
         }
     }
 
-    /// Registry extractors: an AA transaction runs through the Tempo handler with
-    /// its whole environment, a standard one through evm2's Ethereum handlers.
-    pub fn as_legacy(&self) -> Option<&TxLegacy> {
-        self.tempo_fields.is_none().then(|| self.base.as_legacy()).flatten()
-    }
-
-    pub fn as_eip2930(&self) -> Option<&TxEip2930> {
-        self.tempo_fields.is_none().then(|| self.base.as_eip2930()).flatten()
-    }
-
-    pub fn as_eip1559(&self) -> Option<&TxEip1559> {
-        self.tempo_fields.is_none().then(|| self.base.as_eip1559()).flatten()
-    }
-
-    pub fn as_eip7702(&self) -> Option<&LazyTxEip7702> {
-        self.tempo_fields.is_none().then(|| self.base.as_eip7702()).flatten()
-    }
-
-    pub fn as_aa(&self) -> Option<&Self> {
-        self.tempo_fields.is_some().then_some(self)
-    }
-
     /// Assigns a deterministic per-entry identifier for a stateful RPC batch.
     ///
     /// Stateful batches must distinguish nonce replay entries because their
@@ -480,5 +458,168 @@ mod tests {
             first.stateful_simulation_replay_id
         );
         assert_ne!(first.stateful_simulation_replay_id, Some(B256::ZERO));
+    }
+}
+
+/// Test transaction with the fields and defaults of revm's `TxEnv`, converted into
+/// a [`TempoTxEnv`]. `tx_type` selects the envelope; an AA transaction uses an
+/// EIP-1559 envelope when it sets a priority fee, otherwise a legacy one.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct TestTxEnv {
+    pub tx_type: u8,
+    pub caller: Address,
+    pub gas_limit: u64,
+    pub gas_price: u128,
+    pub kind: TxKind,
+    pub value: U256,
+    pub data: Bytes,
+    pub nonce: u64,
+    pub chain_id: Option<u64>,
+    pub access_list: AccessList,
+    pub gas_priority_fee: Option<u128>,
+    pub authorization_list: Vec<SignedAuthorization>,
+}
+
+#[cfg(test)]
+impl Default for TestTxEnv {
+    fn default() -> Self {
+        Self {
+            tx_type: 0,
+            caller: Address::ZERO,
+            gas_limit: 1 << 24,
+            gas_price: 0,
+            kind: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            nonce: 0,
+            chain_id: Some(1),
+            access_list: AccessList::default(),
+            gas_priority_fee: None,
+            authorization_list: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl TestTxEnv {
+    pub(crate) fn envelope(self) -> TxEnvelope {
+        let chain_id = self.chain_id.unwrap_or_default();
+        let eip1559 = || alloy::consensus::TxEip1559 {
+            chain_id,
+            nonce: self.nonce,
+            gas_limit: self.gas_limit,
+            max_fee_per_gas: self.gas_price,
+            max_priority_fee_per_gas: self.gas_priority_fee.unwrap_or_default(),
+            to: self.kind,
+            value: self.value,
+            access_list: self.access_list.clone(),
+            input: self.data.clone(),
+        };
+        match self.tx_type {
+            1 => TxEnvelope::Eip2930(alloy::consensus::TxEip2930 {
+                chain_id,
+                nonce: self.nonce,
+                gas_price: self.gas_price,
+                gas_limit: self.gas_limit,
+                to: self.kind,
+                value: self.value,
+                access_list: self.access_list,
+                input: self.data,
+            }),
+            2 => TxEnvelope::Eip1559(eip1559()),
+            TEMPO_TX_TYPE_ID if self.gas_priority_fee.is_some() => TxEnvelope::Eip1559(eip1559()),
+            4 => TxEnvelope::Eip7702(evm2::ethereum::LazyTxEip7702::from(alloy::consensus::TxEip7702 {
+                chain_id,
+                nonce: self.nonce,
+                gas_limit: self.gas_limit,
+                max_fee_per_gas: self.gas_price,
+                max_priority_fee_per_gas: self.gas_priority_fee.unwrap_or_default(),
+                to: self.kind.to().copied().unwrap_or_default(),
+                value: self.value,
+                access_list: self.access_list,
+                authorization_list: self.authorization_list,
+                input: self.data,
+            })),
+            _ => TxEnvelope::Legacy(TxLegacy {
+                chain_id: self.chain_id,
+                nonce: self.nonce,
+                gas_price: self.gas_price,
+                gas_limit: self.gas_limit,
+                to: self.kind,
+                value: self.value,
+                input: self.data,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<TestTxEnv> for TempoTxEnv {
+    fn from(tx: TestTxEnv) -> Self {
+        Self {
+            caller: tx.caller,
+            base: tx.envelope(),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+impl TestTxEnv {
+    fn of(tx: &TempoTxEnv) -> Self {
+        let base = &tx.base;
+        Self {
+            tx_type: base.ty(),
+            caller: tx.caller,
+            gas_limit: base.gas_limit(),
+            gas_price: base.gas_price().unwrap_or_else(|| base.max_fee_per_gas()),
+            kind: base.kind(),
+            value: base.value(),
+            data: base.input().clone(),
+            nonce: base.nonce(),
+            chain_id: base.chain_id(),
+            access_list: base.access_list().cloned().unwrap_or_default(),
+            gas_priority_fee: base.max_priority_fee_per_gas(),
+            authorization_list: base.authorization_list().map(<[_]>::to_vec).unwrap_or_default(),
+        }
+    }
+}
+
+/// Edits the envelope as a [`TestTxEnv`]; the envelope is rebuilt on drop.
+#[cfg(test)]
+pub(crate) struct TestBaseMut<'a> {
+    tx: &'a mut TempoTxEnv,
+    base: TestTxEnv,
+}
+
+#[cfg(test)]
+impl TempoTxEnv {
+    pub(crate) fn base_mut(&mut self) -> TestBaseMut<'_> {
+        let base = TestTxEnv::of(self);
+        TestBaseMut { tx: self, base }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestBaseMut<'_> {
+    type Target = TestTxEnv;
+    fn deref(&self) -> &TestTxEnv {
+        &self.base
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for TestBaseMut<'_> {
+    fn deref_mut(&mut self) -> &mut TestTxEnv {
+        &mut self.base
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBaseMut<'_> {
+    fn drop(&mut self) {
+        self.tx.caller = self.base.caller;
+        self.tx.base = self.base.clone().envelope();
     }
 }

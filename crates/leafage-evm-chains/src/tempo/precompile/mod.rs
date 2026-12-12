@@ -403,10 +403,10 @@ pub fn tempo_caller_gas_allowance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::precompile::test_utils::TestStorageProvider;
     use alloy::primitives::{address, U256};
     use alloy::sol_types::{SolCall, SolInterface};
-    use revm::precompile::{PrecompileSpecId, Precompiles};
 
     alloy::sol! {
         interface ITestMemoryDispatch {
@@ -634,8 +634,6 @@ mod tests {
     // Mirrors official v1.16.0 lib.rs `test_precompile_static_calls` (TIP-20, T11 vs T12).
     #[test]
     fn static_call_mutation_reverts_before_t12_and_halts_from_t12() {
-        use revm::precompile::PrecompileStatus;
-
         let admin = Address::repeat_byte(0xa6);
         for spec in [
             crate::tempo::hardfork::TempoHardfork::T11,
@@ -659,7 +657,6 @@ mod tests {
                     tip20::TIP20Token::from_address_unchecked(PATH_USD_ADDRESS)
                         .call(&calldata, admin)
                 })
-                .unwrap()
             };
 
             let transfer = call(
@@ -667,16 +664,14 @@ mod tests {
                 &mut provider,
             );
             if spec.is_t12() {
-                assert_eq!(
-                    transfer.status,
-                    PrecompileStatus::Halt(PrecompileHalt::other_static(
-                        "state change during static call"
-                    ))
-                );
-                assert!(transfer.bytes.is_empty());
+                assert!(matches!(
+                    transfer,
+                    Err(PrecompileError::Halt(PrecompileHalt::Other(ref reason)))
+                        if reason == "state change during static call"
+                ));
             } else {
-                assert!(transfer.status.is_revert());
-                StaticCallNotAllowed::abi_decode(&transfer.bytes).unwrap();
+                assert!(is_revert(&transfer));
+                StaticCallNotAllowed::abi_decode(&output_bytes(&transfer)).unwrap();
             }
 
             // Views stay callable in a static context.
@@ -684,7 +679,7 @@ mod tests {
                 tip20::ITIP20::balanceOfCall { account: admin }.abi_encode(),
                 &mut provider,
             );
-            assert!(balance.is_success(), "{spec:?}");
+            assert!(balance.is_ok(), "{spec:?}");
         }
     }
 
@@ -696,7 +691,7 @@ mod tests {
             let result = nonce::NonceManager::new().call(&[0], Address::ZERO);
             assert!(matches!(
                 result,
-                Ok(ref output) if output.status == revm::precompile::PrecompileStatus::Halt(revm::precompile::PrecompileHalt::OutOfGas)
+                Err(PrecompileError::Halt(PrecompileHalt::OutOfGas))
             ));
         });
     }
@@ -707,11 +702,9 @@ mod tests {
             precompile::tip20::ITIP20,
             tx::TempoTxEnv,
         };
-        use revm::{
-            context::TxEnv,
-            database::{in_memory_db::CacheDB, EmptyDB},
-            primitives::TxKind,
-        };
+        use crate::tempo::tx::TestTxEnv;
+        use alloy::primitives::TxKind;
+        use evm2::evm::{CacheDB, EmptyDB};
 
         fn short_currency(value: &[u8; 3]) -> U256 {
             let mut word = [0u8; 32];
@@ -729,45 +722,34 @@ mod tests {
         .abi_encode()
         .into();
         let tx = TempoTxEnv {
-            base: TxEnv {
+            ..TestTxEnv {
                 caller: payer,
                 kind: TxKind::Call(inferred),
                 data: input,
                 ..Default::default()
-            },
-            ..Default::default()
+            }.into()
         };
 
         let mut db = CacheDB::new(EmptyDB::default());
-        db.insert_account_storage(inferred, U256::from(4), short_currency(b"EUR"))
-            .unwrap();
-        db.insert_account_storage(inferred, payer.mapping_slot(U256::from(9)), U256::from(77))
-            .unwrap();
-        db.insert_account_storage(
-            DEFAULT_FEE_TOKEN,
-            payer.mapping_slot(U256::from(9)),
-            U256::from(9),
-        )
-        .unwrap();
+        db.insert_account_storage(&inferred, &U256::from(4), &short_currency(b"EUR"));
+        db.insert_account_storage(&inferred, &payer.mapping_slot(U256::from(9)), &U256::from(77));
+        db.insert_account_storage(&DEFAULT_FEE_TOKEN, &payer.mapping_slot(U256::from(9)), &U256::from(9));
 
-        let allowance = |db: &CacheDB<EmptyDB>| {
+        let allowance = |db: &mut CacheDB<EmptyDB>| {
             tempo_caller_gas_allowance(db, &tx, payer, 1_000_000_000_000, 1_782_223_200, 4217)
         };
-        assert_eq!(allowance(&db), Some(9));
+        assert_eq!(allowance(&mut db), Some(9));
 
-        db.insert_account_storage(inferred, U256::from(4), short_currency(b"USD"))
-            .unwrap();
-        assert_eq!(allowance(&db), Some(77));
+        db.insert_account_storage(&inferred, &U256::from(4), &short_currency(b"USD"));
+        assert_eq!(allowance(&mut db), Some(77));
     }
 
     #[test]
     fn caller_gas_allowance_uses_t13_fallback_fee_tokens() {
         use crate::tempo::{hardfork::TempoHardfork, tx::TempoTxEnv};
-        use revm::{
-            context::TxEnv,
-            database::{in_memory_db::CacheDB, EmptyDB},
-            primitives::TxKind,
-        };
+        use crate::tempo::tx::TestTxEnv;
+        use alloy::primitives::TxKind;
+        use evm2::evm::{CacheDB, EmptyDB};
 
         const T12_TIME: u64 = 1_791_900_000;
         const T13_TIME: u64 = 1_793_718_000;
@@ -777,25 +759,19 @@ mod tests {
         };
         // gas_limit * gas_price / 1e12 = 1_000_000 token units.
         let tx = TempoTxEnv {
-            base: TxEnv {
+            ..TestTxEnv {
                 caller: payer,
                 kind: TxKind::Call(Address::repeat_byte(0x33)),
                 gas_limit: 1_000_000,
                 ..Default::default()
-            },
-            ..Default::default()
+            }.into()
         };
         let allowance = |path_usd_balance: u64, ousd_balance: u64, timestamp: u64| {
             let mut db = CacheDB::new(EmptyDB::default());
             for (token, balance) in [(path_usd, path_usd_balance), (ousd, ousd_balance)] {
-                db.insert_account_storage(
-                    token,
-                    payer.mapping_slot(U256::from(9)),
-                    U256::from(balance),
-                )
-                .unwrap();
+                db.insert_account_storage(&token, &payer.mapping_slot(U256::from(9)), &U256::from(balance));
             }
-            tempo_caller_gas_allowance(&db, &tx, payer, 1_000_000_000_000, timestamp, 4217)
+            tempo_caller_gas_allowance(&mut db, &tx, payer, 1_000_000_000_000, timestamp, 4217)
         };
 
         assert_eq!(allowance(10, 2_000_000, T13_TIME), Some(2_000_000));
@@ -806,15 +782,12 @@ mod tests {
 
     #[test]
     fn zone_factory_registration_activates_at_t10() {
-        let mut t9 = PrecompilesMap::from_static(Precompiles::new(PrecompileSpecId::OSAKA));
-        extend_tempo_precompiles(&mut t9, 4217, crate::tempo::hardfork::TempoHardfork::T9);
-        assert!(t9.get(&ZONE_FACTORY_ADDRESS).is_none());
+        use crate::tempo::hardfork::TempoHardfork;
+        assert!(tempo_precompile(&ZONE_FACTORY_ADDRESS, TempoHardfork::T9).is_none());
 
-        let mut t10 = PrecompilesMap::from_static(Precompiles::new(PrecompileSpecId::OSAKA));
-        extend_tempo_precompiles(&mut t10, 4217, crate::tempo::hardfork::TempoHardfork::T10);
-        assert!(t10.get(&ZONE_FACTORY_ADDRESS).is_some());
-        assert!(t10.get(&ZONE_PORTAL_IMPL_ADDRESS).is_none());
-        assert!(t10.get(&ZONE_VERIFIER_ADDRESS).is_none());
-        assert!(t10.get(&ZONE_MESSENGER_ADDRESS).is_none());
+        assert!(tempo_precompile(&ZONE_FACTORY_ADDRESS, TempoHardfork::T10).is_some());
+        assert!(tempo_precompile(&ZONE_PORTAL_IMPL_ADDRESS, TempoHardfork::T10).is_none());
+        assert!(tempo_precompile(&ZONE_VERIFIER_ADDRESS, TempoHardfork::T10).is_none());
+        assert!(tempo_precompile(&ZONE_MESSENGER_ADDRESS, TempoHardfork::T10).is_none());
     }
 }

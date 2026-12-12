@@ -2026,6 +2026,7 @@ impl Precompile for AccountKeychain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::storage::{
         with_read_only_storage_ctx, AccessLogProvider, StorageAccess,
@@ -2042,7 +2043,6 @@ mod tests {
             function setAllowedCalls(address keyId, bytes calldata scopes) external;
         }
     }
-    use revm::database::EmptyDB;
 
     fn unrestricted_restrictions() -> IAccountKeychain::KeyRestrictions {
         IAccountKeychain::KeyRestrictions {
@@ -2119,10 +2119,9 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T3);
         let output = StorageCtx::enter(&mut provider, || {
             AccountKeychain::new().call(&calldata, Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
-        assert!(output.bytes.is_empty());
+        });
+        assert!(is_revert(&output));
+        assert!(output_bytes(&output).is_empty());
     }
 
     #[test]
@@ -2146,18 +2145,18 @@ mod tests {
         let mut t2 = TestStorageProvider::new(TempoHardfork::T2);
         StorageCtx::enter(&mut t2, || {
             let mut keychain = AccountKeychain::new();
-            let output = keychain.call(&legacy, account).unwrap();
-            assert!(output.is_success());
+            let output = keychain.call(&legacy, account);
+            assert!(output.is_ok());
             assert_eq!(
-                IAccountKeychain::getRemainingLimitCall::abi_decode_returns(&output.bytes)
+                IAccountKeychain::getRemainingLimitCall::abi_decode_returns(&output_bytes(&output))
                     .unwrap(),
                 U256::ZERO,
             );
 
-            let output = keychain.call(&with_period, account).unwrap();
-            assert!(output.status.is_revert());
+            let output = keychain.call(&with_period, account);
+            assert!(is_revert(&output));
             assert_unknown_selector(
-                &output.bytes,
+                &output_bytes(&output),
                 IAccountKeychain::getRemainingLimitWithPeriodCall::SELECTOR,
             );
         });
@@ -2165,18 +2164,18 @@ mod tests {
         let mut t3 = TestStorageProvider::new(TempoHardfork::T3);
         StorageCtx::enter(&mut t3, || {
             let mut keychain = AccountKeychain::new();
-            let output = keychain.call(&legacy, account).unwrap();
-            assert!(output.status.is_revert());
+            let output = keychain.call(&legacy, account);
+            assert!(is_revert(&output));
             assert_unknown_selector(
-                &output.bytes,
+                &output_bytes(&output),
                 IAccountKeychain::getRemainingLimitCall::SELECTOR,
             );
 
-            let output = keychain.call(&with_period, account).unwrap();
-            assert!(output.is_success());
+            let output = keychain.call(&with_period, account);
+            assert!(output.is_ok());
             let result =
                 IAccountKeychain::getRemainingLimitWithPeriodCall::abi_decode_returns(
-                    &output.bytes,
+                    &output_bytes(&output),
                 )
                 .unwrap();
             assert_eq!(result.remaining, U256::ZERO);
@@ -2535,12 +2534,12 @@ mod tests {
                 StorageCtx::enter(&mut provider, || -> Result<()> {
                     let mut keychain = AccountKeychain::new();
                     keychain.set_tx_origin(account)?;
-                    let output = keychain.call(calldata, account).unwrap();
+                    let output = keychain.call(calldata, account);
                     if index == 0 {
-                        assert!(output.status.is_revert());
+                        assert!(is_revert(&output));
                         let error =
                             IAccountKeychain::LegacyAuthorizeKeySelectorChanged::abi_decode(
-                                &output.bytes,
+                                &output_bytes(&output),
                             )
                             .unwrap();
                         assert_eq!(
@@ -2548,16 +2547,16 @@ mod tests {
                             FixedBytes::new(IAccountKeychain::authorizeKey_1Call::SELECTOR)
                         );
                     } else {
-                        assert!(output.is_success(), "{spec:?}: {index}");
+                        assert!(output.is_ok(), "{spec:?}: {index}");
                         assert!(keychain.keys[account][key_id].read()?.expiry > 0);
                     }
 
                     for trailing in [None, Some(0xff)] {
                         let mut malformed = calldata[..4].to_vec();
                         malformed.extend(trailing);
-                        let output = keychain.call(&malformed, account).unwrap();
-                        assert!(output.status.is_revert());
-                        assert!(output.bytes.is_empty(), "selector must reach ABI decoding");
+                        let output = keychain.call(&malformed, account);
+                        assert!(is_revert(&output));
+                        assert!(output_bytes(&output).is_empty(), "selector must reach ABI decoding");
                     }
                     Ok(())
                 })
@@ -2608,13 +2607,13 @@ mod tests {
             let output = StorageCtx::enter(&mut provider, || -> Result<_> {
                 let mut keychain = AccountKeychain::new();
                 keychain.set_tx_origin(account)?;
-                Ok(keychain.call(calldata, account).unwrap())
+                Ok(keychain.call(calldata, account))
             })
             .unwrap();
             (
-                output.status,
-                output.bytes,
-                output.gas_used,
+                is_revert(&output),
+                output_bytes(&output),
+                crate::tempo::precompile::storage::PrecompileStorageProvider::gas_used(&provider),
                 provider.storage_len(),
             )
         };
@@ -2632,7 +2631,7 @@ mod tests {
                 };
                 let configurable = run(spec, &with_type(3));
                 assert_eq!(configurable, run(spec, &with_type(4)), "{spec:?}: {index}");
-                assert!(configurable.0.is_revert(), "{spec:?}: {index}");
+                assert!(configurable.0, "{spec:?}: {index}");
                 if spec.is_t11() {
                     assert!(configurable.1.is_empty(), "{spec:?}: {index}");
                 }
@@ -2656,10 +2655,9 @@ mod tests {
 
         let output = StorageCtx::enter(&mut provider, || {
             AccountKeychain::new().call(&calldata, account)
-        })
-        .unwrap();
+        });
         let error = IAccountKeychain::LegacyAuthorizeKeySelectorChanged::abi_decode(
-            &output.bytes,
+            &output_bytes(&output),
         )
         .unwrap();
         assert_eq!(
@@ -2673,24 +2671,20 @@ mod tests {
         let mut genesis = TestStorageProvider::new(TempoHardfork::Genesis);
         let output = StorageCtx::enter(&mut genesis, || {
             AccountKeychain::new().call(&[], Address::ZERO)
-        })
-        .unwrap();
-        assert_eq!(
-            output.status,
-            revm::precompile::PrecompileStatus::Halt(
-                revm::precompile::PrecompileHalt::other_static(
-                    "Invalid input: missing function selector"
-                )
-            ),
-        );
+        });
+        assert!(matches!(
+            output,
+            Err(evm2::precompiles::PrecompileError::Halt(
+                evm2::precompiles::PrecompileHalt::Other(ref reason)
+            )) if reason == "Invalid input: missing function selector"
+        ));
 
         let mut t1 = TestStorageProvider::new(TempoHardfork::T1);
         let output = StorageCtx::enter(&mut t1, || {
             AccountKeychain::new().call(&[], Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
-        assert!(output.bytes.is_empty());
+        });
+        assert!(is_revert(&output));
+        assert!(output_bytes(&output).is_empty());
     }
 
     #[test]
@@ -2720,9 +2714,9 @@ mod tests {
             let mut provider = TestStorageProvider::new(spec);
             let output = StorageCtx::enter(&mut provider, || {
                 AccountKeychain::new().call(&selector, Address::ZERO)
-            }).unwrap();
-            assert!(output.status.is_revert());
-            assert_unknown_selector(&output.bytes, selector);
+            });
+            assert!(is_revert(&output));
+            assert_unknown_selector(&output_bytes(&output), selector);
         }
     }
 
@@ -2741,8 +2735,8 @@ mod tests {
         StorageCtx::enter(&mut provider, || -> Result<()> {
             let mut keychain = AccountKeychain::new();
             keychain.set_tx_origin(account)?;
-            let output = keychain.call(&calldata, account).unwrap();
-            assert!(output.is_success());
+            let output = keychain.call(&calldata, account);
+            assert!(output.is_ok());
             assert_eq!(keychain.keys[account][key_id].read()?.expiry, 100);
             Ok(())
         })
@@ -2779,14 +2773,14 @@ mod tests {
                 account, key_id, IAccountKeychain::SignatureType::Secp256k1,
                 unrestricted_restrictions(), None,
             )?;
-            let rejected = keychain.call(&withdrawn, account).unwrap();
-            assert!(rejected.status.is_revert());
-            assert_unknown_selector(&rejected.bytes, IWithdrawnKeychain::setAllowedCallsCall::SELECTOR);
+            let rejected = keychain.call(&withdrawn, account);
+            assert!(is_revert(&rejected));
+            assert_unknown_selector(&output_bytes(&rejected), IWithdrawnKeychain::setAllowedCallsCall::SELECTOR);
             let before = keychain.get_allowed_calls(IAccountKeychain::getAllowedCallsCall { account, keyId: key_id })?;
             assert!(!before.isScoped);
 
-            let output = keychain.call(&calldata, account).unwrap();
-            assert!(output.is_success());
+            let output = keychain.call(&calldata, account);
+            assert!(output.is_ok());
             let stored = keychain.get_allowed_calls(IAccountKeychain::getAllowedCallsCall { account, keyId: key_id })?;
             assert!(stored.isScoped);
             assert_eq!(stored.scopes.len(), 1);
@@ -2808,11 +2802,10 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T10);
         let output = StorageCtx::enter(&mut provider, || {
             AccountKeychain::new().call(&calldata, Address::repeat_byte(0x92))
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
         assert_unknown_selector(
-            &output.bytes,
+            &output_bytes(&output),
             IWithdrawnKeychain::setAllowedCallsCall::SELECTOR,
         );
     }
@@ -2848,10 +2841,9 @@ mod tests {
                 }
                 .abi_encode();
                 let output = keychain
-                    .call(&calldata, Address::repeat_byte(0xa3))
-                    .unwrap();
-                assert!(output.status.is_revert());
-                assert_unknown_selector(&output.bytes, IWithdrawnKeychain::setAllowedCallsCall::SELECTOR);
+                    .call(&calldata, Address::repeat_byte(0xa3));
+                assert!(is_revert(&output));
+                assert_unknown_selector(&output_bytes(&output), IWithdrawnKeychain::setAllowedCallsCall::SELECTOR);
             }
         });
     }
@@ -2870,13 +2862,13 @@ mod tests {
                 AccountKeychain::new().call(&calldata, Address::repeat_byte(0xb2))
             });
             if out_of_gas {
-                assert!(matches!(result, Ok(ref output) if output.status == revm::precompile::PrecompileStatus::Halt(revm::precompile::PrecompileHalt::OutOfGas)));
+                assert!(matches!(result, Err(evm2::precompiles::PrecompileError::Halt(evm2::precompiles::PrecompileHalt::OutOfGas))));
             } else {
-                let output = result.unwrap();
-                assert!(output.status.is_revert());
-                assert_eq!(output.gas_used, input_gas);
+                let output = result;
+                assert!(is_revert(&output));
+                assert_eq!(crate::tempo::precompile::storage::PrecompileStorageProvider::gas_used(&provider), input_gas);
                 assert_unknown_selector(
-                    &output.bytes,
+                    &output_bytes(&output),
                     IWithdrawnKeychain::setAllowedCallsCall::SELECTOR,
                 );
             }
@@ -3150,10 +3142,9 @@ mod tests {
         };
         let output = StorageCtx::enter(&mut provider, || {
             AccountKeychain::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
-        assert_unknown_selector(&output.bytes, IAccountKeychain::isAdminKeyCall::SELECTOR);
+        });
+        assert!(is_revert(&output));
+        assert_unknown_selector(&output_bytes(&output), IAccountKeychain::isAdminKeyCall::SELECTOR);
     }
 
     #[test]
@@ -3335,11 +3326,10 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T4);
         let output = StorageCtx::enter(&mut provider, || {
             AccountKeychain::new().call(&call.abi_encode(), Address::repeat_byte(0x50))
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
         assert_unknown_selector(
-            &output.bytes,
+            &output_bytes(&output),
             IAccountKeychain::authorizeKey_2Call::SELECTOR,
         );
     }
@@ -3430,8 +3420,7 @@ mod tests {
         // before any storage probe.
         let mut kc = AccountKeychain::new();
         let rules = one_transfer_rule_with_recipient();
-        let result = with_read_only_storage_ctx(
-            &EmptyDB::default(),
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(),
             TempoHardfork::T4,
             4217,
             || kc.validate_selector_rules(non_tip20_addr(), &rules),
@@ -3445,8 +3434,7 @@ mod tests {
         // TIP-20 token, but the format check still passes.
         let mut kc = AccountKeychain::new();
         let rules = one_transfer_rule_with_recipient();
-        let result = with_read_only_storage_ctx(
-            &EmptyDB::default(),
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(),
             TempoHardfork::T4,
             4217,
             || kc.validate_selector_rules(tip20_addr(), &rules),
@@ -3460,8 +3448,7 @@ mod tests {
         // (`TIP20Factory::is_tip20`) sees no code at `tip20_addr` → rejected.
         let mut kc = AccountKeychain::new();
         let rules = one_transfer_rule_with_recipient();
-        let result = with_read_only_storage_ctx(
-            &EmptyDB::default(),
+        let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(),
             TempoHardfork::T3,
             4217,
             || kc.validate_selector_rules(tip20_addr(), &rules),
@@ -3646,8 +3633,7 @@ mod tests {
         }];
 
         for hardfork in [TempoHardfork::T3, TempoHardfork::T4] {
-            let result = with_read_only_storage_ctx(
-                &EmptyDB::default(),
+            let result = with_read_only_storage_ctx(&mut evm2::evm::EmptyDB::default(),
                 hardfork,
                 4217,
                 || kc.validate_selector_rules(non_tip20_addr(), &rules),

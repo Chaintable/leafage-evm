@@ -323,6 +323,7 @@ impl Precompile for ReceivePolicyGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::test_utils::TestStorageProvider;
     use crate::tempo::precompile::UnknownFunctionSelector;
@@ -365,9 +366,8 @@ mod tests {
         };
         let output = StorageCtx::enter(&mut provider, || {
             ReceivePolicyGuard::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
     }
 
     #[test]
@@ -381,11 +381,10 @@ mod tests {
             let mut provider = TestStorageProvider::new(TempoHardfork::T6);
             let output = StorageCtx::enter(&mut provider, || {
                 ReceivePolicyGuard::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
+            });
 
-            assert!(output.status.is_revert());
-            let error = UnknownFunctionSelector::abi_decode(&output.bytes).unwrap();
+            assert!(is_revert(&output));
+            let error = UnknownFunctionSelector::abi_decode(&output_bytes(&output)).unwrap();
             assert_eq!(error.selector, FixedBytes::new(selector));
         }
     }
