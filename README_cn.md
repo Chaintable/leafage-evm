@@ -160,7 +160,7 @@ Apertum 主网使用 `--evm-type=apertum --chain-cfg=2786`。Leafage 按 Apertum
 
 读节点 Prometheus 监控使用 `--prometheus-addr=0.0.0.0:9261`，并在容器中发布 `9261` 端口。Prometheus 抓取地址为 `http://<节点主机>:9261/metrics`；指标带有 `chain_id="2786"` 标签。省略 `--prometheus-addr` 时不会启动 metrics 服务。
 
-Apertum 的 S3 trace RPC 使用共享的 `leafage_rpc_call_time` 和 `leafage_rpc_call_status` 指标记录 RPC 耗时和结果。trace 日志包含交易/区块标识，并记录 S3 读取或产物校验失败。
+Apertum 归档模式的 `trace_debankBlock` 复用共享的历史重放流程，需配置 `--trace-block-rpc=<writer EVM RPC>` 并启用归档存储。它从父区块状态重放区块，支持 NativeMinter、FeeManager、RewardManager 和 Warp 等 stateful precompile。
 
 Cosmos 链可配置额外的原生预编译地址：
 
