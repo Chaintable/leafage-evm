@@ -697,6 +697,69 @@ mod analyzed_code_cache_tests {
     }
 
     #[test]
+    fn evm2_reuses_the_lazy_jump_table_across_readers_and_batches() {
+        use alloy::primitives::keccak256;
+
+        // PUSH1 4, JUMP, INVALID, JUMPDEST, STOP, then a distinct test suffix.
+        let a = Bytes::from(vec![0x60, 4, 0x56, 0xfe, 0x5b, 0x00, 0xa7, 0xc0, 0xde]);
+        let b = Bytes::from(vec![0xef, 0x01, 0x00]); // Short designator stays legacy.
+        let (ha, hb) = (keccak256(&a), keccak256(&b));
+        let missing = hash(6);
+        let reader = || {
+            StateDBWrapper(CodeOnly {
+                codes: HashMap::from([(ha, a.clone()), (hb, b.clone())]),
+                ..Default::default()
+            })
+        };
+        let first = StateDB::<Evm2State>::code_by_hash(&reader(), ha).unwrap();
+        let table = first.legacy_jump_table().unwrap();
+        assert!(table.is_valid(4));
+
+        let db = reader();
+        let batch = StateDB::<Evm2State>::code_by_hash_many(&db, &[hb, ha, missing, hb]).unwrap();
+        assert_eq!(batch[0].original_byte_slice(), b.as_ref());
+        assert!(batch[0].is_legacy());
+        assert_eq!(batch[1], first);
+        assert_eq!(
+            std::ptr::eq(batch[1].legacy_jump_table().unwrap(), table),
+            cache_enabled()
+        );
+        assert!(batch[2].is_empty());
+        assert_eq!(batch[3], batch[0]);
+
+        let reads = db.0.reads.load(Ordering::Relaxed);
+        assert_eq!(reads, if cache_enabled() { 3 } else { 4 });
+        let again = StateDB::<Evm2State>::code_by_hash(&db, hb).unwrap();
+        assert_eq!(again, batch[0]);
+        let warm = StateDB::<Evm2State>::code_by_hash_many(&db, &[ha, hb]).unwrap();
+        assert_eq!(warm, [first, again]);
+        assert_eq!(
+            db.0.reads.load(Ordering::Relaxed),
+            reads + if cache_enabled() { 0 } else { 3 }
+        );
+    }
+
+    #[test]
+    fn evm2_missing_code_is_not_cached() {
+        let key = hash(7);
+        let mut db = StateDBWrapper(CodeOnly::default());
+        assert!(StateDB::<Evm2State>::code_by_hash(&db, key)
+            .unwrap()
+            .is_empty());
+        assert!(StateDB::<Evm2State>::code_by_hash_many(&db, &[key]).unwrap()[0].is_empty());
+        let mut delegation = vec![0xef, 0x01, 0x00];
+        delegation.extend_from_slice(&[0x42; 20]);
+        db.0.codes.insert(key, Bytes::from(delegation));
+        let code = StateDB::<Evm2State>::code_by_hash(&db, key).unwrap();
+        assert!(code.is_eip7702());
+        assert_eq!(
+            code.hash_slow(),
+            alloy::primitives::keccak256(code.original_byte_slice())
+        );
+        assert_eq!(db.0.reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
     fn byte_caches_admit_the_largest_contracts() {
         // The largest supported contract, analyzed, in the default budget.
         let metis = vec![0u8; 2_457_600];
@@ -705,7 +768,16 @@ mod analyzed_code_cache_tests {
             TYPICAL_ANALYZED_CODE_BYTES,
             AnalyzedCodeWeighter,
         );
-        cache.insert(H256::ZERO, Bytecode::new_raw(metis.into()));
+        let metis = Bytes::from(metis);
+        cache.insert(H256::ZERO, RevmState::code(metis.clone()));
+        assert!(cache.get(&H256::ZERO).is_some());
+
+        let cache = byte_weighted_cache(
+            DEFAULT_ANALYZED_CODE_CACHE_MB << 20,
+            TYPICAL_ANALYZED_CODE_BYTES,
+            AnalyzedCodeWeighter,
+        );
+        cache.insert(H256::ZERO, Evm2State::code(metis));
         assert!(cache.get(&H256::ZERO).is_some());
 
         // A budget of three minimum shards gets two, not four.
