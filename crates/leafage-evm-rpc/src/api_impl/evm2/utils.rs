@@ -133,6 +133,8 @@ where
         .get_account(&account)
         .map_err(|e| database_rpc_err(format!("Failed to get basic account info: {e}")))?
         .unwrap_or_else(AccountInfo::empty);
+    // Taken before a `code` override replaces the hash; the `stateDiff` arm below needs it.
+    let had_empty_code = info.is_empty_code_hash();
 
     if let Some(nonce) = account_override.nonce {
         info.nonce = nonce;
@@ -160,7 +162,22 @@ where
             db.cache.storage.entry(account).or_default().wipe();
             Some(state)
         }
-        (None, Some(state)) => Some(state),
+        // A `stateDiff` override that leaves the account empty treats it as newly created:
+        // slots it does not list read as zero instead of falling through to the store. This
+        // matches the revm path, where `mark_created` keeps the overridden account from being
+        // cleared by EIP-161 on commit and as a side effect makes its unlisted slots read as
+        // zero. Writing the cache directly needs no EIP-161 guard, but the zero reads are
+        // still needed: non-archive stores (`StateDB::clear_storage` is a no-op there) keep
+        // the storage rows of an account that self-destructed before Cancun, and once the
+        // override makes the account exist, the cache would serve those stale rows. The
+        // condition mirrors revm, which checks the code hash from before a `code` override
+        // because it does not update the hash.
+        (None, Some(state)) => {
+            if info.balance.is_zero() && info.nonce == 0 && had_empty_code && !state.is_empty() {
+                db.cache.storage.entry(account).or_default().wipe();
+            }
+            Some(state)
+        }
     };
 
     if let Some(state) = storage_diff {
@@ -417,6 +434,67 @@ mod tests {
             assert_eq!(db.get_storage(&addr, &U256::from(5u64)).unwrap(), U256::from(42u64));
         }
         assert_eq!(counting.reads.load(atomic::Ordering::SeqCst), after_first);
+    }
+
+    /// A store that lost an account but kept its storage rows, as a non-archive store does
+    /// for an account that self-destructed before Cancun.
+    #[derive(Debug)]
+    struct StaleStorage;
+
+    const STALE: U256 = U256::from_limbs([0x1234, 0, 0, 0]);
+
+    impl evm2::evm::DatabaseRef for &StaleStorage {
+        type Error = MockErr;
+        fn get_account(&self, _address: &Address) -> Result<Option<AccountInfo>, MockErr> {
+            Ok(None)
+        }
+        fn get_code_by_hash(&self, _code_hash: &H256) -> Result<Bytecode, MockErr> {
+            Ok(Bytecode::default())
+        }
+        fn get_storage(&self, _address: &Address, _index: &U256) -> Result<U256, MockErr> {
+            Ok(STALE)
+        }
+        fn get_block_hash(&self, _number: &U256) -> Result<H256, MockErr> {
+            Ok(H256::ZERO)
+        }
+    }
+
+    /// Slot 0 of an account overridden with `stateDiff: {1: 1}` plus `extra`.
+    fn unlisted_slot_after_state_diff(extra: AccountOverride) -> U256 {
+        let mut db = CacheDB::new(DbRef::new(&StaleStorage));
+        let addr = Address::with_last_byte(0x45);
+        let mut account_override = extra;
+        account_override.state_diff = Some(
+            [(H256::with_last_byte(1), H256::with_last_byte(1))]
+                .into_iter()
+                .collect(),
+        );
+        let overrides: StateOverride = [(addr, account_override)].into_iter().collect();
+        apply_state_overrides(overrides, &mut db).unwrap();
+        assert_eq!(
+            db.get_storage(&addr, &U256::from(1u64)).unwrap(),
+            U256::from(1u64)
+        );
+        db.get_storage(&addr, &U256::ZERO).unwrap()
+    }
+
+    /// Mirrors the revm path's `mark_created`: a `stateDiff` override that leaves the account
+    /// empty reads unlisted slots as zero, while a non-empty one reads them from the store.
+    #[test]
+    fn state_diff_on_empty_account_ignores_stale_storage() {
+        // Empty after the override, by revm's check: unlisted slots read zero.
+        assert_eq!(
+            unlisted_slot_after_state_diff(AccountOverride::default()),
+            U256::ZERO
+        );
+        // revm checks the code hash from before the `code` override, so this still counts as
+        // empty.
+        let with_code =
+            AccountOverride::default().with_code(alloy::primitives::Bytes::from_static(&[0x00]));
+        assert_eq!(unlisted_slot_after_state_diff(with_code), U256::ZERO);
+        // Not empty: revm keeps the store's slots, and so does this path.
+        let with_balance = AccountOverride::default().with_balance(U256::from(1u64));
+        assert_eq!(unlisted_slot_after_state_diff(with_balance), STALE);
     }
 
     #[tokio::test]
