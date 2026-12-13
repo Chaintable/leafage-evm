@@ -1,5 +1,5 @@
 use crate::db_impl::StorageError;
-use crate::interface::{BlockContext, Evm2State, EvmStorageWrite, StateDB, StateTypes};
+use crate::interface::{BlockContext, Evm2State, EvmStorageWrite, RevmState, StateDB, StateTypes};
 use crate::metrics::STORAGE_METRICS;
 use auto_impl::auto_impl;
 use leafage_evm_types::{
@@ -62,15 +62,6 @@ const DEFAULT_ANALYZED_CODE_CACHE_MB: u64 = 128;
 /// Approximate fixed cost of one cache entry (key, `Arc`s, cache metadata).
 const ANALYZED_CODE_ENTRY_OVERHEAD: usize = 128;
 
-/// Process-wide cache of analyzed bytecode, keyed by code hash.
-///
-/// [`Bytecode::new_raw`] walks the whole contract to build its jump table.
-/// Without this cache every request that touches a contract repeats that
-/// walk (a request-scoped `CacheDB` only dedupes within one request); on a
-/// historical-read workload it was ~4% of node CPU. The key is the keccak
-/// of the code, so an entry never goes stale and needs no invalidation, and
-/// `Bytecode` is an `Arc`, so a hit costs a reference-count bump.
-/// `ANALYZED_CODE_CACHE_MB=0` disables it.
 /// Weighs an analyzed contract: padded code bytes, the one-bit-per-byte jump
 /// table, and an allowance for the key and per-entry bookkeeping.
 #[derive(Clone, Copy)]
@@ -83,35 +74,114 @@ impl Weighter<H256, Bytecode> for AnalyzedCodeWeighter {
     }
 }
 
-type AnalyzedCodeCache = QuickCache<H256, Bytecode, AnalyzedCodeWeighter>;
+impl Weighter<H256, evm2::bytecode::Bytecode> for AnalyzedCodeWeighter {
+    fn weight(&self, _: &H256, code: &evm2::bytecode::Bytecode) -> u64 {
+        // Reserve the eventual jump table without forcing lazy analysis.
+        let table = if code.is_legacy() {
+            code.len().div_ceil(8)
+        } else {
+            0
+        };
+        (code.bytes_slice().len() + table + ANALYZED_CODE_ENTRY_OVERHEAD) as u64
+    }
+}
 
 /// Typical weight of an analyzed contract, to size the cache's table.
 const TYPICAL_ANALYZED_CODE_BYTES: u64 = 8 * 1024;
 
-static ANALYZED_CODE_CACHE: LazyLock<Option<AnalyzedCodeCache>> = LazyLock::new(|| {
+static ANALYZED_CODE_CACHE_BYTES: LazyLock<u64> = LazyLock::new(|| {
     let mb = std::env::var("ANALYZED_CODE_CACHE_MB")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_ANALYZED_CODE_CACHE_MB);
     if mb == 0 {
         info!(target = "storage", "analyzed bytecode cache disabled");
-        return None;
+    } else {
+        info!(
+            target = "storage",
+            "analyzed bytecode cache enabled: {}MB", mb
+        );
     }
-    info!(target = "storage", "analyzed bytecode cache enabled: {}MB", mb);
-    Some(byte_weighted_cache(
-        mb.saturating_mul(1024 * 1024),
-        TYPICAL_ANALYZED_CODE_BYTES,
-        AnalyzedCodeWeighter,
-    ))
+    mb.saturating_mul(1024 * 1024)
 });
 
-/// Analyze `code` and remember the result under `code_hash`.
-fn analyze_and_cache(code_hash: H256, code: Bytes) -> Bytecode {
-    let bytecode = Bytecode::new_raw(code.0.into());
-    if let Some(cache) = ANALYZED_CODE_CACHE.as_ref() {
-        cache.insert(code_hash, bytecode.clone());
+/// Process-wide cache of native bytecode by code hash. Clones share the jump
+/// table across requests, whether built on decode (revm) or first use (evm2).
+/// Repeated analysis took ~4% of node CPU on a revm historical-read workload.
+/// Each engine allocates its cache on first use. `ANALYZED_CODE_CACHE_MB=0`
+/// disables both.
+struct AnalyzedCodeCache<S: StateTypes> {
+    entries: Option<QuickCache<H256, S::Code, AnalyzedCodeWeighter>>,
+}
+
+static REVM_CODE_CACHE: LazyLock<AnalyzedCodeCache<RevmState>> =
+    LazyLock::new(AnalyzedCodeCache::new);
+static EVM2_CODE_CACHE: LazyLock<AnalyzedCodeCache<Evm2State>> =
+    LazyLock::new(AnalyzedCodeCache::new);
+
+impl<S: StateTypes> AnalyzedCodeCache<S>
+where
+    AnalyzedCodeWeighter: Weighter<H256, S::Code>,
+{
+    fn new() -> Self {
+        let bytes = *ANALYZED_CODE_CACHE_BYTES;
+        Self {
+            entries: (bytes != 0).then(|| {
+                byte_weighted_cache(bytes, TYPICAL_ANALYZED_CODE_BYTES, AnalyzedCodeWeighter)
+            }),
+        }
     }
-    bytecode
+
+    fn decode_and_cache(&self, hash: H256, raw: Option<Bytes>) -> S::Code {
+        let Some(raw) = raw else {
+            return S::Code::default();
+        };
+        let code = S::code(raw);
+        if let Some(cache) = &self.entries {
+            cache.insert(hash, code.clone());
+        }
+        code
+    }
+
+    fn read(&self, db: &impl StateDBRead, hash: H256) -> Result<S::Code, StorageError> {
+        if let Some(code) = self.entries.as_ref().and_then(|cache| cache.get(&hash)) {
+            return Ok(code);
+        }
+        Ok(self.decode_and_cache(hash, db.read_code(hash)?))
+    }
+
+    fn read_many(
+        &self,
+        db: &impl StateDBRead,
+        hashes: &[H256],
+    ) -> Result<Vec<S::Code>, StorageError> {
+        let Some(cache) = &self.entries else {
+            return Ok(db
+                .read_code_many(hashes)?
+                .into_iter()
+                .map(|raw| raw.map(S::code).unwrap_or_default())
+                .collect());
+        };
+        let mut missing = Vec::new();
+        let mut out: Vec<_> = hashes
+            .iter()
+            .map(|hash| {
+                let hit = cache.get(hash);
+                if hit.is_none() {
+                    missing.push(*hash);
+                }
+                hit
+            })
+            .collect();
+        if !missing.is_empty() {
+            let raw = db.read_code_many(&missing)?;
+            let slots = out.iter_mut().filter(|slot| slot.is_none());
+            for (slot, (hash, code)) in slots.zip(missing.into_iter().zip(raw)) {
+                *slot = Some(self.decode_and_cache(hash, code));
+            }
+        }
+        Ok(out.into_iter().map(Option::unwrap_or_default).collect())
+    }
 }
 
 #[auto_impl(&, Box, Arc)]
@@ -328,15 +398,7 @@ where
     }
     /// Get account code by its hash
     fn code_by_hash(&self, code_hash: H256) -> Result<Bytecode, Self::Error> {
-        if let Some(bytecode) = ANALYZED_CODE_CACHE.as_ref().and_then(|c| c.get(&code_hash)) {
-            return Ok(bytecode);
-        }
-        let code = self.0.read_code(code_hash.into())?;
-        if let Some(code) = code {
-            Ok(analyze_and_cache(code_hash, code))
-        } else {
-            Ok(Bytecode::default())
-        }
+        REVM_CODE_CACHE.read(&self.0, code_hash)
     }
     /// Get storage value of address at index.
     fn storage(&self, address: H256, index: H256) -> Result<U256, Self::Error> {
@@ -358,29 +420,7 @@ where
     }
 
     fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytecode>, Self::Error> {
-        let cache = ANALYZED_CODE_CACHE.as_ref();
-        let mut out: Vec<Option<Bytecode>> = code_hashes
-            .iter()
-            .map(|hash| cache.and_then(|c| c.get(hash)))
-            .collect();
-        let missing: Vec<H256> = code_hashes
-            .iter()
-            .zip(&out)
-            .filter(|(_, hit)| hit.is_none())
-            .map(|(hash, _)| *hash)
-            .collect();
-        if !missing.is_empty() {
-            let mut read = self.0.read_code_many(&missing)?.into_iter();
-            for (slot, hash) in out.iter_mut().zip(code_hashes) {
-                if slot.is_none() {
-                    *slot = Some(match read.next().flatten() {
-                        Some(code) => analyze_and_cache(*hash, code),
-                        None => Bytecode::default(),
-                    });
-                }
-            }
-        }
-        Ok(out.into_iter().map(|b| b.unwrap_or_default()).collect())
+        REVM_CODE_CACHE.read_many(&self.0, code_hashes)
     }
 
     fn storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Self::Error> {
@@ -407,11 +447,7 @@ where
     }
 
     fn code_by_hash(&self, code_hash: H256) -> Result<evm2::bytecode::Bytecode, Self::Error> {
-        Ok(self
-            .0
-            .read_code(code_hash)?
-            .map(Evm2State::code)
-            .unwrap_or_default())
+        EVM2_CODE_CACHE.read(&self.0, code_hash)
     }
 
     fn storage(&self, address: H256, index: H256) -> Result<U256, Self::Error> {
@@ -438,12 +474,7 @@ where
         &self,
         code_hashes: &[H256],
     ) -> Result<Vec<evm2::bytecode::Bytecode>, Self::Error> {
-        Ok(self
-            .0
-            .read_code_many(code_hashes)?
-            .into_iter()
-            .map(|code| code.map(Evm2State::code).unwrap_or_default())
-            .collect())
+        EVM2_CODE_CACHE.read_many(&self.0, code_hashes)
     }
 
     fn storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Self::Error> {
@@ -561,7 +592,6 @@ pub trait StateDBProvider: Send + Sync + 'static {
 #[cfg(test)]
 mod analyzed_code_cache_tests {
     use super::*;
-    use crate::interface::RevmState;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -601,7 +631,7 @@ mod analyzed_code_cache_tests {
 
     /// The cache is configured once per process from the environment.
     fn cache_enabled() -> bool {
-        ANALYZED_CODE_CACHE.is_some()
+        *ANALYZED_CODE_CACHE_BYTES != 0
     }
 
     #[test]
