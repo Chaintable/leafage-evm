@@ -29,7 +29,7 @@
 
 use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy::sol_types::{SolCall, SolError, SolInterface};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 use std::{
     collections::HashSet,
     ops::{Deref, Index, IndexMut},
@@ -1540,7 +1540,7 @@ impl StablecoinDEX {
     }
 
     fn __initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)?;
         Ok(())
     }
@@ -3094,8 +3094,7 @@ const SCHEDULED_SELECTORS: &[([u8; 4], TempoHardfork)] = &[
 impl Precompile for StablecoinDEX {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         let spec = self.storage.spec();
@@ -3269,11 +3268,13 @@ impl Precompile for StablecoinDEX {
 mod tests {
     use alloy::primitives::{address, b256, FixedBytes, LogData};
     use alloy::sol_types::{SolCall, SolEvent};
-    use revm::state::{AccountInfo, Bytecode};
+    use evm2::bytecode::Bytecode;
+    use evm2::AccountInfo;
 
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
-    use crate::tempo::precompile::storage::{JournalCheckpoint, PrecompileStorageProvider};
+    use crate::tempo::precompile::storage::{PrecompileStorageProvider, StateCheckpoint};
     use crate::tempo::precompile::test_utils::TestStorageProvider;
     use crate::tempo::precompile::tip20::{IRolesAuth, ISSUER_ROLE, ITIP20, PAUSE_ROLE};
     use crate::tempo::precompile::tip403_registry::{ITIP403Registry, TIP403Registry};
@@ -3592,16 +3593,14 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T6);
         let before = StorageCtx::enter(&mut provider, || {
             StablecoinDEX::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(before.status.is_revert());
+        });
+        assert!(is_revert(&before));
 
         provider.set_spec(TempoHardfork::T7);
         let after = StorageCtx::enter(&mut provider, || {
             StablecoinDEX::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(after.is_success());
+        });
+        assert!(after.is_ok());
     }
 
     fn test_order(order_id: u128, book_key: B256) -> Order {
@@ -3806,9 +3805,8 @@ mod tests {
         ] {
             let result = StorageCtx::enter(&mut provider, || {
                 StablecoinDEX::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
-            assert!(result.status.is_revert());
+            });
+            assert!(is_revert(&result));
         }
 
         provider.set_spec(TempoHardfork::T8);
@@ -3819,9 +3817,8 @@ mod tests {
         ] {
             let result = StorageCtx::enter(&mut provider, || {
                 StablecoinDEX::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
-            assert!(result.is_success());
+            });
+            assert!(result.is_ok());
         }
 
         StorageCtx::enter(&mut provider, || {
@@ -4373,15 +4370,15 @@ mod tests {
             self.inner.is_static()
         }
 
-        fn checkpoint(&mut self) -> JournalCheckpoint {
+        fn checkpoint(&mut self) -> StateCheckpoint {
             self.inner.checkpoint()
         }
 
-        fn checkpoint_commit(&mut self, checkpoint: JournalCheckpoint) {
+        fn checkpoint_commit(&mut self, checkpoint: StateCheckpoint) {
             self.inner.checkpoint_commit(checkpoint)
         }
 
-        fn checkpoint_revert(&mut self, checkpoint: JournalCheckpoint) {
+        fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint) {
             self.inner.checkpoint_revert(checkpoint)
         }
     }
@@ -4476,11 +4473,10 @@ mod tests {
             let mut provider = TestStorageProvider::new(spec);
             let output = StorageCtx::enter(&mut provider, || {
                 StablecoinDEX::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
-            assert!(output.status.is_revert());
+            });
+            assert!(is_revert(&output));
             assert_eq!(
-                output.bytes.as_ref(),
+                output_bytes(&output).as_ref(),
                 super::super::UnknownFunctionSelector {
                     selector: FixedBytes::new(selector),
                 }

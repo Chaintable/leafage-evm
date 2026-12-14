@@ -10,6 +10,11 @@ mod api_impl;
 #[cfg(target_os = "linux")]
 pub use api_impl::InterceptorConfig;
 pub use api_impl::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
+/// The builder of chains that execute on evm2.
+pub mod evm2 {
+    pub use crate::api_impl::core::runs_on_evm2;
+    pub use crate::api_impl::evm2::{ApiBuilder, MultiChainCfgEnv};
+}
 
 mod metrics;
 

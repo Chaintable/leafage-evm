@@ -2,9 +2,10 @@ use alloy_rlp::Decodable;
 use anyhow::Result;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use leafage_evm_rpc::{EthApiClient, TraceApiClient};
-use leafage_evm_storage::{BlockContext, EvmStorageRead, EvmStorageWrite};
+use leafage_evm_storage::{BlockContext, EvmStorageRead, EvmStorageWrite, RevmState, StateTypes};
 use leafage_evm_types::{Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, DebankOutPut, HeaderInfo};
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::interval;
@@ -15,7 +16,7 @@ use tracing::{debug, error, info};
 const UNCONNECTED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// [`Updater`] is used to update the snapshot tree to the latest block
-pub struct Updater<Tree> {
+pub struct Updater<Tree, T = RevmState> {
     rpc_client: HttpClient,
     tree: Tree,
     block_queue: VecDeque<DebankOutPut>,
@@ -24,12 +25,14 @@ pub struct Updater<Tree> {
     /// Set when the upstream chain did not connect to the tree: no update
     /// before this time.
     retry_at: Option<Instant>,
+    _state: PhantomData<fn() -> T>,
 }
 
-impl<Tree> Updater<Tree>
+impl<Tree, T> Updater<Tree, T>
 where
-    Tree: EvmStorageRead
-        + EvmStorageWrite<Error = <Tree as EvmStorageRead>::Error>
+    T: StateTypes,
+    Tree: EvmStorageRead<T>
+        + EvmStorageWrite<Error = <Tree as EvmStorageRead<T>>::Error>
         + Send
         + Sync
         + 'static,
@@ -48,6 +51,7 @@ where
             update_interval,
             max_diff_depth,
             retry_at: None,
+            _state: PhantomData,
         })
     }
 
