@@ -26,14 +26,119 @@ use revm::context::{BlockEnv, CfgEnv, TxEnv};
 use revm::context_interface::cfg::gas_params::GasId;
 use revm::database::CacheDB;
 use revm::database::DatabaseCommitExt;
-use revm::{DatabaseCommit, DatabaseRef, InspectEvm, SystemCallEvm};
+use revm::state::{Account, EvmState, EvmStorageSlot, TransactionId};
+use revm::{Database, DatabaseCommit, DatabaseRef, InspectEvm, SystemCallEvm};
+use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
+use std::sync::OnceLock;
+
+/// Apertum mainnet state upgrades returned by its `eth_getChainConfig` RPC.
+/// Keep this file in sync with the official chain config when new upgrades are
+/// announced; state upgrades must be applied before block system calls/txs.
+const APERTUM_STATE_UPGRADES_JSON: &str = include_str!("apertum_state_upgrades.json");
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApertumStateUpgradeConfig {
+    state_upgrades: Vec<ApertumStateUpgrade>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApertumStateUpgrade {
+    block_timestamp: u64,
+    accounts: std::collections::BTreeMap<Address, ApertumAccountUpgrade>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApertumAccountUpgrade {
+    #[serde(default)]
+    code: Bytes,
+    #[serde(default)]
+    storage: std::collections::BTreeMap<B256, B256>,
+    #[serde(default)]
+    balance_change: Option<U256>,
+}
+
+fn apertum_state_upgrades() -> Result<&'static [ApertumStateUpgrade]> {
+    static UPGRADES: OnceLock<std::result::Result<Vec<ApertumStateUpgrade>, String>> =
+        OnceLock::new();
+    match UPGRADES.get_or_init(|| {
+        serde_json::from_str::<ApertumStateUpgradeConfig>(APERTUM_STATE_UPGRADES_JSON)
+            .map(|config| config.state_upgrades)
+            .map_err(|err| format!("invalid embedded Apertum state upgrades: {err}"))
+    }) {
+        Ok(upgrades) => Ok(upgrades),
+        Err(err) => bail!("{err}"),
+    }
+}
+
+/// Apply Subnet-EVM's state-upgrade transition for the parent/current block
+/// timestamps, recording the synthetic writes exactly like EVM commits.
+fn apply_state_upgrades<D: DatabaseRef>(
+    db: &mut RecordingDb<D>,
+    parent_timestamp: u64,
+    block_timestamp: u64,
+) -> Result<()>
+where
+    D::Error: Send + Sync + 'static,
+{
+    for upgrade in apertum_state_upgrades()?.iter().filter(|upgrade| {
+        parent_timestamp < upgrade.block_timestamp && upgrade.block_timestamp <= block_timestamp
+    }) {
+        for (&address, account_upgrade) in &upgrade.accounts {
+            let existing = db
+                .basic(address)
+                .map_err(|err| anyhow!("load upgraded account {address}: {err:?}"))?;
+            let mut account = Account::from(existing.clone().unwrap_or_default());
+            if existing.is_none() {
+                account.mark_created();
+            }
+            if let Some(balance_change) = account_upgrade.balance_change {
+                account.info.balance = account
+                    .info
+                    .balance
+                    .checked_add(balance_change)
+                    .ok_or_else(|| anyhow!("balance overflow upgrading account {address}"))?;
+            }
+            if !account_upgrade.code.is_empty() {
+                let code = revm::bytecode::Bytecode::new_raw(account_upgrade.code.clone());
+                account.info.code_hash = code.hash_slow();
+                account.info.code = Some(code);
+                // Apertum has EIP-158 active from genesis. Subnet-EVM sets a
+                // new contract account's nonce when a state upgrade installs code.
+                if account.info.nonce == 0 {
+                    account.info.nonce = 1;
+                }
+            }
+            for (&slot, &value) in &account_upgrade.storage {
+                let index = U256::from_be_bytes(slot.0);
+                let original = db
+                    .storage(address, index)
+                    .map_err(|err| anyhow!("load upgraded storage {address}[{slot}]: {err:?}"))?;
+                account.storage.insert(
+                    index,
+                    EvmStorageSlot::new_changed(
+                        original,
+                        U256::from_be_bytes(value.0),
+                        TransactionId::ZERO,
+                    ),
+                );
+            }
+            account.mark_touch();
+            db.commit(EvmState::from_iter([(address, account)]));
+        }
+    }
+    Ok(())
+}
 
 pub(crate) struct ApertumBlock<D> {
     pub post_state: D,
     pub parent_state: Option<Box<dyn StorageSlots + Send>>,
     pub parent_state_root: B256,
+    pub parent_timestamp: u64,
     pub block: FetchedBlock,
 }
 pub(crate) struct ApertumReplayer<D: DatabaseRef> {
@@ -96,6 +201,7 @@ where
             post_state,
             parent_state,
             parent_state_root,
+            parent_timestamp,
             block: FetchedBlock { block, ommers },
         } = input;
         anyhow::ensure!(
@@ -130,6 +236,9 @@ where
         cfg.chain_id = APERTUM_CHAIN_ID;
         let cfg = cfg_for_block(&cfg, &env);
         let mut db = RecordingDb::new(db, options.check_state || options.state_diff, true);
+        // Subnet-EVM calls ApplyUpgrades with the parent and current block
+        // timestamps before the EIP-4788 system call and user transactions.
+        apply_state_upgrades(&mut db, parent_timestamp, header.timestamp)?;
         // The same EIP-4788 system call used by the shared Ethereum replay;
         // Subnet-EVM runs it before transactions when the root is present.
         if let Some(root) = header.parent_beacon_block_root {
@@ -406,6 +515,7 @@ mod tests {
             post_state,
             parent_state: None,
             parent_state_root: B256::repeat_byte(1),
+            parent_timestamp: 1_738_225_578,
             block: FetchedBlock {
                 block,
                 ommers: vec![],
@@ -440,6 +550,190 @@ mod tests {
         );
         assert_eq!(warp.predicates, vec![keys[0].0.to_vec()]);
     }
+
+    #[test]
+    fn apertum_state_upgrade_is_applied_at_the_timestamp_boundary_and_recorded() {
+        let upgrades = apertum_state_upgrades().unwrap();
+        assert_eq!(upgrades.len(), 2);
+        assert_eq!(upgrades[0].block_timestamp, 1_796_432_400);
+
+        let address: Address = "0x110ac02ba3384bc055c13a87766049a74517beda"
+            .parse()
+            .unwrap();
+        let clear_slot: B256 = "0x670373dc9cea40f4f285e3ac02d8766848396e9eaaaf387b0811ce3c450200b1"
+            .parse()
+            .unwrap();
+        let set_slot: B256 = "0xc30608951498ea79cd22b99d1c8f628e2ca97600bf4e81be350a355757d7ebc5"
+            .parse()
+            .unwrap();
+        let before_set: U256 = "0x0000000000000000000000000000000000000000000771073ab6e948eac36507"
+            .parse()
+            .unwrap();
+        let after_set = before_set;
+
+        let mut parent = InMemoryDB::default();
+        parent.insert_account_info(
+            address,
+            AccountInfo {
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        parent
+            .insert_account_storage(address, U256::from_be_bytes(clear_slot.0), before_set)
+            .unwrap();
+        parent
+            .insert_account_storage(address, U256::from_be_bytes(set_slot.0), U256::ZERO)
+            .unwrap();
+
+        let second_address: Address = "0x1487db421f6b58e77bfefc905fdc1ede5fb85c7f"
+            .parse()
+            .unwrap();
+        let second_clear_slot: B256 =
+            "0x617af97ada5052bbbebd711593295e88a94a9e8b2b2b5514cdce16dad05abfd4"
+                .parse()
+                .unwrap();
+        let second_set_slot: B256 =
+            "0xefe81c3ddbdece8e6a4384ff82487b9cc7155783b0a9859a3cd327e7f8a725ff"
+                .parse()
+                .unwrap();
+        let second_set_value: U256 =
+            "0x0000000000000000000000000000000000000000000029f66e4133a955fee554"
+                .parse()
+                .unwrap();
+        parent.insert_account_info(
+            second_address,
+            AccountInfo {
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        parent
+            .insert_account_storage(
+                second_address,
+                U256::from_be_bytes(second_clear_slot.0),
+                U256::from(7),
+            )
+            .unwrap();
+        parent
+            .insert_account_storage(
+                second_address,
+                U256::from_be_bytes(second_set_slot.0),
+                U256::ZERO,
+            )
+            .unwrap();
+
+        let mut recording = RecordingDb::new(CacheDB::new(parent.clone()), true, true);
+        apply_state_upgrades(&mut recording, 1_796_432_380, 1_796_432_484).unwrap();
+
+        let post_state = recording.db.clone();
+        recording
+            .changes
+            .as_ref()
+            .unwrap()
+            .verify(&post_state)
+            .unwrap();
+        assert_eq!(
+            recording
+                .db
+                .storage_ref(address, U256::from_be_bytes(clear_slot.0))
+                .unwrap(),
+            U256::ZERO
+        );
+        assert_eq!(
+            recording
+                .db
+                .storage_ref(address, U256::from_be_bytes(set_slot.0))
+                .unwrap(),
+            after_set
+        );
+
+        let diff = recording
+            .changes
+            .as_ref()
+            .unwrap()
+            .to_storage_diff(
+                &recording.db,
+                None,
+                B256::repeat_byte(2),
+                B256::repeat_byte(1),
+            )
+            .unwrap();
+        assert_eq!(diff.storage_diffs.len(), 1);
+        assert_eq!(
+            diff.storage_diffs[0].address,
+            alloy::primitives::keccak256(address)
+        );
+        assert_eq!(diff.storage_diffs[0].diffs.len(), 2);
+        assert!(diff.storage_diffs[0].diffs.iter().any(|pair| pair.index
+            == alloy::primitives::keccak256(clear_slot)
+            && pair.value.is_zero()));
+        assert!(diff.storage_diffs[0]
+            .diffs
+            .iter()
+            .any(|pair| pair.index == alloy::primitives::keccak256(set_slot)
+                && pair.value == after_set));
+
+        // A parent already at the activation timestamp must not apply the
+        // same upgrade again.
+        let mut after_activation = RecordingDb::new(CacheDB::new(recording.db.clone()), true, true);
+        apply_state_upgrades(&mut after_activation, 1_796_432_400, 1_796_432_500).unwrap();
+        let unchanged = after_activation
+            .changes
+            .as_ref()
+            .unwrap()
+            .to_storage_diff(
+                &after_activation.db,
+                None,
+                B256::repeat_byte(3),
+                B256::repeat_byte(2),
+            )
+            .unwrap();
+        assert!(unchanged.new_accounts.is_empty());
+        assert!(unchanged.storage_diffs.is_empty());
+
+        // The later Apertum upgrade activates independently at its own timestamp.
+        let mut second_upgrade = RecordingDb::new(CacheDB::new(after_activation.db), true, true);
+        apply_state_upgrades(&mut second_upgrade, 1_796_432_400, 1_796_491_981).unwrap();
+        assert_eq!(
+            second_upgrade
+                .db
+                .storage_ref(second_address, U256::from_be_bytes(second_clear_slot.0))
+                .unwrap(),
+            U256::ZERO
+        );
+        assert_eq!(
+            second_upgrade
+                .db
+                .storage_ref(second_address, U256::from_be_bytes(second_set_slot.0))
+                .unwrap(),
+            second_set_value
+        );
+        let second_diff = second_upgrade
+            .changes
+            .as_ref()
+            .unwrap()
+            .to_storage_diff(
+                &second_upgrade.db,
+                None,
+                B256::repeat_byte(4),
+                B256::repeat_byte(3),
+            )
+            .unwrap();
+        assert_eq!(second_diff.storage_diffs.len(), 1);
+        assert_eq!(
+            second_diff.storage_diffs[0].address,
+            alloy::primitives::keccak256(second_address)
+        );
+        assert!(second_diff.storage_diffs[0].diffs.iter().any(|pair| {
+            pair.index == alloy::primitives::keccak256(second_clear_slot) && pair.value.is_zero()
+        }));
+        assert!(second_diff.storage_diffs[0].diffs.iter().any(|pair| {
+            pair.index == alloy::primitives::keccak256(second_set_slot)
+                && pair.value == second_set_value
+        }));
+    }
+
     #[test]
     fn apertum_replay_transfer_validates_receipts_state_and_full_fee() {
         let (state, block, beneficiary) = fixture(Address::repeat_byte(0x22));
@@ -615,6 +909,7 @@ mod real_block_tests {
             .await
             .unwrap();
         let parent_state_root = parent_block.header.state_root;
+        let parent_timestamp = parent_block.header.timestamp;
         let parent_state = RpcState {
             client: client.clone(),
             runtime: tokio::runtime::Handle::current(),
@@ -639,6 +934,7 @@ mod real_block_tests {
                 post_state,
                 parent_state: None,
                 parent_state_root,
+                parent_timestamp,
                 block,
             })
         })
@@ -654,6 +950,70 @@ mod real_block_tests {
             alloy::rlp::Decodable::decode(&mut diff_bytes.as_ref()).unwrap();
         assert_eq!(diff.hash, output.header.state_root);
         assert_eq!(diff.parent_hash, parent_state_root);
+        if hash
+            == "0xf81e4f30a93eda562c5acb276295444dd8cc4f81aa1836ba87b65769f8f6846d"
+                .parse::<B256>()
+                .unwrap()
+        {
+            let address: Address = "0x110ac02ba3384bc055c13a87766049a74517beda"
+                .parse()
+                .unwrap();
+            let account = diff
+                .storage_diffs
+                .iter()
+                .find(|account| account.address == alloy::primitives::keccak256(address))
+                .expect("block 16,825,258 state diff includes the Apertum state upgrade");
+            let cleared_slot: B256 =
+                "0x670373dc9cea40f4f285e3ac02d8766848396e9eaaaf387b0811ce3c450200b1"
+                    .parse()
+                    .unwrap();
+            let set_slot: B256 =
+                "0xc30608951498ea79cd22b99d1c8f628e2ca97600bf4e81be350a355757d7ebc5"
+                    .parse()
+                    .unwrap();
+            assert!(account.diffs.iter().any(|pair| {
+                pair.index == alloy::primitives::keccak256(cleared_slot) && pair.value.is_zero()
+            }));
+            assert!(account.diffs.iter().any(|pair| {
+                pair.index == alloy::primitives::keccak256(set_slot)
+                    && pair.value
+                        == "0x0000000000000000000000000000000000000000000771073ab6e948eac36507"
+                            .parse::<U256>()
+                            .unwrap()
+            }));
+        }
+        if hash
+            == "0x652cc7e7b017d17815cd2162739838a498bfd7adfcb243a6140d11eccf00a8ec"
+                .parse::<B256>()
+                .unwrap()
+        {
+            let address: Address = "0x1487db421f6b58e77bfefc905fdc1ede5fb85c7f"
+                .parse()
+                .unwrap();
+            let account = diff
+                .storage_diffs
+                .iter()
+                .find(|account| account.address == alloy::primitives::keccak256(address))
+                .expect("block 16,837,556 state diff includes the Apertum state upgrade");
+            let cleared_slot: B256 =
+                "0x617af97ada5052bbbebd711593295e88a94a9e8b2b2b5514cdce16dad05abfd4"
+                    .parse()
+                    .unwrap();
+            let set_slot: B256 =
+                "0xefe81c3ddbdece8e6a4384ff82487b9cc7155783b0a9859a3cd327e7f8a725ff"
+                    .parse()
+                    .unwrap();
+            assert!(account.diffs.iter().any(|pair| {
+                pair.index == alloy::primitives::keccak256(cleared_slot) && pair.value.is_zero()
+            }));
+            assert!(account.diffs.iter().any(|pair| {
+                pair.index == alloy::primitives::keccak256(set_slot)
+                    && pair.value
+                        == "0x0000000000000000000000000000000000000000000029f66e4133a955fee554"
+                            .parse::<U256>()
+                            .unwrap()
+            }));
+        }
         if let Ok(path) = std::env::var("APERTUM_REPLAY_REPORT") {
             let json = serde_json::json!({"blockHash":hash,"height":output.block_file.block.height,"transactions":output.block_file.txs.len(),"traces":output.block_file.traces.len(),"errorTraces":output.block_file.error_traces.len(),"gasUsed":output.block_file.block.gas_used,"stateDiffBytes":diff_bytes.len(),"checks":{"receiptRoot":true,"gasUsed":true,"touchedPostState":true,"stateDiff":true},"blockFile":output.block_file});
             std::fs::write(path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();

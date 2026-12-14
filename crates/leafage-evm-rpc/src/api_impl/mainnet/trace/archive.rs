@@ -35,6 +35,7 @@ where
             db: db.clone(),
             replayer: ApertumReplayer::new(state, options),
             parent_state_root: parent.header.state_root,
+            parent_timestamp: parent.header.timestamp,
         })
     }
 
@@ -73,6 +74,8 @@ pub(crate) struct ApertumReplay<DB: EvmStorageRead> {
     replayer: ApertumReplayer<State<DB>>,
     /// Of the last block replayed.
     parent_state_root: B256,
+    /// Timestamp of the parent of the next block to replay.
+    parent_timestamp: u64,
 }
 
 impl<DB> ChainReplay for ApertumReplay<DB>
@@ -81,6 +84,7 @@ where
 {
     fn replay(&mut self, info: &BlockInfo, block: FetchedBlock) -> Result<ReplayOutput> {
         let state_root = block.block.header.state_root;
+        let timestamp = block.block.header.timestamp;
         let output = self.replayer.replay(ApertumBlock {
             post_state: archive_state(self.db.as_ref(), info)?,
             parent_state: Some(Box::new(LazyState::new(
@@ -88,15 +92,18 @@ where
                 info.header.parent_hash,
             ))),
             parent_state_root: self.parent_state_root,
+            parent_timestamp: self.parent_timestamp,
             block,
         })?;
         self.parent_state_root = state_root;
+        self.parent_timestamp = timestamp;
         Ok(output)
     }
 
     fn rebase(&mut self, info: &BlockInfo) -> Result<()> {
         self.replayer.rebase(archive_state(self.db.as_ref(), info)?);
         self.parent_state_root = info.header.state_root;
+        self.parent_timestamp = info.header.timestamp;
         Ok(())
     }
 }
