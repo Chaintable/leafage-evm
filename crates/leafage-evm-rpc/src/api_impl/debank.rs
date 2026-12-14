@@ -57,8 +57,6 @@ fn buffered_gas_estimate(estimate: u64, buffer: u64, cap: u64) -> u64 {
         .max(estimate)
 }
 
-pub const MIN_TRANSACTION_GAS: u64 = 21_000u64;
-
 pub const CALL_STIPEND_GAS: u64 = 2_300;
 
 pub const ESTIMATE_GAS_ERROR_RATIO: f64 = 0.015;
@@ -1466,34 +1464,26 @@ where
             self.inner.evm_cfg().cfg.chain_id,
         )?;
         tx.set_gas_estimation();
-        // Skip no_code_callee early return for Tempo — TIP-1000 nonce==0 surcharge
-        // adds 250k gas that this optimization doesn't account for. The early return
-        // would incorrectly return MIN_TRANSACTION_GAS (21000) when the actual
-        // required gas is 271000+.
+        // Tempo's nonce surcharge requires the full estimate. Use the base stipend
+        // only as a probe. EIP-2780 prices a transfer according to the recipient.
         if self.inner.virtual_balance().is_none() && tx.input().is_empty() {
             if let TransactTo::Call(to) = tx.kind() {
-                if let Ok(account) = memory_db.basic_ref(to) {
-                    let no_code_callee = account
-                        .map(|account| {
-                            account.is_empty_code_hash() || account.code_hash().is_zero()
-                        })
-                        .unwrap_or(true);
-                    if no_code_callee {
-                        let mut tx = tx.clone();
-                        tx.set_gas_limit(MIN_TRANSACTION_GAS);
-                        if let Ok(exec_res) =
-                            self.inner
-                                .transact_for_estimation(&block_env, &memory_db, tx.clone())
-                        {
-                            if exec_res.is_success() {
-                                let l1_overhead = self
-                                    .inner
-                                    .estimate_l1_overhead(&block, &block_env, tx, &memory_db);
-                                return Ok(U256::from(
-                                    MIN_TRANSACTION_GAS.saturating_add(l1_overhead),
-                                ));
-                            }
-                        }
+                let no_code = memory_db.basic_ref(to).is_ok_and(|account| {
+                    account.is_none_or(|a| a.is_empty_code_hash() || a.code_hash().is_zero())
+                });
+                if no_code {
+                    let mut probe = tx.clone();
+                    probe.set_gas_limit(cfg.gas_params.tx_base_stipend().min(max_gas_limit));
+                    if let Ok(ExecutionResult::Success { gas, .. }) = self
+                        .inner
+                        .transact_for_estimation(&block_env, &memory_db, probe.clone())
+                    {
+                        let used = gas.tx_gas_used();
+                        probe.set_gas_limit(used);
+                        let overhead = self
+                            .inner
+                            .estimate_l1_overhead(&block, &block_env, probe, &memory_db);
+                        return Ok(U256::from(used.saturating_add(overhead)));
                     }
                 }
             }

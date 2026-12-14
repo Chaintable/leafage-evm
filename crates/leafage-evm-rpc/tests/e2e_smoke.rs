@@ -7,6 +7,7 @@
 use alloy::primitives::keccak256;
 use alloy::rpc::types::state::{AccountOverride, StateOverride};
 use alloy::rpc::types::{TransactionInput, TransactionRequest};
+use alloy_hardforks::ethereum::sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP;
 use jsonrpsee::http_client::HttpClientBuilder;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
@@ -100,7 +101,9 @@ async fn rpc_smoke_over_layered_state() {
         Arc::new(StateTree::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, true)).unwrap());
     tree.update_block(block_info(1, h(0xbb), h(0xaa)), BlockStorageDiff::default())
         .unwrap();
-    tree.update_block(block_info(2, h(0xcc), h(0xbb)), BlockStorageDiff::default())
+    let mut head = block_info(2, h(0xcc), h(0xbb));
+    head.inner.header.inner.timestamp = SEPOLIA_AMSTERDAM_TIMESTAMP - 1;
+    tree.update_block(head, BlockStorageDiff::default())
         .unwrap();
 
     let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
@@ -108,7 +111,7 @@ async fn rpc_smoke_over_layered_state() {
     cfg.disable_eip3607 = true;
     cfg.disable_block_gas_limit = true;
     cfg.disable_base_fee = true;
-    cfg.chain_id = 1;
+    cfg.chain_id = 11_155_111;
     cfg.tx_gas_limit_cap = Some(100_000_000);
 
     let addr = "127.0.0.1:18549";
@@ -134,7 +137,7 @@ async fn rpc_smoke_over_layered_state() {
 
     assert_eq!(
         EthApiClient::chain_id(&client).await.unwrap(),
-        U256::from(1u64)
+        U256::from(11_155_111u64)
     );
 
     let latest = DebankApiClient::get_latest_block(&client).await.unwrap();
@@ -186,7 +189,7 @@ async fn rpc_smoke_over_layered_state() {
     assert_eq!(resp.results[1].code, 0);
 
     // estimateGas of a plain transfer resolves to the intrinsic cost.
-    let gas = DebankApiClient::estimate_gas(&client, transfer_req, None, None)
+    let gas = DebankApiClient::estimate_gas(&client, transfer_req.clone(), None, None)
         .await
         .unwrap();
     assert_eq!(gas, U256::from(21_000u64));
@@ -200,8 +203,47 @@ async fn rpc_smoke_over_layered_state() {
             .gas_limit(30_000_000),
         other: Default::default(),
     };
-    let res = DebankApiClient::estimate_gas(&client, gas_gate_req, None, None).await;
+    let res = DebankApiClient::estimate_gas(&client, gas_gate_req.clone(), None, None).await;
     assert!(res.is_err(), "estimated past the cap: {res:?}");
+
+    // Reuse the same post-state across the fork. Only the first transfer creates Bob.
+    let amsterdam = Some(leafage_evm_types::BlockOverrides {
+        time: Some(SEPOLIA_AMSTERDAM_TIMESTAMP),
+        ..Default::default()
+    });
+    let estimate = |tx| DebankApiClient::estimate_gas(&client, tx, None, amsterdam.clone());
+    for (to, value, expected) in [(alice, 1, 12_000), (bob, 0, 15_000), (whale, 1, 21_000)] {
+        let mut tx = transfer_req.clone();
+        tx.inner.to = Some(to.into());
+        tx.inner.value = Some(U256::from(value));
+        assert_eq!(estimate(tx).await.unwrap(), U256::from(expected));
+    }
+    let batch = DebankApiClient::simulate_transactions(
+        &client,
+        vec![transfer_req.clone(), transfer_req.clone(), gas_gate_req],
+        None,
+        amsterdam.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.results[0].gas_used, 204_600);
+    assert_eq!(batch.results[1].gas_used, 21_000);
+    assert_eq!(
+        batch.results[2].code,
+        leafage_evm_types::DebankErrorCode::EvmRevert as i32
+    );
+    assert!(estimate(transfer_req).await.unwrap() >= U256::from(204_600));
+
+    // Return 11,000 zero bytes as code. State gas alone exceeds the execution cap.
+    let deploy = CallRequest {
+        inner: TransactionRequest::default()
+            .from(alice)
+            .input(TransactionInput::new(Bytes::from_static(&[
+                0x61, 0x2a, 0xf8, 0x5f, 0xf3,
+            ]))),
+        other: Default::default(),
+    };
+    assert!(estimate(deploy).await.unwrap() > U256::from(1 << 24));
 
     // gas = u64::MAX with gasPrice = 1 wei from a 100 ETH account: the
     // caller allowance saturates instead of panicking, and the estimate
@@ -352,6 +394,7 @@ async fn multicall_prefetch_matches_scalar_semantics() {
 
     let addr = "127.0.0.1:18551";
     let handle = ApiBuilder::new(tree.clone(), MultiChainCfgEnv::Mainnet(cfg))
+        .with_fixed_mainnet_spec(true)
         .build_and_run(
             addr,
             100,

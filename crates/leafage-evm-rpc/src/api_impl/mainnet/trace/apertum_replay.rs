@@ -235,7 +235,7 @@ where
         };
         let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
         cfg.chain_id = APERTUM_CHAIN_ID;
-        let cfg = cfg_for_block(&cfg, &env);
+        let cfg = cfg_for_block(&cfg, &env, None);
         let mut db = RecordingDb::new(db, options.check_state || options.state_diff, true);
         // Subnet-EVM calls ApplyUpgrades with the parent and current block
         // timestamps before the EIP-4788 system call and user transactions.

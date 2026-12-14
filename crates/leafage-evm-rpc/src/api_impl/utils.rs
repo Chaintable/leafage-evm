@@ -529,8 +529,8 @@ mod tests {
     #[test]
     fn mainnet_event_emitter_is_the_frame_execution_address() {
         use crate::api_impl::core::EvmExecutor;
-        use crate::api_impl::{api_impl::NoneEvmCustomConfig, ApiImpl};
-        use leafage_evm_types::{CfgEnv, MainnetSpecId};
+        use crate::api_impl::mainnet::api::MainnetApiImpl;
+        use leafage_evm_types::MainnetSpecId;
         use revm::context::TxEnv;
         use revm::database::InMemoryDB;
         use revm::primitives::{keccak256, B256};
@@ -611,21 +611,7 @@ mod tests {
             );
         }
 
-        let api = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
-            (),
-            CfgEnv::new_with_spec(MainnetSpecId::OSAKA),
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            String::new(),
-            100,
-            None,
-            None,
-            None,
-        );
+        let api = MainnetApiImpl::for_test(MainnetSpecId::OSAKA, None);
         let inspect = |to: Address| {
             let tx = TxEnv::builder()
                 .caller(caller)
