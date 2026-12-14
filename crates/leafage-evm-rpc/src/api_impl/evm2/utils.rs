@@ -129,16 +129,18 @@ fn apply_account_override<DB>(
 where
     DB: DynDatabase,
 {
-    let mut info = db
+    let stored = db
         .get_account(&account)
-        .map_err(|e| database_rpc_err(format!("Failed to get basic account info: {e}")))?
-        .unwrap_or_else(AccountInfo::empty);
+        .map_err(|e| database_rpc_err(format!("Failed to get basic account info: {e}")))?;
+    let exists = stored.is_some();
+    let mut info = stored.unwrap_or_else(AccountInfo::empty);
     // Taken before a `code` override replaces the hash; the `stateDiff` arm below needs it.
     let had_empty_code = info.is_empty_code_hash();
 
     if let Some(nonce) = account_override.nonce {
         info.nonce = nonce;
     }
+    let has_code_override = account_override.code.is_some();
     if let Some(code) = account_override.code {
         let code = Bytecode::new_raw_checked(code)
             .map_err(|err| invalid_params_rpc_err(format!("Invalid bytecode {}", err)))?;
@@ -179,6 +181,14 @@ where
             Some(state)
         }
     };
+
+    // An account the store does not have has no storage, but non-archive
+    // stores keep the storage rows of an account that self-destructed before
+    // Cancun. Code put there by the override must read those slots as zero,
+    // as a new contract's.
+    if !exists && has_code_override {
+        db.cache.storage.entry(account).or_default().wipe();
+    }
 
     if let Some(state) = storage_diff {
         for (slot, value) in state {
