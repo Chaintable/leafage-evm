@@ -251,11 +251,17 @@ fn fee_token_probe_skips_unneeded_balances_and_propagates_needed_errors() {
             .collect();
         println!("{name}: result={result:?}; fallback_reads={fallback_reads:?}");
         assert_eq!(
-            matches!(
-                &result,
-                Err(HandlerError::Database(error))
-                    if error.downcast_ref::<InjectedReadError>().is_some()
-            ),
+            // Fallback balances are read through the precompile storage, which
+            // reports a database failure as fatal.
+            match &result {
+                Err(HandlerError::Database(error)) => {
+                    error.downcast_ref::<InjectedReadError>().is_some()
+                }
+                Err(HandlerError::Fatal(error)) => {
+                    error.to_string() == InjectedReadError.to_string()
+                }
+                _ => false,
+            },
             expect_error,
             "{name}"
         );
@@ -277,6 +283,67 @@ fn fee_token_probe_skips_unneeded_balances_and_propagates_needed_errors() {
                 Some(if mode == 2 { path } else { selected }),
                 "{name}"
             );
+        }
+    }
+}
+
+/// T4+: a precompile SLOAD or SSTORE charges its warm or static cost first and does
+/// not read a cold slot the remaining gas cannot pay, so a slot that cannot be read
+/// ends the call out of gas instead of failing it (writer: storage/evm.rs
+/// `sload_inner`, `sstore_inner`). Earlier forks read the slot first.
+#[test]
+fn precompile_storage_skips_cold_loads_gas_cannot_pay() {
+    use crate::tempo::precompile::{
+        LeafageStorageProvider, PrecompileStorageProvider, TempoPrecompileError,
+    };
+    use evm2::interpreter::GasTracker;
+
+    let address = Address::repeat_byte(0x5c);
+    let slot = U256::from(7);
+    // A cold slot costs 100 + 2_000 more. (spec, sstore, gas, slot read, succeeds)
+    for (spec, store, gas, read, ok) in [
+        (TempoHardfork::T4, false, 100 + 1_999, false, false),
+        (TempoHardfork::T4, false, 100 + 2_000, true, true),
+        (TempoHardfork::T3, false, 100 + 1_999, true, false),
+        (TempoHardfork::T4, true, 100 + 1_999, false, false),
+        (TempoHardfork::T3, true, 100 + 1_999, true, false),
+    ] {
+        for fail in [false, true] {
+            // The account has storage, so its slots are read from the database.
+            let mut inner = CacheDB::new(EmptyDB::default());
+            inner.insert_account_storage(&address, &slot, &U256::from(5));
+            let db = FaultDb {
+                inner,
+                fail: fail.then_some((address, slot)),
+                reads: vec![],
+            };
+            let mut cfg = TestCfg::new_with_spec(spec);
+            cfg.chain_id = 4217;
+            let mut evm = test_evm_with_spec(TestEnv::new(cfg, TempoBlockEnv::default()), spec, db);
+            let mut gas_tracker = GasTracker::new(gas);
+            let result = {
+                let mut storage =
+                    LeafageStorageProvider::new(&mut evm, &mut gas_tracker, spec, false);
+                if store {
+                    storage.sstore(address, slot, U256::ONE)
+                } else {
+                    storage.sload(address, slot).map(|_| ())
+                }
+            };
+            let case = format!("{spec:?} sstore={store} gas={gas} fail={fail}");
+            let db: &mut (dyn evm2::evm::NonStaticAny + 'static) = evm.database_mut();
+            let db = &mut db.downcast_mut::<SeededAccounts<FaultDb>>().unwrap().0;
+            assert_eq!(db.reads.contains(&(address, slot)), read, "{case}");
+            match (read && fail, ok) {
+                (true, _) => assert!(
+                    matches!(result, Err(TempoPrecompileError::Fatal(_))),
+                    "{case}: {result:?}"
+                ),
+                (false, true) => assert!(result.is_ok(), "{case}: {result:?}"),
+                (false, false) => {
+                    assert_eq!(result, Err(TempoPrecompileError::OutOfGas), "{case}")
+                }
+            }
         }
     }
 }

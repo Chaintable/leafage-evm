@@ -69,6 +69,31 @@ impl<DB> TempoApiImpl<DB> {
             || tx.effective_gas_price(Some(block_env.basefee.saturating_to())) == 0
     }
 
+    /// The gas the fee payer of `tx` can afford at its max fee: unlimited for a
+    /// free transaction, an error when the balance cannot be read.
+    fn payer_gas_allowance<T: evm2::EvmTypes>(
+        &self,
+        tx: &TempoTxEnv,
+        evm: &mut evm2::Evm<'_, T>,
+    ) -> RpcResult<u64> {
+        let payer = tx
+            .tempo_fields
+            .as_ref()
+            .and_then(|fields| fields.fee_payer)
+            .unwrap_or(tx.caller);
+        let timestamp = evm.block().timestamp.saturating_to::<u64>();
+        let allowance = leafage_evm_chains::tempo::precompile::tempo_caller_gas_allowance(
+            &mut *evm,
+            tx,
+            payer,
+            tx.max_fee_per_gas(),
+            timestamp,
+            self.evm_cfg.cfg.chain_id,
+        )
+        .map_err(|error| database_rpc_err(error.to_string()))?;
+        Ok(allowance.unwrap_or(u64::MAX))
+    }
+
     /// reth lowers the basefee for zero-priced calls but preserves it for estimates.
     fn block_env_for_call(block_env: &TempoBlockEnv, tx: &TempoTxEnv) -> TempoBlockEnv {
         let mut block_env = *block_env;
@@ -117,8 +142,12 @@ impl ToJsonRpcError for TempoInvalidTransaction {
             | TempoInvalidTransaction::KeychainValidationFailed { .. }
             | TempoInvalidTransaction::KeyAuthorizationChainIdMismatch { .. }
             | TempoInvalidTransaction::CallsValidation(_)
-            | TempoInvalidTransaction::FeePayerSignatureRecoveryFailed => {
+            | TempoInvalidTransaction::FeePayerSignatureRecoveryFailed
+            | TempoInvalidTransaction::SubblockTransactionsDisabled => {
                 rpc_error_with_code(-32603, format!("Revm error: {self}"))
+            }
+            TempoInvalidTransaction::Rejected(reason) => {
+                rpc_error_with_code(DebankErrorCode::EvmFailed as i32, reason.clone())
             }
         }
     }
@@ -369,10 +398,17 @@ fn resolve_fee_payer(
         || rpc_error_with_code(-32603, "Revm error: fee payer signature recovery failed");
     let nonce = request.nonce.ok_or_else(invalid_signature)?;
     let gas = request.gas.ok_or_else(invalid_signature)?;
-    let max_fee = request.max_fee_per_gas.ok_or_else(invalid_signature)?;
-    let priority_fee = request
-        .max_priority_fee_per_gas
-        .ok_or_else(invalid_signature)?;
+    // The writer recovers the sponsor from the normalized fees, where a gas price
+    // is two equal fee caps.
+    let (max_fee, priority_fee) = match request.gas_price {
+        Some(price) => (price, price),
+        None => (
+            request.max_fee_per_gas.ok_or_else(invalid_signature)?,
+            request
+                .max_priority_fee_per_gas
+                .ok_or_else(invalid_signature)?,
+        ),
+    };
     let mut calls: Vec<Call> = te
         .tempo_calls
         .as_deref()
@@ -765,6 +801,12 @@ where
         let implicit_execution_fee = request.max_fee_per_blob_gas.is_some()
             && request.gas_price.is_none()
             && !request.has_eip1559_fields();
+        // A standard request with blob data is a 4844 transaction, which Tempo does
+        // not support (writer: `TempoTxEnv::from_recovered_eth`).
+        let standard_blob_request = !has_aa_fields
+            && request.inner.authorization_list.is_none()
+            && request.inner.has_eip4844_blob_data();
+        let explicit_gas = request.gas.is_some();
         if has_aa_fields {
             // Writer's build_aa only uses aaAuthorizationList.
             request.inner.authorization_list = None;
@@ -776,6 +818,9 @@ where
         // Build the standard envelope.
         let (base, caller) =
             create_mainnet_txn_env(&self.evm_cfg.cfg, request, evm, chain_id)?.into_parts();
+        if standard_blob_request {
+            return Err(rpc_error_with_code(-32603, "EIP-4844 transactions"));
+        }
 
         let tempo_fields = if has_aa_fields {
             // Parse signature type.
@@ -889,6 +934,16 @@ where
         if let Some(nonce) = aa_nonce {
             tx.set_nonce(nonce);
         }
+        // reth's eth_call: without a gas limit, a priced call may use only the gas its
+        // fee payer can afford, up to the block gas limit.
+        if !explicit_gas && !Self::is_zero_priced_call(evm.block(), &tx) {
+            let cap = self
+                .payer_gas_allowance(&tx, evm)?
+                .min(evm.block().gas_limit.saturating_to());
+            if cap < tx.gas_limit() {
+                tx.set_gas_limit(cap);
+            }
+        }
         Ok(Recovered::new_unchecked(tx, caller))
     }
 
@@ -986,23 +1041,7 @@ where
         {
             return Ok(u64::MAX);
         }
-        let payer = tx
-            .tempo_fields
-            .as_ref()
-            .and_then(|fields| fields.fee_payer)
-            .unwrap_or(tx.caller);
-        let timestamp = evm.block().timestamp.saturating_to::<u64>();
-        Ok(
-            leafage_evm_chains::tempo::precompile::tempo_caller_gas_allowance(
-                &mut *evm,
-                tx,
-                payer,
-                tx.max_fee_per_gas(),
-                timestamp,
-                self.evm_cfg.cfg.chain_id,
-            )
-            .unwrap_or(u64::MAX),
-        )
+        self.payer_gas_allowance(tx, evm)
     }
 }
 
@@ -1441,12 +1480,15 @@ mod tests {
             assert_eq!(result.output.as_ref(), &[0u8; 32]);
         }
 
-        let mut standard = review_request("to", serde_json::json!(target));
-        standard.inner.max_fee_per_blob_gas = Some(10);
-        standard.inner.blob_versioned_hashes = Some(vec![B256::repeat_byte(1)]);
-        let tx = create_tx(&api, &block, standard, db.clone()).unwrap();
-        assert_eq!(tx.max_fee_per_blob_gas(), Some(10));
-        assert!(transact_at(&api, &block, db, tx).is_err());
+        // A standard request with blob hashes is a 4844 transaction, with or
+        // without a blob fee, and Tempo rejects it.
+        for fee in [Some(10), None] {
+            let mut standard = review_request("to", serde_json::json!(target));
+            standard.inner.max_fee_per_blob_gas = fee;
+            standard.inner.blob_versioned_hashes = Some(vec![B256::repeat_byte(1)]);
+            let error = create_tx(&api, &block, standard, db.clone()).unwrap_err();
+            assert_eq!(error.message(), "EIP-4844 transactions");
+        }
     }
 
     #[test]
@@ -1534,6 +1576,258 @@ mod tests {
         // A precompile call made by a contract is still left out.
         let nested = &nodes[calls[1].children[0]];
         assert!(nested.is_precompile());
+    }
+
+    /// A block at base fee 600 where `target` runs `code`, and the caller pays
+    /// fees in pathUSD with `balance`.
+    fn priced_block(
+        code: alloy::primitives::Bytes,
+        balance: alloy::primitives::U256,
+    ) -> (BlockEnvExt, InMemoryDB) {
+        use alloy::primitives::{address, bytes, U256};
+        use evm2::{bytecode::Bytecode, AccountInfo};
+        use leafage_evm_chains::tempo::precompile::storage_types::StorageKey;
+        let block = BlockEnvExt {
+            timestamp: U256::from(1_788_743_086u64),
+            gas_limit: U256::from(100_000_000u64),
+            basefee: U256::from(600u64),
+            ..Default::default()
+        };
+        let mut db = InMemoryDB::default();
+        let code = Bytecode::new_legacy(code);
+        db.insert_account_info(
+            &address!("1111111111111111111111111111111111111112"),
+            AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code)),
+        );
+        let token = address!("20c0000000000000000000000000000000000000");
+        let marker = Bytecode::new_legacy(bytes!("ef"));
+        db.insert_account_info(
+            &token,
+            AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), Some(marker)),
+        );
+        let mut currency = [0u8; 32];
+        currency[..3].copy_from_slice(b"USD");
+        currency[31] = 6;
+        db.insert_account_storage(&token, &U256::from(4), &U256::from_be_bytes(currency));
+        let caller = address!("1111111111111111111111111111111111111111");
+        db.insert_account_storage(&token, &caller.mapping_slot(U256::from(9)), &balance);
+        (block, db)
+    }
+
+    /// Standard and AA requests are priced as reth's eth_call: the tip defaults
+    /// to zero, the price is `min(maxFeePerGas, baseFee + tip)`, and a nonzero
+    /// fee cap below the base fee is rejected.
+    #[test]
+    fn requests_are_priced_like_reth() {
+        use alloy::primitives::{bytes, U256};
+        let api = review_api();
+        // GASPRICE PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
+        let (block, db) = priced_block(bytes!("3a60005260206000f3"), U256::MAX >> 1);
+        for aa in [false, true] {
+            for (fees, price) in [
+                (serde_json::json!({"maxFeePerGas": "0x7d0"}), Some(600u64)),
+                (
+                    serde_json::json!({"maxPriorityFeePerGas": "0x3e8"}),
+                    Some(1_600),
+                ),
+                (
+                    serde_json::json!({"maxFeePerGas": "0x7d0", "maxPriorityFeePerGas": "0x3e8"}),
+                    Some(1_600),
+                ),
+                (serde_json::json!({"gasPrice": "0x3e8"}), Some(1_000)),
+                (serde_json::json!({}), Some(0)),
+                (serde_json::json!({"maxFeePerGas": "0x1"}), None),
+            ] {
+                let mut request = review_request("value", serde_json::json!("0x0"));
+                if aa {
+                    request = review_request("nonceKey", serde_json::json!("0x0"));
+                }
+                for (field, value) in fees.as_object().unwrap() {
+                    let mut json = serde_json::to_value(&request).unwrap();
+                    json[field] = value.clone();
+                    request = serde_json::from_value(json).unwrap();
+                }
+                let tx = create_tx(&api, &block, request, db.clone());
+                let Some(price) = price else {
+                    let error = tx.unwrap_err();
+                    assert!(
+                        error.message().contains("base fee"),
+                        "aa={aa} {fees}: {error:?}"
+                    );
+                    continue;
+                };
+                let result = transact_at(&api, &block, db.clone(), tx.unwrap()).unwrap();
+                assert_eq!(
+                    result.output.as_ref(),
+                    U256::from(price).to_be_bytes::<32>(),
+                    "aa={aa} {fees}"
+                );
+            }
+        }
+    }
+
+    /// A request without a gas limit may use only the gas its fee payer can
+    /// afford; an explicit gas limit is kept, and the fee check then fails as in
+    /// the writer. An unreadable balance is a database error.
+    #[test]
+    fn default_gas_is_limited_by_the_payer_balance() {
+        use alloy::primitives::{bytes, U256};
+        let api = review_api();
+        // 300_000 pathUSD units pay 300_000 gas at a price of 10^12. From T13 a
+        // fallback fee token must cover the fee even with the balance check off.
+        let (block, db) = priced_block(bytes!("00"), U256::from(300_000));
+        let block = BlockEnvExt {
+            timestamp: U256::from(1_793_718_000u64),
+            ..block
+        };
+        let mut request = review_request("gasPrice", serde_json::json!("0xe8d4a51000"));
+        let tx = create_tx(&api, &block, request.clone(), db.clone()).unwrap();
+        assert_eq!(tx.gas_limit(), 1_000_000);
+        request.inner.gas = None;
+        let tx = create_tx(&api, &block, request.clone(), db.clone()).unwrap();
+        assert_eq!(tx.gas_limit(), 300_000);
+        assert!(transact_at(&api, &block, db.clone(), tx)
+            .unwrap()
+            .is_success());
+
+        // A free request keeps the RPC gas cap.
+        let free = review_request("value", serde_json::json!("0x0"));
+        let mut free_no_gas = free.clone();
+        free_no_gas.inner.gas = None;
+        let tx = create_tx(&api, &block, free_no_gas, db.clone()).unwrap();
+        assert!(tx.gas_limit() > 300_000);
+
+        let tx = create_tx(
+            &api,
+            &block,
+            review_request("gasPrice", serde_json::json!("0xe8d4a51000")),
+            db.clone(),
+        )
+        .unwrap();
+        let error = transact_at(&api, &block, db.clone(), tx).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                evm2::registry::HandlerError::InsufficientFunds { .. }
+            ),
+            "{error:?}"
+        );
+
+        let error = create_tx(&api, &block, request, FailingStorage(db)).unwrap_err();
+        assert_eq!(
+            error.code(),
+            DebankErrorCode::DataBaseFailed as i32,
+            "{error:?}"
+        );
+    }
+
+    /// Fails every storage read.
+    #[derive(Debug, Clone)]
+    struct FailingStorage(InMemoryDB);
+
+    impl DynDatabase for FailingStorage {
+        fn get_account(
+            &mut self,
+            address: &alloy::primitives::Address,
+        ) -> evm2::evm::DbResult<Option<evm2::AccountInfo>> {
+            self.0.get_account(address)
+        }
+        fn get_code_by_hash(
+            &mut self,
+            hash: &alloy::primitives::B256,
+        ) -> evm2::evm::DbResult<evm2::bytecode::Bytecode> {
+            self.0.get_code_by_hash(hash)
+        }
+        fn get_storage(
+            &mut self,
+            _address: &alloy::primitives::Address,
+            _slot: &alloy::primitives::U256,
+        ) -> evm2::evm::DbResult<alloy::primitives::U256> {
+            Err(evm2::DatabaseError::new(std::fmt::Error, true))
+        }
+        fn get_block_hash(
+            &mut self,
+            number: &alloy::primitives::U256,
+        ) -> evm2::evm::DbResult<alloy::primitives::B256> {
+            self.0.get_block_hash(number)
+        }
+    }
+
+    /// A nonce key with the reserved subblock prefix is rejected in every fork;
+    /// the same byte elsewhere in the key is an ordinary key.
+    #[test]
+    fn subblock_nonce_keys_are_rejected() {
+        use alloy::primitives::{bytes, U256};
+        let api = review_api();
+        let (block, db) = priced_block(bytes!("00"), U256::ZERO);
+        let subblock = format!("0x5b{}", "00".repeat(31));
+        let request = review_request("nonceKey", serde_json::json!(subblock));
+        let tx = create_tx(&api, &block, request, db.clone()).unwrap();
+        let error = transact_at(&api, &block, db.clone(), tx).unwrap_err();
+        assert_eq!(
+            error.external_ref::<TempoInvalidTransaction>(),
+            Some(&TempoInvalidTransaction::SubblockTransactionsDisabled)
+        );
+        let request = review_request("nonceKey", serde_json::json!("0x5b"));
+        let tx = create_tx(&api, &block, request, db.clone()).unwrap();
+        assert!(transact_at(&api, &block, db, tx).unwrap().is_success());
+    }
+
+    /// Requests shaped like a system transaction (from 0x0, gas 0) are validated.
+    #[test]
+    fn system_shaped_requests_are_validated() {
+        use alloy::primitives::{bytes, U256};
+        let api = review_api();
+        let (block, db) = priced_block(bytes!("00"), U256::ZERO);
+        for field in ["value", "nonceKey"] {
+            let mut json =
+                serde_json::to_value(review_request(field, serde_json::json!("0x0"))).unwrap();
+            json["from"] = serde_json::json!(alloy::primitives::Address::ZERO);
+            json["gas"] = serde_json::json!("0x0");
+            let tx = create_tx(
+                &api,
+                &block,
+                serde_json::from_value(json).unwrap(),
+                db.clone(),
+            )
+            .unwrap();
+            let error = transact_at(&api, &block, db.clone(), tx).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    evm2::registry::HandlerError::IntrinsicGasTooLow { .. }
+                ),
+                "{field}: {error:?}"
+            );
+        }
+    }
+
+    /// A transaction check without a dedicated error is a transaction error, so a
+    /// multicall reports it for its own call only; the RPC error is unchanged.
+    #[test]
+    fn rejected_transactions_are_transaction_errors() {
+        use alloy::primitives::{bytes, U256};
+        let api = review_api();
+        let (block, db) = priced_block(bytes!("00"), U256::ZERO);
+        let request = review_request(
+            "calls",
+            serde_json::json!([
+                {"to": "0x1111111111111111111111111111111111111112"},
+                {"data": "0x00"}
+            ]),
+        );
+        let tx = create_tx(&api, &block, request, db.clone()).unwrap();
+        let error = transact_at(&api, &block, db, tx).unwrap_err();
+        assert!(matches!(
+            error.external_ref::<TempoInvalidTransaction>(),
+            Some(TempoInvalidTransaction::Rejected(_))
+        ));
+        let error = api.rpc_error(&error);
+        assert_eq!(error.code(), DebankErrorCode::EvmFailed as i32);
+        assert_eq!(
+            error.message(),
+            "only the first call in a batch can be CREATE"
+        );
     }
 
     #[test]

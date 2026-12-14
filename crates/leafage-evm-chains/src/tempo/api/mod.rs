@@ -240,6 +240,10 @@ pub enum TempoInvalidTransaction {
     KeychainPrecompileError(String),
     /// The fee payer of a sponsored request cannot be recovered.
     FeePayerSignatureRecoveryFailed,
+    /// The nonce key uses the reserved subblock prefix.
+    SubblockTransactionsDisabled,
+    /// A transaction check without a dedicated error, printed as its reason.
+    Rejected(String),
 }
 
 impl From<TempoInvalidTransaction> for HandlerError {
@@ -288,6 +292,10 @@ impl core::fmt::Display for TempoInvalidTransaction {
                 "KeyAuthorization chain_id mismatch: expected {expected}, got {got}"
             ),
             Self::CallsValidation(reason) => f.write_str(reason),
+            Self::SubblockTransactionsDisabled => {
+                f.write_str("subblock transactions are not supported")
+            }
+            Self::Rejected(reason) => f.write_str(reason),
         }
     }
 }
@@ -745,7 +753,7 @@ mod tests {
         assert_eq!(U256::from_be_slice(&output), U256::from(3 + 2_600 + 2 + 2));
     }
 
-    /// An estimate shaped like a system transaction is still validated.
+    /// A request shaped like a system transaction is validated, estimate or not.
     #[test]
     fn t14_zero_gas_estimate_is_not_a_system_transaction() {
         use alloy::primitives::TxKind;
@@ -758,7 +766,7 @@ mod tests {
             }.into()
         };
         let mut evm = test_evm(make_env(1796742000), EmptyDB::default());
-        assert!(evm.transact_detached(tx.clone()).is_ok());
+        assert!(evm.transact_detached(tx.clone()).is_err());
         tx.gas_estimation = true;
         assert!(evm.transact_detached(tx).is_err());
     }
