@@ -1,4 +1,4 @@
-use super::utils;
+use super::{prefetch, utils};
 use crate::api::{DebankApiClient, DebankApiServer};
 use crate::api_impl::core::{
     Api, ApiBase, ApiCore, CallExecutor, EvmExecutor, GetHaltReason, GetTransactionError,
@@ -25,7 +25,7 @@ use revm::bytecode::OpCode;
 use revm::context::result::InvalidTransaction;
 use revm::context::result::{EVMError, ExecutionResult, HaltReason};
 use revm::context::{TransactTo, Transaction as TransactionTrait};
-use revm::database::{CacheDB, DatabaseRef, DbAccount};
+use revm::database::{CacheDB, DatabaseRef};
 use revm::primitives::hardfork::SpecId as EthSpecId;
 use revm_inspectors::tracing::{OpcodeFilter, TracingInspectorConfig};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -572,84 +572,6 @@ where
         Ok(res)
     }
 
-    /// Warms `cache_db` with every call's `from`/`to` account and the
-    /// deduplicated contract code behind them, using one batched read
-    /// per kind instead of a layered-state walk per first touch during
-    /// the serial call loop. Entries already in the cache (state
-    /// overrides, block overrides) are never replaced, the native-token
-    /// sentinel is skipped because its calls bypass the EVM, and any
-    /// prefetch error is dropped so the affected keys fall back to the
-    /// on-demand scalar path with its unchanged per-call error text.
-    /// Nonexistent accounts get a negative cache entry — without it the
-    /// call loop would re-read them through the scalar path, making the
-    /// prefetch a net extra read for fresh addresses.
-    fn prefetch_multi_call_accounts(
-        requests: &[CallRequest],
-        cache_db: &mut CacheDB<EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>>,
-        cancel_token: &CancellationToken,
-    ) {
-        // leafage-py chunks multicalls at 20 calls, so real traffic
-        // always fits this window; on oversized batches the tail keeps
-        // lazy on-demand reads instead of growing the eager work done
-        // ahead of the loop's fast_fail / cancellation checks.
-        const MAX_PREFETCH_CALLS: usize = 32;
-        let mut addresses: Vec<Address> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for request in requests.iter().take(MAX_PREFETCH_CALLS) {
-            let to = request.to.and_then(|txkind| txkind.to().copied());
-            for address in request.from.into_iter().chain(to) {
-                if address == *utils::NATIVE_TOKEN_SENTINEL {
-                    continue;
-                }
-                if !cache_db.cache.accounts.contains_key(&address) && seen.insert(address) {
-                    addresses.push(address);
-                }
-            }
-        }
-        if addresses.is_empty() {
-            return;
-        }
-        let Ok(infos) = cache_db.db.basic_many_ref(&addresses) else {
-            return;
-        };
-        if cancel_token.is_cancelled() {
-            return;
-        }
-        let mut code_hashes: Vec<H256> = Vec::new();
-        let mut seen_hashes = std::collections::HashSet::new();
-        for info in infos.iter().flatten() {
-            let code_hash = info.code_hash;
-            if code_hash.is_zero() || code_hash == KECCAK256_EMPTY {
-                continue;
-            }
-            if !cache_db.cache.contracts.contains_key(&code_hash) && seen_hashes.insert(code_hash) {
-                code_hashes.push(code_hash);
-            }
-        }
-        if !code_hashes.is_empty() {
-            if let Ok(codes) = cache_db.db.code_by_hash_many_ref(&code_hashes) {
-                for (code_hash, code) in code_hashes.into_iter().zip(codes) {
-                    cache_db.cache.contracts.insert(code_hash, code);
-                }
-            }
-        }
-        for (address, info) in addresses.into_iter().zip(infos) {
-            // Mirrors `CacheDB::load_account`'s construction byte for
-            // byte: `insert_account_info` would rewrite a raw zero
-            // `code_hash` to `KECCAK_EMPTY`, making prefetched accounts
-            // observably differ from lazily loaded ones (e.g. through
-            // EXTCODEHASH) — the store keeps zero hashes for EOAs.
-            let entry = match info {
-                Some(info) => DbAccount {
-                    info,
-                    ..Default::default()
-                },
-                None => DbAccount::new_not_existing(),
-            };
-            cache_db.cache.accounts.insert(address, entry);
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn debank_multi_call_from_state_impl_inner(
         &self,
@@ -673,9 +595,6 @@ where
             success: true,
             cache_enabled: false,
         };
-        // Block env, overrides and the request-scoped read cache are
-        // shared by every call in this multicall: overrides apply once,
-        // and repeated keys across calls skip the layered-state walk.
         let mut block_env = block_env_from_block(&block);
         let mut cache_db = CacheDB::new(self.inner.wrap_storage(state));
         if let Some(overrides) = block_overrides {
@@ -689,13 +608,15 @@ where
         if let Some(state_override) = state_override {
             super::utils::apply_state_overrides(state_override, &mut cache_db)?;
         }
-        // Prefetch only on backends that opt in: archive supports explicit
-        // batches but keeps eager prefetch off pending workload measurements;
-        // MDBX and OVM account reads are scalar. Under fast_fail an early
-        // failure can waste eager reads, so the prefetch window is capped.
-        if cache_db.db.supports_batched_reads() {
-            Self::prefetch_multi_call_accounts(&requests, &mut cache_db, &cancel_token);
-        }
+        // Prefetch only on backends that opt in (Snapshot RocksDB and Archive
+        // Schema v4; legacy RocksDB Archive v1-v3, MDBX, and OVM stay lazy).
+        // Warms accounts, codes, zero-false-positive proxy implementation
+        // targets, and cryptographically learned mapping / verified hot slots.
+        let observe_mask = if cache_db.db.supports_batched_reads() {
+            prefetch::prefetch_multi_call(&requests, &mut cache_db, fast_fail, &cancel_token)
+        } else {
+            0
+        };
         if workers > 1 {
             let results = self.debank_multi_call_parallel(
                 &handle,
@@ -705,6 +626,7 @@ where
                 Arc::new(requests),
                 fast_fail,
                 workers,
+                observe_mask,
                 &cancel_token,
             )?;
             stats.success = results.iter().all(|res| res.code == 0);
@@ -713,8 +635,12 @@ where
         let db = utils::RequestCacheDB::new(cache_db);
         // run in sequence, on one executor for the whole multicall
         let results = self.inner.with_call_executor(&block_env, &db, |exec| {
-            let mut results: Vec<DebankSingleCallResult> = vec![];
-            for request in requests {
+            let mut results: Vec<DebankSingleCallResult> = Vec::with_capacity(requests.len());
+            let mut iter = requests.into_iter();
+            let mut call_idx = 0usize;
+            while let Some(request) = iter.next() {
+                let idx = call_idx;
+                call_idx += 1;
                 if cancel_token.is_cancelled() {
                     return Err(internal_rpc_err(
                         "multicall cancelled by caller".to_string(),
@@ -725,10 +651,49 @@ where
                     results.push(res);
                     continue;
                 }
-                let res = self.debank_single_call_from_state_impl_inner(
+                let may_observe = if idx < 64 {
+                    (observe_mask & (1u64 << idx)) != 0
+                } else {
+                    prefetch::multicall_prefetch_mode() == prefetch::MulticallPrefetchMode::Full
+                };
+                let obs = if may_observe {
+                    prefetch::should_observe_call(&db, &request)
+                } else {
+                    None
+                };
+                let obs_calldata = if obs.is_some() {
+                    request
+                        .input
+                        .input()
+                        .map(|b| b.to_vec())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if let Some((to, _, _)) = &obs {
+                    db.begin_slot_observation(*to);
+                }
+                let call_res = self.debank_single_call_from_state_impl_inner(
                     &block, &block_env, &db, exec, request,
-                )?;
-                results.push(res);
+                );
+                if let Some((to, eff_hash, selector)) = obs {
+                    let observed = db.finish_slot_observation();
+                    if let Ok(ref ok_res) = call_res {
+                        if ok_res.code == 0 {
+                            prefetch::observe_and_prefetch_tail(
+                                &db,
+                                to,
+                                eff_hash,
+                                selector,
+                                &obs_calldata,
+                                &observed,
+                                iter.as_slice(),
+                                fast_fail,
+                            );
+                        }
+                    }
+                }
+                results.push(call_res?);
             }
             Ok(results)
         })?;
@@ -753,6 +718,7 @@ where
         next: &AtomicUsize,
         stop_after: &AtomicUsize,
         fast_fail: bool,
+        observe_mask: u64,
         cancel_token: &CancellationToken,
     ) {
         // A caught panic stores an `Err` and lowers `stop_after` to its index,
@@ -766,6 +732,14 @@ where
             if stop_after.load(Ordering::SeqCst) < index {
                 continue;
             }
+            let obs = if index == 0 && (observe_mask & 1) != 0 {
+                prefetch::should_observe_call(db, &requests[0])
+            } else {
+                None
+            };
+            if let Some((to, _, _)) = &obs {
+                db.begin_slot_observation(*to);
+            }
             let res = self.multicall_run_call_catching_panic(
                 block,
                 block_env,
@@ -773,6 +747,24 @@ where
                 exec,
                 requests[index].clone(),
             );
+            if let Some((to, eff_hash, selector)) = obs {
+                let observed = db.finish_slot_observation();
+                if let Ok(ref ok_res) = res {
+                    if ok_res.code == 0 {
+                        let calldata = requests[0].input.input().map(|b| b.as_ref()).unwrap_or(&[]);
+                        prefetch::observe_and_prefetch_tail(
+                            db,
+                            to,
+                            eff_hash,
+                            selector,
+                            calldata,
+                            &observed,
+                            &[],
+                            fast_fail,
+                        );
+                    }
+                }
+            }
             let stops = match &res {
                 Err(_) => true,
                 Ok(res) => fast_fail && res.code != 0,
@@ -839,6 +831,7 @@ where
         requests: Arc<Vec<CallRequest>>,
         fast_fail: bool,
         workers: usize,
+        observe_mask: u64,
         cancel_token: &CancellationToken,
     ) -> RpcResult<Vec<DebankSingleCallResult>> {
         let slots: Arc<Vec<OnceLock<RpcResult<DebankSingleCallResult>>>> =
@@ -887,6 +880,7 @@ where
                         &next,
                         &stop_after,
                         fast_fail,
+                        observe_mask,
                         &cancel_token,
                     )
                 })
@@ -902,6 +896,7 @@ where
             &next,
             &stop_after,
             fast_fail,
+            observe_mask,
             cancel_token,
         );
         // The parent has drained the index space (or stopped on

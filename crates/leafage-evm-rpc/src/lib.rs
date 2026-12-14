@@ -9,7 +9,11 @@ mod error;
 mod api_impl;
 #[cfg(target_os = "linux")]
 pub use api_impl::InterceptorConfig;
-pub use api_impl::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
+pub use api_impl::{
+    build_op_custom_config, multicall_prefetch_mode, reset_multicall_prefetch_caches,
+    set_multicall_prefetch_mode, ApiBuilder, MultiChainCfgEnv, MulticallPrefetchMode,
+    TokenCollector,
+};
 
 mod metrics;
 

@@ -22,6 +22,13 @@ pub(crate) const KECCAK_EMPTY: [u8; 32] = [
 /// cache memory.
 const PAGE_KB_DEFAULT: usize = 12;
 
+/// Headroom reserved below `kb << 10` when closing an open page so that the
+/// final record (at most 129 B), the 9 stream-length varints (at most 18 B),
+/// and the `Arc<[u8]>` header (16 B) keep the decompressed allocation inside
+/// jemalloc's `kb << 10` size class instead of spilling into the next bin
+/// (e.g. 12 KiB instead of 14 KiB, increasing page-cache capacity by ~16.5%).
+const PAGE_ALLOC_HEADROOM: usize = 192;
+
 /// Raw size at which a page is closed: `ARCHIVE_V4_PAGE_KB` (4 to 32,
 /// default 12), read once per process. It shapes only the pages this process
 /// writes (conversion, flushes, merges, rewrites); a reader takes pages of any
@@ -29,11 +36,11 @@ const PAGE_KB_DEFAULT: usize = 12;
 pub(crate) fn page_target() -> usize {
     static TARGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *TARGET.get_or_init(|| {
-        std::env::var("ARCHIVE_V4_PAGE_KB")
+        let kb = std::env::var("ARCHIVE_V4_PAGE_KB")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map_or(PAGE_KB_DEFAULT, |kb| kb.clamp(4, 32))
-            << 10
+            .map_or(PAGE_KB_DEFAULT, |kb| kb.clamp(4, 32));
+        (kb << 10) - PAGE_ALLOC_HEADROOM
     })
 }
 

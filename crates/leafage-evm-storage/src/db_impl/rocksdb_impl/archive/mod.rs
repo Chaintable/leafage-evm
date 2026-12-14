@@ -1803,7 +1803,7 @@ impl DataBaseRef {
             .enumerate()
             .filter_map(|(i, hit)| hit.is_none().then_some(i))
             .collect();
-        if pending.len() < udt::MIN_MULTIGET_KEYS || self.v4.is_some() {
+        if pending.len() < udt::MIN_MULTIGET_KEYS {
             for i in pending {
                 out[i] = self.read_code(hashes[i])?;
             }
@@ -1813,6 +1813,21 @@ impl DataBaseRef {
             STORAGE_METRICS
                 .code_cache_misses
                 .increment(pending.len() as u64);
+        }
+        if let Some(v4) = &self.v4 {
+            let pending_hashes: Vec<&[u8; 32]> = pending.iter().map(|&i| &hashes[i].0).collect();
+            let start = std::time::Instant::now();
+            let found = v4.code_many(&pending_hashes)?;
+            STORAGE_METRICS
+                .read_code_many_latency
+                .record(start.elapsed().as_secs_f64());
+            for (i, code) in pending.into_iter().zip(found) {
+                out[i] = code.map(Bytes::from);
+                if let (Some(cache), Some(code)) = (&self.code_cache, &out[i]) {
+                    cache.insert(hashes[i], code.clone());
+                }
+            }
+            return Ok(out);
         }
         let cf = self
             .db
@@ -3811,8 +3826,13 @@ impl StateDBRead for StateDB {
         )
     }
 
-    // Leave supports_batched_reads at its conservative default: explicit
-    // batches benefit, without enabling speculative multicall prefetch.
+    // Schema v4 supports native page-grouped and parallel batched reads across
+    // accounts, storage, and code (`Store::get_many` / `Store::code_many`),
+    // enabling RPC multicall prefetch while keeping legacy RocksDB archive
+    // schemas conservative.
+    fn supports_batched_reads(&self) -> bool {
+        self.db.v4.is_some()
+    }
 
     fn read_block_hash(&self, block_num: u64) -> Result<H256, Error> {
         if let Some(info) = &self.block_info {

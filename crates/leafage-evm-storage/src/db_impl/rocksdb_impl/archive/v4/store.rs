@@ -271,6 +271,11 @@ struct PageBatchJob {
 }
 
 impl PageBatchJob {
+    #[inline]
+    fn is_exhausted(&self) -> bool {
+        self.next_idx.load(Ordering::Relaxed) >= self.reqs.len()
+    }
+
     fn work_one(&self) -> bool {
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
         if idx >= self.reqs.len() {
@@ -328,7 +333,7 @@ impl PageReadPool {
                 let mut q = self.queue.lock().unwrap();
                 loop {
                     while let Some(front) = q.front() {
-                        if front.next_idx.load(Ordering::Relaxed) < front.reqs.len() {
+                        if !front.is_exhausted() {
                             break;
                         }
                         q.pop_front();
@@ -388,10 +393,7 @@ impl PageReadPool {
         }
         {
             let mut q = self.queue.lock().unwrap();
-            while q
-                .front()
-                .is_some_and(|f| f.next_idx.load(Ordering::Relaxed) >= f.reqs.len())
-            {
+            while q.front().is_some_and(|f| f.is_exhausted()) {
                 q.pop_front();
             }
         }
@@ -2781,7 +2783,11 @@ impl Store {
             } else {
                 opts.delta_filter_bytes
             });
-        let cache_bytes = opts.budget_bytes.saturating_sub(reserved).max(64 << 20);
+        let cache_bytes = std::env::var("ARCHIVE_V4_PAGE_CACHE_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|mb| (mb << 20).max(64 << 10))
+            .unwrap_or_else(|| opts.budget_bytes.saturating_sub(reserved).max(64 << 20));
         let next_block = view.durable().map_or(0, |d| d + 1);
         let host = host_name();
         let rewrite_factor = rewrite_factor(opts.rewrite_jitter, &host);
@@ -3112,6 +3118,41 @@ impl Store {
             Some(code) => Ok(Some(code.to_vec())),
             None => self.inner.codes.get(hash),
         }
+    }
+
+    /// Batched [`Self::code`]: one result per input hash, sharing one store
+    /// [`View`] and reading/decompressing `code.dat` records in file-offset
+    /// order across the shared worker pool.
+    pub(crate) fn code_many(&self, hashes: &[&[u8; 32]]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+        match hashes.len() {
+            0 => return Ok(Vec::new()),
+            1 => return Ok(vec![self.code(hashes[0])?]),
+            _ => {}
+        }
+        let v = self.inner.view.load();
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; hashes.len()];
+        let mut disk_indices: Vec<usize> = Vec::with_capacity(hashes.len());
+        let mut disk_hashes: Vec<&[u8; 32]> = Vec::with_capacity(hashes.len());
+        for (i, hash) in hashes.iter().enumerate() {
+            if let Some(code) = v
+                .active
+                .code(hash)
+                .or_else(|| v.frozen.as_ref().and_then(|m| m.code(hash)))
+            {
+                out[i] = Some(code.to_vec());
+            } else {
+                disk_indices.push(i);
+                disk_hashes.push(hash);
+            }
+        }
+        drop(v);
+        if !disk_hashes.is_empty() {
+            let fetched = self.inner.codes.get_many(&disk_hashes)?;
+            for (idx, code) in disk_indices.into_iter().zip(fetched) {
+                out[idx] = code;
+            }
+        }
+        Ok(out)
     }
 
     /// Start writing the memtable to a segment if it is large or old
@@ -4860,6 +4901,51 @@ mod weight_tests {
         assert_eq!(weigh(16_000), 16_384);
         assert_eq!(weigh(17_000), 20_480);
         assert_eq!(weigh(10), 64);
+    }
+
+    #[test]
+    fn closed_pages_fit_target_jemalloc_size_class() {
+        let dir = super::tests::test_dir("page-headroom");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dict = Arc::new(Dict::new(0, Vec::new()));
+
+        for storage in [false, true] {
+            let base = dir.join(if storage { "s" } else { "a" });
+            let mut writer = PageWriter::new(&base, storage, &dict, 1, None).unwrap();
+            let klen = key_len(storage);
+            for i in 0..1_200u64 {
+                let mut key = [0u8; 64];
+                key[..8].copy_from_slice(&i.to_be_bytes());
+                key[klen - 8..klen]
+                    .copy_from_slice(&(i.wrapping_mul(0x9e3779b97f4a7c15)).to_be_bytes());
+                let mut word = [0u8; 32];
+                word[24..].copy_from_slice(&(i + 1).to_be_bytes());
+                let val = if storage {
+                    Val::Storage(word)
+                } else {
+                    Val::Account {
+                        nonce: i,
+                        balance: word,
+                        code_hash: [0xab; 32],
+                    }
+                };
+                writer.add(&key[..klen], (i % 100) + 1, &val).unwrap();
+            }
+            writer.finish().unwrap();
+            let pf = PageFile::open(&base, 1, storage, dict.clone()).unwrap();
+            assert!(pf.index.pages() >= 3, "expected multiple full pages");
+            // Check every closed page (all pages before the final partial tail).
+            for c in 0..pf.index.pages() - 1 {
+                let raw = pf.read_page(c).unwrap();
+                let alloc_bin = PageWeighter.weight(&0, &raw) - 96;
+                assert!(
+                    alloc_bin <= 12_288,
+                    "storage={storage} page {c} raw len {} spilled into {alloc_bin} B jemalloc bin",
+                    raw.len()
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

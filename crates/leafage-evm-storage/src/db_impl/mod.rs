@@ -593,5 +593,35 @@ mod tests {
             .supports_batched_reads());
         }
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Archive Schema v4 enables batched reads while Archive Schema v3 keeps
+        // eager multicall prefetch disabled.
+        for (schema, expected) in [
+            (crate::ArchiveSchema::V3, false),
+            (crate::ArchiveSchema::V4, true),
+        ] {
+            let arch_dir = std::env::temp_dir().join(format!(
+                "leafage-cap-arch-{:?}-{}-{:?}",
+                schema,
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&arch_dir);
+            std::fs::create_dir_all(&arch_dir).unwrap();
+            crate::init_archive_schema(&arch_dir, schema).unwrap();
+            crate::set_inverted_block_encoding(true);
+            {
+                let db = MultiStorage::open(&arch_dir, 32, StorageKind::Rocksdb, true, true, false)
+                    .unwrap();
+                let state = db
+                    .db_at(BlockId::Number(BlockNumberOrTag::Latest))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(StateDBRead::supports_batched_reads(&state), expected);
+                let wrapped = StateDBWrapper(state);
+                assert_eq!(StateDB::supports_batched_reads(&wrapped), expected);
+            }
+            let _ = std::fs::remove_dir_all(&arch_dir);
+        }
     }
 }

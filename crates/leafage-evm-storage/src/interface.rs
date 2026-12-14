@@ -338,6 +338,9 @@ impl<T: StateDB> EvmStorageWrapper<T> {
         let mut ring = [(Address::ZERO, B256::ZERO); 4];
         let mut ring_len = 0usize;
         let mut ring_pos = 0usize;
+        let mut slot_ring = [(U256::ZERO, B256::ZERO); 2];
+        let mut slot_ring_len = 0usize;
+        let mut slot_ring_pos = 0usize;
         let hashed: Vec<(H256, H256)> = keys
             .iter()
             .map(|(address, index)| {
@@ -351,12 +354,21 @@ impl<T: StateDB> EvmStorageWrapper<T> {
                         ring_len = (ring_len + 1).min(4);
                         hash
                     });
-                let index = keccak256::<[u8; 32]>(if self.normalize_state_key {
-                    to_normalize_state_key(*index)
-                } else {
-                    index.to_be_bytes()
-                });
-                (addr_hash, index)
+                let slot_hash = slot_ring[..slot_ring_len]
+                    .iter()
+                    .find_map(|(cached, hash)| (*cached == *index).then_some(*hash))
+                    .unwrap_or_else(|| {
+                        let hash = keccak256::<[u8; 32]>(if self.normalize_state_key {
+                            to_normalize_state_key(*index)
+                        } else {
+                            index.to_be_bytes()
+                        });
+                        slot_ring[slot_ring_pos] = (*index, hash);
+                        slot_ring_pos = (slot_ring_pos + 1) & 1;
+                        slot_ring_len = (slot_ring_len + 1).min(2);
+                        hash
+                    });
+                (addr_hash, slot_hash)
             })
             .collect();
         self.db.storage_many(&hashed)

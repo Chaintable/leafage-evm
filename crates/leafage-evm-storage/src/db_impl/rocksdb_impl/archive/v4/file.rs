@@ -183,9 +183,16 @@ fn fadvise_dontneed(file: &File) {
     let _ = file;
 }
 
-/// Decompress a zstd frame written with `dict` (or with none) that holds at
-/// most `max_raw` bytes.
-pub(crate) fn decompress_frame(
+/// Borrow this thread's reusable Zstd decompression context (`DCtx`).
+#[inline]
+pub(crate) fn with_thread_dctx<R>(f: impl FnOnce(&mut zstd_safe::DCtx<'static>) -> R) -> R {
+    READ_CTX.with(|ctx| f(&mut ctx.borrow_mut().dctx))
+}
+
+/// Decompress a zstd frame written with `dict` (or with none) using a
+/// caller-supplied `DCtx`, holding at most `max_raw` bytes.
+pub(crate) fn decompress_frame_dctx(
+    dctx: &mut zstd_safe::DCtx<'static>,
     frame: &[u8],
     dict: &Dict,
     max_raw: usize,
@@ -196,21 +203,28 @@ pub(crate) fn decompress_frame(
         _ => return Err(corrupt(format!("{what}: no valid zstd frame"))),
     };
     let mut out = Vec::with_capacity(size);
-    READ_CTX.with(|ctx| {
-        ctx.borrow_mut()
-            .dctx
-            .decompress_using_ddict(&mut out, frame, dict.dd.as_ddict())
-            .map_err(|code| {
-                corrupt(format!(
-                    "{what} does not decompress: {}",
-                    zstd_safe::get_error_name(code)
-                ))
-            })
-    })?;
+    dctx.decompress_using_ddict(&mut out, frame, dict.dd.as_ddict())
+        .map_err(|code| {
+            corrupt(format!(
+                "{what} does not decompress: {}",
+                zstd_safe::get_error_name(code)
+            ))
+        })?;
     if out.len() != size {
         return Err(corrupt(format!("{what} decompressed to the wrong size")));
     }
     Ok(out)
+}
+
+/// Decompress a zstd frame written with `dict` (or with none) that holds at
+/// most `max_raw` bytes.
+pub(crate) fn decompress_frame(
+    frame: &[u8],
+    dict: &Dict,
+    max_raw: usize,
+    what: &str,
+) -> Result<Vec<u8>, Error> {
+    with_thread_dctx(|dctx| decompress_frame_dctx(dctx, frame, dict, max_raw, what))
 }
 
 pub(crate) fn data_path(base: &Path) -> PathBuf {
