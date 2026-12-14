@@ -11,8 +11,6 @@ pub(crate) mod core;
 pub use core::MultiChainCfgEnv;
 mod debank;
 mod eth;
-// Used once the first chain moves to evm2.
-#[allow(unused)]
 mod mainnet;
 mod pre;
 mod utils;
