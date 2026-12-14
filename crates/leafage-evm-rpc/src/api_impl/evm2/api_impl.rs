@@ -121,7 +121,7 @@ where
             HandlerError::Database(e) => {
                 rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
             }
-            t if is_invalid_transaction(t) => InvalidTransaction(t).to_rpc_error(),
+            t if is_invalid_transaction(t) => invalid_transaction_error(t),
             HandlerError::External(_) => match e.external_ref::<T>() {
                 Some(t) => t.to_rpc_error(),
                 None => rpc_error_with_code(DebankErrorCode::EvmFailed as i32, e.to_string()),
@@ -151,146 +151,32 @@ where
     }
 }
 
-/// A transaction evm2 rejected, with revm's `InvalidTransaction` texts.
+/// The RPC error of a transaction evm2 rejected.
 ///
-/// TODO: the texts match revm's one to one; drop the `Display` and `Debug`
-/// rewrites if the messages need not match revm.
-pub(crate) struct InvalidTransaction<'a>(pub &'a HandlerError);
-
-impl std::fmt::Display for InvalidTransaction<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use HandlerError as E;
-        match self.0 {
-            E::UnsupportedTransactionType(ty @ 1..=4) => {
-                write!(f, "Eip{} is not supported", eip_of_tx_type(*ty))
-            }
-            E::InvalidChainId { .. } => write!(f, "invalid chain ID"),
-            E::MissingChainId => write!(f, "missing chain ID"),
-            E::RejectCallerWithCode => {
-                write!(f, "reject transactions from senders with deployed code")
-            }
-            E::TxGasLimitGreaterThanCap { gas_limit, cap } => write!(
-                f,
-                "transaction gas limit ({gas_limit}) is greater than the cap ({cap})"
-            ),
-            E::CreateInitCodeSizeLimit { .. } => write!(f, "create initcode size limit"),
-            E::FeeCapLessThanBaseFee { .. } => write!(f, "gas price is less than basefee"),
-            E::EmptyAuthorizationList => write!(f, "empty authorization list"),
-            E::BlobFeeCapLessThanBlobBaseFee {
-                max_fee_per_blob_gas,
-                blob_base_fee,
-            } => write!(
-                f,
-                "blob gas price ({blob_base_fee}) is greater than max fee per blob gas ({max_fee_per_blob_gas})"
-            ),
-            E::EmptyBlobs => write!(f, "empty blobs"),
-            E::TooManyBlobs { have, max } => write!(f, "too many blobs, have {have}, max {max}"),
-            E::BlobVersionNotSupported => write!(f, "blob version not supported"),
-            E::PriorityFeeGreaterThanMaxFee => write!(f, "priority fee is greater than max fee"),
-            E::GasLimitBelowFloor { required, got } => {
-                write!(f, "gas floor ({required}) exceeds the gas limit ({got})")
-            }
-            E::IntrinsicGasGreaterThanCap { required, cap } => {
-                write!(f, "gas floor ({required}) exceeds the gas limit ({cap})")
-            }
-            e => write!(f, "{e}"),
+/// The error codes match revm's; the messages are evm2's.
+pub(crate) fn invalid_transaction_error(err: &HandlerError) -> jsonrpsee::types::ErrorObjectOwned {
+    match err {
+        HandlerError::InsufficientFunds { .. } => rpc_error_with_code(
+            DebankErrorCode::BalanceExhausted as i32,
+            "Insufficient funds".to_string(),
+        ),
+        HandlerError::GasLimitMoreThanBlock { .. } => rpc_error_with_code(
+            DebankErrorCode::InvalidParams as i32,
+            "Caller gas limit more than block".to_string(),
+        ),
+        HandlerError::IntrinsicGasTooLow { .. } => rpc_error_with_code(
+            DebankErrorCode::GasExhausted as i32,
+            "Invalid gas limit".to_string(),
+        ),
+        HandlerError::GasLimitBelowFloor { .. }
+        | HandlerError::IntrinsicGasGreaterThanCap { .. } => {
+            rpc_error_with_code(DebankErrorCode::GasExhausted as i32, err.to_string())
         }
-    }
-}
-
-impl std::fmt::Debug for InvalidTransaction<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use HandlerError as E;
-        match self.0 {
-            E::InvalidNonce { expected, got } if got > expected => {
-                write!(f, "NonceTooHigh {{ tx: {got}, state: {expected} }}")
-            }
-            E::InvalidNonce { expected, got } => {
-                write!(f, "NonceTooLow {{ tx: {got}, state: {expected} }}")
-            }
-            E::UnsupportedTransactionType(ty @ 1..=4) => {
-                write!(f, "Eip{}NotSupported", eip_of_tx_type(*ty))
-            }
-            E::InvalidChainId { .. } => write!(f, "InvalidChainId"),
-            E::MissingChainId => write!(f, "MissingChainId"),
-            E::IntrinsicGasTooLow { required, got } => write!(
-                f,
-                "CallGasCostMoreThanGasLimit {{ initial_gas: {required}, gas_limit: {got} }}"
-            ),
-            E::GasLimitBelowFloor { required, got }
-            | E::IntrinsicGasGreaterThanCap {
-                required,
-                cap: got,
-            } => write!(
-                f,
-                "GasFloorMoreThanGasLimit {{ gas_floor: {required}, gas_limit: {got} }}"
-            ),
-            E::GasLimitMoreThanBlock { .. } => write!(f, "CallerGasLimitMoreThanBlock"),
-            E::TxGasLimitGreaterThanCap { gas_limit, cap } => write!(
-                f,
-                "TxGasLimitGreaterThanCap {{ gas_limit: {gas_limit}, cap: {cap} }}"
-            ),
-            E::InsufficientFunds { fee, balance } => {
-                write!(f, "LackOfFundForMaxFee {{ fee: {fee:?}, balance: {balance:?} }}")
-            }
-            E::RejectCallerWithCode => write!(f, "RejectCallerWithCode"),
-            E::NonceOverflow => write!(f, "NonceOverflowInTransaction"),
-            E::CreateInitCodeSizeLimit { .. } => write!(f, "CreateInitCodeSizeLimit"),
-            E::FeeCapLessThanBaseFee { .. } => write!(f, "GasPriceLessThanBasefee"),
-            E::EmptyAuthorizationList => write!(f, "EmptyAuthorizationList"),
-            E::BlobFeeCapLessThanBlobBaseFee {
-                max_fee_per_blob_gas,
-                blob_base_fee,
-            } => write!(
-                f,
-                "BlobGasPriceGreaterThanMax {{ block_blob_gas_price: {}, tx_max_fee_per_blob_gas: {} }}",
-                blob_base_fee.saturating_to::<u128>(),
-                max_fee_per_blob_gas.saturating_to::<u128>()
-            ),
-            E::EmptyBlobs => write!(f, "EmptyBlobs"),
-            E::TooManyBlobs { have, max } => write!(f, "TooManyBlobs {{ max: {max}, have: {have} }}"),
-            E::BlobVersionNotSupported => write!(f, "BlobVersionNotSupported"),
-            E::PriorityFeeGreaterThanMaxFee => write!(f, "PriorityFeeGreaterThanMaxFee"),
-            e => write!(f, "Str({:?})", e.to_string()),
-        }
-    }
-}
-
-/// The EIP of a typed transaction, as revm names its unsupported types.
-fn eip_of_tx_type(ty: u8) -> u16 {
-    match ty {
-        1 => 2930,
-        2 => 1559,
-        3 => 4844,
-        _ => 7702,
-    }
-}
-
-impl ToJsonRpcError for InvalidTransaction<'_> {
-    fn to_rpc_error(&self) -> jsonrpsee::types::ErrorObjectOwned {
-        match self.0 {
-            HandlerError::InsufficientFunds { .. } => rpc_error_with_code(
-                DebankErrorCode::BalanceExhausted as i32,
-                "Insufficient funds".to_string(),
-            ),
-            HandlerError::GasLimitMoreThanBlock { .. } => rpc_error_with_code(
-                DebankErrorCode::InvalidParams as i32,
-                "Caller gas limit more than block".to_string(),
-            ),
-            HandlerError::IntrinsicGasTooLow { .. } => rpc_error_with_code(
-                DebankErrorCode::GasExhausted as i32,
-                "Invalid gas limit".to_string(),
-            ),
-            HandlerError::GasLimitBelowFloor { .. }
-            | HandlerError::IntrinsicGasGreaterThanCap { .. } => {
-                rpc_error_with_code(DebankErrorCode::GasExhausted as i32, self.to_string())
-            }
-            HandlerError::NonceOverflow | HandlerError::InvalidNonce { .. } => rpc_error_with_code(
-                DebankErrorCode::NonceError as i32,
-                "Invalid nonce".to_string(),
-            ),
-            _ => rpc_error_with_code(DebankErrorCode::EvmFailed as i32, self.to_string()),
-        }
+        HandlerError::NonceOverflow | HandlerError::InvalidNonce { .. } => rpc_error_with_code(
+            DebankErrorCode::NonceError as i32,
+            "Invalid nonce".to_string(),
+        ),
+        _ => rpc_error_with_code(DebankErrorCode::EvmFailed as i32, err.to_string()),
     }
 }
 
@@ -301,7 +187,6 @@ pub struct NoneEvmCustomConfig;
 #[cfg(test)]
 mod tests {
     use super::rpc_error;
-    use super::InvalidTransaction;
     use crate::api_impl::core::ToJsonRpcError as RevmToJsonRpcError;
     use crate::api_impl::evm2::core::is_invalid_transaction;
     use crate::api_impl::evm2::core::test_executor::NoTransactionError;
@@ -373,10 +258,10 @@ mod tests {
         })
     }
 
-    /// Every invalid transaction evm2 reports gives the RPC error of the revm
-    /// error for the same transaction, and gas estimation prints it as revm.
+    /// Every invalid transaction evm2 reports gives the RPC error code of the
+    /// revm error for the same transaction; the messages are evm2's.
     #[test]
-    fn invalid_transactions_match_revm() {
+    fn invalid_transaction_codes_match_revm() {
         let errors = [
             E::UnsupportedTransactionType(1),
             E::UnsupportedTransactionType(2),
@@ -444,15 +329,7 @@ mod tests {
             assert!(is_invalid_transaction(&err), "{err:?}");
             let got = rpc_error::<NoTransactionError>(&err);
             let want = RevmToJsonRpcError::to_rpc_error(&revm);
-            assert_eq!(
-                (got.code(), got.message()),
-                (want.code(), want.message()),
-                "{err:?}"
-            );
-            assert_eq!(
-                format!("{:?}", InvalidTransaction(&err)),
-                format!("{revm:?}")
-            );
+            assert_eq!(got.code(), want.code(), "{err:?}");
         }
     }
 

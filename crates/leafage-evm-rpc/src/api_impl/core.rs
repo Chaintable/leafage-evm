@@ -479,7 +479,7 @@ impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
     fn try_from(cfg: MultiChainCfgEnv) -> Result<Self, Self::Error> {
         use MultiChainCfgEnv as Revm;
         Ok(match cfg {
-            Revm::Mainnet(cfg) => Self::Mainnet(cfg.into()),
+            Revm::Mainnet(cfg) => Self::Mainnet(ChainCfg::from(cfg).map_spec(evm2_spec)),
             Revm::Hyper(cfg) => Self::Hyper(cfg.into()),
             Revm::Zksync(cfg) => Self::Zksync(cfg.into()),
             Revm::Arc((cfg, custom)) => Self::Arc((cfg.into(), custom)),
@@ -504,6 +504,31 @@ impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
             Revm::Tempo(cfg) => Self::Tempo(cfg.into()),
             Revm::Citrea(cfg) => Self::Citrea(cfg.into()),
         })
+    }
+}
+
+/// revm and evm2 name the same Ethereum forks.
+///
+/// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+fn evm2_spec(spec: MainnetSpecId) -> evm2::SpecId {
+    use evm2::SpecId as Evm2;
+    use MainnetSpecId as Revm;
+    match spec {
+        Revm::FRONTIER => Evm2::FRONTIER,
+        Revm::HOMESTEAD => Evm2::HOMESTEAD,
+        Revm::TANGERINE => Evm2::TANGERINE,
+        Revm::SPURIOUS_DRAGON => Evm2::SPURIOUS_DRAGON,
+        Revm::BYZANTIUM => Evm2::BYZANTIUM,
+        Revm::PETERSBURG => Evm2::PETERSBURG,
+        Revm::ISTANBUL => Evm2::ISTANBUL,
+        Revm::BERLIN => Evm2::BERLIN,
+        Revm::LONDON => Evm2::LONDON,
+        Revm::MERGE => Evm2::MERGE,
+        Revm::SHANGHAI => Evm2::SHANGHAI,
+        Revm::CANCUN => Evm2::CANCUN,
+        Revm::PRAGUE => Evm2::PRAGUE,
+        Revm::OSAKA => Evm2::OSAKA,
+        Revm::AMSTERDAM => Evm2::AMSTERDAM,
     }
 }
 

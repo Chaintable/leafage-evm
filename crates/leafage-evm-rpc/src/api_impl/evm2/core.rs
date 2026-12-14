@@ -70,6 +70,22 @@ impl<SpecId> ChainCfg<SpecId> {
         }
         version.max_blobs_per_tx = self.max_blobs_per_tx.unwrap_or(usize::MAX);
     }
+
+    /// These settings with the spec converted by `f`.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+    pub fn map_spec<S>(self, f: impl FnOnce(SpecId) -> S) -> ChainCfg<S> {
+        ChainCfg {
+            spec: f(self.spec),
+            chain_id: self.chain_id,
+            tx_gas_limit_cap: self.tx_gas_limit_cap,
+            enabled_features: self.enabled_features,
+            disabled_features: self.disabled_features,
+            max_code_size: self.max_code_size,
+            max_initcode_size: self.max_initcode_size,
+            max_blobs_per_tx: self.max_blobs_per_tx,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -398,7 +414,7 @@ where
 
 #[derive(Clone, Debug)]
 pub enum MultiChainCfgEnv {
-    Mainnet(ChainCfg<MainnetSpecId>),
+    Mainnet(ChainCfg<evm2::SpecId>),
     /// HyperEVM: mainnet execution rules with HyperCore-backed read precompiles.
     Hyper(ChainCfg<MainnetSpecId>),
     Zksync(ChainCfg<MainnetSpecId>),
@@ -417,9 +433,6 @@ pub enum MultiChainCfgEnv {
     Hemi(ChainCfg<HemiHardfork>),
     Tempo(ChainCfg<TempoHardfork>),
     Citrea(ChainCfg<CitreaHardfork>),
-    /// An Ethereum chain run by the builder's tests.
-    #[cfg(test)]
-    Test(ChainCfg<evm2::SpecId>),
 }
 
 impl MultiChainCfgEnv {
@@ -443,8 +456,6 @@ impl MultiChainCfgEnv {
             MultiChainCfgEnv::Hemi(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Tempo(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Citrea(cfg) => cfg.chain_id,
-            #[cfg(test)]
-            MultiChainCfgEnv::Test(cfg) => cfg.chain_id,
         }
     }
 
@@ -576,7 +587,7 @@ mod tests {
         };
         let env = MultiChainCfgEnv::Zksync(cfg.clone());
         assert!(env.is_zksync());
-        let mainnet_env = MultiChainCfgEnv::Mainnet(cfg);
+        let mainnet_env = MultiChainCfgEnv::Mainnet(cfg.map_spec(|_| SpecId::OSAKA));
         assert!(!mainnet_env.is_zksync());
     }
 
@@ -684,7 +695,7 @@ mod tests {
 /// A minimal Ethereum executor on evm2's base types, for the evm2 entry's tests.
 #[cfg(test)]
 pub(crate) mod test_executor {
-    use super::{EvmExecutor, GasFeeHandler, Spec, ToJsonRpcError, Tx, TxSetter};
+    use super::{EvmExecutor, GasFeeHandler, Spec, ToJsonRpcError, Tx};
     use alloy::consensus::transaction::Recovered;
     use alloy::consensus::TxLegacy;
     use alloy::primitives::{Address, TxKind, U256};
@@ -752,15 +763,6 @@ pub(crate) mod test_executor {
     }
 
     impl GasFeeHandler for EthExecutor {}
-
-    impl TxSetter for TxEnvelope {
-        fn set_gas_limit(&mut self, gas_limit: u64) {
-            match self {
-                TxEnvelope::Legacy(tx) => tx.gas_limit = gas_limit,
-                _ => unimplemented!("tests only send legacy transactions"),
-            }
-        }
-    }
 
     /// A block env whose gas limit admits every test transaction.
     pub(crate) fn block_env() -> BlockEnvExt {

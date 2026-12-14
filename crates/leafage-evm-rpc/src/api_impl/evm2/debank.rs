@@ -1,6 +1,5 @@
 use super::utils;
 use crate::api::{DebankApiClient, DebankApiServer};
-use crate::api_impl::evm2::api_impl::InvalidTransaction;
 use crate::api_impl::evm2::core::{
     is_invalid_transaction, Api, ApiBase, ApiCore, CallExecutor, TxSetter,
 };
@@ -1539,10 +1538,7 @@ where
                             invalid_tx_err => {
                                 return Err(rpc_error_with_code(
                                     DebankErrorCode::EvmFailed as i32,
-                                    format!(
-                                        "Invalid transaction: {:?}",
-                                        InvalidTransaction(invalid_tx_err)
-                                    ),
+                                    format!("Invalid transaction: {invalid_tx_err:?}"),
                                 ))
                             }
                         }
