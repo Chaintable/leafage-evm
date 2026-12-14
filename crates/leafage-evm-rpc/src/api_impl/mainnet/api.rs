@@ -1,4 +1,3 @@
-use crate::api_impl::api_impl::NoneEvmCustomConfig;
 use crate::api_impl::core::{
     ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, GetHaltReason, GetTransactionError,
     ToJsonRpcError, TxSetter,
@@ -8,12 +7,13 @@ use crate::api_impl::ApiImpl;
 use crate::error::rpc_error_with_code;
 use alloy::consensus::BlockHeader;
 use alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS;
+use alloy_hardforks::EthereumChainHardforks;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, MainnetSpecId, H256};
 use revm::context::result::{EVMError, HaltReason, InvalidTransaction};
 use revm::context::{result::ExecutionResult, BlockEnv, CfgEnv, TxEnv};
 use revm::inspector::NoOpInspector;
-use revm::primitives::hardfork::SpecId;
+use revm::primitives::{eip7825, hardfork::SpecId};
 use revm::ExecuteEvm;
 use revm::InspectCommitEvm;
 use revm::SystemCallEvm;
@@ -21,7 +21,40 @@ use revm::{DatabaseCommit, DatabaseRef};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
-type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, NoneEvmCustomConfig>;
+pub(crate) type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, EthereumChainHardforks>;
+
+// EIP-8037 caps total gas separately from the EIP-7825 execution budget.
+const TX_MAX_TOTAL_GAS_LIMIT: u64 = u32::MAX as u64;
+
+impl<DB> MainnetApiImpl<DB> {
+    fn block_spec(&self, block: &BlockEnv) -> SpecId {
+        match &self.evm_cfg.custom_cfg {
+            Some(forks) => alloy_evm::spec_by_timestamp_and_block_number(
+                forks,
+                block.timestamp.saturating_to(),
+                block.number.saturating_to(),
+            ),
+            None => self.evm_cfg.cfg.spec,
+        }
+    }
+
+    fn block_cfg(&self, block: &BlockEnv) -> CfgEnv<SpecId> {
+        let mut cfg = self.evm_cfg.cfg.clone();
+        let spec = self.block_spec(block);
+        if spec != cfg.spec {
+            cfg.set_spec_and_mainnet_gas_params(spec);
+            // revm's setter enables these flags on upgrade but leaves them set on downgrade.
+            cfg.enable_amsterdam_eip2780 = spec.is_enabled_in(SpecId::AMSTERDAM);
+            cfg.enable_amsterdam_eip8037 = cfg.enable_amsterdam_eip2780;
+        }
+        if cfg.enable_amsterdam_eip8037 {
+            // revm uses this cap to split regular gas from the state gas reservoir.
+            // The RPC cap has already been applied to the transaction's total gas.
+            cfg.tx_gas_limit_cap = Some(eip7825::TX_GAS_LIMIT_CAP);
+        }
+        cfg
+    }
+}
 
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
 ///
@@ -69,7 +102,17 @@ where
     Ok(())
 }
 
-impl<DB> GasFeeHandler for MainnetApiImpl<DB> where DB: Sync + Send + 'static { type Tx = TxEnv; }
+impl<DB: Sync + Send + 'static> GasFeeHandler for MainnetApiImpl<DB> {
+    type Tx = TxEnv;
+
+    fn consensus_tx_gas_limit_cap(&self, _spec: SpecId, block: &BlockEnv) -> u64 {
+        match self.block_spec(block) {
+            SpecId::AMSTERDAM => TX_MAX_TOTAL_GAS_LIMIT,
+            SpecId::OSAKA => eip7825::TX_GAS_LIMIT_CAP,
+            _ => u64::MAX,
+        }
+    }
+}
 
 impl<DB> EvmExecutor for MainnetApiImpl<DB>
 where
@@ -87,7 +130,12 @@ where
         db: StateDB,
         chain_id: u64,
     ) -> RpcResult<Self::Tx> {
-        create_mainnet_txn_env(block_env, self.evm_cfg.cfg.clone(), request, db, chain_id)
+        let mut tx =
+            create_mainnet_txn_env(block_env, self.evm_cfg.cfg.clone(), request, db, chain_id)?;
+        if self.block_spec(block_env).is_enabled_in(SpecId::AMSTERDAM) {
+            tx.gas_limit = tx.gas_limit.min(TX_MAX_TOTAL_GAS_LIMIT);
+        }
+        Ok(tx)
     }
 
     fn transact<StateDB: DatabaseRef>(
@@ -115,7 +163,7 @@ where
 
         let mut evm = create_main_evm_from_state(
             block_env.clone(),
-            self.evm_cfg.cfg.clone(),
+            self.block_cfg(block_env),
             state,
             NoOpInspector {},
         );
@@ -142,7 +190,7 @@ where
         }
         let mut evm = create_main_evm_from_state(
             block_env.clone(),
-            self.evm_cfg.cfg.clone(),
+            self.block_cfg(block_env),
             state,
             NoOpInspector {},
         );
@@ -163,7 +211,12 @@ where
         StateDB: DatabaseCommit + DatabaseRef + Debug,
         StateDB::Error: Sync + Send + 'static,
     {
-        apply_blockhashes_contract_call(&self.evm_cfg.cfg, header.parent_hash(), block_env, state)
+        apply_blockhashes_contract_call(
+            &self.block_cfg(block_env),
+            header.parent_hash(),
+            block_env,
+            state,
+        )
     }
 
     fn inspect_tx_commit<
@@ -184,7 +237,7 @@ where
         let mut inspector = TracingInspector::new(inspector_cfg);
         let mut evm = create_main_evm_from_state(
             block_env.clone(),
-            self.evm_cfg.cfg.clone(),
+            self.block_cfg(block_env),
             state,
             &mut inspector,
         );
@@ -247,19 +300,12 @@ impl GetHaltReason for HaltReason {
 impl<DB> ApiCore for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api_impl::api_impl::NoneEvmCustomConfig;
-    use crate::api_impl::core::call_executor_test::assert_matches_transact;
-
-    /// A multicall's calls run on one EVM give the same results as a fresh
-    /// EVM per call.
-    #[test]
-    fn call_executor_matches_per_call_transact() {
-        let api = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
+impl MainnetApiImpl<()> {
+    pub(crate) fn for_test(spec: SpecId, forks: Option<EthereumChainHardforks>) -> Self {
+        Self::new(
             (),
-            CfgEnv::new_with_spec(SpecId::OSAKA),
-            None,
+            CfgEnv::new_with_spec(spec),
+            forks,
             None,
             None,
             None,
@@ -270,7 +316,47 @@ mod tests {
             None,
             None,
             None,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api_impl::core::call_executor_test::assert_matches_transact;
+
+    #[test]
+    fn mainnet_follows_height_and_time_unless_pinned() {
+        use alloy_hardforks::ethereum::mainnet::{MAINNET_LONDON_BLOCK, MAINNET_OSAKA_TIMESTAMP};
+        use leafage_evm_types::U256;
+
+        let scheduled =
+            MainnetApiImpl::for_test(SpecId::AMSTERDAM, Some(EthereumChainHardforks::mainnet()));
+        let mut block = BlockEnv {
+            number: U256::from(MAINNET_LONDON_BLOCK - 1),
+            timestamp: U256::ZERO,
+            ..Default::default()
+        };
+        let cfg = scheduled.block_cfg(&block);
+        assert_eq!(cfg.spec, SpecId::BERLIN);
+        assert!(!cfg.enable_amsterdam_eip2780 && !cfg.enable_amsterdam_eip8037);
+        block.number = U256::from(MAINNET_LONDON_BLOCK);
+        assert_eq!(scheduled.block_spec(&block), SpecId::LONDON);
+        block.timestamp = U256::from(MAINNET_OSAKA_TIMESTAMP - 1);
+        assert_eq!(scheduled.block_spec(&block), SpecId::PRAGUE);
+        block.timestamp = U256::from(MAINNET_OSAKA_TIMESTAMP);
+        assert_eq!(scheduled.block_spec(&block), SpecId::OSAKA);
+        assert_eq!(
+            MainnetApiImpl::for_test(SpecId::AMSTERDAM, None).block_spec(&block),
+            SpecId::AMSTERDAM
         );
+    }
+
+    /// A multicall's calls run on one EVM give the same results as a fresh
+    /// EVM per call.
+    #[test]
+    fn call_executor_matches_per_call_transact() {
+        let api = MainnetApiImpl::for_test(SpecId::OSAKA, None);
         let block_env = BlockEnv {
             basefee: 3,
             beneficiary: alloy::primitives::Address::repeat_byte(0xbb),

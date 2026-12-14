@@ -654,22 +654,8 @@ fn review_real_authorization_signature_gas_and_keychain_versions() {
 
 #[test]
 fn review_malformed_tempo_fields_rejected_only_by_tempo() {
-    use crate::api_impl::api_impl::NoneEvmCustomConfig;
-    let mainnet = ApiImpl::<_, leafage_evm_types::MainnetSpecId, NoneEvmCustomConfig>::new(
-        (),
-        revm::context::CfgEnv::new_with_spec(leafage_evm_types::MainnetSpecId::CANCUN),
-        None,
-        None,
-        None,
-        None,
-        true,
-        false,
-        String::new(),
-        0,
-        None,
-        None,
-        None,
-    );
+    use crate::api_impl::mainnet::api::MainnetApiImpl;
+    let mainnet = MainnetApiImpl::for_test(leafage_evm_types::MainnetSpecId::CANCUN, None);
     let db = InMemoryDB::default();
     for (field, value, message) in [
         ("validBefore", json!("0x0"), "expected non-zero quantity"),

@@ -17,6 +17,7 @@ use crate::api_impl::hyper::HyperEvmConfig;
 use crate::metrics::{HttpMetricLayer, RpcMetric};
 use crate::pipeline::chain::PipelineChain;
 use crate::pipeline::rpc::{TraceDebank, TraceDebankApiServer};
+use alloy_hardforks::EthereumChainHardforks;
 use jsonrpsee::server::{RpcServiceBuilder, ServerBuilder, ServerHandle};
 use jsonrpsee::{
     http_client::{HttpClient, HttpClientBuilder},
@@ -33,6 +34,7 @@ use tracing::{error, warn};
 pub struct ApiBuilder<DB> {
     db: DB,
     cfg: MultiChainCfgEnv,
+    fixed_mainnet_spec: bool,
     ovm_address: Option<Address>,
     #[cfg(target_os = "linux")]
     interceptor_cfg: Option<InterceptorConfig>,
@@ -64,6 +66,7 @@ where
         Self {
             db,
             cfg,
+            fixed_mainnet_spec: false,
             ovm_address: None,
             #[cfg(target_os = "linux")]
             interceptor_cfg: None,
@@ -84,6 +87,12 @@ where
             state_read_concurrency: 0,
             multicall_parallelism: 0,
         }
+    }
+
+    /// Keep an explicitly selected spec even on Ethereum networks with a fork schedule.
+    pub fn with_fixed_mainnet_spec(mut self, fixed: bool) -> Self {
+        self.fixed_mainnet_spec = fixed;
+        self
     }
 
     pub fn with_ovm_address(mut self, ovm_address: Option<Address>) -> Self {
@@ -353,7 +362,13 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
+                let forks = match env.chain_id {
+                    _ if self.fixed_mainnet_spec => None,
+                    ETH_MAINNET_CHAIN_ID => Some(EthereumChainHardforks::mainnet()),
+                    11_155_111 => Some(EthereumChainHardforks::sepolia()),
+                    _ => None,
+                };
+                run_chain_setup!(env, forks, |api| {
                     merge_trace(
                         &mut rpc_module,
                         api,
@@ -372,7 +387,7 @@ where
                 run_chain_setup!(env, Some(custom_cfg))
             }
             MultiChainCfgEnv::Zksync(env) => {
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+                run_chain_setup!(env, None::<EthereumChainHardforks>)
             }
             MultiChainCfgEnv::Arc((env, custom_evm_cfg)) => {
                 run_chain_setup!(env, Some(custom_evm_cfg), |api| {

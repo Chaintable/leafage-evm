@@ -143,6 +143,7 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--rpc-addr` | - | Geth RPC address (for HTTP mode state updates) |
 | `--evm-type` | mainnet | EVM type: mainnet/hyper/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | Chain ID |
+| `--spec-id` | automatic | For `--evm-type mainnet`, Ethereum mainnet and Sepolia follow the block number and timestamp in Alloy's fork schedule. An explicit ID pins all RPC calls to one fork (19 for Osaka, 20 for Amsterdam). |
 | `--db-type` | rocksdb | Database type: rocksdb/mdbx |
 | `--db-cache` | 2048 | Database cache size (MB) |
 | `--diff-depth-limit` | 64 | Block diff depth retained in memory |

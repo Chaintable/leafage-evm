@@ -535,25 +535,11 @@ mod tests {
 
     #[test]
     fn default_estimation_execution_keeps_mainnet_fee_charging() {
-        use crate::api_impl::{api_impl::NoneEvmCustomConfig, ApiImpl};
+        use crate::api_impl::mainnet::api::MainnetApiImpl;
         use alloy::primitives::{Address, Bytes, U256};
         use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
 
-        let api = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
-            (),
-            CfgEnv::new_with_spec(EthSpecId::OSAKA),
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            String::new(),
-            100,
-            None,
-            None,
-            None,
-        );
+        let api = MainnetApiImpl::for_test(EthSpecId::OSAKA, None);
         let caller = Address::repeat_byte(0x11);
         let target = Address::repeat_byte(0x22);
         let mut state = InMemoryDB::default();

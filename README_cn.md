@@ -142,6 +142,7 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--rpc-addr` | - | Geth RPC 地址（用于 HTTP 模式状态更新） |
 | `--evm-type` | mainnet | EVM 类型：mainnet/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | 链 ID |
+| `--spec-id` | 自动 | 在 `--evm-type mainnet` 下，ETH 主网和 Sepolia 按区块高度及时间戳使用 Alloy 的分叉表。显式指定 ID 会让所有 RPC 调用固定使用该分叉（19 为 Osaka，20 为 Amsterdam）。 |
 | `--db-type` | rocksdb | 数据库类型：rocksdb/mdbx |
 | `--db-cache` | 2048 | 数据库缓存大小（MB） |
 | `--diff-depth-limit` | 64 | 内存中保留的区块差异深度 |
