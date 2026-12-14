@@ -47,7 +47,7 @@ once_cell = "1.19.0"
 futures = "0.3.30"
 hyper = "1.6"
 # ssl-vendored: TLS and SASL/OAUTHBEARER for MSK IAM, with OpenSSL linked statically.
-rdkafka = { version = "0.36.2", features = ["ssl-vendored"] }
+rdkafka = { version = "0.40.0", features = ["ssl-vendored"] }
 aws-config = { version = "1.5.9", features = ["behavior-version-latest"] }
 aws-credential-types = "1.2"
 aws-sdk-s3 = "1.59.0"
