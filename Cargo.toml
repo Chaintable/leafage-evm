@@ -101,6 +101,7 @@ evm2 = { version = "=1.0.0", default-features = false, features = [
     "portable",
 ] }
 evm2-inspectors = { version = "=1.0.0", default-features = false, features = ["std"] }
+evm2-macros = "=1.0.0"
 
 # alloy
 alloy-chains = "0.2.39"

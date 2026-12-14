@@ -22,6 +22,8 @@ tempo-hardfork.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 revm = { workspace = true, features = ["optional_fee_charge"] }
+evm2.workspace = true
+evm2-macros.workspace = true
 op-revm.workspace = true
 leafage-evm-types.workspace = true
 once_cell.workspace = true
