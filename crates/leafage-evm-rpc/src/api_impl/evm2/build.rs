@@ -742,7 +742,8 @@ mod tests {
         }
 
         /// Sends `params` to both builders, checks they return the same
-        /// response, and returns it.
+        /// response, and returns it. Errors are compared by code only: evm2
+        /// keeps its own invalid-transaction texts.
         async fn compare(
             &self,
             method: &str,
@@ -759,7 +760,12 @@ mod tests {
                             normalize(&mut value, random_ids.then(HashMap::new).as_mut());
                             value
                         })
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| match e {
+                            jsonrpsee::core::ClientError::Call(err) => {
+                                format!("code {}", err.code())
+                            }
+                            e => e.to_string(),
+                        })
                 }
             };
             let evm2_res = send(&self.evm2.0, params.clone()).await;
