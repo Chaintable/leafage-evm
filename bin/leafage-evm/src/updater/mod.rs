@@ -4,6 +4,8 @@ pub use http_updater::Updater as HttpUpdater;
 mod kafka_updater;
 pub use kafka_updater::Updater as KafkaUpdater;
 
+mod msk_iam;
+
 use crate::utils::{KafkaS3Config, StateDiffKey};
 use anyhow::Result;
 use leafage_evm_storage::{EvmStorageRead, EvmStorageWrite};

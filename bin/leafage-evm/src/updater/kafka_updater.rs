@@ -1,8 +1,10 @@
+use super::msk_iam::{self, MskIamAuth};
 use crate::bundle::{bundle_end, s3_read_bundle};
 use crate::utils::{
     s3_get_block_diff, s3_get_block_info, s3_get_block_info_and_diff_by_hash,
     s3_get_block_info_and_diff_by_number,
-    s3_get_block_info_and_diff_by_number_with_parent_state_root, KafkaS3Config, StateDiffKey,
+    s3_get_block_info_and_diff_by_number_with_parent_state_root, KafkaAuthMode, KafkaS3Config,
+    StateDiffKey,
 };
 use anyhow::{Context, Result};
 use aws_sdk_s3::{config::timeout::TimeoutConfig, Client};
@@ -16,7 +18,8 @@ use leafage_evm_types::{
     KafkaBlockContext, H256,
 };
 use rdkafka::{
-    consumer::{Consumer, StreamConsumer},
+    client::{ClientContext, OAuthToken},
+    consumer::{Consumer, ConsumerContext, StreamConsumer},
     error::{KafkaError, KafkaResult},
     message::BorrowedMessage,
     types::RDKafkaErrorCode,
@@ -26,7 +29,7 @@ use rdkafka::{
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 use std::time::Duration;
 use tokio::{sync::watch, task::JoinSet, time};
@@ -56,7 +59,66 @@ fn consumer_config(kafka_s3_cfg: &KafkaS3Config) -> ClientConfig {
             "group.id",
             format!("leafage-evm-group-{}", kafka_s3_cfg.s3_chain_id),
         );
+    if kafka_s3_cfg.kafka_auth_mode == KafkaAuthMode::Iam {
+        config
+            .set("security.protocol", "SASL_SSL")
+            .set("sasl.mechanism", "OAUTHBEARER")
+            // OpenSSL is linked statically, so its built-in CA path does not
+            // exist on the host: look for the system bundle instead.
+            .set("ssl.ca.location", "probe");
+    }
     config
+}
+
+/// The updater's Kafka consumer.
+type KafkaConsumer = StreamConsumer<UpdaterContext>;
+
+/// Consumer context that answers librdkafka's token refresh requests when
+/// the consumer authenticates with MSK IAM.
+#[derive(Default)]
+struct UpdaterContext {
+    msk_iam: Option<Arc<MskIamAuth>>,
+}
+
+impl ClientContext for UpdaterContext {
+    const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
+
+    fn generate_oauth_token(
+        &self,
+        _oauthbearer_config: Option<&str>,
+    ) -> std::result::Result<OAuthToken, Box<dyn std::error::Error>> {
+        let auth = self
+            .msk_iam
+            .as_ref()
+            .ok_or("an OAUTHBEARER token was requested without MSK IAM")?;
+        Ok(auth.token()?)
+    }
+}
+
+impl ConsumerContext for UpdaterContext {}
+
+/// Creates the updater's consumer. With MSK IAM, the AWS region and
+/// credentials are resolved first, so a missing one fails the start; the
+/// first token is set right away, and a task keeps it fresh (see
+/// [`msk_iam`]).
+async fn create_consumer(kafka_s3_cfg: &KafkaS3Config) -> Result<Arc<KafkaConsumer>> {
+    let msk_iam = match kafka_s3_cfg.kafka_auth_mode {
+        KafkaAuthMode::None => None,
+        KafkaAuthMode::Iam => Some(Arc::new(
+            MskIamAuth::new(&kafka_s3_cfg.kafka_aws_region, &kafka_s3_cfg.brokers).await?,
+        )),
+    };
+    let consumer: Arc<KafkaConsumer> = Arc::new(
+        consumer_config(kafka_s3_cfg).create_with_context(UpdaterContext {
+            msk_iam: msk_iam.clone(),
+        })?,
+    );
+    if let Some(auth) = msk_iam {
+        auth.set_token(consumer.client())?;
+        info!(target: "updater", "kafka consumer authenticates with AWS MSK IAM, region {}", auth.region());
+        msk_iam::spawn_token_refresher(auth, Arc::downgrade(&consumer));
+    }
+    Ok(consumer)
 }
 
 /// What the caller must do after draining a chunk of the consumer stream,
@@ -108,7 +170,7 @@ pub struct Updater<Tree> {
     rpc_client: Option<HttpClient>,
     kafka_s3_cfg: KafkaS3Config,
     state_diff_key: StateDiffKey,
-    consumer: StreamConsumer,
+    consumer: Arc<KafkaConsumer>,
     s3_client: Client,
     tree: Tree,
     max_diff_depth: usize,
@@ -153,7 +215,7 @@ where
             let client = HttpClientBuilder::default().build(rpc_url.as_ref())?;
             rpc_client = Some(client);
         }
-        let consumer: StreamConsumer = consumer_config(&kafka_s3_cfg).create()?;
+        let consumer = create_consumer(&kafka_s3_cfg).await?;
 
         let s3_config = aws_config::from_env()
             .timeout_config(
@@ -890,10 +952,7 @@ mod tests {
                 ..Default::default()
             },
             state_diff_key: StateDiffKey::BlockHash,
-            consumer: ClientConfig::new()
-                .set("group.id", "statediff-test")
-                .create()
-                .unwrap(),
+            consumer: test_consumer("statediff-test"),
             s3_client: client,
             tree: UnusedTree,
             max_diff_depth: 8,
@@ -1020,10 +1079,7 @@ mod tests {
                 ..Default::default()
             },
             state_diff_key: StateDiffKey::BlockHash,
-            consumer: ClientConfig::new()
-                .set("group.id", "connect-test")
-                .create()
-                .unwrap(),
+            consumer: test_consumer("connect-test"),
             s3_client: client,
             tree,
             max_diff_depth,
@@ -1164,6 +1220,63 @@ mod tests {
         let (msgs, signal) = split_chunk(chunk);
         assert!(msgs.is_empty());
         assert_eq!(signal, ChunkSignal::Fatal);
+    }
+
+    fn test_consumer(group_id: &str) -> Arc<KafkaConsumer> {
+        Arc::new(
+            ClientConfig::new()
+                .set("group.id", group_id)
+                .create_with_context(UpdaterContext::default())
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn consumer_config_uses_plaintext_without_auth() {
+        let config = consumer_config(&KafkaS3Config {
+            brokers: "localhost:9092".into(),
+            s3_chain_id: "1".into(),
+            ..Default::default()
+        });
+        assert_eq!(config.get("security.protocol"), None);
+        assert_eq!(config.get("sasl.mechanism"), None);
+    }
+
+    /// Creating the consumer proves librdkafka was built with TLS and
+    /// SASL/OAUTHBEARER; setting a token proves the direct path works.
+    #[tokio::test]
+    async fn msk_iam_consumer_takes_a_token_without_polling() {
+        let config = consumer_config(&KafkaS3Config {
+            brokers: "b-1.demo.x.c4.kafka.ap-northeast-1.amazonaws.com:9098".into(),
+            s3_chain_id: "56".into(),
+            kafka_auth_mode: KafkaAuthMode::Iam,
+            ..Default::default()
+        });
+        assert_eq!(config.get("security.protocol"), Some("SASL_SSL"));
+        assert_eq!(config.get("sasl.mechanism"), Some("OAUTHBEARER"));
+        assert_eq!(config.get("ssl.ca.location"), Some("probe"));
+        let consumer: KafkaConsumer = config
+            .create_with_context(UpdaterContext::default())
+            .unwrap();
+        let token = OAuthToken {
+            token: "token".into(),
+            principal_name: "leafage-evm".into(),
+            lifetime_ms: (std::time::SystemTime::now() + Duration::from_secs(900))
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64,
+        };
+        msk_iam::set_token(consumer.client(), &token).unwrap();
+
+        // A plaintext consumer has no OAUTHBEARER handle to take it.
+        let plaintext: KafkaConsumer = consumer_config(&KafkaS3Config {
+            brokers: "localhost:9092".into(),
+            s3_chain_id: "56".into(),
+            ..Default::default()
+        })
+        .create_with_context(UpdaterContext::default())
+        .unwrap();
+        assert!(msk_iam::set_token(plaintext.client(), &token).is_err());
     }
 
     #[test]

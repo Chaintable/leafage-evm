@@ -186,6 +186,18 @@ Celo L2 主网使用 `--evm-type=celo --chain-cfg=42220`。执行规则按请求
 
 `bundle_bucket_name` 为可选项；省略或留空时继续使用原有的逐块 S3 读取逻辑。
 
+通过 IAM 鉴权读取 AWS MSK 时，将 `kafka_auth_mode` 设为 `iam`，`brokers` 填 MSK 的 IAM 入口（端口 9098）：
+
+```json
+{
+  "brokers": "b-1.<cluster>.<id>.c4.kafka.ap-northeast-1.amazonaws.com:9098,b-2.<cluster>.<id>.c4.kafka.ap-northeast-1.amazonaws.com:9098",
+  "kafka_auth_mode": "iam",
+  "kafka_aws_region": "ap-northeast-1"
+}
+```
+
+此时 consumer 通过 TLS 上的 SASL/OAUTHBEARER 认证，token 用 AWS 默认凭据链签名，与 S3 读取用的是同一条凭据链（在 Kubernetes 中即 Pod 的 IRSA 角色）。已设置 `AWS_REGION` 或 broker 是 MSK 域名时，`kafka_aws_region` 可省略。拿不到 region 或凭据时节点启动失败。默认值 `none` 表示明文、无认证连接（端口 9092）。角色需要：集群上的 `kafka-cluster:Connect`，topic 上的 `kafka-cluster:DescribeTopic` 和 `kafka-cluster:ReadData`，以及 group `leafage-evm-group-<s3_chain_id>` 上的 `kafka-cluster:DescribeGroup`。updater 不提交 offset，不需要 `kafka-cluster:AlterGroup`。token 的刷新方式见 [StateUpdater.md](docs/StateUpdater.md#msk-iam)。
+
 `standalone` 和 `archive-init` 均支持可选 flag `--statediff-key`，取值为 `state-root` 或 `block-hash`。读取按 block hash 上传的 Arb Classic 数据时，使用 `standalone --statediff-key block-hash`；Archive 初始化使用 `archive-init --statediff-key block-hash`，并配置相同的源 bucket、S3 chain ID 和 version。该参数位于外层 CLI，不放在 Kafka + S3 JSON 配置中。策略覆盖 genesis、实时消费、追赶、重启恢复与 parent hash 回溯；Kafka 消息格式保持不变。
 
 不填写时保留历史行为：S3 chain ID `"999"` 默认使用 block hash，其他链使用 state root；显式配置可覆盖默认值，包括 chain 999。启动日志会输出最终策略。配置需与生产端一致，恢复同一批数据时保持一致；不能通过 42161 区分 Classic 和 Nitro。
