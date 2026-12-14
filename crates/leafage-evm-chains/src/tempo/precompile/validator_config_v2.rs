@@ -32,7 +32,7 @@
 use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy::sol_types::{SolError, SolInterface};
 use ed25519_consensus::{Signature as Ed25519Signature, VerificationKey as Ed25519VerificationKey};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 
 use super::error::{Result, TempoPrecompileError};
 use super::storage::{ContractStorage, StorageCtx, StorageOps};
@@ -541,7 +541,7 @@ impl ValidatorConfigV2 {
     }
 
     fn __initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)?;
         Ok(())
     }
@@ -1273,8 +1273,7 @@ impl ContractStorage for ValidatorConfigV2 {
 impl Precompile for ValidatorConfigV2 {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         // Pre-T2: behave like an empty contract (call succeeds, no execution).
@@ -1283,11 +1282,7 @@ impl Precompile for ValidatorConfigV2 {
         // empty 0x (matching standard EVM behavior for no-code addresses).
         // Ported from writer: crates/precompiles/src/validator_config_v2/dispatch.rs:16-21
         if !self.storage.spec().is_t2() {
-            return Ok(PrecompileOutput::new(
-                self.storage.gas_used(),
-                Default::default(),
-                0,
-            ));
+            return Ok(evm2::evm::precompile::PrecompileOutput::new(Default::default()));
         }
 
         dispatch_call(

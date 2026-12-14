@@ -4,13 +4,13 @@ use crate::tempo::precompile::{TIP_FEE_MANAGER_ADDRESS, storage_types::StorageKe
 use crate::tempo::precompile::{fee_manager::IFeeManager, tip20::ITIP20};
 use alloy::primitives::{Address, B256, TxKind, address};
 use alloy::sol_types::SolCall;
-use alloy_evm::EvmEnv;
-use revm::{
-    context::CfgEnv,
-    database::{CacheDB, EmptyDB},
-    inspector::NoOpInspector,
-    state::{AccountInfo, Bytecode},
+use crate::tempo::api::test_env::{
+    test_evm_with_spec, SeededAccounts, SeededStorage, TestCfg, TestEnv,
 };
+use crate::tempo::block::TempoBlockEnv;
+use crate::tempo::tx::TestTxEnv;
+use evm2::evm::{CacheDB, DbResult, DynDatabase, EmptyDB};
+use evm2::{AccountInfo, DatabaseError, bytecode::Bytecode};
 
 #[derive(Debug)]
 struct InjectedReadError;
@@ -20,7 +20,6 @@ impl core::fmt::Display for InjectedReadError {
     }
 }
 impl core::error::Error for InjectedReadError {}
-impl revm::database_interface::DBErrorMarker for InjectedReadError {}
 
 #[derive(Debug)]
 struct FaultDb {
@@ -28,23 +27,28 @@ struct FaultDb {
     fail: Option<(Address, U256)>,
     reads: Vec<(Address, U256)>,
 }
-impl revm::Database for FaultDb {
-    type Error = InjectedReadError;
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        Ok(self.inner.basic(address).unwrap())
+impl SeededStorage for FaultDb {
+    fn has_storage(&self, address: &Address) -> bool {
+        self.inner.has_storage(address)
     }
-    fn code_by_hash(&mut self, hash: B256) -> Result<Bytecode, Self::Error> {
-        Ok(self.inner.code_by_hash(hash).unwrap())
+}
+
+impl DynDatabase for FaultDb {
+    fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+        self.inner.get_account(address)
     }
-    fn storage(&mut self, address: Address, slot: U256) -> Result<U256, Self::Error> {
-        self.reads.push((address, slot));
-        if self.fail == Some((address, slot)) {
-            return Err(InjectedReadError);
+    fn get_code_by_hash(&mut self, hash: &B256) -> DbResult<Bytecode> {
+        self.inner.get_code_by_hash(hash)
+    }
+    fn get_storage(&mut self, address: &Address, slot: &U256) -> DbResult<U256> {
+        self.reads.push((*address, *slot));
+        if self.fail == Some((*address, *slot)) {
+            return Err(DatabaseError::new(InjectedReadError, true));
         }
-        Ok(self.inner.storage(address, slot).unwrap())
+        self.inner.get_storage(address, slot)
     }
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        Ok(self.inner.block_hash(number).unwrap())
+    fn get_block_hash(&mut self, number: &U256) -> DbResult<B256> {
+        self.inner.get_block_hash(number)
     }
 }
 
@@ -182,46 +186,37 @@ fn fee_token_probe_skips_unneeded_balances_and_propagates_needed_errors() {
     for (name, mode, fail, balance_check, spec, gas_price, expect_error) in cases {
         let mut inner = CacheDB::new(EmptyDB::default());
         for token in [selected, path, ousd] {
-            inner
-                .insert_account_storage(token, U256::from(4), U256::from_be_bytes(usd))
-                .unwrap();
-            inner
-                .insert_account_storage(token, balance_slot, U256::from(2_000_000))
-                .unwrap();
+            inner.insert_account_storage(&token, &U256::from(4), &U256::from_be_bytes(usd));
+            inner.insert_account_storage(&token, &balance_slot, &U256::from(2_000_000));
         }
         if name.contains("path-short") {
-            inner
-                .insert_account_storage(path, balance_slot, U256::ZERO)
-                .unwrap();
+            inner.insert_account_storage(&path, &balance_slot, &U256::ZERO);
         }
         if mode == 1 {
-            inner
-                .insert_account_storage(
-                    TIP_FEE_MANAGER_ADDRESS,
-                    payer.mapping_slot(U256::ONE),
-                    U256::from_be_slice(selected.as_slice()),
-                )
-                .unwrap();
+            inner.insert_account_storage(
+                &TIP_FEE_MANAGER_ADDRESS,
+                &payer.mapping_slot(U256::ONE),
+                &U256::from_be_slice(selected.as_slice()),
+            );
         }
         let db = FaultDb {
             inner,
             fail: fail.map(|token| (token, balance_slot)),
             reads: vec![],
         };
-        let mut cfg = CfgEnv::new_with_spec(spec);
+        let mut cfg = TestCfg::new_with_spec(spec);
         cfg.chain_id = 4217;
         cfg.disable_balance_check = !balance_check;
-        let mut evm = TempoEvm::new(
-            EvmEnv::new(cfg, BlockEnv::default()),
-            db,
-            NoOpInspector,
-            false,
-        );
-        // TempoEvm derives the fork from block timestamp on construction, as in production.
-        // This helper-level test selects the fork explicitly, matching existing exec tests.
-        evm.ctx_mut().cfg.spec = spec;
-        evm.ctx_mut().tx = TempoTxEnv {
-            base: revm::context::TxEnv {
+        // The EVM derives the fork from block timestamp in production. This
+        // helper-level test selects the fork explicitly, matching existing exec tests.
+        let mut evm =
+            test_evm_with_spec(TestEnv::new(cfg, TempoBlockEnv::default()), spec, db);
+        let tx = TempoTxEnv {
+            tempo_fields: (mode == 0).then(|| TempoTxFields {
+                fee_token: Some(selected),
+                ..Default::default()
+            }),
+            ..TestTxEnv {
                 caller: payer,
                 kind: TxKind::Call(match mode {
                     3 => selected,
@@ -243,15 +238,12 @@ fn fee_token_probe_skips_unneeded_balances_and_propagates_needed_errors() {
                 gas_limit: 1_000_000,
                 gas_price,
                 ..Default::default()
-            },
-            tempo_fields: (mode == 0).then(|| TempoTxFields {
-                fee_token: Some(selected),
-                ..Default::default()
-            }),
-            ..Default::default()
+            }
+            .into()
         };
-        let result = warm_fee_token_balance(&mut evm);
-        let db = evm.ctx_mut().journal_mut().db_mut();
+        let result = warm_fee_token_balance(&mut evm, &tx);
+        let db: &mut (dyn evm2::evm::NonStaticAny + 'static) = evm.database_mut();
+        let db = &mut db.downcast_mut::<SeededAccounts<FaultDb>>().unwrap().0;
         let fallback_reads: Vec<_> = db
             .reads
             .iter()
@@ -259,7 +251,11 @@ fn fee_token_probe_skips_unneeded_balances_and_propagates_needed_errors() {
             .collect();
         println!("{name}: result={result:?}; fallback_reads={fallback_reads:?}");
         assert_eq!(
-            matches!(result, Err(EVMError::Database(InjectedReadError))),
+            matches!(
+                &result,
+                Err(HandlerError::Database(error))
+                    if error.downcast_ref::<InjectedReadError>().is_some()
+            ),
             expect_error,
             "{name}"
         );
@@ -277,7 +273,7 @@ fn fee_token_probe_skips_unneeded_balances_and_propagates_needed_errors() {
         if !expect_error {
             result.unwrap();
             assert_eq!(
-                evm.ctx().tx.resolved_fee_token,
+                evm.ext().resolved_fee_token,
                 Some(if mode == 2 { path } else { selected }),
                 "{name}"
             );
