@@ -155,8 +155,10 @@ impl<C: ContextTr> PrecompileProvider<C> for ApertumPrecompiles {
         ) && ctx.block().timestamp()
             >= U256::from(APERTUM_INVALIDATE_DELEGATE_TIMESTAMP)
         {
-            // Granite explicitly reverts these calls with zero gas. Prior to
-            // Granite they invalidate the transaction in canonical mainnet.
+            // Mirror AvalancheGo v1.15.0 `params.RulesExtra.makePrecompile`:
+            // https://github.com/ava-labs/avalanchego/blob/v1.15.0/graft/subnet-evm/params/hooks_libevm.go#L107-L140
+            // That function reverts at Granite, invalidates execution from
+            // `InvalidateDelegateUnix` until Granite, and allows earlier calls.
             if ctx.block().timestamp() < U256::from(APERTUM_GRANITE_TIMESTAMP) {
                 return Err(
                     "Apertum stateful precompile delegate call invalidates execution".into(),
