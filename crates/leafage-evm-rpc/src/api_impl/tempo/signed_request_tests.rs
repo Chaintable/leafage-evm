@@ -112,7 +112,9 @@ fn review_sponsor_warms_its_own_balance_and_controls_allowance() {
     assert_eq!(result.tx_gas_used(), 273_644);
     assert_eq!(result.output, plain.output);
 
+    // The block's base fee is zero, so the priority fee sets the price.
     json["maxFeePerGas"] = json!("0xe8d4a51000"); // 1e12
+    json["maxPriorityFeePerGas"] = json!("0xe8d4a51000");
     let request: CallRequest = serde_json::from_value(json).unwrap();
     let sponsored = tests::create_tx(&api, &block(), request.clone(), db.clone()).unwrap();
     let payer = sponsored.tempo_fields.as_ref().unwrap().fee_payer.unwrap();
