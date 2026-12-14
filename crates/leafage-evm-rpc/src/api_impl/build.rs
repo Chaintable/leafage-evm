@@ -1,7 +1,8 @@
 use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
-use super::mainnet::trace::EthPipeline;
+use super::mainnet::trace::{ApertumPipeline, EthPipeline};
+use super::mainnet::APERTUM_CHAIN_ID;
 use super::tempo::api::TempoEvmCustomConfig;
 use super::token_collector::TokenCollector;
 use super::ApiImpl;
@@ -352,7 +353,9 @@ where
         let traced_chain = match &self.cfg {
             MultiChainCfgEnv::Arc((env, _)) => env.chain_id == ARC_MAINNET_CHAIN_ID,
             MultiChainCfgEnv::Bsc(env) => env.chain_id == BSC_MAINNET_CHAIN_ID,
-            MultiChainCfgEnv::Mainnet(env) => env.chain_id == ETH_MAINNET_CHAIN_ID,
+            MultiChainCfgEnv::Mainnet(env) => {
+                matches!(env.chain_id, ETH_MAINNET_CHAIN_ID | APERTUM_CHAIN_ID)
+            }
             _ => false,
         };
         if trace_block_client.is_some() && !(is_archive && traced_chain) {
@@ -368,14 +371,25 @@ where
                     11_155_111 => Some(EthereumChainHardforks::sepolia()),
                     _ => None,
                 };
+                let is_apertum = env.chain_id == APERTUM_CHAIN_ID;
                 run_chain_setup!(env, forks, |api| {
-                    merge_trace(
-                        &mut rpc_module,
-                        api,
-                        EthPipeline,
-                        trace_block_client.take(),
-                        self.trace_block_check_state,
-                    )?;
+                    if is_apertum {
+                        merge_trace(
+                            &mut rpc_module,
+                            api,
+                            ApertumPipeline,
+                            trace_block_client.take(),
+                            self.trace_block_check_state,
+                        )?;
+                    } else {
+                        merge_trace(
+                            &mut rpc_module,
+                            api,
+                            EthPipeline,
+                            trace_block_client.take(),
+                            self.trace_block_check_state,
+                        )?;
+                    }
                 })
             }
             MultiChainCfgEnv::Hyper(env) => {
