@@ -37,14 +37,30 @@ pub(super) fn cfg_for_block(
     }
 
     let mut cfg = cfg.clone();
-    cfg.spec = if block_env.timestamp >= U256::from(APERTUM_CANCUN_TIMESTAMP) {
+    let spec = if block_env.timestamp >= U256::from(APERTUM_CANCUN_TIMESTAMP) {
         MainnetSpecId::CANCUN
     } else if block_env.timestamp >= U256::from(APERTUM_SHANGHAI_TIMESTAMP) {
         MainnetSpecId::SHANGHAI
     } else {
         MainnetSpecId::LONDON
     };
+    cfg.set_spec_and_mainnet_gas_params(spec);
     cfg
+}
+
+/// Apertum's header difficulty is exposed to the EVM as PREVRANDAO by Subnet-EVM.
+/// Keep the shared Ethereum conversion unchanged for every other chain.
+pub(super) fn block_env_for_execution(
+    cfg: &CfgEnv<MainnetSpecId>,
+    block_env: &BlockEnv,
+) -> BlockEnv {
+    if cfg.chain_id != APERTUM_CHAIN_ID {
+        return block_env.clone();
+    }
+
+    let mut block_env = block_env.clone();
+    block_env.prevrandao = Some(block_env.difficulty.into());
+    block_env
 }
 
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
@@ -111,13 +127,9 @@ where
         db: StateDB,
         chain_id: u64,
     ) -> RpcResult<Self::Tx> {
-        create_mainnet_txn_env(
-            block_env,
-            cfg_for_block(&self.evm_cfg.cfg, block_env),
-            request,
-            db,
-            chain_id,
-        )
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        create_mainnet_txn_env(&block_env, cfg, request, db, chain_id)
     }
 
     fn transact<StateDB: DatabaseRef>(
@@ -143,12 +155,9 @@ where
             );
         }
 
-        let mut evm = create_main_evm_from_state(
-            block_env.clone(),
-            cfg_for_block(&self.evm_cfg.cfg, block_env),
-            state,
-            NoOpInspector {},
-        );
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        let mut evm = create_main_evm_from_state(block_env, cfg, state, NoOpInspector {});
 
         let res = evm.transact(tx).map(|res| res.result.into());
         res
@@ -170,12 +179,9 @@ where
         if self.evm_cfg.zksync {
             return f(&mut |tx| self.transact(block_env, state.clone(), tx));
         }
-        let mut evm = create_main_evm_from_state(
-            block_env.clone(),
-            cfg_for_block(&self.evm_cfg.cfg, block_env),
-            state,
-            NoOpInspector {},
-        );
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        let mut evm = create_main_evm_from_state(block_env, cfg, state, NoOpInspector {});
         f(&mut |tx| {
             // `transact` finalizes the journal on success and on error, so the
             // next call starts from the unchanged state.
@@ -193,12 +199,9 @@ where
         StateDB: DatabaseCommit + DatabaseRef + Debug,
         StateDB::Error: Sync + Send + 'static,
     {
-        apply_blockhashes_contract_call(
-            &cfg_for_block(&self.evm_cfg.cfg, block_env),
-            header.parent_hash(),
-            block_env,
-            state,
-        )
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        apply_blockhashes_contract_call(&cfg, header.parent_hash(), &block_env, state)
     }
 
     fn inspect_tx_commit<
@@ -217,12 +220,9 @@ where
         EVMError<StateDB::Error, Self::TransactionError>,
     > {
         let mut inspector = TracingInspector::new(inspector_cfg);
-        let mut evm = create_main_evm_from_state(
-            block_env.clone(),
-            cfg_for_block(&self.evm_cfg.cfg, block_env),
-            state,
-            &mut inspector,
-        );
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        let mut evm = create_main_evm_from_state(block_env, cfg, state, &mut inspector);
 
         let res = evm
             .inspect_tx_commit(tx)
@@ -279,31 +279,47 @@ mod apertum_tests {
 
     #[test]
     fn uses_apertum_fork_schedule_for_historical_blocks() {
-        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
         cfg.chain_id = APERTUM_CHAIN_ID;
         let block_at = |timestamp| BlockEnv {
             timestamp: U256::from(timestamp),
             ..Default::default()
         };
 
+        for (timestamp, spec) in [
+            (1_709_740_799, MainnetSpecId::LONDON),
+            (APERTUM_SHANGHAI_TIMESTAMP, MainnetSpecId::SHANGHAI),
+            (APERTUM_CANCUN_TIMESTAMP, MainnetSpecId::CANCUN),
+        ] {
+            let actual = cfg_for_block(&cfg, &block_at(timestamp));
+            let expected = CfgEnv::new_with_spec(spec);
+            assert_eq!(actual.spec, expected.spec);
+            assert_eq!(actual.gas_params, expected.gas_params);
+        }
+
+        cfg.chain_id = 1;
+        let unchanged = cfg_for_block(&cfg, &block_at(0u64));
+        assert_eq!(unchanged.spec, MainnetSpecId::OSAKA);
+        assert_eq!(unchanged.gas_params, cfg.gas_params);
+    }
+
+    #[test]
+    fn apertum_execution_uses_header_difficulty_as_prevrandao_only_for_apertum() {
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+        cfg.chain_id = APERTUM_CHAIN_ID;
+        let mut env = BlockEnv {
+            difficulty: U256::from(1),
+            ..Default::default()
+        };
+        env.prevrandao = None;
+
         assert_eq!(
-            cfg_for_block(&cfg, &block_at(1_709_740_799u64)).spec,
-            MainnetSpecId::LONDON
-        );
-        assert_eq!(
-            cfg_for_block(&cfg, &block_at(APERTUM_SHANGHAI_TIMESTAMP)).spec,
-            MainnetSpecId::SHANGHAI
-        );
-        assert_eq!(
-            cfg_for_block(&cfg, &block_at(APERTUM_CANCUN_TIMESTAMP)).spec,
-            MainnetSpecId::CANCUN
+            block_env_for_execution(&cfg, &env).prevrandao,
+            Some(env.difficulty.into())
         );
 
         cfg.chain_id = 1;
-        assert_eq!(
-            cfg_for_block(&cfg, &block_at(0u64)).spec,
-            MainnetSpecId::CANCUN
-        );
+        assert_eq!(block_env_for_execution(&cfg, &env).prevrandao, None);
     }
 }
 

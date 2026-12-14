@@ -1,6 +1,7 @@
 //! Apertum archive-only stateful precompiles. The ordinary RPC provider keeps
 //! its existing upstream fallback. Storage, permissions, events and fixed gas
 //! follow Subnet-EVM v1.15.0 precompile/{allowlist,contracts}.
+use super::super::{APERTUM_GRANITE_TIMESTAMP, APERTUM_INVALIDATE_DELEGATE_TIMESTAMP};
 use super::apertum_warp::WarpContext;
 use crate::api_impl::mainnet::evm::MainnetPrecompiles;
 use alloy::primitives::{keccak256, Address, Bytes, Log, B256, U256};
@@ -151,11 +152,12 @@ impl<C: ContextTr> PrecompileProvider<C> for ApertumPrecompiles {
         let result = if matches!(
             inputs.scheme,
             CallScheme::DelegateCall | CallScheme::CallCode
-        ) && ctx.block().timestamp() >= U256::from(1_754_107_200u64)
+        ) && ctx.block().timestamp()
+            >= U256::from(APERTUM_INVALIDATE_DELEGATE_TIMESTAMP)
         {
             // Granite explicitly reverts these calls with zero gas. Prior to
             // Granite they invalidate the transaction in canonical mainnet.
-            if ctx.block().timestamp() < U256::from(1_763_568_000u64) {
+            if ctx.block().timestamp() < U256::from(APERTUM_GRANITE_TIMESTAMP) {
                 return Err(
                     "Apertum stateful precompile delegate call invalidates execution".into(),
                 );
@@ -261,10 +263,15 @@ fn dispatch<C: ContextTr>(
         let mut account = ctx
             .journal_mut()
             .load_account_mut(target)
-            .map_err(|e| Fault::Database(e.to_string()))?
-            .data;
-        let balance = account.balance().wrapping_add(amount);
-        account.set_balance(balance);
+            .map_err(|e| Fault::Database(e.to_string()))?;
+        let was_cold = account.is_cold;
+        let balance = account.data.balance().wrapping_add(amount);
+        account.data.set_balance(balance);
+        if was_cold {
+            // Subnet-EVM's AddBalance changes state without warming the recipient.
+            // Keep the balance journaled while restoring its original access status.
+            account.data.unsafe_mark_cold();
+        }
         return Ok(Bytes::new());
     }
     if kind == 3 {
@@ -389,7 +396,11 @@ fn dispatch<C: ContextTr>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_impl::mainnet::{evm::create_main_evm_from_state, APERTUM_CHAIN_ID};
+    use crate::api_impl::mainnet::{
+        evm::create_main_evm_from_state, APERTUM_CHAIN_ID, APERTUM_GRANITE_TIMESTAMP,
+        APERTUM_INVALIDATE_DELEGATE_TIMESTAMP,
+    };
+    use alloy::eips::eip2930::{AccessList, AccessListItem};
     use leafage_evm_types::MainnetSpecId;
     use revm::state::AccountInfo;
     use revm::{
@@ -490,6 +501,217 @@ mod tests {
         assert!(out.result.logs().is_empty());
         assert!(!out.state.contains_key(&target));
     }
+    fn push_word(code: &mut Vec<u8>, word: [u8; 32]) {
+        code.push(0x7f);
+        code.extend(word);
+    }
+
+    fn native_minter_then_balance(
+        access_list_warms_target: bool,
+    ) -> revm::context::result::ResultAndState {
+        let caller = Address::repeat_byte(0x11);
+        let wrapper = Address::repeat_byte(0x22);
+        let target = Address::repeat_byte(0x33);
+        let precompile = addr(1);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(10_000_000),
+                ..Default::default()
+            },
+        );
+        db.insert_account_info(
+            wrapper,
+            AccountInfo::from_bytecode(revm::bytecode::Bytecode::new_raw(
+                {
+                    let mut code = Vec::new();
+                    let mut selector = [0; 32];
+                    selector[..4]
+                        .copy_from_slice(&keccak256("mintNativeCoin(address,uint256)")[..4]);
+                    push_word(&mut code, selector);
+                    code.extend([0x60, 0x00, 0x52]); // selector at memory[0..4]
+                    push_word(&mut code, address_word(target).to_be_bytes::<32>());
+                    code.extend([0x60, 0x04, 0x52]); // target at memory[4..36]
+                    push_word(&mut code, U256::from(7).to_be_bytes::<32>());
+                    code.extend([0x60, 0x24, 0x52]); // amount at memory[36..68]
+                    code.extend([0x60, 0x00, 0x60, 0x00, 0x60, 0x44, 0x60, 0x00, 0x60, 0x00]);
+                    code.push(0x73);
+                    code.extend(precompile.as_slice());
+                    code.extend([0x61, 0xff, 0xff, 0xf1, 0x50]); // CALL; discard success
+                    code.push(0x73);
+                    code.extend(target.as_slice());
+                    code.extend([0x31, 0x50, 0x00]); // BALANCE target; discard result
+                    code
+                }
+                .into(),
+            )),
+        );
+        db.insert_account_storage(precompile, address_word(wrapper), U256::from(2))
+            .unwrap();
+
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+        cfg.chain_id = APERTUM_CHAIN_ID;
+        let env = BlockEnv {
+            timestamp: U256::from(APERTUM_GRANITE_TIMESTAMP),
+            gas_limit: 12_000_000,
+            ..Default::default()
+        };
+        let evm = create_main_evm_from_state(env, cfg, &db, NoOpInspector);
+        let provider = ApertumPrecompiles::for_context(
+            evm.precompiles.clone(),
+            &evm.ctx,
+            WarpContext {
+                granite: true,
+                ..Default::default()
+            },
+        );
+        let mut evm = evm.with_precompiles(provider);
+        let access_list = if access_list_warms_target {
+            AccessList(vec![AccessListItem {
+                address: target,
+                storage_keys: Vec::new(),
+            }])
+        } else {
+            AccessList::default()
+        };
+        evm.inspect_tx(
+            TxEnv::builder()
+                .caller(caller)
+                .to(wrapper)
+                .gas_limit(1_000_000)
+                .gas_price(1)
+                .chain_id(Some(APERTUM_CHAIN_ID))
+                .access_list(access_list)
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_minter_preserves_cold_recipient_access_cost() {
+        let cold = native_minter_then_balance(false);
+        let access_list_warm = native_minter_then_balance(true);
+        assert!(cold.result.is_success(), "{:?}", cold.result);
+        assert!(
+            access_list_warm.result.is_success(),
+            "{:?}",
+            access_list_warm.result
+        );
+        assert_eq!(
+            cold.state[&Address::repeat_byte(0x33)].info.balance,
+            U256::from(7)
+        );
+        assert_eq!(
+            access_list_warm.state[&Address::repeat_byte(0x33)]
+                .info
+                .balance,
+            U256::from(7)
+        );
+        // EIP-2930 charges 2,400 upfront and saves 2,500 when a cold account
+        // access later becomes warm, so the cold transaction costs 100 more.
+        // A NativeMinter that accidentally warms a cold target would make it
+        // 2,400 cheaper instead.
+        assert_eq!(
+            cold.result.tx_gas_used(),
+            access_list_warm.result.tx_gas_used() + 100
+        );
+    }
+
+    fn execute_nested_stateful_call(timestamp: u64, opcode: u8) -> Result<(Bytes, u64), String> {
+        let caller = Address::repeat_byte(0x11);
+        let wrapper = Address::repeat_byte(0x22);
+        let precompile = addr(5);
+        let mut selector = [0; 32];
+        selector[..4].copy_from_slice(&keccak256("getBlockchainID()")[..4]);
+        let mut code = Vec::new();
+        push_word(&mut code, selector);
+        code.extend([0x60, 0x00, 0x52]);
+        code.extend([0x60, 0x00, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00]);
+        if opcode == 0xf2 {
+            code.push(0x60);
+            code.push(0x00);
+        }
+        code.push(0x73);
+        code.extend(precompile.as_slice());
+        code.extend([0x61, 0xff, 0xff, opcode, 0x50]);
+        code.extend([0x3d, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(10_000_000),
+                ..Default::default()
+            },
+        );
+        db.insert_account_info(
+            wrapper,
+            AccountInfo::from_bytecode(revm::bytecode::Bytecode::new_raw(code.into())),
+        );
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+        cfg.chain_id = APERTUM_CHAIN_ID;
+        let env = BlockEnv {
+            timestamp: U256::from(timestamp),
+            gas_limit: 12_000_000,
+            ..Default::default()
+        };
+        let evm = create_main_evm_from_state(env, cfg, &db, NoOpInspector);
+        let provider = ApertumPrecompiles::for_context(
+            evm.precompiles.clone(),
+            &evm.ctx,
+            WarpContext {
+                granite: timestamp >= APERTUM_GRANITE_TIMESTAMP,
+                ..Default::default()
+            },
+        );
+        let mut evm = evm.with_precompiles(provider);
+        let result = evm
+            .inspect_tx(
+                TxEnv::builder()
+                    .caller(caller)
+                    .to(wrapper)
+                    .gas_limit(1_000_000)
+                    .gas_price(1)
+                    .chain_id(Some(APERTUM_CHAIN_ID))
+                    .build()
+                    .unwrap(),
+            )
+            .map_err(|error| error.to_string())?;
+        if !result.result.is_success() {
+            return Err(format!("wrapper execution failed: {:?}", result.result));
+        }
+        Ok((
+            result.result.output().unwrap().clone(),
+            result.result.tx_gas_used(),
+        ))
+    }
+
+    #[test]
+    fn delegatecall_and_callcode_follow_apertum_invalidation_and_granite_boundaries() {
+        for opcode in [0xf2, 0xf4] {
+            let (before, before_gas) =
+                execute_nested_stateful_call(APERTUM_INVALIDATE_DELEGATE_TIMESTAMP - 1, opcode)
+                    .unwrap();
+            assert_ne!(before.as_ref(), &[0; 32], "opcode=0x{opcode:02x}");
+
+            assert!(
+                execute_nested_stateful_call(APERTUM_INVALIDATE_DELEGATE_TIMESTAMP, opcode)
+                    .is_err()
+            );
+            assert!(execute_nested_stateful_call(APERTUM_GRANITE_TIMESTAMP - 1, opcode).is_err());
+
+            let (at_granite, at_granite_gas) =
+                execute_nested_stateful_call(APERTUM_GRANITE_TIMESTAMP, opcode).unwrap();
+            assert_eq!(at_granite.as_ref(), &[0; 32], "opcode=0x{opcode:02x}");
+            assert!(
+                at_granite_gas > before_gas + 60_000,
+                "Granite must exhaust the nested call gas: before={before_gas}, granite={at_granite_gas}"
+            );
+        }
+    }
+
     #[test]
     fn stateful_reward_manager_writes_the_original_storage_slot() {
         let target = Address::repeat_byte(0x22);

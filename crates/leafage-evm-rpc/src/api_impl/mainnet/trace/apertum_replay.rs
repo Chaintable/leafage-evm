@@ -5,6 +5,7 @@ use super::apertum_precompiles::{
 use super::apertum_warp::{header_results, WarpContext};
 use crate::api_impl::mainnet::{
     api::cfg_for_block, evm::create_main_evm_from_state, APERTUM_CHAIN_ID,
+    APERTUM_GRANITE_TIMESTAMP,
 };
 use crate::pipeline::blocks::FetchedBlock;
 use crate::pipeline::build::{
@@ -272,7 +273,7 @@ where
                 envelope.ty()
             );
             let mut warp = WarpContext {
-                granite: header.timestamp >= 1_763_568_000,
+                granite: header.timestamp >= APERTUM_GRANITE_TIMESTAMP,
                 failures: predicates
                     .get(&(*envelope.tx_hash(), {
                         let mut address = [0; 20];
