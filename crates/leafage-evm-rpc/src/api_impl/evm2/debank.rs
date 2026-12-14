@@ -23,11 +23,11 @@ use evm2_inspectors::tracing::TracingInspectorConfig;
 use jsonrpsee::{core::RpcResult, http_client::HttpClient};
 use leafage_evm_storage::{BlockContext, BlockIndex, Evm2State, EvmStorageRead, EvmStorageWrapper};
 use leafage_evm_types::{
-    block_env_from_block_evm2 as block_env_from_block, evm2::RpcHalt, Address, BlockId, BlockInfo,
-    BlockNumberOrTag, BlockOverrides, BlockType, Bytes, CallRequest, DebankBlock,
-    DebankBlockContext, DebankErrorCode, DebankMultiCallResp, DebankMultiCallStats,
-    DebankSimulateResp, DebankSimulateStats, DebankSingleCallResult, DebankSingleSimulateResult,
-    Header, JsonStorageKey, TransactionInfo, H256, KECCAK256_EMPTY, U256,
+    evm2::RpcHalt, Address, BlockId, BlockInfo, BlockNumberOrTag, BlockOverrides, BlockType, Bytes,
+    CallRequest, DebankBlock, DebankBlockContext, DebankErrorCode, DebankMultiCallResp,
+    DebankMultiCallStats, DebankSimulateResp, DebankSimulateStats, DebankSingleCallResult,
+    DebankSingleSimulateResult, Header, JsonStorageKey, TransactionInfo, H256, KECCAK256_EMPTY,
+    U256,
 };
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -399,14 +399,13 @@ where
         .map_err(|_| internal_rpc_err("get address code failed"))?
     }
 
-    fn debank_eth_erc20_handle<StateDB>(
+    /// Answers a call to the native token sentinel. Balances are read from
+    /// `exec`, so they include the request's state overrides.
+    fn debank_eth_erc20_handle(
         block_header: &Header,
-        state: EvmStorageWrapper<StateDB>,
+        exec: &mut CallExecutor<C>,
         request: CallRequest,
-    ) -> DebankSingleCallResult
-    where
-        StateDB: leafage_evm_storage::StateDB<Evm2State>,
-    {
+    ) -> DebankSingleCallResult {
         if let Some(data) = request.input.input() {
             if data.len() < 4 {
                 return DebankSingleCallResult {
@@ -436,7 +435,12 @@ where
                 h160_bytes.copy_from_slice(&data[16..36]);
                 let user_addr = Address::from(h160_bytes);
                 // get address's native balance
-                let res = Self::get_balance_from_state(state, user_addr).unwrap_or_default();
+                let res = exec
+                    .read_account_info(&user_addr)
+                    .ok()
+                    .flatten()
+                    .map(|account| account.balance)
+                    .unwrap_or_default();
 
                 return DebankSingleCallResult {
                     code: 0,
@@ -513,7 +517,7 @@ where
 
     fn debank_single_call_from_state_impl_inner(
         &self,
-        state: &<C::DB as EvmStorageRead<Evm2State>>::StateDB,
+        _state: &<C::DB as EvmStorageRead<Evm2State>>::StateDB,
         block: &BlockInfo,
         exec: &mut CallExecutor<C>,
         request: CallRequest,
@@ -530,11 +534,7 @@ where
         if let Some(txkind) = request.to {
             if let Some(address) = txkind.to() {
                 if *address == *utils::NATIVE_TOKEN_SENTINEL {
-                    let mut res = Self::debank_eth_erc20_handle(
-                        &block.header,
-                        self.inner.wrap_storage(state.clone()),
-                        request,
-                    );
+                    let mut res = Self::debank_eth_erc20_handle(&block.header, exec, request);
                     res.time_cost = start.elapsed().as_secs_f64();
                     return Ok(res);
                 }
@@ -659,7 +659,7 @@ where
         // Block env, overrides and the request-scoped read cache are
         // shared by every call in this multicall: overrides apply once,
         // and repeated keys across calls skip the layered-state walk.
-        let mut block_env = block_env_from_block(&block);
+        let mut block_env = self.inner.block_env(&block);
         let mut cache_db = CacheDB::new(DbRef::new(self.inner.wrap_storage(state.clone())));
         if let Some(overrides) = block_overrides {
             super::utils::apply_block_overrides(
@@ -1031,7 +1031,7 @@ where
         let block = state.block_info_arc().map_err(|e| {
             rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
         })?;
-        let mut block_env = block_env_from_block(&block);
+        let mut block_env = self.inner.block_env(&block);
         let mut stats = DebankSimulateStats {
             block_num: block.header.number,
             block_time: block.header.timestamp,
@@ -1351,7 +1351,7 @@ where
         })?;
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
-        let mut block_env = block_env_from_block(&block);
+        let mut block_env = self.inner.block_env(&block);
         let mut cache_db = CacheDB::new(DbRef::new(self.inner.wrap_storage(state)));
         if let Some(overrides) = block_overrides.clone() {
             utils::apply_block_overrides(

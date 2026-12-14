@@ -95,7 +95,8 @@ pub struct Command {
     ///
     /// Mainnet-derived evm-types use the legacy revm 36 `SpecId` numbering
     /// (e.g. 17 = Cancun, 18 = Prague, 19 = Osaka, 20 = Amsterdam).
-    /// if not specified, the default spec_id is u8::MAX
+    /// if not specified, the default spec_id is u8::MAX. On the evm2 entry,
+    /// Ethereum mainnet and Sepolia then follow the block's fork schedule.
     #[arg(long, default_value = "255")]
     spec_id: u8,
 
@@ -1164,7 +1165,7 @@ impl Command {
         // A chain's migration to evm2 moves it from the revm entry to the
         // evm2 entry; the two read the same database.
         macro_rules! serve {
-            ($state:ty, $builder:ty, $cfg:expr) => {{
+            ($state:ty, $builder:ty, $cfg:expr $(, $configure:expr)?) => {{
         let tree: Arc<StateTree<_, $state>> = Arc::new(StateTree::new(
             db,
             StateTreeConfig::new(
@@ -1199,6 +1200,7 @@ impl Command {
             .with_evm_exec_concurrency(self.evm_exec_concurrency)
             .with_state_read_concurrency(self.state_read_concurrency)
             .with_multicall_parallelism(self.multicall_parallelism);
+        $(rpc_builder = $configure(rpc_builder);)?
 
         #[cfg(target_os = "linux")]
         {
@@ -1271,7 +1273,9 @@ impl Command {
                 serve!(
                     Evm2State,
                     leafage_evm_rpc::evm2::ApiBuilder<_>,
-                    chain_cfg.clone().try_into()?
+                    chain_cfg.clone().try_into()?,
+                    |builder: leafage_evm_rpc::evm2::ApiBuilder<_>| builder
+                        .with_fixed_mainnet_spec(self.spec_id != u8::MAX)
                 )
             } else {
                 serve!(RevmState, ApiBuilder<_>, chain_cfg.clone())
