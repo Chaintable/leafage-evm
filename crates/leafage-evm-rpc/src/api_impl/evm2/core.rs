@@ -43,6 +43,8 @@ pub struct ChainCfg<SpecId> {
     pub chain_id: u64,
     /// The RPC gas cap, which also caps a transaction's gas limit.
     pub tx_gas_limit_cap: Option<u64>,
+    /// Features turned on beyond the spec's own, such as EIP-8037 before Amsterdam.
+    pub enabled_features: EvmFeatures,
     /// Checks RPC execution skips, such as the balance and base fee checks.
     pub disabled_features: EvmFeatures,
     pub max_code_size: Option<usize>,
@@ -54,6 +56,7 @@ pub struct ChainCfg<SpecId> {
 impl<SpecId> ChainCfg<SpecId> {
     /// Applies these settings to `version`, the base version of the spec.
     pub fn apply(&self, version: &mut Version) {
+        version.features.insert(self.enabled_features);
         version.features.remove(self.disabled_features);
         version.chain_id = self.chain_id;
         if let Some(cap) = self.tx_gas_limit_cap {
@@ -565,6 +568,7 @@ mod tests {
             spec: MainnetSpecId::OSAKA,
             chain_id: 1,
             tx_gas_limit_cap: None,
+            enabled_features: EvmFeatures::empty(),
             disabled_features: EvmFeatures::empty(),
             max_code_size: None,
             max_initcode_size: None,

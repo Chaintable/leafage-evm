@@ -692,6 +692,7 @@ mod tests {
             spec: SpecId::OSAKA,
             chain_id: cfg.chain_id,
             tx_gas_limit_cap: cfg.tx_gas_limit_cap.take(),
+            enabled_features: cfg.enabled_features,
             disabled_features: cfg.disabled_features,
             max_code_size: None,
             max_initcode_size: None,
