@@ -2,6 +2,7 @@ use super::api_impl::ApiImpl;
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
+use crate::api_impl::tempo::api::TempoEvmCustomConfig;
 use crate::api_impl::token_collector::TokenCollector;
 #[cfg(target_os = "linux")]
 use crate::api_impl::{InterceptorConfig, InterceptorLayer};
@@ -334,6 +335,16 @@ where
             MultiChainCfgEnv::Test(env) => {
                 run_chain_setup!(env, None::<tests::TestChain>)
             }
+            MultiChainCfgEnv::Tempo(env) => {
+                // Tempo: set virtual balance placeholder (no native token).
+                // Writer returns this for all eth_getBalance calls.
+                run_chain_setup!(
+                    crate::api_impl::tempo::storage::TempoStorage(self.db, env.chain_id),
+                    env,
+                    Some(TempoEvmCustomConfig),
+                    |_api| {}
+                )
+            }
             MultiChainCfgEnv::Mainnet(_)
             | MultiChainCfgEnv::Hyper(_)
             | MultiChainCfgEnv::Zksync(_)
@@ -350,7 +361,6 @@ where
             | MultiChainCfgEnv::Polygon(_)
             | MultiChainCfgEnv::Rsk(_)
             | MultiChainCfgEnv::Hemi(_)
-            | MultiChainCfgEnv::Tempo(_)
             | MultiChainCfgEnv::Citrea(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
