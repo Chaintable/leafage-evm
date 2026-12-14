@@ -170,6 +170,29 @@ Kafka + S3 config file (`--kafka-s3-config`):
 | `offset_dir` | No longer used (accepted for existing configurations); the offset file of an earlier version there is removed at start |
 | `s3_chain_id` | Chain identifier in S3 paths |
 | `version` | Data version in S3 paths |
+| `kafka_auth_mode` | `none` (default): plaintext without authentication. `iam`: AWS MSK IAM, SASL/OAUTHBEARER over TLS (MSK port 9098) |
+| `kafka_aws_region` | Region that signs MSK IAM tokens. Optional when `AWS_REGION` is set or the brokers are MSK hostnames |
+
+### MSK IAM
+
+With `kafka_auth_mode` set to `iam`, the token is a SigV4-presigned
+`kafka-cluster:Connect` URL for `kafka.<region>.amazonaws.com`, built like
+the official `aws-msk-iam-sasl-signer` libraries build it. It is signed with
+credentials from the AWS default chain and lasts 15 minutes. The region and
+the first credentials are resolved before the consumer is created, so a
+missing region or role stops the start.
+
+rust-rdkafka hands librdkafka's token refresh request to the application
+only while the consumer is polled. The updater calls `fetch_watermarks`
+before it first polls, and stops polling while it catches up from S3. So the
+updater sets the token itself: once when the consumer is created, then every
+5 minutes from a background task. That task also fetches new credentials when
+the cached ones expire within 20 minutes. A refresh request that arrives
+during a poll is answered from the same cached credentials.
+
+The role needs `kafka-cluster:Connect` on the cluster,
+`kafka-cluster:DescribeTopic` and `kafka-cluster:ReadData` on the topic, and
+`kafka-cluster:DescribeGroup` on the group `leafage-evm-group-<s3_chain_id>`.
 
 ## HTTP Mode (Fallback)
 

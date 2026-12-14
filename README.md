@@ -192,6 +192,18 @@ When using Kafka + S3 mode, provide a JSON config file:
 
 `bundle_bucket_name` is optional; omit it or leave it empty to keep the legacy per-block S3 path.
 
+To read from AWS MSK with IAM authentication, set `kafka_auth_mode` to `iam` and list the brokers' IAM endpoints (port 9098):
+
+```json
+{
+  "brokers": "b-1.<cluster>.<id>.c4.kafka.ap-northeast-1.amazonaws.com:9098,b-2.<cluster>.<id>.c4.kafka.ap-northeast-1.amazonaws.com:9098",
+  "kafka_auth_mode": "iam",
+  "kafka_aws_region": "ap-northeast-1"
+}
+```
+
+The consumer then authenticates with SASL/OAUTHBEARER over TLS. It signs its tokens with credentials from the AWS default chain, the same chain the S3 reads use (in Kubernetes, the pod's IRSA role). `kafka_aws_region` is optional when `AWS_REGION` is set or the brokers are MSK hostnames. Without a region or credentials the node does not start. The default, `none`, connects in plaintext without authentication (port 9092). The role needs `kafka-cluster:Connect` on the cluster, `kafka-cluster:DescribeTopic` and `kafka-cluster:ReadData` on the topic, and `kafka-cluster:DescribeGroup` on the group `leafage-evm-group-<s3_chain_id>`. The updater commits no offsets, so it does not need `kafka-cluster:AlterGroup`. See [StateUpdater.md](docs/StateUpdater.md#msk-iam) for how the token stays fresh.
+
 Both `standalone` and `archive-init` accept the optional `--statediff-key` flag with values `state-root` or `block-hash`. For example, use `standalone --statediff-key block-hash` when consuming Arb Classic data produced with block-hash keys, or `archive-init --statediff-key block-hash` for archive initialization with the same source bucket, S3 chain ID and version. This is a top-level CLI option, outside the Kafka + S3 JSON configuration. The choice applies to genesis, live consumption, catch-up, restart and parent-hash backfill. Kafka messages are unchanged.
 
 When omitted, the historical default is preserved: S3 chain ID `"999"` uses block hashes; all others use state roots. Explicit values override this default, including on chain 999. The resolved strategy is logged at startup. Match the producer's setting and keep it consistent when resuming the same dataset; chain ID 42161 does not distinguish Classic from Nitro.

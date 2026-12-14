@@ -39,6 +39,26 @@ pub struct KafkaS3Config {
     /// AWS SDK operation timeout, including retries but excluding response body reads.
     #[serde(default = "default_s3_read_timeout_secs")]
     pub s3_read_timeout_secs: NonZeroU64,
+    /// How the Kafka consumer authenticates to the brokers.
+    #[serde(default)]
+    pub kafka_auth_mode: KafkaAuthMode,
+    /// AWS region that signs MSK IAM tokens. When empty, the AWS default
+    /// chain's region (such as `AWS_REGION`), then the region in the MSK
+    /// broker hostnames.
+    #[serde(default)]
+    pub kafka_aws_region: String,
+}
+
+/// How the Kafka consumer authenticates to the brokers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KafkaAuthMode {
+    /// Plaintext, without authentication (MSK port 9092).
+    #[default]
+    None,
+    /// AWS MSK IAM: SASL/OAUTHBEARER over TLS (MSK port 9098), signed with
+    /// credentials from the AWS default chain.
+    Iam,
 }
 
 fn default_s3_read_timeout_secs() -> NonZeroU64 {
@@ -58,6 +78,8 @@ impl Default for KafkaS3Config {
             s3_chain_id: String::new(),
             version: String::new(),
             s3_read_timeout_secs: default_s3_read_timeout_secs(),
+            kafka_auth_mode: KafkaAuthMode::None,
+            kafka_aws_region: String::new(),
         }
     }
 }
@@ -727,6 +749,30 @@ mod tests {
         assert_eq!(config.s3_read_timeout_secs.get(), 120);
 
         json["s3_read_timeout_secs"] = serde_json::json!(0);
+        assert!(parse_kafka_s3_config(&json.to_string()).is_err());
+    }
+
+    #[test]
+    fn kafka_auth_defaults_to_none_and_parses_iam() {
+        let mut json = serde_json::json!({
+            "topic": "blocks", "brokers": "localhost:9092", "partition": 0,
+            "bucket_name": "source", "outer_bucket_name": "outer", "s3_chain_id": "56"
+        });
+        let config = parse_kafka_s3_config(&json.to_string()).unwrap();
+        assert_eq!(config.kafka_auth_mode, KafkaAuthMode::None);
+        assert!(config.kafka_aws_region.is_empty());
+
+        json["kafka_auth_mode"] = serde_json::json!("iam");
+        json["kafka_aws_region"] = serde_json::json!("ap-northeast-1");
+        let config = parse_kafka_s3_config(&json.to_string()).unwrap();
+        assert_eq!(config.kafka_auth_mode, KafkaAuthMode::Iam);
+        assert_eq!(config.kafka_aws_region, "ap-northeast-1");
+
+        json["kafka_auth_mode"] = serde_json::json!("none");
+        let config = parse_kafka_s3_config(&json.to_string()).unwrap();
+        assert_eq!(config.kafka_auth_mode, KafkaAuthMode::None);
+
+        json["kafka_auth_mode"] = serde_json::json!("scram");
         assert!(parse_kafka_s3_config(&json.to_string()).is_err());
     }
 
