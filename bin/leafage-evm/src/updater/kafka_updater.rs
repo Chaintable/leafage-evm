@@ -8,9 +8,7 @@ use anyhow::{Context, Result};
 use aws_sdk_s3::{config::timeout::TimeoutConfig, Client};
 use futures::stream::StreamExt;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use leafage_evm_storage::{
-    BlockContext, EvmStorageRead, EvmStorageWrite,
-};
+use leafage_evm_storage::{BlockContext, EvmStorageRead, EvmStorageWrite};
 use leafage_evm_types::{
     BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, KafkaBlockChangeNotification,
     KafkaBlockContext, H256,
@@ -26,7 +24,7 @@ use rdkafka::{
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 use std::time::Duration;
 use tokio::{sync::watch, task::JoinSet, time};
@@ -34,7 +32,7 @@ use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Clone)]
 struct BlockContextWithOffset {
-    block_diff: BlockStorageDiff,
+    block_diff: Arc<BlockStorageDiff>,
     block_info: BlockInfo,
 }
 
@@ -236,8 +234,9 @@ where
     async fn update_block_connected(
         &self,
         block_info: BlockInfo,
-        block_diff: BlockStorageDiff,
+        block_diff: impl Into<Arc<BlockStorageDiff>>,
     ) -> Result<()> {
+        let block_diff = block_diff.into();
         let mut missing = Vec::new();
         let mut parent_hash = block_info.header.parent_hash;
         // A block the tree has is taken again without its parent, which may
@@ -271,9 +270,10 @@ where
         }
         for (ancestor_info, ancestor_diff) in missing.into_iter().rev() {
             info!(target:"updater", "update from s3 by hash, block number {}, hash {}, parent hash {}", ancestor_info.header.number, ancestor_info.header.hash, ancestor_info.header.parent_hash);
-            self.tree.update_block(ancestor_info, ancestor_diff)?;
+            self.tree
+                .update_block_arc(ancestor_info, Arc::new(ancestor_diff))?;
         }
-        self.tree.update_block(block_info, block_diff)?;
+        self.tree.update_block_arc(block_info, block_diff)?;
         Ok(())
     }
 
@@ -348,7 +348,7 @@ where
         // get block diff
         while let Some(res) = get_block_diff_join_set.join_next().await {
             let (block_hash, block_diff) = res??;
-            blockhash_to_block_diff.insert(block_hash, block_diff);
+            blockhash_to_block_diff.insert(block_hash, Arc::new(block_diff));
         }
 
         let mut block_contexts = Vec::new();
@@ -365,11 +365,11 @@ where
                             new_block.hash
                         );
                         let parent_block_info = &blockhash_to_block_info[&new_block.parent_hash];
-                        BlockStorageDiff {
+                        Arc::new(BlockStorageDiff {
                             hash: block_info.header.state_root,
                             parent_hash: parent_block_info.header.state_root,
                             ..Default::default()
-                        }
+                        })
                     }
                 };
 
@@ -423,7 +423,8 @@ where
             match res {
                 Ok((block_info, block_diff)) => {
                     info!(target:"updater", "update block number {}, hash {}, parent hash {}", block_info.header.number, block_info.header.hash, block_info.header.parent_hash);
-                    self.update_block_connected(block_info, block_diff).await?;
+                    self.update_block_connected(block_info, Arc::new(block_diff))
+                        .await?;
                 }
                 Err(e) => {
                     error!(target: "etl", "Join error: {}", e);
@@ -460,7 +461,8 @@ where
                 self.bundle_range_size_mib,
                 |block_info, block_diff| async move {
                     info!(target:"updater", "update bundle block number {}, hash {}, parent hash {}", block_info.header.number, block_info.header.hash, block_info.header.parent_hash);
-                    self.update_block_connected(block_info, block_diff).await
+                    self.update_block_connected(block_info, Arc::new(block_diff))
+                        .await
                 },
             )
             .await?;
@@ -501,7 +503,8 @@ where
                 )
                 .await?;
             info!(target:"updater", "update first per-block number {}, hash {}, parent hash {}", block_info.header.number, block_info.header.hash, block_info.header.parent_hash);
-            self.update_block_connected(block_info, block_diff).await?;
+            self.update_block_connected(block_info, Arc::new(block_diff))
+                .await?;
             if next_block_number == end_block_number {
                 return Ok(());
             }
@@ -612,7 +615,8 @@ where
         // buffer (see `update_block_connected`).
         for (block_info, block_diff) in backfill.into_iter().rev() {
             info!(target:"updater", "update from s3 by hash, block number {}, hash {}, parent hash {}", block_info.header.number, block_info.header.hash, block_info.header.parent_hash);
-            self.update_block_connected(block_info, block_diff).await?;
+            self.update_block_connected(block_info, Arc::new(block_diff))
+                .await?;
         }
         Ok(())
     }

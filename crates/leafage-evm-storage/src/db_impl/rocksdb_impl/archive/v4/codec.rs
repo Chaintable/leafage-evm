@@ -550,15 +550,16 @@ pub(crate) enum Next {
     PageEnd,
 }
 
-/// The greatest version `<= h` of `key` in a raw page, and what follows it.
-/// The second value is only meaningful with [`Look::Found`] and
-/// [`Look::Absent`].
-pub(crate) fn lookup(
-    page: &[u8],
+/// The greatest version `<= h` of `key` in a parsed page, starting the
+/// restart search at `*min_restart` and updating `*min_restart` to the landed
+/// restart so sorted multi-key queries narrow the search window monotonically.
+fn lookup_in_streams(
+    streams: &Streams<'_>,
     storage: bool,
     key: &[u8],
     h: u64,
-) -> Result<(Look, Next), Error> {
+    min_restart: &mut usize,
+) -> (Look, Next) {
     use std::cmp::Ordering::*;
     let Streams {
         n,
@@ -570,7 +571,7 @@ pub(crate) fn lookup(
         vals,
         codes,
         rst,
-    } = Streams::parse(page, storage)?;
+    } = *streams;
     let (r, es) = if storage {
         (R_STORAGE, ES_STORAGE)
     } else {
@@ -586,7 +587,7 @@ pub(crate) fn lookup(
         }
     };
     // Last restart with (key_i, block_i) <= (key, h).
-    let (mut lo, mut hi) = (0usize, nr);
+    let (mut lo, mut hi) = (*min_restart, nr);
     while lo < hi {
         let mid = (lo + hi) / 2;
         let (a, k) = rkey(mid);
@@ -602,9 +603,10 @@ pub(crate) fn lookup(
         }
     }
     if lo == 0 {
-        return Ok((Look::BeforeFirst, Next::PageEnd));
+        return (Look::BeforeFirst, Next::PageEnd);
     }
     let i = lo - 1;
+    *min_restart = i;
     let e = i * es;
     let mut block = rd32(rst, e) as u64;
     let (mut addr_off, mut key_off) = rkey(i);
@@ -667,10 +669,10 @@ pub(crate) fn lookup(
             } else {
                 Next::None
             };
-            return Ok(match best {
+            return match best {
                 Some((b, v)) => (Look::Found(b, v), next),
                 None => (Look::Absent, next),
-            });
+            };
         }
         if c == Less {
             // Skip the value.
@@ -728,10 +730,60 @@ pub(crate) fn lookup(
         }
         j += 1;
     }
-    Ok(match best {
+    match best {
         Some((b, v)) => (Look::Found(b, v), Next::PageEnd),
         None => (Look::AfterLast, Next::PageEnd),
-    })
+    }
+}
+
+/// The greatest version `<= h` of `key` in a raw page, and what follows it.
+/// The second value is only meaningful with [`Look::Found`] and
+/// [`Look::Absent`].
+pub(crate) fn lookup(
+    page: &[u8],
+    storage: bool,
+    key: &[u8],
+    h: u64,
+) -> Result<(Look, Next), Error> {
+    let streams = Streams::parse(page, storage)?;
+    let mut min_restart = 0usize;
+    Ok(lookup_in_streams(
+        &streams,
+        storage,
+        key,
+        h,
+        &mut min_restart,
+    ))
+}
+
+/// Batched [`lookup`] over ascending `keys` (`keys[i] <= keys[i + 1]`) targeting
+/// the same raw page at height `h`: parses the page header once and advances
+/// the restart binary-search lower bound monotonically across keys.
+pub(crate) fn lookup_many_sorted(
+    page: &[u8],
+    storage: bool,
+    keys: &[&[u8]],
+    h: u64,
+    out: &mut Vec<(Look, Next)>,
+) -> Result<(), Error> {
+    out.clear();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let streams = Streams::parse(page, storage)?;
+    out.reserve(keys.len());
+    let mut min_restart = 0usize;
+    for (idx, key) in keys.iter().enumerate() {
+        debug_assert!(idx == 0 || keys[idx - 1] <= *key);
+        out.push(lookup_in_streams(
+            &streams,
+            storage,
+            key,
+            h,
+            &mut min_restart,
+        ));
+    }
+    Ok(())
 }
 
 /// Every record of a raw page, in order.
@@ -1064,5 +1116,41 @@ mod tests {
         let mut bad = page.clone();
         bad[0] ^= 0x15;
         assert!(for_each(&bad, false, |_, _, _| {}).is_err());
+    }
+
+    #[test]
+    fn lookup_many_sorted_matches_scalar_lookup() {
+        for storage in [false, true] {
+            let k = key_len(storage);
+            let recs = sample(storage, 400, 99);
+            for target in [300, 2000, page_target()] {
+                let pages = pages(storage, &recs, target);
+                for (pi, (first, page)) in pages.iter().enumerate() {
+                    let end = pages.get(pi + 1).map_or(recs.len(), |p| p.0);
+                    // Build sorted probe set: BeforeFirst, present keys, absent
+                    // neighbors, duplicates, and AfterLast.
+                    let mut probes: Vec<[u8; 64]> = Vec::new();
+                    probes.push([0u8; 64]);
+                    probes.push([0xffu8; 64]);
+                    for r in recs[*first..end].iter().step_by(3) {
+                        probes.push(r.0);
+                        probes.push(r.0); // duplicate
+                        let mut miss = r.0;
+                        miss[k - 1] ^= 1;
+                        probes.push(miss);
+                    }
+                    probes.sort_by(|a, b| a[..k].cmp(&b[..k]));
+                    let refs: Vec<&[u8]> = probes.iter().map(|p| &p[..k]).collect();
+                    for h in [1u64, 500, 2_500, 10_000, u32::MAX as u64] {
+                        let mut got = Vec::new();
+                        lookup_many_sorted(page, storage, &refs, h, &mut got).unwrap();
+                        assert_eq!(got.len(), refs.len());
+                        for (key, pair) in refs.iter().zip(got) {
+                            assert_eq!(pair, lookup(page, storage, key, h).unwrap());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

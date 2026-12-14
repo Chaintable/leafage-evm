@@ -304,6 +304,26 @@ impl PageFile {
         self.index.data_len()
     }
 
+    /// Hint the kernel that page `c` will be read shortly, allowing non-blocking
+    /// device readahead across a batch of uncached pages.
+    #[inline]
+    pub(crate) fn advise_willneed(&self, c: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            let (off, end) = self.index.range(c);
+            unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    off as libc::off_t,
+                    (end - off) as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = c;
+    }
+
     /// Read `[off, end)` into `buf`.
     fn read_range<'a>(
         &self,

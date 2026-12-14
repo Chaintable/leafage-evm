@@ -192,14 +192,20 @@ fn bench_batch_read(c: &mut Criterion) {
     group.finish();
 }
 
-fn setup_archive(block_cache_mb: usize) -> Fixture<ArchiveStateDB> {
+fn setup_archive(schema: ArchiveSchema, block_cache_mb: usize) -> Fixture<ArchiveStateDB> {
     const KEYS: usize = 65_536;
+    let tag = match schema {
+        ArchiveSchema::V1 => "v1",
+        ArchiveSchema::V2 => "v2",
+        ArchiveSchema::V3 => "v3",
+        ArchiveSchema::V4 => "v4",
+    };
     let dir = std::env::temp_dir().join(format!(
-        "leafage-bench-archive-batch-{}",
+        "leafage-bench-archive-{tag}-batch-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    init_archive_schema(&dir, ArchiveSchema::V3).unwrap();
+    init_archive_schema(&dir, schema).unwrap();
     set_inverted_block_encoding(true);
     let db = Arc::new(ArchiveRocksDBStorage::open(
         &dir,
@@ -207,6 +213,9 @@ fn setup_archive(block_cache_mb: usize) -> Fixture<ArchiveStateDB> {
         true,
         false,
     ));
+    if matches!(schema, ArchiveSchema::V4) {
+        db.write_encoding_marker(true).unwrap();
+    }
     let accounts: Vec<_> = (0..KEYS).map(|i| keccak256(key(1, i as u64))).collect();
     let storage_keys: Vec<_> = accounts
         .iter()
@@ -329,7 +338,7 @@ fn compare_archive_reads<K: Copy, V: std::fmt::Debug + PartialEq>(
     group.finish();
 }
 
-fn bench_archive_read(c: &mut Criterion) {
+fn run_archive_bench_for_schema(c: &mut Criterion, schema: ArchiveSchema, label: &str) {
     let block_cache_mb = std::env::var("BENCH_BLOCK_CACHE_MB")
         .map(|s| {
             s.parse::<usize>()
@@ -338,8 +347,8 @@ fn bench_archive_read(c: &mut Criterion) {
         .unwrap_or(256);
     let state_cache = std::env::var("ARCHIVE_STATE_CACHE_MB").unwrap_or("default".into());
     let code_cache = std::env::var("ARCHIVE_CODE_CACHE_MB").unwrap_or("default".into());
-    let name = format!("archive_v3/state{state_cache}_code{code_cache}_block{block_cache_mb}");
-    let fixture = setup_archive(block_cache_mb);
+    let name = format!("{label}/state{state_cache}_code{code_cache}_block{block_cache_mb}");
+    let fixture = setup_archive(schema, block_cache_mb);
     let db = &fixture.db;
     compare_archive_reads(
         c,
@@ -352,6 +361,53 @@ fn bench_archive_read(c: &mut Criterion) {
         },
         |keys| db.read_storage_many(keys).unwrap(),
     );
+    // Sorted keyspace slice simulates contract-clustered / page-local slot batches
+    // (multiple keys sharing the same 12 KiB v4 page).
+    let mut sorted_storage = fixture.storage_keys.clone();
+    sorted_storage.sort_unstable();
+    let mut group = c.benchmark_group(format!("{name}/storage_page_local"));
+    group.warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+    group.sample_size(20);
+    for count in [8usize, 32, 64] {
+        let mut cursor = 7u64;
+        let samples: Vec<Vec<(H256, H256)>> = (0..1024)
+            .map(|_| {
+                let start = sample_indices(&mut cursor, 1, sorted_storage.len() - count)[0];
+                sorted_storage[start..start + count].to_vec()
+            })
+            .collect();
+        for sample in &samples {
+            let scalar: Vec<U256> = sample
+                .iter()
+                .map(|(a, s)| db.read_storage(*a, *s).unwrap())
+                .collect();
+            assert_eq!(scalar, db.read_storage_many(sample).unwrap());
+        }
+        group.throughput(Throughput::Elements(count as u64));
+        let mut cursor = 0usize;
+        group.bench_function(BenchmarkId::new("scalar_loop", count), |b| {
+            b.iter(|| {
+                let input = &samples[cursor];
+                cursor = (cursor + 1) % samples.len();
+                let out: Vec<U256> = black_box(input)
+                    .iter()
+                    .map(|(a, s)| db.read_storage(*a, *s).unwrap())
+                    .collect();
+                black_box(out)
+            })
+        });
+        let mut cursor = 0usize;
+        group.bench_function(BenchmarkId::new("batch", count), |b| {
+            b.iter(|| {
+                let input = &samples[cursor];
+                cursor = (cursor + 1) % samples.len();
+                black_box(db.read_storage_many(black_box(input)).unwrap())
+            })
+        });
+    }
+    group.finish();
+
     compare_archive_reads(
         c,
         &format!("{name}/account"),
@@ -372,9 +428,17 @@ fn bench_archive_read(c: &mut Criterion) {
     );
 }
 
+fn bench_archive_read(c: &mut Criterion) {
+    run_archive_bench_for_schema(c, ArchiveSchema::V3, "archive_v3");
+}
+
+fn bench_archive_v4_read(c: &mut Criterion) {
+    run_archive_bench_for_schema(c, ArchiveSchema::V4, "archive_v4");
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(30);
-    targets = bench_batch_read, bench_archive_read
+    targets = bench_batch_read, bench_archive_read, bench_archive_v4_read
 }
 criterion_main!(benches);

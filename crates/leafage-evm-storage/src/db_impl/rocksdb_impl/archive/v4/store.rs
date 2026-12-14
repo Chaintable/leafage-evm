@@ -253,6 +253,155 @@ impl Weighter<u64, Arc<[u8]>> for PageWeighter {
 
 type PageCache = QuickCache<u64, Arc<[u8]>, PageWeighter>;
 
+struct UncachedPageReq {
+    file: Arc<PageFile>,
+    page_idx: usize,
+}
+
+type PageFetchResult = (Result<Arc<[u8]>, Error>, u64);
+
+struct PageBatchJob {
+    inner: Arc<Inner>,
+    reqs: Vec<UncachedPageReq>,
+    next_idx: AtomicUsize,
+    results: Vec<Mutex<Option<PageFetchResult>>>,
+    remaining: AtomicUsize,
+    done_lock: Mutex<bool>,
+    done_cv: Condvar,
+}
+
+impl PageBatchJob {
+    fn work_one(&self) -> bool {
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+        if idx >= self.reqs.len() {
+            return false;
+        }
+        let req = &self.reqs[idx];
+        let mut reads = 0u64;
+        let res = self.inner.page(&req.file, req.page_idx, &mut reads);
+        *self.results[idx].lock().unwrap() = Some((res, reads));
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut done = self.done_lock.lock().unwrap();
+            *done = true;
+            self.done_cv.notify_all();
+        }
+        idx + 1 < self.reqs.len()
+    }
+}
+
+/// Shared bounded worker pool for parallel page reads and zstd dictionary
+/// decompression on multi-page cache misses. Persistent threads keep their
+/// thread-local `READ_CTX` (`AlignedBuf` + `zstd::DCtx` + scratch buffer) warm
+/// across batches without per-request thread spawn or buffer allocation churn.
+struct PageReadPool {
+    workers: usize,
+    queue: Mutex<std::collections::VecDeque<Arc<PageBatchJob>>>,
+    cv: Condvar,
+}
+
+impl PageReadPool {
+    fn global() -> &'static Arc<Self> {
+        static POOL: std::sync::LazyLock<Arc<PageReadPool>> = std::sync::LazyLock::new(|| {
+            let par = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(2, 8);
+            let workers = par - 1;
+            let pool = Arc::new(PageReadPool {
+                workers,
+                queue: Mutex::new(std::collections::VecDeque::new()),
+                cv: Condvar::new(),
+            });
+            for id in 0..workers {
+                let pool = pool.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("v4-read-{id}"))
+                    .spawn(move || pool.worker_loop());
+            }
+            pool
+        });
+        &POOL
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let job = {
+                let mut q = self.queue.lock().unwrap();
+                loop {
+                    while let Some(front) = q.front() {
+                        if front.next_idx.load(Ordering::Relaxed) < front.reqs.len() {
+                            break;
+                        }
+                        q.pop_front();
+                    }
+                    if let Some(front) = q.front() {
+                        break front.clone();
+                    }
+                    q = self.cv.wait(q).unwrap();
+                }
+            };
+            while job.work_one() {}
+        }
+    }
+
+    fn fetch_all(&self, inner: &Arc<Inner>, reqs: Vec<UncachedPageReq>) -> Vec<PageFetchResult> {
+        let n = reqs.len();
+        for req in &reqs {
+            req.file.advise_willneed(req.page_idx);
+        }
+        if n < 4 || self.workers == 0 {
+            return reqs
+                .into_iter()
+                .map(|req| {
+                    let mut reads = 0u64;
+                    let res = inner.page(&req.file, req.page_idx, &mut reads);
+                    (res, reads)
+                })
+                .collect();
+        }
+        let job = Arc::new(PageBatchJob {
+            inner: inner.clone(),
+            results: (0..n).map(|_| Mutex::new(None)).collect(),
+            next_idx: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(n),
+            done_lock: Mutex::new(false),
+            done_cv: Condvar::new(),
+            reqs,
+        });
+        {
+            let mut q = self.queue.lock().unwrap();
+            q.push_back(job.clone());
+        }
+        let helper_target = (n / 2).min(self.workers);
+        if helper_target >= self.workers {
+            self.cv.notify_all();
+        } else {
+            for _ in 0..helper_target {
+                self.cv.notify_one();
+            }
+        }
+        while job.work_one() {}
+        if job.remaining.load(Ordering::Acquire) > 0 {
+            let mut done = job.done_lock.lock().unwrap();
+            while !*done {
+                done = job.done_cv.wait(done).unwrap();
+            }
+        }
+        {
+            let mut q = self.queue.lock().unwrap();
+            while q
+                .front()
+                .is_some_and(|f| f.next_idx.load(Ordering::Relaxed) >= f.reqs.len())
+            {
+                q.pop_front();
+            }
+        }
+        job.results
+            .iter()
+            .map(|slot| slot.lock().unwrap().take().expect("all pages fetched"))
+            .collect()
+    }
+}
+
 /// State behind the publication lock.
 struct State {
     next_fid: u32,
@@ -1042,29 +1191,19 @@ impl Inner {
         }
     }
 
-    /// The greatest version `<= h` of `key` in one page file, and the block
-    /// below which that answer holds as far as this file knows.
-    fn file_get(
+    fn finish_file_get(
         &self,
         f: &PageFile,
+        mut c: usize,
+        (mut look, mut next): (Look, Next),
         key: &[u8],
         h: u64,
         reads: &mut u64,
     ) -> Result<(Option<(u64, Val)>, u64), Error> {
         // "Unknown": the answer is only known to hold at `h` itself.
         let unknown = h.saturating_add(1);
-        let Some(mut c) = f.index.floor(key, h) else {
-            // Below the file's first record.
-            let next = match f.index.first() {
-                Some((first, block)) if first == key => block,
-                _ => u64::MAX,
-            };
-            return Ok((None, next));
-        };
         let (mut back, mut fwd) = (false, false);
         loop {
-            let page = self.page(f, c, reads)?;
-            let (look, next) = codec::lookup(&page, f.storage, key, h)?;
             match look {
                 Look::Found(block, val) => {
                     let next = match next {
@@ -1108,7 +1247,31 @@ impl Inner {
                 }
             }
             M.extra_pages.increment(1);
+            let page = self.page(f, c, reads)?;
+            (look, next) = codec::lookup(&page, f.storage, key, h)?;
         }
+    }
+
+    /// The greatest version `<= h` of `key` in one page file, and the block
+    /// below which that answer holds as far as this file knows.
+    fn file_get(
+        &self,
+        f: &PageFile,
+        key: &[u8],
+        h: u64,
+        reads: &mut u64,
+    ) -> Result<(Option<(u64, Val)>, u64), Error> {
+        let Some(c) = f.index.floor(key, h) else {
+            // Below the file's first record.
+            let next = match f.index.first() {
+                Some((first, block)) if first == key => block,
+                _ => u64::MAX,
+            };
+            return Ok((None, next));
+        };
+        let page = self.page(f, c, reads)?;
+        let looked = codec::lookup(&page, f.storage, key, h)?;
+        self.finish_file_get(f, c, looked, key, h, reads)
     }
 
     fn get(&self, storage: bool, key: &[u8], h: u64) -> Result<Read, Error> {
@@ -1149,7 +1312,12 @@ impl Inner {
                             }
                         }
                     }
-                    for mem in v.frozen.as_ref().into_iter().chain(std::iter::once(&v.active)) {
+                    for mem in v
+                        .frozen
+                        .as_ref()
+                        .into_iter()
+                        .chain(std::iter::once(&v.active))
+                    {
                         if mem.span().is_some_and(|(lo, _)| lo < next) {
                             next = next.min(mem.get(storage, key, h).next);
                         }
@@ -1210,6 +1378,330 @@ impl Inner {
             M.absent_page_reads.increment(reads);
         }
         Ok(Read { found, next })
+    }
+
+    fn get_many(
+        self: &Arc<Self>,
+        storage: bool,
+        keys: &[&[u8]],
+        h: u64,
+    ) -> Result<Vec<Read>, Error> {
+        match keys.len() {
+            0 => return Ok(Vec::new()),
+            1 => return Ok(vec![self.get(storage, keys[0], h)?]),
+            _ => {}
+        }
+
+        struct UniqueKey<'a> {
+            key: &'a [u8],
+            order_start: usize,
+            order_end: usize,
+        }
+
+        struct BaseLookupTask {
+            u_idx: usize,
+            base_idx: usize,
+            page_idx: usize,
+            prior_next: u64,
+            prior_reads: u64,
+            base_first: Option<(Option<usize>, u64)>,
+        }
+
+        struct PageGroup {
+            base_idx: usize,
+            page_idx: usize,
+            task_start: usize,
+            task_end: usize,
+            page: Option<Arc<[u8]>>,
+            reads: u64,
+        }
+
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| keys[a].cmp(keys[b]));
+
+        let mut unique: Vec<UniqueKey<'_>> = Vec::with_capacity(keys.len());
+        let mut s = 0usize;
+        while s < order.len() {
+            let k = keys[order[s]];
+            let mut e = s + 1;
+            while e < order.len() && keys[order[e]] == k {
+                e += 1;
+            }
+            unique.push(UniqueKey {
+                key: k,
+                order_start: s,
+                order_end: e,
+            });
+            s = e;
+        }
+
+        let v = self.view.load();
+        let kind = storage as usize;
+        let klen = key_len(storage);
+        let bases = &v.base[kind];
+        let segs = &v.segs[kind];
+        let mem_lo = v
+            .frozen
+            .as_ref()
+            .and_then(|m| m.span())
+            .map_or(u64::MAX, |sp| sp.0)
+            .min(v.active.span().map_or(u64::MAX, |sp| sp.0));
+
+        let tighten_delta_next =
+            |mut next: u64, key: &[u8], first_delta_seg: Option<usize>, delta_lo: u64| -> u64 {
+                if next > delta_lo {
+                    if let Some(i) = first_delta_seg {
+                        for seg in &segs[i..] {
+                            if seg.lo >= next {
+                                break;
+                            }
+                            if seg.bloom.may_contain(key) {
+                                next = seg.lo;
+                                break;
+                            }
+                        }
+                    }
+                    for mem in v
+                        .frozen
+                        .as_ref()
+                        .into_iter()
+                        .chain(std::iter::once(&v.active))
+                    {
+                        if mem.span().is_some_and(|(lo, _)| lo < next) {
+                            next = next.min(mem.get(storage, key, h).next);
+                        }
+                    }
+                }
+                next
+            };
+
+        let mut unique_reads = vec![
+            Read {
+                found: None,
+                next: u64::MAX,
+            };
+            unique.len()
+        ];
+        let mut base_tasks: Vec<BaseLookupTask> = Vec::with_capacity(unique.len());
+
+        let mut base_cursor = 0usize;
+        let mut cached_delta_meta: Option<(usize, Option<usize>, u64)> = None;
+
+        'unique_keys: for (u_idx, uk) in unique.iter().enumerate() {
+            if base_cursor < bases.len() && bases[base_cursor].first_key[..klen] <= *uk.key {
+                base_cursor +=
+                    bases[base_cursor..].partition_point(|b| b.first_key[..klen] <= *uk.key);
+            }
+            let base_idx = base_cursor.checked_sub(1);
+            let base = base_idx.map(|bi| &bases[bi]);
+
+            if let Some((bi, b)) = base_idx.zip(base).filter(|(_, b)| h <= b.hi) {
+                let (first_delta_seg, delta_lo) = match cached_delta_meta {
+                    Some((c_bi, fds, dlo)) if c_bi == bi => (fds, dlo),
+                    _ => {
+                        let fds = segs.iter().position(|seg| seg.hi > b.hi);
+                        let dlo = fds.map_or(u64::MAX, |i| segs[i].lo).min(mem_lo);
+                        cached_delta_meta = Some((bi, fds, dlo));
+                        (fds, dlo)
+                    }
+                };
+                if h < delta_lo {
+                    match b.file.index.floor(uk.key, h) {
+                        None => {
+                            let next = match b.file.index.first() {
+                                Some((first, block)) if first == uk.key => block,
+                                _ => u64::MAX,
+                            };
+                            let next = tighten_delta_next(next, uk.key, first_delta_seg, delta_lo);
+                            unique_reads[u_idx] = Read { found: None, next };
+                        }
+                        Some(page_idx) => {
+                            base_tasks.push(BaseLookupTask {
+                                u_idx,
+                                base_idx: bi,
+                                page_idx,
+                                prior_next: u64::MAX,
+                                prior_reads: 0,
+                                base_first: Some((first_delta_seg, delta_lo)),
+                            });
+                        }
+                    }
+                    continue 'unique_keys;
+                }
+            }
+
+            let mut next = u64::MAX;
+            for mem in std::iter::once(&v.active).chain(v.frozen.as_ref()) {
+                let r = mem.get(storage, uk.key, h);
+                next = next.min(r.next);
+                if r.found.is_some() {
+                    M.memtable_hits.increment(1);
+                    unique_reads[u_idx] = Read {
+                        found: r.found,
+                        next,
+                    };
+                    continue 'unique_keys;
+                }
+            }
+
+            let mut reads = 0u64;
+            for seg in segs.iter().rev() {
+                if base.is_some_and(|b| seg.hi <= b.hi) {
+                    break;
+                }
+                if h < seg.lo {
+                    if seg.bloom.may_contain(uk.key) {
+                        next = next.min(seg.lo);
+                    }
+                    continue;
+                }
+                if !seg.bloom.may_contain(uk.key) {
+                    continue;
+                }
+                M.segment_probes.increment(1);
+                let (found, n) = self.file_get(&seg.file, uk.key, h, &mut reads)?;
+                next = next.min(n);
+                if found.is_some() {
+                    M.segment_hits.increment(1);
+                    unique_reads[u_idx] = Read { found, next };
+                    continue 'unique_keys;
+                }
+            }
+
+            let Some((bi, b)) = base_idx.zip(base) else {
+                if reads > 0 {
+                    M.absent_page_reads.increment(reads);
+                }
+                unique_reads[u_idx] = Read { found: None, next };
+                continue 'unique_keys;
+            };
+
+            match b.file.index.floor(uk.key, h) {
+                None => {
+                    let n = match b.file.index.first() {
+                        Some((first, block)) if first == uk.key => block,
+                        _ => u64::MAX,
+                    };
+                    if reads > 0 {
+                        M.absent_page_reads.increment(reads);
+                    }
+                    unique_reads[u_idx] = Read {
+                        found: None,
+                        next: next.min(n),
+                    };
+                }
+                Some(page_idx) => {
+                    base_tasks.push(BaseLookupTask {
+                        u_idx,
+                        base_idx: bi,
+                        page_idx,
+                        prior_next: next,
+                        prior_reads: reads,
+                        base_first: None,
+                    });
+                }
+            }
+        }
+
+        if !base_tasks.is_empty() {
+            // Stable sort groups identical (base_idx, page_idx) targets while
+            // keeping keys within each page strictly ascending even across rare
+            // 8-byte window prefix ties.
+            base_tasks.sort_by_key(|a| (a.base_idx, a.page_idx));
+
+            let mut groups: Vec<PageGroup> = Vec::with_capacity(base_tasks.len());
+            let mut uncached_reqs: Vec<UncachedPageReq> = Vec::new();
+            let mut uncached_group_indices: Vec<usize> = Vec::new();
+
+            let mut ts = 0usize;
+            while ts < base_tasks.len() {
+                let (bi, pi) = (base_tasks[ts].base_idx, base_tasks[ts].page_idx);
+                let mut te = ts + 1;
+                while te < base_tasks.len()
+                    && base_tasks[te].base_idx == bi
+                    && base_tasks[te].page_idx == pi
+                {
+                    te += 1;
+                }
+                let f = &bases[bi].file;
+                let ck = ((f.fid as u64) << 32) | pi as u64;
+                let cached = self.cache.get(&ck);
+                if cached.is_none() {
+                    uncached_reqs.push(UncachedPageReq {
+                        file: f.clone(),
+                        page_idx: pi,
+                    });
+                    uncached_group_indices.push(groups.len());
+                }
+                groups.push(PageGroup {
+                    base_idx: bi,
+                    page_idx: pi,
+                    task_start: ts,
+                    task_end: te,
+                    page: cached,
+                    reads: 0,
+                });
+                ts = te;
+            }
+
+            if !uncached_reqs.is_empty() {
+                let fetched = PageReadPool::global().fetch_all(self, uncached_reqs);
+                for (g_idx, (res, reads)) in uncached_group_indices.into_iter().zip(fetched) {
+                    groups[g_idx].page = Some(res?);
+                    groups[g_idx].reads = reads;
+                }
+            }
+
+            let mut group_keys: Vec<&[u8]> = Vec::new();
+            let mut group_looks: Vec<(Look, Next)> = Vec::new();
+            for group in &groups {
+                let f = &bases[group.base_idx].file;
+                let page = group.page.as_ref().expect("page populated");
+                let slice = &base_tasks[group.task_start..group.task_end];
+                group_keys.clear();
+                group_keys.extend(slice.iter().map(|t| unique[t.u_idx].key));
+                codec::lookup_many_sorted(page, storage, &group_keys, h, &mut group_looks)?;
+
+                let mut any_found_in_group = false;
+                for (task, looked) in slice.iter().zip(group_looks.drain(..)) {
+                    let key = unique[task.u_idx].key;
+                    let mut extra_reads = 0u64;
+                    let (found, mut next) =
+                        self.finish_file_get(f, group.page_idx, looked, key, h, &mut extra_reads)?;
+                    if let Some((first_delta_seg, delta_lo)) = task.base_first {
+                        next = tighten_delta_next(next, key, first_delta_seg, delta_lo);
+                    } else {
+                        next = task.prior_next.min(next);
+                    }
+                    if found.is_some() {
+                        any_found_in_group = true;
+                    } else {
+                        let absent_reads = task.prior_reads + extra_reads;
+                        if absent_reads > 0 {
+                            M.absent_page_reads.increment(absent_reads);
+                        }
+                    }
+                    unique_reads[task.u_idx] = Read { found, next };
+                }
+                if !any_found_in_group && group.reads > 0 {
+                    M.absent_page_reads.increment(group.reads);
+                }
+            }
+        }
+
+        let mut out = vec![
+            Read {
+                found: None,
+                next: u64::MAX,
+            };
+            keys.len()
+        ];
+        for (uk, read) in unique.iter().zip(unique_reads) {
+            for &orig_idx in &order[uk.order_start..uk.order_end] {
+                out[orig_idx] = read;
+            }
+        }
+        Ok(out)
     }
 
     // ---- writes ----
@@ -2410,6 +2902,21 @@ impl Store {
     pub(crate) fn get(&self, storage: bool, key: &[u8], h: u64) -> Result<Read, Error> {
         debug_assert_eq!(key.len(), key_len(storage));
         self.inner.get(storage, key, h)
+    }
+
+    /// Batched [`Self::get`]: one result per input, same order, sharing one
+    /// store [`View`], grouping same-page lookups into a single page decode,
+    /// and prefetching/decompressing uncached pages concurrently.
+    pub(crate) fn get_many(
+        &self,
+        storage: bool,
+        keys: &[&[u8]],
+        h: u64,
+    ) -> Result<Vec<Read>, Error> {
+        for key in keys {
+            debug_assert_eq!(key.len(), key_len(storage));
+        }
+        self.inner.get_many(storage, keys, h)
     }
 
     /// Add the versions of `block`: at most one per key. See
@@ -4191,7 +4698,10 @@ pub(crate) mod tests {
         let v = store.inner.view.load();
         let base_file = &v.base[1][0].file;
         let mut reads = 0u64;
-        let (found, _) = store.inner.file_get(base_file, &fresh_key, 10, &mut reads).unwrap();
+        let (found, _) = store
+            .inner
+            .file_get(base_file, &fresh_key, 10, &mut reads)
+            .unwrap();
         assert!(found.is_none());
         assert_eq!(reads, 1, "cold absent lookup reads 1 page");
         let mut reads_warm = 0u64;
@@ -4202,6 +4712,135 @@ pub(crate) mod tests {
         assert!(found.is_none());
         assert_eq!(reads_warm, 0, "warm cache hit reads 0 pages");
         drop(v);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn get_many_matches_scalar_get_across_cold_parallel_and_all_layers() {
+        let dir = test_dir("get-many");
+        Store::create(&dir).unwrap();
+        let mut opts = small_options();
+        opts.base_file_bytes = 24 << 10; // Force multiple base files and many pages
+        let store = Store::open(&dir, opts.clone()).unwrap();
+
+        let mut r = Rng(0x7788_99aa_bbcc_ddee);
+        let mut all_slots: Vec<[u8; 64]> = Vec::new();
+        let mut all_accts: Vec<[u8; 32]> = Vec::new();
+        for a in 0..24u64 {
+            let mut ak = [0u8; 32];
+            ak[..8].copy_from_slice(&(a.wrapping_mul(0x9e37_79b9_7f4a_7c15)).to_be_bytes());
+            // Include 10-byte prefix collision pair.
+            if a == 22 || a == 23 {
+                ak[..10].fill(0x5a);
+                ak[31] = a as u8;
+            }
+            all_accts.push(ak);
+            for s in 0..30u64 {
+                let mut sk = [0u8; 64];
+                sk[..32].copy_from_slice(&ak);
+                sk[32..40].copy_from_slice(&(s.wrapping_mul(0xbf58_476d_1ce4_e5b9)).to_be_bytes());
+                all_slots.push(sk);
+            }
+        }
+
+        // Blocks 1..=20 -> base files (multiple base files & >16 pages).
+        for block in 1..=20u64 {
+            let mut accts = std::collections::BTreeMap::new();
+            let mut slots = std::collections::BTreeMap::new();
+            for (i, ak) in all_accts.iter().enumerate() {
+                if (i as u64 + block).is_multiple_of(3) {
+                    let val = if block == 12 && i.is_multiple_of(7) {
+                        Val::Deleted
+                    } else {
+                        let mut bal = [0u8; 32];
+                        bal[24..].copy_from_slice(&(block * 100 + i as u64).to_be_bytes());
+                        Val::Account {
+                            nonce: block,
+                            balance: bal,
+                            code_hash: codec::KECCAK_EMPTY,
+                        }
+                    };
+                    accts.insert(*ak, val);
+                }
+            }
+            for _ in 0..90 {
+                let sk = all_slots[r.below(all_slots.len() as u64) as usize];
+                let mut v = [0u8; 32];
+                v[24..].copy_from_slice(&r.next().to_be_bytes());
+                slots.insert(sk, v);
+            }
+            let accts: Vec<_> = accts.into_iter().collect();
+            let slots: Vec<_> = slots.into_iter().collect();
+            store.apply(block, &accts, &slots).unwrap();
+        }
+        store.flush().unwrap();
+        store.rewrite_base().unwrap();
+
+        // Blocks 21..=25 -> delta segment 1; 26..=30 -> delta segment 2.
+        for (start, end) in [(21u64, 25u64), (26, 30)] {
+            for block in start..=end {
+                let sk = all_slots[(block as usize * 13) % all_slots.len()];
+                let mut v = [0u8; 32];
+                v[31] = block as u8;
+                store.apply(block, &[], &[(sk, v)]).unwrap();
+            }
+            store.flush().unwrap();
+        }
+        drop(store);
+
+        // Reopen cold so PageCache is empty and >=4 uncached pages trigger PageReadPool!
+        let store = Store::open(&dir, opts).unwrap();
+        // Add frozen memtable (31..=33) and active memtable (34..=36).
+        for block in 31..=33u64 {
+            let sk = all_slots[(block as usize * 7) % all_slots.len()];
+            store.apply(block, &[], &[(sk, [block as u8; 32])]).unwrap();
+        }
+        assert!(store.inner.freeze());
+        for block in 34..=36u64 {
+            let sk = all_slots[(block as usize * 11) % all_slots.len()];
+            store.apply(block, &[], &[(sk, [block as u8; 32])]).unwrap();
+        }
+
+        // Build deliberately unsorted batch with duplicates, boundary keys, and misses.
+        let mut slot_queries: Vec<[u8; 64]> = vec![[0u8; 64], [0xffu8; 64]];
+        for idx in (0..all_slots.len()).step_by(5) {
+            slot_queries.push(all_slots[idx]);
+            if idx.is_multiple_of(15) {
+                slot_queries.push(all_slots[idx]); // duplicate
+                let mut absent = all_slots[idx];
+                absent[63] ^= 0x55;
+                slot_queries.push(absent);
+            }
+        }
+        slot_queries.reverse();
+        let slot_refs: Vec<&[u8]> = slot_queries.iter().map(|k| k.as_slice()).collect();
+
+        // Pass 0 exercises cold uncached parallel fetch; pass 1 exercises warm PageCache.
+        for _pass in 0..2 {
+            for h in [1u64, 10, 20, 23, 28, 32, 35, 100] {
+                let batched = store.get_many(true, &slot_refs, h).unwrap();
+                assert_eq!(batched.len(), slot_refs.len());
+                for (k, got) in slot_refs.iter().zip(batched) {
+                    let want = store.get(true, k, h).unwrap();
+                    assert_eq!(got, want, "slot mismatch at h={h}");
+                }
+            }
+        }
+
+        let mut acct_queries: Vec<[u8; 32]> = vec![[0u8; 32], [0xffu8; 32]];
+        acct_queries.extend_from_slice(&all_accts);
+        acct_queries.extend_from_slice(&all_accts[..6]); // duplicates
+        acct_queries.reverse();
+        let acct_refs: Vec<&[u8]> = acct_queries.iter().map(|k| k.as_slice()).collect();
+        for h in [1u64, 12, 20, 35] {
+            let batched = store.get_many(false, &acct_refs, h).unwrap();
+            for (k, got) in acct_refs.iter().zip(batched) {
+                let want = store.get(false, k, h).unwrap();
+                assert_eq!(got, want, "acct mismatch at h={h}");
+            }
+        }
+        assert!(store.get_many(true, &[], 10).unwrap().is_empty());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

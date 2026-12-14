@@ -381,10 +381,10 @@ where
             if account.code_hash.is_zero() || account.code_hash == KECCAK256_EMPTY {
                 return Ok(Bytes::new());
             }
-            let code = state.code_by_hash_ref(account.code_hash).map_err(|e| {
+            let code = state.raw_code_by_hash_ref(account.code_hash).map_err(|e| {
                 rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
             })?;
-            Ok(code.original_bytes().0.clone().into())
+            Ok(code)
         }
     }
     async fn debank_get_code_impl(
@@ -403,11 +403,11 @@ where
 
     fn debank_eth_erc20_handle<StateDB>(
         block_header: &Header,
-        state: EvmStorageWrapper<StateDB>,
+        state: StateDB,
         request: CallRequest,
     ) -> DebankSingleCallResult
     where
-        StateDB: leafage_evm_storage::StateDB,
+        StateDB: DatabaseRef,
     {
         if let Some(data) = request.input.input() {
             if data.len() < 4 {
@@ -438,11 +438,7 @@ where
                 h160_bytes.copy_from_slice(&data[16..36]);
                 let user_addr = Address::from(h160_bytes);
                 // get address's native balance
-                let res = Self::get_balance_from_state(
-                    state,
-                    user_addr,
-                )
-                .unwrap_or_default();
+                let res = Self::get_balance_from_state(state, user_addr).unwrap_or_default();
 
                 return DebankSingleCallResult {
                     code: 0,
@@ -519,7 +515,6 @@ where
 
     fn debank_single_call_from_state_impl_inner(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
@@ -538,11 +533,9 @@ where
         if let Some(txkind) = request.to {
             if let Some(address) = txkind.to() {
                 if *address == *utils::NATIVE_TOKEN_SENTINEL {
-                    let mut res = Self::debank_eth_erc20_handle(
-                        &block.header,
-                        self.inner.wrap_storage(state.clone()),
-                        request,
-                    );
+                    let mut res = db.with_raw_db(|raw_db| {
+                        Self::debank_eth_erc20_handle(&block.header, raw_db, request)
+                    });
                     res.time_cost = start.elapsed().as_secs_f64();
                     return Ok(res);
                 }
@@ -684,7 +677,7 @@ where
         // shared by every call in this multicall: overrides apply once,
         // and repeated keys across calls skip the layered-state walk.
         let mut block_env = block_env_from_block(&block);
-        let mut cache_db = CacheDB::new(self.inner.wrap_storage(state.clone()));
+        let mut cache_db = CacheDB::new(self.inner.wrap_storage(state));
         if let Some(overrides) = block_overrides {
             super::utils::apply_block_overrides(
                 overrides,
@@ -706,7 +699,6 @@ where
         if workers > 1 {
             let results = self.debank_multi_call_parallel(
                 &handle,
-                &state,
                 &block,
                 &block_env,
                 cache_db,
@@ -734,7 +726,7 @@ where
                     continue;
                 }
                 let res = self.debank_single_call_from_state_impl_inner(
-                    &state, &block, &block_env, &db, exec, request,
+                    &block, &block_env, &db, exec, request,
                 )?;
                 results.push(res);
             }
@@ -753,7 +745,6 @@ where
     #[allow(clippy::too_many_arguments)]
     fn multicall_worker_loop(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
@@ -776,7 +767,6 @@ where
                 continue;
             }
             let res = self.multicall_run_call_catching_panic(
-                state,
                 block,
                 block_env,
                 db,
@@ -803,7 +793,6 @@ where
     /// failure mask this call exactly as the serial loop does.
     fn multicall_run_call_catching_panic(
         &self,
-        state: &<C::DB as EvmStorageRead>::StateDB,
         block: &BlockInfo,
         block_env: &BlockEnv,
         db: &MulticallDb<C>,
@@ -811,9 +800,7 @@ where
         request: CallRequest,
     ) -> RpcResult<DebankSingleCallResult> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.debank_single_call_from_state_impl_inner(
-                state, block, block_env, db, exec, request,
-            )
+            self.debank_single_call_from_state_impl_inner(block, block_env, db, exec, request)
         })) {
             Ok(res) => res,
             Err(_) => {
@@ -846,7 +833,6 @@ where
     fn debank_multi_call_parallel(
         &self,
         handle: &tokio::runtime::Handle,
-        state: &<C::DB as EvmStorageRead>::StateDB,
         block: &Arc<BlockInfo>,
         block_env: &BlockEnv,
         base_db: CacheDB<EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>>,
@@ -877,7 +863,6 @@ where
             .map(|gate| {
                 let gate = gate.clone();
                 let this = self.clone();
-                let state = state.clone();
                 let block = block.clone();
                 let block_env = block_env.clone();
                 let db = utils::RequestCacheDB::new(base_db.clone());
@@ -894,7 +879,6 @@ where
                         return;
                     }
                     this.multicall_worker_loop(
-                        &state,
                         &block,
                         &block_env,
                         &db,
@@ -908,9 +892,8 @@ where
                 })
             })
             .collect();
-        let parent_db = utils::RequestCacheDB::new(base_db.clone());
+        let parent_db = utils::RequestCacheDB::new(base_db);
         self.multicall_worker_loop(
-            state,
             block.as_ref(),
             block_env,
             &parent_db,
@@ -971,19 +954,17 @@ where
                 Some(res) => res.clone(),
                 // Unreachable by the stop_after invariant above; serial
                 // catch-up keeps the scan total rather than trusting it.
-                None => {
-                    let db = utils::RequestCacheDB::new(base_db.clone());
-                    self.inner.with_call_executor(block_env, &db, |exec| {
+                None => self
+                    .inner
+                    .with_call_executor(block_env, &parent_db, |exec| {
                         self.multicall_run_call_catching_panic(
-                            state,
                             block,
                             block_env,
-                            &db,
+                            &parent_db,
                             exec,
                             requests[index].clone(),
                         )
-                    })
-                }
+                    }),
             };
             let res = res?;
             if fast_fail && res.code != 0 {
@@ -1433,9 +1414,7 @@ where
                 gas_per_pubdata_byte,
                 cancel_token,
             )
-            .map_err(|e| {
-                rpc_error_with_code(DebankErrorCode::EvmFailed as i32, e)
-            })?;
+            .map_err(|e| rpc_error_with_code(DebankErrorCode::EvmFailed as i32, e))?;
 
             return Ok(U256::from(gas));
         }

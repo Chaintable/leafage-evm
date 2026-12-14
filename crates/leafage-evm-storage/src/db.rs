@@ -97,7 +97,10 @@ static ANALYZED_CODE_CACHE: LazyLock<Option<AnalyzedCodeCache>> = LazyLock::new(
         info!(target = "storage", "analyzed bytecode cache disabled");
         return None;
     }
-    info!(target = "storage", "analyzed bytecode cache enabled: {}MB", mb);
+    info!(
+        target = "storage",
+        "analyzed bytecode cache enabled: {}MB", mb
+    );
     Some(byte_weighted_cache(
         mb.saturating_mul(1024 * 1024),
         TYPICAL_ANALYZED_CODE_BYTES,
@@ -105,12 +108,24 @@ static ANALYZED_CODE_CACHE: LazyLock<Option<AnalyzedCodeCache>> = LazyLock::new(
     ))
 });
 
+/// Remember an already-analyzed contract under `code_hash`.
+#[inline]
+pub(crate) fn cache_analyzed_code(code_hash: H256, bytecode: Bytecode) {
+    if let Some(cache) = ANALYZED_CODE_CACHE.as_ref() {
+        cache.insert(code_hash, bytecode);
+    }
+}
+
+/// Entries currently in the process-wide analyzed bytecode cache.
+#[inline]
+pub(crate) fn analyzed_code_cache_len() -> usize {
+    ANALYZED_CODE_CACHE.as_ref().map_or(0, |c| c.len())
+}
+
 /// Analyze `code` and remember the result under `code_hash`.
 fn analyze_and_cache(code_hash: H256, code: Bytes) -> Bytecode {
     let bytecode = Bytecode::new_raw(code.0.into());
-    if let Some(cache) = ANALYZED_CODE_CACHE.as_ref() {
-        cache.insert(code_hash, bytecode.clone());
-    }
+    cache_analyzed_code(code_hash, bytecode.clone());
     bytecode
 }
 
@@ -383,6 +398,36 @@ where
         Ok(out.into_iter().map(|b| b.unwrap_or_default()).collect())
     }
 
+    fn raw_code_by_hash(&self, code_hash: H256) -> Result<Bytes, Self::Error> {
+        if let Some(bytecode) = ANALYZED_CODE_CACHE.as_ref().and_then(|c| c.get(&code_hash)) {
+            return Ok(bytecode.original_bytes());
+        }
+        Ok(self.0.read_code(code_hash)?.unwrap_or_default())
+    }
+
+    fn raw_code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytes>, Self::Error> {
+        let cache = ANALYZED_CODE_CACHE.as_ref();
+        let mut out: Vec<Option<Bytes>> = code_hashes
+            .iter()
+            .map(|hash| cache.and_then(|c| c.get(hash)).map(|b| b.original_bytes()))
+            .collect();
+        let missing: Vec<H256> = code_hashes
+            .iter()
+            .zip(&out)
+            .filter(|(_, hit)| hit.is_none())
+            .map(|(hash, _)| *hash)
+            .collect();
+        if !missing.is_empty() {
+            let mut read = self.0.read_code_many(&missing)?.into_iter();
+            for slot in out.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(read.next().flatten().unwrap_or_default());
+                }
+            }
+        }
+        Ok(out.into_iter().map(|b| b.unwrap_or_default()).collect())
+    }
+
     fn storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Self::Error> {
         self.0.read_storage_many(keys)
     }
@@ -396,17 +441,15 @@ where
     }
 }
 
-impl<T> EvmStorageWrite for StateDBWrapper<T>
+impl<T> StateDBWrapper<T>
 where
     T: StateDBWrite + StateDBRead,
 {
-    type Error = StorageError;
-
-    fn update_block(
+    pub(crate) fn update_block_ref(
         &self,
         block_info: BlockInfo,
-        block_diff: BlockStorageDiff,
-    ) -> Result<(), Self::Error> {
+        block_diff: &BlockStorageDiff,
+    ) -> Result<(), StorageError> {
         let start = std::time::Instant::now();
         let mut batch = self.0.prepare_write_batch()?;
         let block_number = block_info.header.number;
@@ -428,7 +471,7 @@ where
             .write_block_hash(&mut batch, block_info.header.number, block_info.header.hash)?;
         let hash = block_info.header.hash;
         self.0.write_block_info(&mut batch, block_info)?;
-        for account in block_diff.deleted_accounts {
+        for &account in &block_diff.deleted_accounts {
             trace!(target: "state_diff",
                 "commit delete account: block {}, address {}", block_number, account);
             self.0
@@ -437,15 +480,19 @@ where
             // held, before this block's own writes so that those win.
             self.0.clear_storage(&mut batch, account, block_number)?;
         }
-        for account in block_diff.new_accounts {
+        for account in &block_diff.new_accounts {
             trace!(target: "state_diff",
                 "commit account: block {}, address {}, balance {}, nonce {}, code_hash {}",
                 block_number, account.address, account.balance, account.nonce, account.code_hash);
-            self.0
-                .write_account(&mut batch, account.address, block_number, Some(account))?;
+            self.0.write_account(
+                &mut batch,
+                account.address,
+                block_number,
+                Some(account.clone()),
+            )?;
         }
-        for account_diff in block_diff.storage_diffs {
-            for index_value_pair in account_diff.diffs {
+        for account_diff in &block_diff.storage_diffs {
+            for index_value_pair in &account_diff.diffs {
                 trace!(target: "state_diff",
                     "commit storage: block {}, address {}, index {}, value {}",
                     block_number, account_diff.address, index_value_pair.index, index_value_pair.value);
@@ -458,12 +505,12 @@ where
                 )?;
             }
         }
-        for new_code in block_diff.new_codes {
+        for new_code in &block_diff.new_codes {
             trace!(target: "state_diff",
                 "commit code: block {}, code_hash {}, len {}",
                 block_number, new_code.code_hash, new_code.code.len());
             self.0
-                .write_code(&mut batch, new_code.code_hash, new_code.code)?;
+                .write_code(&mut batch, new_code.code_hash, new_code.code.clone())?;
         }
         self.0.write_latest_block_hash(&mut batch, hash)?;
         self.0.commit(batch)?;
@@ -472,6 +519,29 @@ where
             .record(start.elapsed().as_secs_f64());
         STORAGE_METRICS.latest_commit_block.set(block_number as f64);
         Ok(())
+    }
+}
+
+impl<T> EvmStorageWrite for StateDBWrapper<T>
+where
+    T: StateDBWrite + StateDBRead,
+{
+    type Error = StorageError;
+
+    fn update_block(
+        &self,
+        block_info: BlockInfo,
+        block_diff: BlockStorageDiff,
+    ) -> Result<(), Self::Error> {
+        self.update_block_ref(block_info, &block_diff)
+    }
+
+    fn update_block_arc(
+        &self,
+        block_info: BlockInfo,
+        block_diff: Arc<BlockStorageDiff>,
+    ) -> Result<(), Self::Error> {
+        self.update_block_ref(block_info, &block_diff)
     }
 
     fn last_committed_block(&self) -> Result<Option<BlockInfo>, Self::Error> {
@@ -619,5 +689,43 @@ mod analyzed_code_cache_tests {
         let cache = byte_weighted_cache(3 * MIN_SHARD_BYTES, 8 << 10, Len);
         cache.insert(1, Bytes::from(vec![0u8; 5 << 20]));
         assert!(cache.get(&1).is_some());
+    }
+
+    #[test]
+    fn raw_code_reads_skip_analysis_cache_pollution_and_reuse_analyzed_hits() {
+        let (cold, warm, missing) = (hash(20), hash(21), hash(22));
+        let cold_code = Bytes::from(vec![0x60, 0x02, 0x56, 0x5b, 0x00]);
+        let warm_code = Bytes::from(vec![0x60, 0x42, 0x60, 0x00, 0x52, 0x00]);
+        let reader = CodeOnly {
+            codes: HashMap::from([(cold, cold_code.clone()), (warm, warm_code.clone())]),
+            ..Default::default()
+        };
+        let db = StateDBWrapper(reader);
+
+        // Cold raw reads do not insert into ANALYZED_CODE_CACHE: a repeat raw
+        // read hits the backend again rather than paying for jumpdest analysis.
+        assert_eq!(db.raw_code_by_hash(cold).unwrap(), cold_code);
+        assert_eq!(db.raw_code_by_hash(cold).unwrap(), cold_code);
+        assert_eq!(db.0.reads.load(Ordering::Relaxed), 2);
+        if let Some(cache) = ANALYZED_CODE_CACHE.as_ref() {
+            assert!(cache.get(&cold).is_none());
+        }
+
+        // Once EVM execution analyzes `warm`, raw reads serve original_bytes()
+        // straight from ANALYZED_CODE_CACHE with zero extra backend reads.
+        let analyzed = db.code_by_hash(warm).unwrap();
+        assert_eq!(analyzed.original_bytes(), warm_code);
+        let before = db.0.reads.load(Ordering::Relaxed);
+        assert_eq!(db.raw_code_by_hash(warm).unwrap(), warm_code);
+        let batch = db
+            .raw_code_by_hash_many(&[warm, cold, missing, warm])
+            .unwrap();
+        assert_eq!(
+            batch,
+            vec![warm_code.clone(), cold_code, Bytes::new(), warm_code]
+        );
+        // Only `cold` and `missing` hit the backend when the cache is enabled.
+        let expected_extra = if cache_enabled() { 2 } else { 5 };
+        assert_eq!(db.0.reads.load(Ordering::Relaxed), before + expected_extra);
     }
 }

@@ -22,9 +22,8 @@ use tokio_util::sync::CancellationToken;
 /// The pseudo token address debank clients use to query the chain's
 /// native token through ERC20-shaped calls. Parsed once instead of per
 /// request on the multicall hot path.
-pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> = LazyLock::new(|| {
-    Address::from_str("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap()
-});
+pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> =
+    LazyLock::new(|| Address::from_str("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap());
 
 /// Adapter exposing revm's caching `Database` methods (`&mut self`)
 /// through `DatabaseRef`, so repeated reads inside one RPC request —
@@ -38,6 +37,13 @@ pub(crate) struct RequestCacheDB<DB: DatabaseRef>(RefCell<CacheDB<DB>>);
 impl<DB: DatabaseRef> RequestCacheDB<DB> {
     pub(crate) fn new(db: CacheDB<DB>) -> Self {
         Self(RefCell::new(db))
+    }
+
+    /// Borrow the underlying database bypassing any request-scoped cache or
+    /// state overrides.
+    #[inline]
+    pub(crate) fn with_raw_db<R>(&self, f: impl FnOnce(&DB) -> R) -> R {
+        f(&self.0.borrow().db)
     }
 }
 
@@ -66,7 +72,6 @@ impl<DB: DatabaseRef> DatabaseRef for RequestCacheDB<DB> {
         self.0.borrow_mut().block_hash(number)
     }
 }
-
 
 /// Applies the given block overrides to the [`CacheDB`] and [`BlockEnv`].
 ///
@@ -466,13 +471,19 @@ mod tests {
 
         // Values pass through unchanged...
         assert_eq!(db.basic_ref(addr).unwrap().unwrap().nonce, 7);
-        assert_eq!(db.storage_ref(addr, U256::from(5u64)).unwrap(), U256::from(42u64));
+        assert_eq!(
+            db.storage_ref(addr, U256::from(5u64)).unwrap(),
+            U256::from(42u64)
+        );
         let after_first = counting.reads.load(atomic::Ordering::SeqCst);
 
         // ...and repeats are served from the request-local cache.
         for _ in 0..10 {
             assert_eq!(db.basic_ref(addr).unwrap().unwrap().nonce, 7);
-            assert_eq!(db.storage_ref(addr, U256::from(5u64)).unwrap(), U256::from(42u64));
+            assert_eq!(
+                db.storage_ref(addr, U256::from(5u64)).unwrap(),
+                U256::from(42u64)
+            );
         }
         assert_eq!(counting.reads.load(atomic::Ordering::SeqCst), after_first);
     }
@@ -511,14 +522,16 @@ mod tests {
             }),
         )
         .await;
-        assert!(res.is_err(), "task must still be running when the timeout fires");
+        assert!(
+            res.is_err(),
+            "task must still be running when the timeout fires"
+        );
 
-        let cancelled = tokio::task::spawn_blocking(move || {
-            done_rx.recv_timeout(Duration::from_secs(5))
-        })
-        .await
-        .unwrap()
-        .expect("blocking task did not finish");
+        let cancelled =
+            tokio::task::spawn_blocking(move || done_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .expect("blocking task did not finish");
         assert!(cancelled, "blocking task must observe cancellation");
         assert!(iterations.load(atomic::Ordering::SeqCst) < MAX_ITERATIONS);
     }

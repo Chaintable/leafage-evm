@@ -1,7 +1,7 @@
 use alloy::primitives::{keccak256, B256};
 use auto_impl::auto_impl;
 use leafage_evm_types::{
-    AccountInfo, Address, BlockId, BlockInfo, BlockStorageDiff, Bytecode, H256, U256,
+    AccountInfo, Address, BlockId, BlockInfo, BlockStorageDiff, Bytecode, Bytes, H256, U256,
 };
 use revm::database_interface::DBErrorMarker;
 use revm::DatabaseRef;
@@ -38,6 +38,22 @@ pub trait StateDB {
             .iter()
             .map(|hash| self.code_by_hash(*hash))
             .collect()
+    }
+
+    /// Raw contract code bytes without EVM jumpdest analysis, for RPC queries
+    /// (`eth_getCode`, `getAddressCode`, `blockx_stateReadBatch`) that only
+    /// return raw bytecode.
+    fn raw_code_by_hash(&self, code_hash: H256) -> Result<Bytes, Self::Error> {
+        Ok(self.code_by_hash(code_hash)?.original_bytes())
+    }
+
+    /// Batched [`StateDB::raw_code_by_hash`]: one result per input, same order.
+    fn raw_code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytes>, Self::Error> {
+        Ok(self
+            .code_by_hash_many(code_hashes)?
+            .into_iter()
+            .map(|code| code.original_bytes())
+            .collect())
     }
 
     /// Batched [`StateDB::storage`] over `(address, index)` pairs: one
@@ -221,20 +237,23 @@ impl<T: StateDB> DatabaseRef for EvmStorageWrapper<T> {
         }
         if self.zksync {
             let balance_slot = get_era_balance_key(address);
-            let balance = self
-                .db
-                .storage(hash_address(&ERA_BASE_TOKEN_ADDRESS), keccak256(balance_slot.as_slice()))?;
+            let balance = self.db.storage(
+                hash_address(&ERA_BASE_TOKEN_ADDRESS),
+                keccak256(balance_slot.as_slice()),
+            )?;
 
             let nonce_slot = get_era_nonce_key(address);
-            let raw_nonce = self
-                .db
-                .storage(hash_address(&ERA_NONCE_HOLDER_ADDRESS), keccak256(nonce_slot.as_slice()))?;
+            let raw_nonce = self.db.storage(
+                hash_address(&ERA_NONCE_HOLDER_ADDRESS),
+                keccak256(nonce_slot.as_slice()),
+            )?;
             let nonce = (raw_nonce & U256::from(u128::MAX)).to::<u64>();
 
             let code_slot = get_era_code_key(address);
-            let code_hash_val = self
-                .db
-                .storage(hash_address(&ERA_ACCOUNT_CODE_ADDRESS), keccak256(code_slot.as_slice()))?;
+            let code_hash_val = self.db.storage(
+                hash_address(&ERA_ACCOUNT_CODE_ADDRESS),
+                keccak256(code_slot.as_slice()),
+            )?;
             let code_hash = B256::from(code_hash_val.to_be_bytes());
 
             let mut code = None;
@@ -312,18 +331,32 @@ impl<T: StateDB> EvmStorageWrapper<T> {
 
     /// Batched [`DatabaseRef::storage_ref`] over `(address, index)`
     /// pairs: one result per input, same order. Applies the same
-    /// address keccak and normalize-state-key rules as the scalar path.
+    /// address keccak and normalize-state-key rules as the scalar path,
+    /// reusing recent address hashes across multi-slot and interleaved
+    /// multi-contract batches.
     pub fn storage_many_ref(&self, keys: &[(Address, U256)]) -> Result<Vec<U256>, T::Error> {
+        let mut ring = [(Address::ZERO, B256::ZERO); 4];
+        let mut ring_len = 0usize;
+        let mut ring_pos = 0usize;
         let hashed: Vec<(H256, H256)> = keys
             .iter()
             .map(|(address, index)| {
-                let address = keccak256(address.as_slice());
+                let addr_hash = ring[..ring_len]
+                    .iter()
+                    .find_map(|(cached, hash)| (*cached == *address).then_some(*hash))
+                    .unwrap_or_else(|| {
+                        let hash = keccak256(address.as_slice());
+                        ring[ring_pos] = (*address, hash);
+                        ring_pos = (ring_pos + 1) & 3;
+                        ring_len = (ring_len + 1).min(4);
+                        hash
+                    });
                 let index = keccak256::<[u8; 32]>(if self.normalize_state_key {
                     to_normalize_state_key(*index)
                 } else {
                     index.to_be_bytes()
                 });
-                (address, index)
+                (addr_hash, index)
             })
             .collect();
         self.db.storage_many(&hashed)
@@ -333,6 +366,16 @@ impl<T: StateDB> EvmStorageWrapper<T> {
     /// same order.
     pub fn code_by_hash_many_ref(&self, code_hashes: &[H256]) -> Result<Vec<Bytecode>, T::Error> {
         self.db.code_by_hash_many(code_hashes)
+    }
+
+    /// Raw contract code bytes by code hash without jumpdest analysis.
+    pub fn raw_code_by_hash_ref(&self, code_hash: H256) -> Result<Bytes, T::Error> {
+        self.db.raw_code_by_hash(code_hash)
+    }
+
+    /// Batched [`Self::raw_code_by_hash_ref`]: one result per input, same order.
+    pub fn raw_code_by_hash_many_ref(&self, code_hashes: &[H256]) -> Result<Vec<Bytes>, T::Error> {
+        self.db.raw_code_by_hash_many(code_hashes)
     }
 
     /// Whether eager batched prefetch is recommended: the backend must
@@ -410,6 +453,19 @@ pub trait EvmStorageWrite {
         block_info: BlockInfo,
         block_diff: BlockStorageDiff,
     ) -> Result<(), Self::Error>;
+
+    /// Apply a block whose diff is already behind an [`Arc`], avoiding a deep
+    /// clone when committing a shared diff layer to the underlying store.
+    fn update_block_arc(
+        &self,
+        block_info: BlockInfo,
+        block_diff: Arc<BlockStorageDiff>,
+    ) -> Result<(), Self::Error> {
+        match Arc::try_unwrap(block_diff) {
+            Ok(diff) => self.update_block(block_info, diff),
+            Err(diff) => self.update_block(block_info, (*diff).clone()),
+        }
+    }
 
     fn last_committed_block(&self) -> Result<Option<BlockInfo>, Self::Error>;
 
@@ -534,7 +590,10 @@ mod tests {
         assert_eq!(keys.len(), 3);
         // Balance checked at ERA_BASE_TOKEN_ADDRESS (0x800a)
         assert_eq!(keys[0].0, keccak256(ERA_BASE_TOKEN_ADDRESS.as_slice()));
-        assert_eq!(keys[0].1, keccak256(get_era_balance_key(address).as_slice()));
+        assert_eq!(
+            keys[0].1,
+            keccak256(get_era_balance_key(address).as_slice())
+        );
         // Nonce checked at ERA_NONCE_HOLDER_ADDRESS (0x8003)
         assert_eq!(keys[1].0, keccak256(ERA_NONCE_HOLDER_ADDRESS.as_slice()));
         assert_eq!(keys[1].1, keccak256(get_era_nonce_key(address).as_slice()));
@@ -562,5 +621,36 @@ mod tests {
             H256::from_str("0xb43127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103")
                 .unwrap();
         assert_eq!(to_normalize_state_key(key.into()), key2);
+    }
+
+    #[test]
+    fn batched_storage_ring_cache_matches_scalar_on_interleaved_addresses() {
+        for normalize in [false, true] {
+            let wrapper = EvmStorageWrapper {
+                db: RecordingDB::default(),
+                ovm_address: None,
+                normalize_state_key: normalize,
+                zksync: false,
+            };
+            // Interleave 7 distinct contracts (> 4-entry ring capacity) plus
+            // consecutive runs and exact duplicates.
+            let mut pairs = Vec::new();
+            for round in 0..3u64 {
+                for addr_id in [0u8, 1, 2, 0, 1, 3, 4, 5, 6, 2, 6] {
+                    let addr = Address::repeat_byte(0x20 + addr_id);
+                    let slot = (U256::from(0x80u64 | round) << 248usize) | U256::from(addr_id);
+                    pairs.push((addr, slot));
+                }
+            }
+            for &(addr, slot) in &pairs {
+                let _ = wrapper.storage_ref(addr, slot).unwrap();
+            }
+            let scalar_keys = wrapper.db.storage_keys.borrow().clone();
+            wrapper.db.storage_keys.borrow_mut().clear();
+
+            let _ = wrapper.storage_many_ref(&pairs).unwrap();
+            let batched_keys = wrapper.db.storage_keys.borrow().clone();
+            assert_eq!(batched_keys, scalar_keys, "normalize={normalize}");
+        }
     }
 }

@@ -495,6 +495,23 @@ fn v4_reads_give_the_state_cache_whole_spans() {
         (U256::from(3), Some(61))
     );
     assert_eq!(cached(60), Some((37, 60, true, U256::from(2))));
+
+    // Batched reads learn whole spans for missed keys too.
+    let (a2, s2) = (addrs()[3], slot(3, 2));
+    let key2 = {
+        let mut k = [0u8; 64];
+        k[..32].copy_from_slice(a2.as_slice());
+        k[32..].copy_from_slice(s2.as_slice());
+        k
+    };
+    let got_batch = at(&db, 20)
+        .read_storage_many(&[(a, s), (a2, s2), (a2, s2)])
+        .unwrap();
+    assert_eq!(got_batch, vec![U256::from(1), U256::ZERO, U256::ZERO]);
+    assert!(
+        matches!(cache.storage.lookup(&key2, 60), Lookup::Hit(sp) if !sp.found && sp.lo == 0 && sp.hi >= 60)
+    );
+
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

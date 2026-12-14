@@ -215,12 +215,12 @@ where
                 }
             }
         }
-        let code_hash_results = match state.code_by_hash_many_ref(&code_hashes) {
+        let code_hash_results = match state.raw_code_by_hash_many_ref(&code_hashes) {
             Ok(values) => values.into_iter().map(Ok).collect::<Vec<_>>(),
             Err(_) => code_hashes
                 .iter()
                 .map(|hash| {
-                    state.code_by_hash_ref(*hash).map_err(|e| ItemError {
+                    state.raw_code_by_hash_ref(*hash).map_err(|e| ItemError {
                         code: DebankErrorCode::DataBaseFailed as i32,
                         message: e.to_string(),
                     })
@@ -251,7 +251,7 @@ where
                     return Ok(Bytes::new());
                 }
                 match &code_hash_results[code_hash_slots[&account.code_hash]] {
-                    Ok(code) => Ok(code.original_bytes().0.clone().into()),
+                    Ok(code) => Ok(code.clone()),
                     Err(err) => Err(err.clone()),
                 }
             })

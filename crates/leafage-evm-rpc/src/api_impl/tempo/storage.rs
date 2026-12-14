@@ -7,7 +7,9 @@
 //! zero, as for any storage slot. Other reads pass through unchanged.
 use leafage_evm_chains::tempo::commitment;
 use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
-use leafage_evm_types::{AccountInfo, BlockId, BlockInfo, BlockStorageDiff, Bytecode, H256, U256};
+use leafage_evm_types::{
+    AccountInfo, BlockId, BlockInfo, BlockStorageDiff, Bytecode, Bytes, H256, U256,
+};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -68,6 +70,14 @@ impl<S: StateDB> StateDB for TempoStateDB<S> {
 
     fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytecode>, Self::Error> {
         self.0.code_by_hash_many(code_hashes)
+    }
+
+    fn raw_code_by_hash(&self, code_hash: H256) -> Result<Bytes, Self::Error> {
+        self.0.raw_code_by_hash(code_hash)
+    }
+
+    fn raw_code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytes>, Self::Error> {
+        self.0.raw_code_by_hash_many(code_hashes)
     }
 
     fn storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Self::Error> {

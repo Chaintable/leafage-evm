@@ -260,9 +260,56 @@ impl UdtReader {
         if keys.len() < MIN_MULTIGET_KEYS {
             return keys.iter().map(|key| self.get(db, col, key)).collect();
         }
+        const STACK_N: usize = 64;
         let cf = db.cf_handle(col.to_str()).unwrap();
+        let cf_ptr = cf.inner() as *const ffi::rocksdb_column_family_handle_t;
         let n = keys.len();
-        let cfs = vec![cf.inner() as *const ffi::rocksdb_column_family_handle_t; n];
+        if n <= STACK_N {
+            let cfs = [cf_ptr; STACK_N];
+            let mut pointers = [std::ptr::null::<c_char>(); STACK_N];
+            let mut lengths = [0usize; STACK_N];
+            for (i, key) in keys.iter().enumerate() {
+                pointers[i] = key.as_ptr().cast::<c_char>();
+                lengths[i] = key.len();
+            }
+            let mut values = [std::ptr::null_mut(); STACK_N];
+            let mut sizes = [0usize; STACK_N];
+            let mut timestamps = [std::ptr::null_mut(); STACK_N];
+            let mut timestamp_sizes = [0usize; STACK_N];
+            let mut errors = [std::ptr::null_mut(); STACK_N];
+            // SAFETY: all arrays have at least n entries; options and keys outlive the call.
+            unsafe {
+                ffi::rocksdb_multi_get_cf_with_ts(
+                    db.as_raw_ptr(),
+                    self.ro,
+                    cfs.as_ptr(),
+                    n,
+                    pointers.as_ptr(),
+                    lengths.as_ptr(),
+                    values.as_mut_ptr(),
+                    sizes.as_mut_ptr(),
+                    timestamps.as_mut_ptr(),
+                    timestamp_sizes.as_mut_ptr(),
+                    errors.as_mut_ptr(),
+                );
+            }
+            let mut owned = Vec::with_capacity(n);
+            for i in 0..n {
+                owned.push(unsafe {
+                    Found::take(
+                        values[i],
+                        sizes[i],
+                        timestamps[i],
+                        timestamp_sizes[i],
+                        errors[i],
+                    )
+                });
+            }
+            count_gets(col, &owned);
+            return owned.into_iter().collect();
+        }
+
+        let cfs = vec![cf_ptr; n];
         let pointers: Vec<_> = keys
             .iter()
             .map(|key| key.as_ptr().cast::<c_char>())
@@ -1616,7 +1663,11 @@ mod tests {
                 // No version above the target is left anywhere.
                 let all = UdtReader::new(u64::MAX);
                 for a in addrs() {
-                    let account = all.get(db.db.get(), StorageTypeColumn::AddressToAccount, a.as_slice());
+                    let account = all.get(
+                        db.db.get(),
+                        StorageTypeColumn::AddressToAccount,
+                        a.as_slice(),
+                    );
                     assert!(account.unwrap().is_none_or(|f| f.block <= target));
                     for s in slots() {
                         let mut key = [0u8; 64];
