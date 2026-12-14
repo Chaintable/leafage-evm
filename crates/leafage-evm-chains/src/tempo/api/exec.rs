@@ -288,8 +288,9 @@ impl TempoHandler {
     /// 2. AA calls structure validation (non-empty, CREATE rules)
     fn validate_env(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerResult<()> {
         // Tempo: value transfer is not allowed (all accounts have zero native balance).
-        // Ported from writer: handler.rs:1243
-        if !tx.value().is_zero() {
+        // Ported from writer: handler.rs:1243. An AA transaction checks the value of
+        // each call instead (`calculate_aa_batch_intrinsic_gas`; writer: handler.rs:1447).
+        if !tx.is_aa() && !tx.value().is_zero() {
             return Err(custom("value transfer not allowed on Tempo"));
         }
 
@@ -508,7 +509,14 @@ impl TempoHandler {
         }
         caller.warm();
         caller.touch();
-        if !uses_2d_nonce && tx.kind().is_call() {
+        // An AA transaction decides by its first call, not the envelope
+        // (writer: handler.rs:1166 `apply_nonce`).
+        let first_kind = tx
+            .tempo_fields
+            .as_ref()
+            .and_then(|fields| fields.aa_calls.first())
+            .map_or(tx.kind(), |call| call.to);
+        if !uses_2d_nonce && first_kind.is_call() {
             caller.bump_nonce();
         }
         Ok(())
@@ -665,7 +673,11 @@ fn validate_tx_env(evm: &TempoEvm<'_>, tx: &TempoTxEnv, nonce: u64) -> HandlerRe
         }
     }
     ethereum::validate_block_gas_limit(version, tx.gas_limit(), evm.block().gas_limit)?;
-    ethereum::validate_create_initcode(version, tx.kind(), tx.input())?;
+    // An AA transaction checks the initcode of each CREATE call instead
+    // (`validate_aa_initial_tx_gas`; writer: handler.rs:1481).
+    if !is_custom {
+        ethereum::validate_create_initcode(version, tx.kind(), tx.input())?;
+    }
     ethereum::validate_nonce_not_overflow(nonce)
 }
 
@@ -4595,6 +4607,112 @@ mod tests {
         let result = evm.transact_detached(regular_2d_nonce_tx(TxKind::Create)).unwrap();
         assert!(result.result.is_success(), "{:?}", result.result);
         assert_eq!(loaded_account(&result.pending_state, caller).nonce, 1);
+    }
+
+    /// A protocol-nonce AA transaction whose envelope kind differs from its calls,
+    /// as RPC builds it: no top-level `to` gives a Create envelope, and a
+    /// top-level `to` is appended as the last call.
+    fn protocol_nonce_aa_tx(
+        envelope: alloy::primitives::TxKind,
+        envelope_input: alloy::primitives::Bytes,
+        calls: Vec<alloy::primitives::TxKind>,
+    ) -> TempoTxEnv {
+        use crate::tempo::tx::{TempoCall, TempoTxFields};
+        use alloy::primitives::Bytes;
+
+        TempoTxEnv {
+            tempo_fields: Some(TempoTxFields {
+                aa_calls: calls
+                    .into_iter()
+                    .map(|to| TempoCall {
+                        to,
+                        value: U256::ZERO,
+                        input: Bytes::new(),
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..TestTxEnv {
+                caller: Address::with_last_byte(0xa1),
+                kind: envelope,
+                data: envelope_input,
+                gas_limit: 10_000_000,
+                nonce: 0,
+                chain_id: Some(4217),
+                ..Default::default()
+            }
+            .into()
+        }
+    }
+
+    #[test]
+    fn protocol_nonce_aa_first_call_increments_nonce_without_top_level_to() {
+        use alloy::primitives::{Bytes, TxKind};
+
+        let caller = Address::with_last_byte(0xa1);
+        let mut evm = make_cached_evm_with_spec(TempoHardfork::T11);
+        let tx = protocol_nonce_aa_tx(
+            TxKind::Create,
+            Bytes::new(),
+            vec![TxKind::Call(Address::with_last_byte(0xa2))],
+        );
+        let result = evm.transact_detached(tx).unwrap();
+        assert!(result.result.is_success(), "{:?}", result.result);
+        assert_eq!(loaded_account(&result.pending_state, caller).nonce, 1);
+    }
+
+    #[test]
+    fn protocol_nonce_aa_first_create_uses_current_nonce_with_top_level_to() {
+        use alloy::primitives::{Bytes, TxKind};
+
+        let caller = Address::with_last_byte(0xa1);
+        let target = Address::with_last_byte(0xa2);
+        let mut evm = make_cached_evm_with_spec(TempoHardfork::T11);
+        let tx = protocol_nonce_aa_tx(
+            TxKind::Call(target),
+            Bytes::new(),
+            vec![TxKind::Create, TxKind::Call(target)],
+        );
+        let result = evm.transact_detached(tx).unwrap();
+        assert!(result.result.is_success(), "{:?}", result.result);
+        assert_eq!(loaded_account(&result.pending_state, caller).nonce, 1);
+        // Writer deploys at create(caller, 0); a contract starts at nonce 1.
+        assert_eq!(
+            loaded_account(&result.pending_state, caller.create(0)).nonce,
+            1
+        );
+        assert!(result
+            .pending_state
+            .account_changes_for(&caller.create(1))
+            .is_none());
+    }
+
+    #[test]
+    fn aa_initcode_limit_applies_to_calls_not_envelope() {
+        use alloy::primitives::{Bytes, TxKind};
+
+        let mut evm = make_cached_evm_with_spec(TempoHardfork::T11);
+        let oversized = Bytes::from(vec![0u8; evm.version().max_initcode_size + 1]);
+        let tx = protocol_nonce_aa_tx(
+            TxKind::Create,
+            oversized,
+            vec![TxKind::Call(Address::with_last_byte(0xa2))],
+        );
+        TempoHandler::validate_env(&mut evm.evm, &tx).unwrap();
+    }
+
+    #[test]
+    fn aa_value_check_applies_to_calls_not_envelope() {
+        use alloy::primitives::{Bytes, TxKind};
+
+        let mut evm = make_cached_evm_with_spec(TempoHardfork::T11);
+        let mut tx = protocol_nonce_aa_tx(
+            TxKind::Create,
+            Bytes::new(),
+            vec![TxKind::Call(Address::with_last_byte(0xa2))],
+        );
+        tx.base_mut().value = U256::ONE;
+        TempoHandler::validate_env(&mut evm.evm, &tx).unwrap();
     }
 
     #[test]
