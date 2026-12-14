@@ -2,7 +2,7 @@
 
 本文列出 evm2 入口（`crates/leafage-evm-rpc/src/api_impl/evm2/`）和 revm 入口返回结果的差异，以及两个入口共有的 bug。范围是 evm2 的公共代码：引擎和 inspector、RPC 入口、配置转换、请求转交易。各链特有的差异随该链的迁移单独列出。
 
-下面的差异都已接受，大多来自 evm2 1.0.0 和 evm2-inspectors，行为与当前的 geth、reth 一致。共同 bug 在 main 上也存在，各自单独提 PR 修复，不在迁移中修。
+下面的差异都已接受，大多来自 evm2 1.0.0 和 evm2-inspectors，行为与当前的 geth、reth 一致。共同 bug 在 main 上也存在，各自单独提 PR 修复，不在迁移中修；只在 evm2 入口修复的，移到“revm 才有、evm2 没有的 bug”。
 
 ## 已接受的差异
 
@@ -10,7 +10,9 @@
 
 | 差异 | 影响范围 |
 |---|---|
-| **余额补足。** 关闭余额检查、开启扣费时，evm2 先把调用方余额补到 `gas_limit * maxFeePerGas + value`，再按实际单价扣费；revm 只按实际单价扣，至少保留 `value`。只要 `maxFeePerGas` 高于实际单价，且余额低于 `gas_limit * maxFeePerGas + value` 就会触发，即使余额够付实际费用也一样。省略 `gas` 时默认取 RPC gas 上限（1 亿），很容易满足。 | 依赖 `msg.sender.balance` 的合约可能在 revm 回滚、在 evm2 成功；`simulateTransactions` 会把余额差带到同一批的后续交易。没有费价的请求、付得起最高费用的调用方，两边余额相同。 |
+| **按 reth 的 eth_call 处理费用（evm2 公共代码）。** 有效单价按 reth 计算：`maxPriorityFeePerGas` 缺省为 0，单价取 `min(maxFeePerGas, baseFee + tip)`；revm 只传 `maxFeePerGas` 时按 `maxFeePerGas` 计价。`maxFeePerGas` 非零但低于 base fee、或 tip 高于 `maxFeePerGas` 时，evm2 返回 -39004（文字同 evm2 `HandlerError`，如 `fee cap less than base fee: ...`），revm 照常执行。 | 所有 evm2 链的 EIP-1559 请求。只差 `GASPRICE`、扣费和错误。 |
+| **主网的余额、`BASEFEE` 和默认 gas。** 关闭余额检查时，evm2 把调用方付不起的 gas 费临时借给它，执行后收回，所以只扣 `gas_used * 有效单价`，余额不够时扣到 0；revm 只扣到 0，却按足额预扣退款，余额可能比执行前还多。单价为 0 的请求在 evm2 读到 `BASEFEE` 为 0（同 reth），revm 读到区块的 base fee。省略 `gas` 且单价非零时，evm2 的 gas 上限还受 `(余额 - value) / 单价` 和区块 gas limit 限制，付不起 21000 gas 就返回 `Invalid gas limit`；revm 只取 RPC gas 上限。余额补到 `value` 的行为两边相同。 | 主网 evm2 入口。`simulateTransactions` 会把余额差带到同一批的后续交易。 |
+| **主网按区块选分叉。** 不传 `--spec-id` 时，主网和 Sepolia 按区块的高度和时间戳选分叉规则；revm 固定用启动配置（默认 Osaka）。传了 `--spec-id` 两边都固定用它。 | 历史区块上的操作码、预编译、gas 规则。 |
 | **没有 `to` 的 blob 或 7702 请求。** 带 blob 字段或 `authorizationList`、没有 `to` 的请求返回 -32602（`blob transaction is a create transaction` / `EIP-7702 authorization list has invalid fields`，文字同 reth）；revm 43 按合约创建执行。这两种交易都不能创建合约。 | 所有执行接口。批量接口（contractMultiCall、simulateTransactions、pre_traceMany、eth_multiCall）里只要有一项命中，整批只返回这个错误，和其他请求参数错误的处理相同。 |
 | **无效交易的错误文字。** 交易校验失败时错误码与 revm 相同，文字用 evm2 `HandlerError` 的（如 `invalid chain id: expected 1, got 2`，revm 为 `invalid chain ID`）；estimateGas 的 `Invalid transaction: ..` 也打印 evm2 的变体（如 `InvalidChainId { expected: 1, got: 2 }`）。`Insufficient funds`、`Invalid nonce`、`Invalid gas limit`、`Caller gas limit more than block` 这几个固定文字不变。 | 只差错误文字，错误码相同。 |
 | **校验顺序。** 多项校验同时失败时，先报的错误可能不同。例：空授权列表加错误的 chain id，evm2 报空列表，revm 报 chain id。 | 只差错误。 |
@@ -45,14 +47,14 @@
 | state override 覆盖已有合约的 `code` 时保留旧 code hash。同一请求里 code hash 相同的账户（克隆、代理、交易对）都会执行覆盖后的代码，`EXTCODEHASH` 返回旧哈希。 | 按新代码重算哈希，只影响被覆盖的账户。 |
 | 关闭余额检查时，`gasPrice` 截到 `u128::MAX` 会让 `gas_limit * price` 溢出而 panic（"task panicked"）。 | 用 `U256` 计算，返回调用结果。 |
 | 存储里以 `0xEF01` 开头、但不是合法 7702 委托的代码，读取时 panic（`RevmState::code` 用 `Bytecode::new_raw`）。只有没有 EIP-3541 的链或区块能部署这种代码。updater 上 panic 后停止更新，进程继续按旧高度服务。 | `Bytecode::from_stored` 按 legacy 代码读取。 |
+| **主网 blob base fee 固定用 Cancun 参数**（`block_env_from_block`）。BPO 分叉之后严重偏高：真实 blob 交易报 "blob gas price ... is greater than max fee per blob gas"，包含它的批量请求整批失败，`BLOBBASEFEE` 取值错误。 | 主网和 Sepolia 按区块时间戳取对应分叉的 `BlobParams`；其他链仍用 Cancun 参数。 |
+| **contractMultiCall 的 `0xeeee` `balanceOf` 不看本请求的 state override**（`debank.rs` 的 `wrap_storage(state.clone())`）。`{ALICE: {balance: 0}}` 时返回链上余额，而同一请求里的合约读到 0。 | 从本请求的执行数据库读余额。 |
+| **已删除账户的旧存储能通过 `code` 覆盖读出来。** 非归档状态库在账户删除后保留存储行（`clear_storage` 是空实现）。Cancun 前自毁过的账户只覆盖 `code` 时，会读到旧的存储值，geth 读到 0。 | 给存储里不存在的账户覆盖 `code` 时，把它的存储当作空。 |
 
 ## 共同 bug（main 上也有，在其他 PR 中修复）
 
-evm2 入口从 revm 入口原样复制了这些代码，修复时两个入口一起改。
+evm2 入口从 revm 入口原样复制了这段代码，修复时两个入口一起改。
 
 | bug | 位置 | 修复方向 |
 |---|---|---|
-| **主网 blob base fee 固定用 Cancun 参数。** blob base fee 一律按 `BlobParams::cancun()` 计算，BPO 分叉之后严重偏高。真实 blob 交易报 "blob gas price ... is greater than max fee per blob gas"，包含它的批量请求整批失败，`BLOBBASEFEE` 取值错误。 | `block_env_from_block`、`block_env_from_block_evm2`（`crates/leafage-evm-types/src/storage.rs`） | 按区块时间戳取对应分叉的 `BlobParams`（`eth_mainnet_blob_params_at`），由 RPC 层传入。 |
-| **contractMultiCall 的 `0xeeee` `balanceOf` 不看本请求的 state override。** 它读存储里的状态，所以 `{ALICE: {balance: 0}}` 时返回链上余额，而同一请求里的合约读到 0。 | `debank.rs`、`evm2/debank.rs`（`wrap_storage(state.clone())`），串行和并行路径 | 从本请求的执行数据库读余额。 |
 | **zkSync estimateGas 在区块号覆盖超过 `u64` 时 panic。** 客户端收到 -32603 "estimate failed"，而不是参数错误。 | `debank.rs`、`evm2/debank.rs`（`block_env.number.to()`）；zkSync 尚未迁到 evm2 | 返回参数错误。 |
-| **已删除账户的旧存储能通过 `code` 覆盖读出来。** 非归档状态库在账户删除后保留存储行（`clear_storage` 是空实现）。Cancun 前自毁过的账户只覆盖 `code` 时，会读到旧的存储值，geth 读到 0。（同时覆盖 `code` 和 `stateDiff` 时两个入口都读到 0。） | `crates/leafage-evm-storage/src/db.rs` 的 `clear_storage` | 删除账户时清掉存储，或把只覆盖 `code` 的已删除账户当作新建。 |
