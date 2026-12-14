@@ -1,4 +1,6 @@
-//! Ethereum mainnet replay for `trace_debankBlock` and `pipeline-export`.
+//! Archive replay for Ethereum ([`EthPipeline`]) and Apertum
+//! ([`ApertumPipeline`]), used by `trace_debankBlock` and `pipeline-export`
+//! (see [`crate::pipeline::rpc`]).
 
 mod apertum_precompiles;
 mod apertum_replay;
