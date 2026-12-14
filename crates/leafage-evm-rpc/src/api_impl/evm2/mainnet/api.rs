@@ -18,9 +18,7 @@ use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
 use evm2::evm::{DynDatabase, SystemTx};
 use evm2::precompile::PrecompileProvider;
 use evm2::registry::{HandlerError, HandlerResult, TxRegistry};
-use evm2::{
-    AccountInfo, BaseEvmTypes, EvmFeatures, EvmTypes, Precompiles, SpecId, TxResult, Version,
-};
+use evm2::{BaseEvmTypes, EvmFeatures, EvmTypes, Precompiles, SpecId, TxResult, Version};
 use evm2_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::eth::mainnet::{
@@ -130,9 +128,6 @@ impl<DB> MainnetApiImpl<DB> {
 struct FeeLoan {
     caller: Address,
     amount: U256,
-    /// The caller's overlay entry before the loan, restored when the
-    /// transaction's state is discarded.
-    cached: Option<Option<AccountInfo>>,
 }
 
 impl FeeLoan {
@@ -156,29 +151,16 @@ impl FeeLoan {
         if amount.is_zero() {
             return Ok(None);
         }
-        let overlay = evm.overlay_db_mut();
-        let cached = overlay.cache.accounts.get(&caller).cloned();
         let mut info = info.unwrap_or_default();
         info.balance += amount;
-        overlay.insert_account_info(&caller, info);
-        Ok(Some(Self {
-            caller,
-            amount,
-            cached,
-        }))
+        evm.overlay_db_mut().insert_account_info(&caller, info);
+        Ok(Some(Self { caller, amount }))
     }
 
-    /// Takes the loan back: from the committed balance, or by restoring the
-    /// caller's entry when the transaction's state was discarded.
-    fn repay<T: EvmTypes>(self, evm: &mut evm2::Evm<'_, T>, committed: bool) {
+    /// Takes the loan back from the caller's accepted balance: the one the
+    /// transaction left if it was committed, the lent one if it was discarded.
+    fn repay<T: EvmTypes>(self, evm: &mut evm2::Evm<'_, T>) {
         let overlay = evm.overlay_db_mut();
-        if !committed {
-            match self.cached {
-                Some(entry) => overlay.cache.accounts.insert(self.caller, entry),
-                None => overlay.cache.accounts.remove(&self.caller),
-            };
-            return;
-        }
         if let Some(mut info) = overlay.account_info(&self.caller).cloned() {
             info.balance = info.balance.saturating_sub(self.amount);
             overlay.insert_account_info(&self.caller, info);
@@ -189,11 +171,10 @@ impl FeeLoan {
 /// Runs `f` on `tx` with the eth_call settings evm2 has no option for: a
 /// transaction with a zero gas price sees a zero base fee, as in reth and
 /// geth, and the caller is lent the gas fee it cannot pay ([`FeeLoan`]).
-/// `f` returns whether it committed the transaction's state.
 fn with_call_settings<T: EvmTypes, R>(
     evm: &mut evm2::Evm<'_, T>,
     tx: &Recovered<TxEnvelope>,
-    f: impl FnOnce(&mut evm2::Evm<'_, T>) -> HandlerResult<(R, bool)>,
+    f: impl FnOnce(&mut evm2::Evm<'_, T>) -> HandlerResult<R>,
 ) -> HandlerResult<R> {
     let block = *evm.block();
     let zero_basefee = tx.max_fee_per_gas() == 0 && !block.basefee.is_zero();
@@ -205,14 +186,14 @@ fn with_call_settings<T: EvmTypes, R>(
     let res = FeeLoan::lend(evm, tx).and_then(|loan| {
         let res = f(evm);
         if let Some(loan) = loan {
-            loan.repay(evm, matches!(res, Ok((_, true))));
+            loan.repay(evm);
         }
         res
     });
     if zero_basefee {
         evm.set_block(block);
     }
-    res.map(|(res, _)| res)
+    res
 }
 
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
@@ -326,7 +307,7 @@ where
             );
         }
 
-        with_call_settings(evm, &tx, |evm| evm.call_tx(&tx).map(|res| (res, false)))
+        with_call_settings(evm, &tx, |evm| evm.call_tx(&tx))
     }
 
     /// Keeps one EVM for the whole run, so its frame stack, instruction table
@@ -364,10 +345,7 @@ where
     {
         let mut inspector = TracingInspector::new(inspector_cfg);
         let res = with_call_settings(evm, &tx, |evm| {
-            Ok((
-                evm.transact_with_inspector(&tx, &mut inspector)?.commit(),
-                true,
-            ))
+            Ok(evm.transact_with_inspector(&tx, &mut inspector)?.commit())
         })?;
         Ok((res, inspector_collect(inspector)))
     }
