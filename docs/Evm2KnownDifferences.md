@@ -12,6 +12,7 @@
 |---|---|
 | **余额补足。** 关闭余额检查、开启扣费时，evm2 先把调用方余额补到 `gas_limit * maxFeePerGas + value`，再按实际单价扣费；revm 只按实际单价扣，至少保留 `value`。只要 `maxFeePerGas` 高于实际单价，且余额低于 `gas_limit * maxFeePerGas + value` 就会触发，即使余额够付实际费用也一样。省略 `gas` 时默认取 RPC gas 上限（1 亿），很容易满足。 | 依赖 `msg.sender.balance` 的合约可能在 revm 回滚、在 evm2 成功；`simulateTransactions` 会把余额差带到同一批的后续交易。没有费价的请求、付得起最高费用的调用方，两边余额相同。 |
 | **没有 `to` 的 blob 或 7702 请求。** 带 blob 字段或 `authorizationList`、没有 `to` 的请求返回 -32602（`blob transaction is a create transaction` / `EIP-7702 authorization list has invalid fields`，文字同 reth）；revm 43 按合约创建执行。这两种交易都不能创建合约。 | 所有执行接口。批量接口（contractMultiCall、simulateTransactions、pre_traceMany、eth_multiCall）里只要有一项命中，整批只返回这个错误，和其他请求参数错误的处理相同。 |
+| **无效交易的错误文字。** 交易校验失败时错误码与 revm 相同，文字用 evm2 `HandlerError` 的（如 `invalid chain id: expected 1, got 2`，revm 为 `invalid chain ID`）；estimateGas 的 `Invalid transaction: ..` 也打印 evm2 的变体（如 `InvalidChainId { expected: 1, got: 2 }`）。`Insufficient funds`、`Invalid nonce`、`Invalid gas limit`、`Caller gas limit more than block` 这几个固定文字不变。 | 只差错误文字，错误码相同。 |
 | **校验顺序。** 多项校验同时失败时，先报的错误可能不同。例：空授权列表加错误的 chain id，evm2 报空列表，revm 报 chain id。 | 只差错误。 |
 | **预编译错误原因。** 预编译以非 OOG 原因失败时，evm2 报 `PrecompileError`，revm 报 `PrecompileErrorWithContext("<原因>")`。 | 只差错误文字，错误码相同。reth 与 evm2 相同。 |
 | **modexp 输入长度极大。** evm2 先扣 gas 再查 EIP-7823 的长度上限，报 -39001 `OutOfGas(Precompile)`；revm 报 -39004 `PrecompileErrorWithContext("Modexp limit all input sizes.")`。 | 两边都耗尽全部 gas。geth、reth 的检查顺序与 evm2 相同。 |
