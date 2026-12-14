@@ -26,6 +26,12 @@ fn custom(reason: impl Into<String>) -> HandlerError {
     HandlerError::Fatal(reason.into().into())
 }
 
+/// A transaction check failure without a dedicated error, printed as its reason.
+/// Unlike [`custom`], it fails only its own call in a batch.
+fn rejected(reason: impl Into<String>) -> HandlerError {
+    TempoInvalidTransaction::Rejected(reason.into()).into()
+}
+
 // ---------------------------------------------------------------------------
 // AA gas constants — ported from Tempo writer: crates/revm/src/handler.rs
 // ---------------------------------------------------------------------------
@@ -291,12 +297,7 @@ impl TempoHandler {
         // Ported from writer: handler.rs:1243. An AA transaction checks the value of
         // each call instead (`calculate_aa_batch_intrinsic_gas`; writer: handler.rs:1447).
         if !tx.is_aa() && !tx.value().is_zero() {
-            return Err(custom("value transfer not allowed on Tempo"));
-        }
-
-        // Tempo system transactions (from=0x0, gas_limit=0) skip all validation.
-        if is_system_tx(tx) {
-            return Ok(());
+            return Err(rejected("value transfer not allowed on Tempo"));
         }
 
         // Standard validation (chain_id, gas limits, tx type, etc.).
@@ -319,20 +320,20 @@ impl TempoHandler {
 
             // Validate calls structure (ported from writer: validate_calls).
             if calls.is_empty() {
-                return Err(custom("AA calls list cannot be empty"));
+                return Err(rejected("AA calls list cannot be empty"));
             }
             let has_auth_list = !fields.auth_list.is_empty();
             let mut iter = calls.iter();
             if let Some(first) = iter.next() {
                 if has_auth_list && first.to.is_create() {
-                    return Err(custom(
+                    return Err(rejected(
                         "calls cannot contain CREATE when authorization list is non-empty",
                     ));
                 }
             }
             for call in iter {
                 if call.to.is_create() {
-                    return Err(custom("only the first call in a batch can be CREATE"));
+                    return Err(rejected("only the first call in a batch can be CREATE"));
                 }
             }
 
@@ -358,8 +359,10 @@ impl TempoHandler {
                     .validate_version(evm.config_spec_id().is_t1c())
                     .map_err(custom)?;
             }
-            // Outer signatures are mocked for RPC simulation; there are no
-            // subblock transactions, and disable_base_fee=true.
+            // RPC requests cannot be subblock transactions (writer: handler.rs `prepare_aa`).
+            if tempo_primitives::subblock::has_sub_block_nonce_key_prefix(&fields.nonce_key) {
+                return Err(TempoInvalidTransaction::SubblockTransactionsDisabled.into());
+            }
 
             validate_signed_key_authorization(evm, tx)?;
 
@@ -395,13 +398,6 @@ impl TempoHandler {
             .tempo_fields
             .as_ref()
             .is_some_and(|f| !f.aa_calls.is_empty());
-
-        // Tempo system transactions (from=0x0, gas_limit=0) skip intrinsic gas validation.
-        // Writer handles these in apply_pre_execution_changes with unlimited gas.
-        // Leafage may encounter them in simulateTransactions when replaying block traces.
-        if is_system_tx(tx) {
-            return Ok(InitialAndFloorGas::default());
-        }
 
         let gas_limit = tx.gas_limit();
         let mut init_gas = if is_aa {
@@ -698,7 +694,7 @@ fn validate_time_window(
 ) -> HandlerResult<()> {
     if let Some(after) = valid_after {
         if block_timestamp < after {
-            return Err(custom(format!(
+            return Err(rejected(format!(
                 "transaction not yet valid: block_timestamp ({}) < valid_after ({})",
                 block_timestamp, after
             )));
@@ -706,7 +702,7 @@ fn validate_time_window(
     }
     if let Some(before) = valid_before {
         if block_timestamp >= before {
-            return Err(custom(format!(
+            return Err(rejected(format!(
                 "transaction expired: block_timestamp ({}) >= valid_before ({})",
                 block_timestamp, before
             )));
@@ -737,8 +733,7 @@ fn warm_fee_token_balance(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerRes
             resolve_selected_from_storage,
         },
         precompile::{
-            Handler, LeafageStorageProvider, StorageCtx, TEMPO_GAS_PRICE_SCALING_FACTOR,
-            TempoPrecompileError,
+            Handler, LeafageStorageProvider, StorageCtx, TempoPrecompileError,
             tip20::{TIP20Token, is_tip20_prefix},
         },
     };
@@ -758,12 +753,10 @@ fn warm_fee_token_balance(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerRes
     let max_spending = U256::from(tx.gas_limit())
         .checked_mul(U256::from(tx.max_fee_per_gas()))
         .and_then(|fee| fee.checked_add(tx.value()));
-    let (gas_limit, gas_price) = (tx.gas_limit(), tx.max_fee_per_gas());
-    let mut max_fee = max_fee_in_token_units(gas_limit, gas_price);
-    let balance_check = evm.feature(EvmFeatures::BALANCE_CHECK);
+    let max_fee = max_fee_in_token_units(tx.gas_limit(), tx.max_fee_per_gas());
     let map_error = |error: TempoPrecompileError| match error {
         TempoPrecompileError::Fatal(reason) => custom(reason),
-        error => custom(error.to_string()),
+        error => rejected(error.to_string()),
     };
     let selected = {
         let mut storage = LeafageStorageProvider::new_max_gas(evm, hardfork);
@@ -772,27 +765,6 @@ fn warm_fee_token_balance(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerRes
         })
         .map_err(map_error)?
     };
-    // Only fallback selection depends on these balances. Peek without warming slots,
-    // stopping at the first token that covers the requested fee. If none covers it,
-    // cap the fee as the writer RPC does before the regular, warming reads below.
-    if selected.is_none() && !balance_check && hardfork.is_t13() && !max_fee.is_zero() {
-        let mut richest = U256::ZERO;
-        for &token in hardfork.fallback_fee_tokens() {
-            let slot = TIP20Token::from_address_unchecked(token).balances[fee_payer].slot();
-            let balance = evm.state_mut().storage_slot_untracked(&token, &slot)?;
-            richest = richest.max(balance);
-            if balance >= max_fee {
-                break;
-            }
-        }
-        if richest < max_fee {
-            let allowance =
-                richest.saturating_mul(TEMPO_GAS_PRICE_SCALING_FACTOR) / U256::from(gas_price);
-            let capped_gas = allowance.min(U256::from(gas_limit)).saturating_to();
-            max_fee = max_fee_in_token_units(capped_gas, gas_price);
-        }
-    }
-
     let mut storage = LeafageStorageProvider::new_max_gas(evm, hardfork);
     let fee_token = match selected {
         Some(token) => token,
@@ -810,8 +782,7 @@ fn warm_fee_token_balance(evm: &mut TempoEvm<'_>, tx: &TempoTxEnv) -> HandlerRes
     if !is_tip20_prefix(fee_token) {
         return Err(TempoInvalidTransaction::FeeTokenNotTip20 { address: fee_token }.into());
     }
-    let max_spending =
-        max_spending.ok_or_else(|| custom("overflow payment in transaction"))?;
+    let max_spending = max_spending.ok_or_else(|| rejected("overflow payment in transaction"))?;
     if !max_spending.is_zero() {
         // Mirror ensure_tip20_usd: both len and the short-string read matter for
         // access ordering. Long metadata is rejected without loading its tail.
@@ -1377,6 +1348,8 @@ fn apply_signed_key_authorization(
                     authorization.witness,
                 )
         } else if hardfork.is_t3() {
+            // writer: handler.rs, before `authorize_key`.
+            keychain.ensure_no_stale_call_scopes(caller, authorization.key_id, &allowed_calls)?;
             keychain
                 .authorize_key_with_restrictions(
                     caller,
@@ -1450,7 +1423,7 @@ fn apply_signed_key_authorization(
                     }
                 });
             }
-            Err(custom(format!("key authorization failed: {error}")))
+            Err(rejected(format!("key authorization failed: {error}")))
         }
     }
 }
@@ -1467,12 +1440,6 @@ const fn signature_type_to_tempo(
             TempoSigType::ConfigurableAccount
         }
     }
-}
-
-/// Tempo system transactions (from=0x0, gas_limit=0). An estimate can reach that shape
-/// after its reserved sponsor access is deducted, and is still validated.
-fn is_system_tx(tx: &TempoTxEnv) -> bool {
-    tx.caller.is_zero() && tx.gas_limit() == 0 && !tx.gas_estimation
 }
 
 /// Builds the out-of-gas result for a transaction whose intrinsic gas ended up
@@ -1632,7 +1599,7 @@ fn prevalidate_keychain_call_scopes(
         return Ok(None);
     };
     if calls.is_empty() {
-        return Err(custom("AA calls list cannot be empty"));
+        return Err(rejected("AA calls list cannot be empty"));
     }
 
     let mut gas = GasTracker::new(*remaining_gas);
@@ -1708,7 +1675,7 @@ fn validate_aa_initial_tx_gas(
     let max_initcode_size = evm.version().max_initcode_size;
     for call in &tempo_fields.aa_calls {
         if call.to.is_create() && call.input.len() > max_initcode_size {
-            return Err(custom(format!(
+            return Err(rejected(format!(
                 "initcode size {} exceeds max {}",
                 call.input.len(),
                 max_initcode_size
@@ -2077,7 +2044,7 @@ fn calculate_aa_batch_intrinsic_gas(
     let mut total_tokens: u64 = 0;
     for call in calls {
         if !call.value.is_zero() {
-            return Err(custom("value transfer in Tempo Transaction not allowed"));
+            return Err(rejected("value transfer in Tempo Transaction not allowed"));
         }
         let tokens = get_tokens_in_calldata_istanbul(&call.input);
         total_tokens += tokens;
@@ -2291,16 +2258,24 @@ mod tests {
         ));
         assert_eq!(cold, [false, false]);
 
+        // With the balance check off, a fallback token must still cover the fee,
+        // as in the writer: the gas limit is not lowered to fit the balance.
         assert_eq!(
             run(999_999, 1_000_000, false),
             (Ok(Some(ousd)), [false, false])
         );
-        assert_eq!(
-            run(999_998, 999_999, false),
-            (Ok(Some(ousd)), [false, false])
-        );
-        assert_eq!(run(999_999, 0, false), (Ok(Some(path_usd)), [false, true]));
-        assert_eq!(run(0, 0, false), (Ok(Some(path_usd)), [false, true]));
+        for (path_usd_balance, ousd_balance, richest) in [
+            (999_998, 999_999, 999_999),
+            (999_999, 0, 999_999),
+            (0, 0, 0),
+        ] {
+            let (result, _) = run(path_usd_balance, ousd_balance, false);
+            assert!(matches!(
+                result,
+                Err(HandlerError::InsufficientFunds { fee, balance })
+                    if fee == U256::from(1_000_000) && balance == U256::from(richest)
+            ));
+        }
     }
 
     /// A 2D-nonce transaction skips the protocol nonce check without leaving
@@ -2722,6 +2697,65 @@ mod tests {
         apply_signed_key_authorization(&mut evm.evm, &evm.tx, None)
             .expect("admin authorizes child");
         assert_eq!(key_status(&mut evm, root, child), (true, false));
+    }
+
+    /// Like the writer, a new non-admin authorization fails with `KeyAlreadyExists`
+    /// when call-scope rows of the key are left in storage.
+    #[test]
+    fn inline_authorization_rejects_stale_call_scopes() {
+        use crate::tempo::fee_payer::{KeyAuthorization, SignatureType};
+        use crate::tempo::precompile::account_keychain::AccountKeychain;
+        use crate::tempo::precompile::storage_types::StorageKey;
+        use crate::tempo::precompile::ACCOUNT_KEYCHAIN_ADDRESS;
+        use crate::tempo::tx::TempoKeyAuthGas;
+        use p256::ecdsa::SigningKey;
+        use p256::elliptic_curve::rand_core::OsRng;
+
+        let root_key = SigningKey::random(&mut OsRng);
+        let root = p256_address(&root_key);
+        let child = Address::repeat_byte(0x43);
+        let authorization = sign_key_authorization(
+            KeyAuthorization {
+                chain_id: 4217,
+                key_type: SignatureType::Secp256k1,
+                key_id: child,
+                expiry: None,
+                limits: None,
+                allowed_calls: None,
+                witness: None,
+                is_admin: false,
+                account: Some(root),
+            },
+            &root_key,
+        );
+        for stale in [false, true] {
+            let mut evm = make_evm_with_spec_at(TempoHardfork::T6, 1_782_223_200);
+            evm.tx.caller = root;
+            set_keychain_tx_origin(&mut evm.evm, &evm.tx);
+            if stale {
+                // One target left in the key's scope tree.
+                let key_hash = AccountKeychain::spending_limit_key(root, child);
+                let targets_len =
+                    key_hash.mapping_slot(AccountKeychain::new().call_scope_base) + U256::ONE;
+                cache_db(&mut evm.evm).insert_account_storage(
+                    &ACCOUNT_KEYCHAIN_ADDRESS,
+                    &targets_len,
+                    &U256::ONE,
+                );
+            }
+            evm.tx.tempo_fields = Some(TempoTxFields {
+                sig_type: TempoSigType::P256,
+                key_auth: Some(TempoKeyAuthGas {
+                    sig_type: TempoSigType::P256,
+                    signed_authorization: Some(authorization.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let result = apply_signed_key_authorization(&mut evm.evm, &evm.tx, None);
+            assert_eq!(result.is_err(), stale, "{result:?}");
+            assert_eq!(key_status(&mut evm, root, child), (!stale, false));
+        }
     }
 
     #[test]
@@ -4798,12 +4832,13 @@ mod tests {
         assert_eq!(actual.initial_regular_gas - base.initial_regular_gas, EXPIRING_NONCE_GAS);
     }
 
+    /// A request shaped like a system transaction (from=0x0, gas=0) is validated as
+    /// any other: the writer's RPC never marks a request as a system transaction.
     #[test]
-    fn test_validate_env_allows_system_tx() {
+    fn test_validate_env_rejects_system_shaped_request() {
         use crate::tempo::tx::TempoTxEnv;
 
         let mut evm = make_evm();
-        // System tx: caller = Address::ZERO, gas_limit = 0
         let tx = TempoTxEnv {
             tempo_fields: None,
             tx_hash: alloy::primitives::B256::ZERO,
@@ -4819,17 +4854,10 @@ mod tests {
             }
             .into()
         };
-        // System tx should pass validate_env (though execution may fail later)
-        // We only check it doesn't fail at the validate_env step.
-        // transact() calls validate_env first, then validate_initial_tx_gas, etc.
-        // System tx has gas_limit=0, validate_initial_tx_gas returns default (0).
-        // Execution with 0 gas will hit OOG, but that's a Halt, not an Err.
-        let result = evm.transact_detached(tx);
-        // Should not be an Err from validate_env — it should be Ok (possibly with a Halt)
+        let error = evm.transact_detached(tx).unwrap_err();
         assert!(
-            result.is_ok(),
-            "system tx should not error at validate_env, got: {:?}",
-            result.err()
+            matches!(error, HandlerError::IntrinsicGasTooLow { .. }),
+            "{error:?}"
         );
     }
 

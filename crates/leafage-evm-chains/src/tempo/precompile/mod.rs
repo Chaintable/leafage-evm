@@ -356,8 +356,8 @@ pub(crate) const TEMPO_GAS_PRICE_SCALING_FACTOR: alloy::primitives::U256 =
 /// - `tx` -- full transaction used for writer-equivalent fee-token inference
 /// - `payer` -- address whose balance determines the gas cap (caller or sponsor)
 ///
-/// Returns `fee_token_balance * SCALING_FACTOR / gas_price`.
-/// Returns `None` if gas_price is 0 or on any storage read error.
+/// Returns `fee_token_balance * SCALING_FACTOR / gas_price`, `None` if gas_price
+/// is 0, or the error of a failed storage read.
 pub fn tempo_caller_gas_allowance(
     state: impl storage::ReadOnlyState,
     tx: &crate::tempo::tx::TempoTxEnv,
@@ -365,7 +365,7 @@ pub fn tempo_caller_gas_allowance(
     gas_price: u128,
     timestamp: u64,
     chain_id: u64,
-) -> Option<u64> {
+) -> Result<Option<u64>> {
     use alloy::consensus::Transaction;
     use crate::tempo::{
         fee_token::{max_fee_in_token_units, resolve_from_storage, FeeTokenCandidates},
@@ -373,7 +373,7 @@ pub fn tempo_caller_gas_allowance(
     };
 
     if gas_price == 0 {
-        return None;
+        return Ok(None);
     }
 
     let spec = TempoHardfork::for_chain(chain_id, timestamp);
@@ -393,17 +393,16 @@ pub fn tempo_caller_gas_allowance(
                 Err(insufficient) => Ok(insufficient.available),
             }
         },
-    )
-    .ok()?;
+    )?;
 
     // caller_gas_allowance = balance * SCALING_FACTOR / gas_price
-    Some(
+    Ok(Some(
         balance
             .saturating_mul(TEMPO_GAS_PRICE_SCALING_FACTOR)
             .checked_div(alloy::primitives::U256::from(gas_price))
             .unwrap_or_default()
             .saturating_to(),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -749,10 +748,10 @@ mod tests {
         let allowance = |db: &mut CacheDB<EmptyDB>| {
             tempo_caller_gas_allowance(db, &tx, payer, 1_000_000_000_000, 1_782_223_200, 4217)
         };
-        assert_eq!(allowance(&mut db), Some(9));
+        assert_eq!(allowance(&mut db).unwrap(), Some(9));
 
         db.insert_account_storage(&inferred, &U256::from(4), &short_currency(b"USD"));
-        assert_eq!(allowance(&mut db), Some(77));
+        assert_eq!(allowance(&mut db).unwrap(), Some(77));
     }
 
     #[test]
@@ -787,6 +786,7 @@ mod tests {
                 );
             }
             tempo_caller_gas_allowance(&mut db, &tx, payer, 1_000_000_000_000, timestamp, 4217)
+                .unwrap()
         };
 
         assert_eq!(allowance(10, 2_000_000, T13_TIME), Some(2_000_000));
