@@ -214,6 +214,12 @@ impl StateDBProvider for MultiStorage {
                 .map(|opt| opt.map(MultiStateDB::MDBXArchive)),
         }
     }
+
+    fn on_shutdown(&self) {
+        if let MultiStorage::RocksDBArchive(db) = self {
+            ArchiveRocksDBStorage::on_shutdown(db);
+        }
+    }
 }
 
 impl StateDBRead for MultiStateDB {
@@ -596,6 +602,9 @@ mod tests {
 
         // Archive Schema v4 enables batched reads while Archive Schema v3 keeps
         // eager multicall prefetch disabled.
+        let _archive_lock = ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (schema, expected) in [
             (crate::ArchiveSchema::V3, false),
             (crate::ArchiveSchema::V4, true),

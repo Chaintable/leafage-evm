@@ -276,6 +276,8 @@ pub(crate) struct PageFile {
     pub(crate) dict: Arc<Dict>,
 }
 
+pub(crate) type CoalescedPages = Vec<(u32, Arc<[u8]>)>;
+
 impl PageFile {
     pub(crate) fn open(
         base: &Path,
@@ -322,9 +324,15 @@ impl PageFile {
     /// device readahead across a batch of uncached pages.
     #[inline]
     pub(crate) fn advise_willneed(&self, c: usize) {
+        let (off, end) = self.index.range(c);
+        self.advise_willneed_range(off, end);
+    }
+
+    /// Hint the kernel that byte range `[off, end)` will be read shortly.
+    #[inline]
+    pub(crate) fn advise_willneed_range(&self, off: u64, end: u64) {
         #[cfg(target_os = "linux")]
-        {
-            let (off, end) = self.index.range(c);
+        if end > off {
             unsafe {
                 libc::posix_fadvise(
                     self.file.as_raw_fd(),
@@ -335,7 +343,7 @@ impl PageFile {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = c;
+        let _ = (off, end);
     }
 
     /// Read `[off, end)` into `buf`.
@@ -365,6 +373,51 @@ impl PageFile {
             decode_stored(&mut ctx.dctx, &self.dict, stored, &mut ctx.scratch)
                 .map_err(|e| corrupt(format!("{:?} page {c}: {e}", self.base)))?;
             Ok(Arc::from(ctx.scratch.as_slice()))
+        })
+    }
+
+    /// Read and decompress a sorted batch of pages in one coalesced `pread`
+    /// over `[first_off, last_end)` for startup page-cache warmup, without
+    /// counting against online lookup device-read statistics.
+    pub(crate) fn read_pages_coalesced(
+        &self,
+        pages: &[u32],
+    ) -> Result<(CoalescedPages, u64), Error> {
+        let Some((&first_page, &last_page)) = pages.first().zip(pages.last()) else {
+            return Ok((Vec::new(), 0));
+        };
+        let first_off = self.index.range(first_page as usize).0;
+        let last_end = self.index.range(last_page as usize).1;
+        let span_bytes = last_end
+            .checked_sub(first_off)
+            .ok_or_else(|| corrupt(format!("{:?} non-monotonic page span", self.base)))?;
+        READ_CTX.with(|ctx| {
+            let ctx = &mut *ctx.borrow_mut();
+            let span = self.read_range(&mut ctx.buf, first_off, last_end)?;
+            let mut out = Vec::with_capacity(pages.len());
+            for &c in pages {
+                let (off, end) = self.index.range(c as usize);
+                let rel_off = off
+                    .checked_sub(first_off)
+                    .and_then(|v| usize::try_from(v).ok());
+                let rel_end = end
+                    .checked_sub(first_off)
+                    .and_then(|v| usize::try_from(v).ok());
+                let Some(stored) = rel_off
+                    .zip(rel_end)
+                    .filter(|(s, e)| s <= e)
+                    .and_then(|(s, e)| span.get(s..e))
+                else {
+                    return Err(corrupt(format!(
+                        "{:?} page {c} range {off}..{end} outside coalesced span {first_off}..{last_end}",
+                        self.base
+                    )));
+                };
+                decode_stored(&mut ctx.dctx, &self.dict, stored, &mut ctx.scratch)
+                    .map_err(|e| corrupt(format!("{:?} page {c}: {e}", self.base)))?;
+                out.push((c, Arc::from(ctx.scratch.as_slice())));
+            }
+            Ok((out, span_bytes))
         })
     }
 }

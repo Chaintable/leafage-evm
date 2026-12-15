@@ -669,3 +669,196 @@ fn v4_restart_goes_back_to_the_last_flushed_block() {
     let _ = std::fs::remove_dir_all(&v3_dir);
     let _ = std::fs::remove_dir_all(&v4_dir);
 }
+
+#[test]
+fn v4_hot_pages_snapshot_integrates_with_state_tree_shutdown_env_and_bulk_load() {
+    let _g = ARCHIVE_DB_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = small_store();
+    let v4_dir = test_dir("hot-pages-e2e");
+    let custom_snap = test_dir("hot-pages-custom").join("custom_hot_pages.snap");
+    let default_snap = v4_dir.join(v4::HOT_PAGES_FILE);
+
+    // 0. Verify `ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_PATH` env parser behavior for
+    // default, disabled sentinels, and custom paths without mutating `environ`.
+    assert_eq!(
+        super::super::parse_v4_page_cache_snapshot_path(&v4_dir, None),
+        Some(default_snap.clone())
+    );
+    for disabled in ["", "  ", "0", "off", "OFF", "false", "FALSE"] {
+        assert_eq!(
+            super::super::parse_v4_page_cache_snapshot_path(&v4_dir, Some(disabled)),
+            None,
+            "expected {disabled:?} to disable snapshot persistence"
+        );
+    }
+    assert_eq!(
+        super::super::parse_v4_page_cache_snapshot_path(
+            &v4_dir,
+            Some(custom_snap.to_str().unwrap())
+        ),
+        Some(custom_snap.clone())
+    );
+
+    init_archive_schema(&v4_dir, ArchiveSchema::V4).unwrap();
+    set_inverted_block_encoding(true);
+
+    // 1. Seed initial genesis block + 40 blocks of state and flush to disk.
+    let diffs = history(0x5eed_7701, 40);
+    {
+        let db = open(&v4_dir);
+        db.write_encoding_marker(true).unwrap();
+        write(&db, 1, &diffs, 0);
+        flush(&db);
+        db.v4_compact().unwrap();
+    }
+    let _ = std::fs::remove_file(&default_snap);
+
+    // Cold baseline: without `LEAFAGE_V4_HOT_PAGES`, a fresh `DataBaseRef`
+    // starts with both `StateCache` and `PageCache` empty, so `answers(&db, 40)`
+    // must incur real `v4_lookup_reads() > 0`.
+    let want: Answers;
+    {
+        let cold_db = open(&v4_dir);
+        want = answers(&cold_db, 40);
+        assert!(
+            cold_db.v4_lookup_reads() > 0,
+            "cold open without snapshot must incur lookup reads"
+        );
+        drop(cold_db);
+        let _ = std::fs::remove_file(&default_snap);
+    }
+
+    // 2. Open through `MultiStorage` + `StateTree`, run historical reads, and
+    // verify `tree.on_shutdown()` writes `<db_path>/LEAFAGE_V4_HOT_PAGES`
+    // deterministically EVEN WHILE `tree` (and `Arc<DataBaseRef>`) is still alive!
+    {
+        use crate::interface::{EvmStorageRead, StateDB as _};
+        let storage =
+            MultiStorage::open(&v4_dir, 64, StorageKind::Rocksdb, true, false, false).unwrap();
+        let tree = crate::StateTree::new(storage, crate::StateTreeConfig::default()).unwrap();
+        let state25 = tree
+            .state_at(BlockId::Number(BlockNumberOrTag::Number(25)))
+            .unwrap()
+            .unwrap();
+        for (i, a) in addrs().into_iter().enumerate() {
+            let _ = state25.basic(a).unwrap();
+            let slots: Vec<(H256, H256)> = (0..slots_of(i)).map(|s| (a, slot(i, s))).collect();
+            let _ = state25.storage_many(&slots).unwrap();
+        }
+        assert!(
+            !default_snap.exists(),
+            "snapshot should not exist before shutdown"
+        );
+        tree.on_shutdown();
+        assert!(
+            default_snap.is_file(),
+            "StateTree::on_shutdown() must persist <db_path>/LEAFAGE_V4_HOT_PAGES before drop"
+        );
+        drop(state25);
+        drop(tree);
+
+        // Touch the remaining heights checked by `answers(&db, 40)` and save on drop.
+        let db = open(&v4_dir);
+        assert_eq!(answers(&db, 40), want);
+        drop(db);
+    }
+    let snap_bytes_after_warm = std::fs::read(&default_snap).unwrap();
+
+    // 3. Warm reopen: a brand-new `DataBaseRef` has an empty `StateCache`, so
+    // `answers(&db, 40)` hits `v4::Store` directly and must execute ZERO
+    // per-store device `pread`s (`db.v4_lookup_reads() == 0`).
+    {
+        let db = open(&v4_dir);
+        assert_eq!(db.v4_lookup_reads(), 0);
+        let got = answers(&db, 40);
+        assert_eq!(got, want);
+        assert_eq!(
+            db.v4_lookup_reads(),
+            0,
+            "warm reopen from LEAFAGE_V4_HOT_PAGES must incur 0 lookup device reads"
+        );
+        drop(db);
+    }
+
+    // 4. `open_for_bulk_load` (used by `archive-v4 compact`) must NOT overwrite
+    // `<db_path>/LEAFAGE_V4_HOT_PAGES` with an empty cache on drop.
+    {
+        let bulk_db = DataBaseRef::open_for_bulk_load(&v4_dir, 64, false);
+        drop(bulk_db);
+        assert_eq!(std::fs::read(&default_snap).unwrap(), snap_bytes_after_warm);
+    }
+
+    // 5. External custom override path (`<custom>.lock` + unique `.tmp`), plus
+    // 64 KiB cache downsampled zero-traffic reopen preserving the custom
+    // snapshot byte-for-byte.
+    let extra_keys: Vec<(H256, H256)> = (1_000..4_500).map(|s| (addrs()[0], slot(0, s))).collect();
+    {
+        let db = open(&v4_dir);
+        let extra_diff = BlockStorageDiff {
+            storage_diffs: vec![AccountStorageDiff {
+                address: addrs()[0],
+                diffs: extra_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(_, index))| IndexValuePair {
+                        index,
+                        value: U256::from(i as u64 + 1),
+                    })
+                    .collect(),
+            }],
+            ..Default::default()
+        };
+        write(&db, 41, &[extra_diff], 0);
+        flush(&db);
+        drop(db);
+    }
+    {
+        let store_dir = v4_dir.join("v4");
+        let mut custom_opts = v4::Options::serving(64 << 20);
+        custom_opts.background = false;
+        custom_opts.page_cache_snapshot_path = Some(custom_snap.clone());
+        custom_opts.page_cache_snapshot_interval = std::time::Duration::ZERO;
+        let store = v4::Store::open(&store_dir, custom_opts.clone()).unwrap();
+        let raw_extra: Vec<[u8; 64]> = extra_keys
+            .iter()
+            .map(|(a, s)| {
+                let mut k = [0u8; 64];
+                k[..32].copy_from_slice(&a.0);
+                k[32..].copy_from_slice(&s.0);
+                k
+            })
+            .collect();
+        let raw_refs: Vec<&[u8]> = raw_extra.iter().map(|k| k.as_slice()).collect();
+        let _ = store.get_many(true, &raw_refs, 41).unwrap();
+        let full_pages = store.cached_pages();
+        assert!(full_pages >= 8, "expected >=8 hot pages, got {full_pages}");
+        drop(store);
+        assert!(
+            custom_snap.is_file(),
+            "custom snapshot path must be created"
+        );
+        let custom_bytes = std::fs::read(&custom_snap).unwrap();
+
+        let mut tiny_opts = custom_opts;
+        tiny_opts.page_cache_bytes_override = Some(64 << 10);
+        let tiny_store = v4::Store::open(&store_dir, tiny_opts).unwrap();
+        assert!(
+            tiny_store.cached_pages() < full_pages,
+            "expected downsampling at 64 KiB cache: {} vs {full_pages}",
+            tiny_store.cached_pages()
+        );
+        drop(tiny_store);
+        assert_eq!(
+            std::fs::read(&custom_snap).unwrap(),
+            custom_bytes,
+            "zero-traffic downsampled reopen must preserve custom snapshot byte-for-byte"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&v4_dir);
+    if let Some(parent) = custom_snap.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}

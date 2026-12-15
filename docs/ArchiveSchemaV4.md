@@ -76,6 +76,7 @@ Differences in representation only:
 <db>/v4/code.dat    .idx  .dict          contract code by hash
 <db>/v4/LOCK                         held (flock) by the process that has the store open
 <db>/LEAFAGE_BLOCK_INDEX             saved index from block hash to number (as on v3)
+<db>/LEAFAGE_V4_HOT_PAGES            saved hot `(fid, page_idx)` coordinates of the page cache (serving nodes)
 <db>/LEAFAGE_ARCHIVE_SCHEMA          4
 ```
 
@@ -569,6 +570,8 @@ replicas from the snapshot, as for v2 → v3. `--db-cache` stays as it is.
 | `ARCHIVE_V4_BASE_FILE_MB` | 2048 | size at which a base file is closed: what a rewrite that is interrupted loses, and the free space a pass needs beside the delta. A larger file of an older archive is cut when a pass rewrites it |
 | `ARCHIVE_V4_BASE_ZSTD_LEVEL` | 3 | zstd level of base files (15 – 19: about 3 % smaller, 5 – 10 times slower to write) |
 | `ARCHIVE_V4_BLOCK_CACHE_MB` | 64 | memory for decoded chunks of block infos |
+| `ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_PATH` | `<db>/LEAFAGE_V4_HOT_PAGES` | file where a serving node persists hot `(fid, page_idx)` coordinates for warm restarts (`""`, `0`, `off`, or `false`: disabled; never read or written by bulk-load or maintenance commands) |
+| `ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_SECS` | 600 | interval (seconds) between periodic background updates of the hot-page snapshot while serving (`0`: save on graceful shutdown only) |
 
 `ARCHIVE_STATE_CACHE_MB` and `ARCHIVE_CODE_CACHE_MB` work as on v3. The
 block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the
@@ -578,7 +581,8 @@ block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the
 
 `leafage_archive_v4_*`: `page_reads`, `page_read_bytes`, `page_read_latency`,
 `absent_page_reads`, `extra_pages`, `memtable_hits`, `segment_probes`,
-`segment_hits`, `flushes`, `merges`, `rewrites`, `rewrite_bytes` (counters;
+`segment_hits`, `flushes`, `merges`, `rewrites`, `rewrite_bytes`,
+`page_cache_warmed_pages`, `page_cache_warmed_bytes`, `page_cache_snapshots` (counters;
 `page_read_latency` is a histogram);
 `memtable_versions`, `segments`, `delta_bytes`, `base_files`, `base_bytes`,
 `index_bytes`, `segment_filter_bytes`, `page_cache_capacity_bytes`, `page_cache_usage_bytes`, `durable_block`

@@ -107,6 +107,13 @@ impl<DB> StateTree<DB> {
     }
 }
 
+impl<DB: StateDBProvider> StateTree<DB> {
+    /// Persist advisory runtime caches on graceful shutdown.
+    pub fn on_shutdown(&self) {
+        self.db.on_shutdown();
+    }
+}
+
 impl<DB> StateTree<DB>
 where
     DB: StateDBProvider,

@@ -98,6 +98,16 @@ pub(crate) struct Options {
     /// it a flush runs inside the write that fills the memtable, and the
     /// rest only when called.
     pub(crate) background: bool,
+    /// File where the hot `(fid, page_idx)` coordinates of the page cache are
+    /// persisted for warm restarts (`None`: disabled, as on bulk load,
+    /// maintenance and offline tools).
+    pub(crate) page_cache_snapshot_path: Option<PathBuf>,
+    /// Interval between periodic background saves of the hot-page snapshot
+    /// while serving (`Duration::ZERO`: save on graceful shutdown only).
+    pub(crate) page_cache_snapshot_interval: Duration,
+    /// Explicit page-cache byte cap override (`None`: derive from
+    /// `budget_bytes` or `ARCHIVE_V4_PAGE_CACHE_MB`).
+    pub(crate) page_cache_bytes_override: Option<u64>,
 }
 
 impl Options {
@@ -125,6 +135,15 @@ impl Options {
             rewrite_jitter: env_f64("ARCHIVE_V4_REWRITE_JITTER_PERCENT", 25.0).max(0.0) / 100.0,
             background_nice: env_u64("ARCHIVE_V4_BACKGROUND_NICE", 19).min(19) as i32,
             background: true,
+            page_cache_snapshot_path: None,
+            page_cache_snapshot_interval: Duration::from_secs(env_u64(
+                "ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_SECS",
+                600,
+            )),
+            page_cache_bytes_override: std::env::var("ARCHIVE_V4_PAGE_CACHE_MB")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|mb| (mb << 20).max(64 << 10)),
         }
     }
 
@@ -137,6 +156,8 @@ impl Options {
             delta_filter_bytes: u64::MAX,
             pause_reads_per_sec: 0.0,
             rewrite_jitter: 0.0,
+            page_cache_snapshot_path: None,
+            page_cache_snapshot_interval: Duration::ZERO,
             ..Self::serving(budget_bytes)
         }
     }
@@ -148,6 +169,8 @@ impl Options {
             pause_reads_per_sec: 0.0,
             rewrite_jitter: 0.0,
             background: false,
+            page_cache_snapshot_path: None,
+            page_cache_snapshot_interval: Duration::ZERO,
             ..Self::serving(budget_bytes)
         }
     }
@@ -436,6 +459,7 @@ struct Inner {
     dir: PathBuf,
     opts: Options,
     cache: PageCache,
+    cache_capacity_bytes: u64,
     view: ArcSwap<View>,
     /// One writer at a time.
     write: Mutex<()>,
@@ -455,6 +479,15 @@ struct Inner {
     /// The merger sleeps here until a flush adds a segment.
     merge_lock: Mutex<bool>,
     merge_cv: Condvar,
+    /// Serializes startup warmup, periodic saves and shutdown page-cache
+    /// snapshot writes within this store instance.
+    snapshot_io_lock: Mutex<()>,
+    /// True when startup warmup had to downsample or evict live pages from an
+    /// existing snapshot because this process opened with a smaller cache.
+    downsampled_on_open: AtomicBool,
+    /// Wakes the periodic page-cache snapshotter on shutdown.
+    snapshot_wake_lock: Mutex<bool>,
+    snapshot_wake_cv: Condvar,
     /// When the background IO accounted so far is paid for: see
     /// [`Throttle`].
     paced: Mutex<Instant>,
@@ -2541,6 +2574,413 @@ impl Inner {
             *woken = false;
         }
     }
+
+    /// Periodically persists the hot-page coordinates of the page cache so an
+    /// unclean restart still recovers a warm cache.
+    fn snapshotter(&self) {
+        let interval = self.opts.page_cache_snapshot_interval;
+        if interval.is_zero() || self.opts.page_cache_snapshot_path.is_none() {
+            return;
+        }
+        while !self.stop.load(Ordering::Relaxed) {
+            let mut woken = self.snapshot_wake_lock.lock().unwrap();
+            if !*woken && !self.stop.load(Ordering::Relaxed) {
+                woken = self
+                    .snapshot_wake_cv
+                    .wait_timeout(woken, interval)
+                    .unwrap()
+                    .0;
+            }
+            *woken = false;
+            drop(woken);
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            self.save_page_cache_snapshot("periodic");
+        }
+    }
+
+    fn collect_live_hot_pages(&self) -> (Vec<HotFilePages>, usize, u64, u64) {
+        let v = self.view.load();
+        let live: HashMap<u32, &Arc<PageFile>> = v
+            .base
+            .iter()
+            .flatten()
+            .map(|b| (b.file.fid, &b.file))
+            .chain(v.segs.iter().flatten().map(|s| (s.file.fid, &s.file)))
+            .collect();
+
+        let mut live_entries: Vec<(u64, u64)> = self
+            .cache
+            .iter()
+            .filter_map(|(ck, val)| {
+                let fid = (ck >> 32) as u32;
+                let page = ck as u32;
+                let ok = live
+                    .get(&fid)
+                    .is_some_and(|f| (page as usize) < f.index.pages());
+                ok.then(|| (ck, PageWeighter.weight(&ck, &val)))
+            })
+            .collect();
+        live_entries.sort_unstable_by_key(|&(ck, _)| ck);
+        live_entries.dedup_by_key(|(ck, _)| *ck);
+        let live_weight: u64 = live_entries.iter().map(|&(_, w)| w).sum();
+
+        let mut sections: Vec<HotFilePages> = Vec::new();
+        let mut i = 0usize;
+        while i < live_entries.len() {
+            let fid = (live_entries[i].0 >> 32) as u32;
+            let file = live[&fid];
+            let start = i;
+            while i < live_entries.len() && (live_entries[i].0 >> 32) as u32 == fid {
+                i += 1;
+            }
+            let pages: Vec<u32> = live_entries[start..i]
+                .iter()
+                .map(|&(ck, _)| ck as u32)
+                .collect();
+            if !pages.is_empty() {
+                sections.push(HotFilePages {
+                    fid,
+                    dict_id: file.dict.id,
+                    data_len: file.data_len(),
+                    storage: file.storage,
+                    pages,
+                });
+            }
+        }
+        let total_pages = clamp_hot_page_sections(&mut sections);
+        let fp = hot_pages_fingerprint(&sections);
+        (sections, total_pages, live_weight, fp)
+    }
+
+    fn existing_live_snapshot_stats(&self, path: &Path) -> Option<(usize, u64)> {
+        let bytes = read_snapshot_bounded(path).ok()?;
+        let sections = decode_hot_pages(&bytes).ok()?;
+        let disk_fp = hot_pages_fingerprint(&sections);
+        let v = self.view.load();
+        let live: HashMap<u32, &Arc<PageFile>> = v
+            .base
+            .iter()
+            .flatten()
+            .map(|b| (b.file.fid, &b.file))
+            .chain(v.segs.iter().flatten().map(|s| (s.file.fid, &s.file)))
+            .collect();
+        let mut live_pages = 0usize;
+        for sec in &sections {
+            let Some(file) = live.get(&sec.fid) else {
+                continue;
+            };
+            if file.storage != sec.storage
+                || file.dict.id != sec.dict_id
+                || file.data_len() != sec.data_len
+            {
+                continue;
+            }
+            let file_pages = file.index.pages();
+            live_pages += sec
+                .pages
+                .iter()
+                .filter(|&&p| (p as usize) < file_pages)
+                .count();
+        }
+        Some((live_pages, disk_fp))
+    }
+
+    /// When `ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_PATH` points outside this store's
+    /// database directory (so `self._lock` on `v4/LOCK` does not cover it),
+    /// acquire a dedicated advisory lock `<path>.lock` across snapshot I/O.
+    fn acquire_external_snapshot_lock(&self, path: &Path) -> Option<std::fs::File> {
+        let parent = path.parent();
+        if parent == Some(self.dir.as_path()) || (parent.is_some() && parent == self.dir.parent()) {
+            return None;
+        }
+        if let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let mut lock_os = path.as_os_str().to_owned();
+        lock_os.push(".lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(PathBuf::from(lock_os))
+            .ok()?;
+        use std::os::fd::AsRawFd;
+        // SAFETY: `flock` on an owned descriptor kept alive for the call scope.
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            Some(lock_file)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn save_page_cache_snapshot(&self, reason: &str) {
+        let Some(path) = self.opts.page_cache_snapshot_path.as_deref() else {
+            return;
+        };
+        let _io_guard = self.snapshot_io_lock.lock().unwrap();
+        let _ext_lock = self.acquire_external_snapshot_lock(path);
+        let started = Instant::now();
+        let (sections, total_pages, live_weight, fp) = self.collect_live_hot_pages();
+        if total_pages == 0 {
+            return;
+        }
+        if let Some((existing_live_pages, existing_fp)) = self.existing_live_snapshot_stats(path) {
+            if existing_fp == fp {
+                return;
+            }
+            let online_reads = self.lookup_reads.load(Ordering::Relaxed);
+            if online_reads == 0 && existing_live_pages >= total_pages {
+                return;
+            }
+            let shrunk_open = self.downsampled_on_open.load(Ordering::Relaxed);
+            if existing_live_pages > 0
+                && total_pages.saturating_mul(2) < existing_live_pages
+                && (live_weight < self.cache_capacity_bytes / 20
+                    || (shrunk_open && online_reads < (total_pages as u64 / 2).max(1)))
+            {
+                info!(
+                    target: "archive_v4",
+                    "preserving existing page-cache snapshot ({existing_live_pages} live pages): current cache holds {total_pages} live pages ({:.1} MiB / {:.2} GiB capacity, {online_reads} online reads)",
+                    live_weight as f64 / (1u64 << 20) as f64,
+                    self.cache_capacity_bytes as f64 / (1u64 << 30) as f64
+                );
+                return;
+            }
+        }
+        let buf = encode_hot_pages(&sections, total_pages);
+        let tmp_path = unique_snapshot_tmp_path(path);
+        let write_res = (|| -> std::io::Result<()> {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut f = std::fs::File::create(&tmp_path)?;
+            use std::io::Write;
+            f.write_all(&buf)?;
+            f.sync_data()?;
+            drop(f);
+            std::fs::rename(&tmp_path, path)
+        })();
+        match write_res {
+            Ok(()) => {
+                M.page_cache_snapshots.increment(1);
+                info!(
+                    target: "archive_v4",
+                    "saved page-cache snapshot ({reason}) to {path:?}: {total_pages} pages across {} files ({:.1} KiB) in {:.1}ms",
+                    sections.len(),
+                    buf.len() as f64 / 1024.0,
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                warn!(
+                    target: "archive_v4",
+                    "failed to save page-cache snapshot ({reason}) to {path:?}: {e}"
+                );
+            }
+        }
+    }
+
+    fn warmup_page_cache(&self) {
+        let Some(path) = self.opts.page_cache_snapshot_path.as_deref() else {
+            return;
+        };
+        let _io_guard = self.snapshot_io_lock.lock().unwrap();
+        let _ext_lock = self.acquire_external_snapshot_lock(path);
+        cleanup_stale_snapshot_tmps(path);
+        let bytes = match read_snapshot_bounded(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                warn!(
+                    target: "archive_v4",
+                    "could not read page-cache snapshot {path:?}, starting cold: {e}"
+                );
+                return;
+            }
+        };
+        let started = Instant::now();
+        let sections = match decode_hot_pages(&bytes) {
+            Ok(sections) => sections,
+            Err(reason) => {
+                warn!(
+                    target: "archive_v4",
+                    "ignoring invalid page-cache snapshot {path:?} ({reason}), starting cold"
+                );
+                return;
+            }
+        };
+        if sections.is_empty() {
+            return;
+        }
+        let declared_total: usize = sections.iter().map(|s| s.pages.len()).sum();
+
+        let v = self.view.load();
+        let live: HashMap<u32, Arc<PageFile>> = v
+            .base
+            .iter()
+            .flatten()
+            .map(|b| (b.file.fid, b.file.clone()))
+            .chain(
+                v.segs
+                    .iter()
+                    .flatten()
+                    .map(|s| (s.file.fid, s.file.clone())),
+            )
+            .collect();
+        drop(v);
+
+        let mut matched: Vec<(Arc<PageFile>, Vec<u32>)> = Vec::with_capacity(sections.len());
+        let mut valid_total = 0usize;
+        let mut stale_pages = 0usize;
+        for sec in sections {
+            let Some(file) = live.get(&sec.fid) else {
+                stale_pages += sec.pages.len();
+                continue;
+            };
+            if file.storage != sec.storage
+                || file.dict.id != sec.dict_id
+                || file.data_len() != sec.data_len
+            {
+                stale_pages += sec.pages.len();
+                continue;
+            }
+            let file_pages = file.index.pages();
+            let mut valid = Vec::with_capacity(sec.pages.len());
+            for p in sec.pages {
+                if (p as usize) < file_pages {
+                    valid.push(p);
+                } else {
+                    stale_pages += 1;
+                }
+            }
+            if !valid.is_empty() {
+                valid_total += valid.len();
+                matched.push((file.clone(), valid));
+            }
+        }
+        if valid_total == 0 {
+            info!(
+                target: "archive_v4",
+                "page-cache snapshot {path:?} had no live pages ({stale_pages} stale), starting cold"
+            );
+            return;
+        }
+
+        // Downsample uniformly across all files when `--db-cache` is smaller
+        // than the cache that wrote the snapshot, avoiding self-eviction churn.
+        let est_len = (codec::page_target() as u64 + 16).max(64);
+        let est_step = (est_len - 1).next_power_of_two() / 8;
+        let est_weight = est_len.next_multiple_of(est_step) + 96;
+        let max_pages = (self.cache_capacity_bytes / est_weight.max(1))
+            .clamp(1, HOT_PAGES_MAX_ENTRIES) as usize;
+        let downsampled = downsample_page_lists(&mut matched, valid_total, max_pages, |(_, p)| p);
+
+        let mut spans: Vec<WarmupSpan> = Vec::new();
+        for (file, pages) in matched {
+            let mut s = 0usize;
+            while s < pages.len() {
+                let (first_off, mut prev_end) = file.index.range(pages[s] as usize);
+                if prev_end < first_off {
+                    s += 1;
+                    continue;
+                }
+                let mut e = s + 1;
+                while e < pages.len() && e - s < WARMUP_COALESCE_MAX_PAGES {
+                    let (off, end) = file.index.range(pages[e] as usize);
+                    if off < prev_end
+                        || end < off
+                        || off - prev_end > WARMUP_COALESCE_GAP_BYTES
+                        || end - first_off > WARMUP_COALESCE_MAX_BYTES
+                    {
+                        break;
+                    }
+                    prev_end = end;
+                    e += 1;
+                }
+                spans.push(WarmupSpan {
+                    file: file.clone(),
+                    first_off,
+                    last_end: prev_end,
+                    pages: pages[s..e].to_vec(),
+                });
+                s = e;
+            }
+        }
+        if spans.is_empty() {
+            return;
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8)
+            .min(spans.len());
+        for span in spans.iter().take(workers * 2) {
+            span.file
+                .advise_willneed_range(span.first_off, span.last_end);
+        }
+        let next_idx = AtomicUsize::new(0);
+        let warmed_pages = AtomicU64::new(0);
+        let warmed_bytes = AtomicU64::new(0);
+        let failed_spans = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= spans.len() {
+                        break;
+                    }
+                    if let Some(ahead) = spans.get(idx + workers * 2) {
+                        ahead
+                            .file
+                            .advise_willneed_range(ahead.first_off, ahead.last_end);
+                    }
+                    let span = &spans[idx];
+                    match span.file.read_pages_coalesced(&span.pages) {
+                        Ok((decoded, bytes_read)) => {
+                            let fid_prefix = (span.file.fid as u64) << 32;
+                            let count = decoded.len() as u64;
+                            for (page_idx, page) in decoded {
+                                self.cache.insert(fid_prefix | page_idx as u64, page);
+                            }
+                            warmed_pages.fetch_add(count, Ordering::Relaxed);
+                            warmed_bytes.fetch_add(bytes_read, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            if failed_spans.fetch_add(1, Ordering::Relaxed) == 0 {
+                                warn!(
+                                    target: "archive_v4",
+                                    "page-cache warmup skipped unreadable span in {:?}: {e}",
+                                    span.file.base
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let warmed = warmed_pages.load(Ordering::Relaxed);
+        let stored = warmed_bytes.load(Ordering::Relaxed);
+        let cached_now = self.cache.len();
+        let weight = self.cache.weight();
+        if downsampled > 0 || cached_now < valid_total {
+            self.downsampled_on_open.store(true, Ordering::Relaxed);
+        }
+        M.page_cache_usage_bytes.set(weight as f64);
+        M.page_cache_warmed_pages.increment(warmed);
+        M.page_cache_warmed_bytes.increment(stored);
+        info!(
+            target: "archive_v4",
+            "warmed page cache from {path:?}: {warmed}/{declared_total} pages ({cached_now} resident, {stale_pages} stale, {downsampled} downsampled, {:.1} MiB stored in {} coalesced reads, {:.1} MiB cache weight) in {:.1}ms",
+            stored as f64 / (1u64 << 20) as f64,
+            spans.len(),
+            weight as f64 / (1u64 << 20) as f64,
+            started.elapsed().as_secs_f64() * 1e3
+        );
+    }
 }
 
 /// Memory the index of every file in `v` takes.
@@ -2551,6 +2991,286 @@ fn index_bytes(v: &View) -> u64 {
         .map(|b| b.file.index.mem_bytes())
         .chain(v.segs.iter().flatten().map(|s| s.file.index.mem_bytes()))
         .sum()
+}
+
+const HOT_PAGES_MAGIC: &[u8; 8] = b"LFV4HP01";
+const HOT_PAGES_VERSION: u32 = 1;
+const HOT_PAGES_HEADER_BYTES: usize = 32;
+const HOT_PAGES_FILE_HEADER_BYTES: usize = 24;
+const HOT_PAGES_CRC_BYTES: usize = 4;
+const HOT_PAGES_MAX_ENTRIES: u64 = 16_000_000;
+const HOT_PAGES_MAX_SECTIONS: usize = 65_536;
+const HOT_PAGES_MAX_FILE_BYTES: u64 = HOT_PAGES_HEADER_BYTES as u64
+    + (HOT_PAGES_MAX_SECTIONS as u64) * (HOT_PAGES_FILE_HEADER_BYTES as u64)
+    + HOT_PAGES_MAX_ENTRIES * 4
+    + HOT_PAGES_CRC_BYTES as u64;
+const WARMUP_COALESCE_GAP_BYTES: u64 = 16 << 10;
+const WARMUP_COALESCE_MAX_BYTES: u64 = 512 << 10;
+const WARMUP_COALESCE_MAX_PAGES: usize = 64;
+
+static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct HotFilePages {
+    fid: u32,
+    dict_id: u32,
+    data_len: u64,
+    storage: bool,
+    pages: Vec<u32>,
+}
+
+struct WarmupSpan {
+    file: Arc<PageFile>,
+    first_off: u64,
+    last_end: u64,
+    pages: Vec<u32>,
+}
+
+fn unique_snapshot_tmp_path(path: &Path) -> PathBuf {
+    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut s = path.as_os_str().to_owned();
+    s.push(format!(".tmp.{}.{seq}", std::process::id()));
+    PathBuf::from(s)
+}
+
+fn cleanup_stale_snapshot_tmps(path: &Path) {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let prefix_dot = format!("{file_name}.tmp.");
+    let exact_tmp = format!("{file_name}.tmp");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name == exact_tmp || name.starts_with(&prefix_dot) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn read_snapshot_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len > HOT_PAGES_MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("snapshot size {len} exceeds limit {HOT_PAGES_MAX_FILE_BYTES}"),
+        ));
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(HOT_PAGES_MAX_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > HOT_PAGES_MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "snapshot grew past size limit during read",
+        ));
+    }
+    Ok(buf)
+}
+
+fn downsample_page_lists<T>(
+    items: &mut Vec<T>,
+    valid_total: usize,
+    max_pages: usize,
+    mut pages_mut: impl FnMut(&mut T) -> &mut Vec<u32>,
+) -> usize {
+    if valid_total <= max_pages {
+        return 0;
+    }
+    let mut dropped = 0usize;
+    let mut seen = 0u128;
+    let max_u128 = max_pages.max(1) as u128;
+    let total_u128 = valid_total as u128;
+    for item in items.iter_mut() {
+        pages_mut(item).retain(|_| {
+            let i = seen;
+            seen += 1;
+            let keep = (i * max_u128) / total_u128 != ((i + 1) * max_u128) / total_u128;
+            if !keep {
+                dropped += 1;
+            }
+            keep
+        });
+    }
+    items.retain_mut(|item| !pages_mut(item).is_empty());
+    dropped
+}
+
+fn clamp_hot_page_sections(sections: &mut Vec<HotFilePages>) -> usize {
+    sections.retain(|s| !s.pages.is_empty());
+    if sections.len() > HOT_PAGES_MAX_SECTIONS {
+        sections.sort_unstable_by(|a, b| {
+            b.pages
+                .len()
+                .cmp(&a.pages.len())
+                .then_with(|| a.fid.cmp(&b.fid))
+        });
+        sections.truncate(HOT_PAGES_MAX_SECTIONS);
+        sections.sort_unstable_by_key(|s| s.fid);
+    }
+    let total: usize = sections.iter().map(|s| s.pages.len()).sum();
+    let max_entries = usize::try_from(HOT_PAGES_MAX_ENTRIES).unwrap_or(usize::MAX);
+    if total > max_entries {
+        downsample_page_lists(sections, total, max_entries, |s| &mut s.pages);
+        sections.iter().map(|s| s.pages.len()).sum()
+    } else {
+        total
+    }
+}
+
+fn hot_pages_fingerprint(sections: &[HotFilePages]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&(sections.len() as u64).to_le_bytes());
+    for sec in sections {
+        mix(&sec.fid.to_le_bytes());
+        mix(&sec.dict_id.to_le_bytes());
+        mix(&sec.data_len.to_le_bytes());
+        mix(&[sec.storage as u8]);
+        mix(&(sec.pages.len() as u64).to_le_bytes());
+        for &p in &sec.pages {
+            mix(&p.to_le_bytes());
+        }
+    }
+    h
+}
+
+fn encode_hot_pages(sections: &[HotFilePages], total_pages: usize) -> Vec<u8> {
+    let cap = HOT_PAGES_HEADER_BYTES
+        .saturating_add(sections.len().saturating_mul(HOT_PAGES_FILE_HEADER_BYTES))
+        .saturating_add(total_pages.saturating_mul(4))
+        .saturating_add(HOT_PAGES_CRC_BYTES);
+    let mut buf = Vec::with_capacity(cap);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    buf.extend_from_slice(HOT_PAGES_MAGIC);
+    buf.extend_from_slice(&HOT_PAGES_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(total_pages as u64).to_le_bytes());
+    buf.extend_from_slice(&now_secs.to_le_bytes());
+    for sec in sections {
+        debug_assert!(!sec.pages.is_empty());
+        buf.extend_from_slice(&sec.fid.to_le_bytes());
+        buf.extend_from_slice(&sec.dict_id.to_le_bytes());
+        buf.extend_from_slice(&sec.data_len.to_le_bytes());
+        buf.extend_from_slice(&(sec.storage as u32).to_le_bytes());
+        buf.extend_from_slice(&(sec.pages.len() as u32).to_le_bytes());
+        for &p in &sec.pages {
+            buf.extend_from_slice(&p.to_le_bytes());
+        }
+    }
+    let crc = crc32fast::hash(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn decode_hot_pages(bytes: &[u8]) -> Result<Vec<HotFilePages>, &'static str> {
+    if bytes.len() < HOT_PAGES_HEADER_BYTES + HOT_PAGES_CRC_BYTES {
+        return Err("file shorter than header");
+    }
+    if bytes.len() as u64 > HOT_PAGES_MAX_FILE_BYTES {
+        return Err("file size exceeds sanity limit");
+    }
+    if &bytes[0..8] != HOT_PAGES_MAGIC {
+        return Err("bad magic");
+    }
+    if u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != HOT_PAGES_VERSION {
+        return Err("unsupported version");
+    }
+    let body_end = bytes.len() - HOT_PAGES_CRC_BYTES;
+    let expected_crc = u32::from_le_bytes(bytes[body_end..].try_into().unwrap());
+    if crc32fast::hash(&bytes[..body_end]) != expected_crc {
+        return Err("crc32 mismatch");
+    }
+    let file_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let declared_pages = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    if declared_pages == 0 || file_count == 0 {
+        return Err("empty snapshot");
+    }
+    if declared_pages > HOT_PAGES_MAX_ENTRIES {
+        return Err("entry count exceeds sanity limit");
+    }
+    if file_count > HOT_PAGES_MAX_SECTIONS || (file_count as u64) > declared_pages {
+        return Err("file count exceeds sanity limit");
+    }
+    let mut pos = HOT_PAGES_HEADER_BYTES;
+    let mut sections = Vec::with_capacity(file_count.min(4096));
+    let mut seen_pages = 0u64;
+    let mut prev_fid: Option<u32> = None;
+    for _ in 0..file_count {
+        let hdr_end = pos
+            .checked_add(HOT_PAGES_FILE_HEADER_BYTES)
+            .ok_or("file header offset overflow")?;
+        if hdr_end > body_end {
+            return Err("truncated file header");
+        }
+        let fid = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        if prev_fid.is_some_and(|pf| fid <= pf) {
+            return Err("non-ascending fid sections");
+        }
+        prev_fid = Some(fid);
+        let dict_id = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        let data_len = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
+        if flags > 1 {
+            return Err("invalid file flags");
+        }
+        let page_count = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().unwrap()) as usize;
+        if page_count == 0 {
+            return Err("empty file section");
+        }
+        pos = hdr_end;
+        let pages_bytes = page_count
+            .checked_mul(4)
+            .ok_or("page list byte length overflow")?;
+        let end = pos
+            .checked_add(pages_bytes)
+            .ok_or("page list end overflow")?;
+        if end > body_end {
+            return Err("truncated page list");
+        }
+        seen_pages = seen_pages
+            .checked_add(page_count as u64)
+            .ok_or("total page count overflow")?;
+        if seen_pages > declared_pages {
+            return Err("page count exceeds header total");
+        }
+        let mut pages = Vec::with_capacity(page_count);
+        let mut prev_page: Option<u32> = None;
+        for chunk in bytes[pos..end].chunks_exact(4) {
+            let p = u32::from_le_bytes(chunk.try_into().unwrap());
+            if prev_page.is_some_and(|pp| p <= pp) {
+                return Err("non-ascending page indices");
+            }
+            prev_page = Some(p);
+            pages.push(p);
+        }
+        pos = end;
+        sections.push(HotFilePages {
+            fid,
+            dict_id,
+            data_len,
+            storage: flags == 1,
+            pages,
+        });
+    }
+    if pos != body_end || seen_pages != declared_pages {
+        return Err("trailing bytes or mismatched page count");
+    }
+    Ok(sections)
 }
 
 impl Store {
@@ -2783,10 +3503,9 @@ impl Store {
             } else {
                 opts.delta_filter_bytes
             });
-        let cache_bytes = std::env::var("ARCHIVE_V4_PAGE_CACHE_MB")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|mb| (mb << 20).max(64 << 10))
+        let cache_bytes = opts
+            .page_cache_bytes_override
+            .map(|b| b.max(64 << 10))
             .unwrap_or_else(|| opts.budget_bytes.saturating_sub(reserved).max(64 << 20));
         let next_block = view.durable().map_or(0, |d| d + 1);
         let host = host_name();
@@ -2822,6 +3541,7 @@ impl Store {
                 cache_bytes,
                 PageWeighter,
             ),
+            cache_capacity_bytes: cache_bytes,
             view: ArcSwap::from_pointee(view),
             write: Mutex::new(()),
             state: Mutex::new(State {
@@ -2840,6 +3560,10 @@ impl Store {
             rewrite_lock: Mutex::new(false),
             merge_lock: Mutex::new(false),
             merge_cv: Condvar::new(),
+            snapshot_io_lock: Mutex::new(()),
+            downsampled_on_open: AtomicBool::new(false),
+            snapshot_wake_lock: Mutex::new(false),
+            snapshot_wake_cv: Condvar::new(),
             paced: Mutex::new(Instant::now()),
             lookup_reads: AtomicU64::new(0),
             gate: Mutex::new(LoadGate::new(
@@ -2860,13 +3584,20 @@ impl Store {
         });
         inner.set_gauges(&inner.view.load());
         M.page_cache_capacity_bytes.set(cache_bytes as f64);
+        inner.warmup_page_cache();
         let mut threads = Vec::new();
         if inner.opts.background {
-            for (name, run) in [
-                ("v4-flush", Inner::flusher as fn(&Inner)),
+            let mut tasks: Vec<(&str, fn(&Inner))> = vec![
+                ("v4-flush", Inner::flusher),
                 ("v4-merge", Inner::merger),
                 ("v4-rewrite", Inner::rewriter),
-            ] {
+            ];
+            if inner.opts.page_cache_snapshot_path.is_some()
+                && !inner.opts.page_cache_snapshot_interval.is_zero()
+            {
+                tasks.push(("v4-hotpages", Inner::snapshotter));
+            }
+            for (name, run) in tasks {
                 let inner = inner.clone();
                 // Flushes keep the priority of the writes: a memtable must
                 // get out.
@@ -3487,6 +4218,22 @@ impl Store {
             v.segs.iter().flatten().map(|s| s.bloom.mem_bytes()).sum(),
         )
     }
+
+    /// Persist the current page-cache hot-page coordinates to disk if
+    /// configured (graceful shutdown hook).
+    pub(crate) fn save_page_cache_snapshot(&self) {
+        self.inner.save_page_cache_snapshot("shutdown");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_reads(&self) -> u64 {
+        self.inner.lookup_reads.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_pages(&self) -> usize {
+        self.inner.cache.len()
+    }
 }
 
 impl Drop for Store {
@@ -3505,9 +4252,15 @@ impl Drop for Store {
             *woken = true;
             self.inner.rewrite_cv.notify_all();
         }
+        {
+            let mut woken = self.inner.snapshot_wake_lock.lock().unwrap();
+            *woken = true;
+            self.inner.snapshot_wake_cv.notify_all();
+        }
         for t in self.threads.lock().unwrap().drain(..) {
             let _ = t.join();
         }
+        self.inner.save_page_cache_snapshot("shutdown");
     }
 }
 
@@ -3560,6 +4313,9 @@ pub(crate) mod tests {
             rewrite_jitter: 0.0,
             background_nice: 0,
             background: false,
+            page_cache_snapshot_path: None,
+            page_cache_snapshot_interval: Duration::ZERO,
+            page_cache_bytes_override: None,
         }
     }
 
@@ -4884,6 +5640,399 @@ pub(crate) mod tests {
         assert!(store.get_many(true, &[], 10).unwrap().is_empty());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_cache_snapshot_warms_restart_with_zero_lookup_reads_and_periodic_save() {
+        let root = test_dir("hot-pages-warm");
+        let store_dir = root.join("v4");
+        let snap_path = root.join("LEAFAGE_V4_HOT_PAGES");
+        Store::create(&store_dir).unwrap();
+
+        let mut build_opts = small_options();
+        build_opts.base_file_bytes = 32 << 10;
+        let store = Store::open(&store_dir, build_opts).unwrap();
+        let mut r = Rng(0x51a9_5001);
+        let accts: Vec<[u8; 32]> = (0..80).map(address).collect();
+        let slots: Vec<[u8; 64]> = (0..1_200).map(|i| slot_key(i / 20, i % 20)).collect();
+        for block in 1..=28u64 {
+            let mut ba = BTreeMap::new();
+            let mut bs = BTreeMap::new();
+            for (i, ak) in accts.iter().enumerate() {
+                if (i as u64 + block).is_multiple_of(3) {
+                    let mut bal = [0u8; 32];
+                    bal[24..].copy_from_slice(&(block * 1000 + i as u64).to_be_bytes());
+                    ba.insert(
+                        *ak,
+                        Val::Account {
+                            nonce: block,
+                            balance: bal,
+                            code_hash: codec::KECCAK_EMPTY,
+                        },
+                    );
+                }
+            }
+            for _ in 0..240 {
+                let sk = slots[r.below(slots.len() as u64) as usize];
+                let mut v = [0u8; 32];
+                v[24..].copy_from_slice(&r.next().to_be_bytes());
+                bs.insert(sk, v);
+            }
+            let ba: Vec<_> = ba.into_iter().collect();
+            let bs: Vec<_> = bs.into_iter().collect();
+            store.apply(block, &ba, &bs).unwrap();
+        }
+        store.flush().unwrap();
+        store.rewrite_base().unwrap();
+        // Add two delta segments above the base so both base and segment pages
+        // participate in snapshot save and warmup.
+        for (lo, hi) in [(29u64, 32u64), (33, 36)] {
+            for block in lo..=hi {
+                let sk = slots[(block as usize * 11) % slots.len()];
+                store.apply(block, &[], &[(sk, [block as u8; 32])]).unwrap();
+            }
+            store.flush().unwrap();
+        }
+        drop(store);
+
+        // Serving run 1: periodic background snapshotter + shutdown snapshot.
+        let mut serve_opts = small_options();
+        serve_opts.background = true;
+        serve_opts.rewrite_check = Duration::from_secs(3600);
+        serve_opts.page_cache_snapshot_path = Some(snap_path.clone());
+        serve_opts.page_cache_snapshot_interval = Duration::from_millis(25);
+        let store = Store::open(&store_dir, serve_opts.clone()).unwrap();
+        assert_eq!(store.inner.cache.len(), 0);
+
+        let slot_refs: Vec<&[u8]> = slots.iter().map(|k| k.as_slice()).collect();
+        let acct_refs: Vec<&[u8]> = accts.iter().map(|k| k.as_slice()).collect();
+        let expected_slots_20 = store.get_many(true, &slot_refs, 20).unwrap();
+        let expected_slots_32 = store.get_many(true, &slot_refs, 32).unwrap();
+        let expected_accts_32 = store.get_many(false, &acct_refs, 32).unwrap();
+        assert!(store.inner.lookup_reads.load(Ordering::Relaxed) > 0);
+        let cached_before = store.inner.cache.len();
+        assert!(
+            cached_before >= 8,
+            "expected multiple cached pages, got {cached_before}"
+        );
+
+        // Wait for the periodic background snapshotter to write while still open.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !snap_path.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(snap_path.is_file(), "periodic snapshot was not written");
+        drop(store);
+
+        // Plant both legacy `.tmp` and PID-scoped `.tmp.<pid>.<seq>` files to
+        // verify startup warmup cleans them up before reading the snapshot.
+        let legacy_tmp = root.join("LEAFAGE_V4_HOT_PAGES.tmp");
+        let unique_tmp = unique_snapshot_tmp_path(&snap_path);
+        std::fs::write(&legacy_tmp, b"partial").unwrap();
+        std::fs::write(&unique_tmp, b"partial-unique").unwrap();
+
+        // Serving run 2 (warm restart): cache is populated at `Store::open`
+        // before serving a single lookup, and subsequent reads do 0 page reads.
+        let mut reopen_opts = serve_opts.clone();
+        reopen_opts.page_cache_snapshot_interval = Duration::ZERO;
+        let store = Store::open(&store_dir, reopen_opts).unwrap();
+        assert!(!legacy_tmp.exists());
+        assert!(!unique_tmp.exists());
+        assert_eq!(store.inner.cache.len(), cached_before);
+        assert_eq!(store.inner.lookup_reads.load(Ordering::Relaxed), 0);
+
+        assert_eq!(
+            store.get_many(true, &slot_refs, 20).unwrap(),
+            expected_slots_20
+        );
+        assert_eq!(
+            store.get_many(true, &slot_refs, 32).unwrap(),
+            expected_slots_32
+        );
+        assert_eq!(
+            store.get_many(false, &acct_refs, 32).unwrap(),
+            expected_accts_32
+        );
+        assert_eq!(
+            store.inner.lookup_reads.load(Ordering::Relaxed),
+            0,
+            "warm restart should serve cached working set with zero device page reads"
+        );
+
+        // External in-place corruption while cache is unchanged must be detected
+        // and healed by the next snapshot save (Codex P3 #7).
+        let intact = std::fs::read(&snap_path).unwrap();
+        let mut corrupted = intact.clone();
+        *corrupted.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&snap_path, &corrupted).unwrap();
+        store.save_page_cache_snapshot();
+        let healed = decode_hot_pages(&std::fs::read(&snap_path).unwrap())
+            .expect("corrupted snapshot on disk should be regenerated");
+        let healed_pages: usize = healed.iter().map(|s| s.pages.len()).sum();
+        assert_eq!(healed_pages, cached_before);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn page_cache_snapshot_handles_stale_files_corruption_low_watermark_and_downsampling() {
+        let root = test_dir("hot-pages-edge");
+        let store_dir = root.join("v4");
+        let snap_path = root.join("LEAFAGE_V4_HOT_PAGES");
+        Store::create(&store_dir).unwrap();
+
+        let mut opts = small_options();
+        opts.base_file_bytes = 24 << 10;
+        let store = Store::open(&store_dir, opts.clone()).unwrap();
+        let mut r = Rng(0x51a9_5002);
+        let slots: Vec<[u8; 64]> = (0..1_500).map(|i| slot_key(i / 15, i % 15)).collect();
+        for block in 1..=24u64 {
+            let mut bs = BTreeMap::new();
+            for _ in 0..300 {
+                let sk = slots[r.below(slots.len() as u64) as usize];
+                let mut v = [0u8; 32];
+                v[24..].copy_from_slice(&r.next().to_be_bytes());
+                bs.insert(sk, v);
+            }
+            let bs: Vec<_> = bs.into_iter().collect();
+            store.apply(block, &[], &bs).unwrap();
+        }
+        store.flush().unwrap();
+        store.rewrite_base().unwrap();
+        for block in 25..=29u64 {
+            let sk = slots[block as usize];
+            store.apply(block, &[], &[(sk, [block as u8; 32])]).unwrap();
+        }
+        store.flush().unwrap();
+        drop(store);
+
+        let decoded_page_count = |p: &Path| -> Option<usize> {
+            let b = read_snapshot_bounded(p).ok()?;
+            let secs = decode_hot_pages(&b).ok()?;
+            Some(secs.iter().map(|s| s.pages.len()).sum())
+        };
+
+        // 1. Populate and save a multi-page snapshot.
+        let mut snap_opts = opts.clone();
+        snap_opts.page_cache_snapshot_path = Some(snap_path.clone());
+        let store = Store::open(&store_dir, snap_opts.clone()).unwrap();
+        let slot_refs: Vec<&[u8]> = slots.iter().map(|k| k.as_slice()).collect();
+        let _ = store.get_many(true, &slot_refs, 25).unwrap();
+        let full_cached = store.inner.cache.len();
+        assert!(
+            full_cached >= 12,
+            "expected >=12 cached pages, got {full_cached}"
+        );
+        store.save_page_cache_snapshot();
+        drop(store);
+        let saved_bytes = std::fs::read(&snap_path).unwrap();
+        assert_eq!(decoded_page_count(&snap_path), Some(full_cached));
+
+        // 2. Maintenance / bulk-load opens must neither warm nor clobber the snapshot.
+        let maint = Store::open(&store_dir, Options::maintenance(64 << 20)).unwrap();
+        assert_eq!(maint.inner.cache.len(), 0);
+        drop(maint);
+        assert_eq!(std::fs::read(&snap_path).unwrap(), saved_bytes);
+
+        // 3. Low-watermark anti-clobber: if a store starts without warming and
+        // touches only 1 page (<5% of 256 MiB budget and <50% of existing live pages),
+        // shutdown preserves the existing richer snapshot.
+        let mut low_opts = snap_opts.clone();
+        low_opts.budget_bytes = 256 << 20;
+        let _ = std::fs::remove_file(&snap_path);
+        let low_store = Store::open(&store_dir, low_opts).unwrap();
+        std::fs::write(&snap_path, &saved_bytes).unwrap();
+        let _ = low_store.get(true, &slots[0], 20).unwrap();
+        assert!(low_store.inner.cache.len() <= 2);
+        drop(low_store);
+        assert_eq!(
+            std::fs::read(&snap_path).unwrap(),
+            saved_bytes,
+            "low-watermark cache should not overwrite a rich snapshot"
+        );
+
+        // 4. Reduced-capacity reopen (64 KiB ~= 5 pages < `full_cached`) must
+        // genuinely downsample at warmup AND must NOT clobber the existing
+        // richer snapshot on zero-traffic drop or single-key probe (Codex P2 #1).
+        let mut tiny_opts = snap_opts.clone();
+        tiny_opts.page_cache_bytes_override = Some(64 << 10);
+        let tiny_store = Store::open(&store_dir, tiny_opts.clone()).unwrap();
+        let tiny_cached = tiny_store.inner.cache.len();
+        assert!(
+            tiny_cached > 0 && tiny_cached * 2 < full_cached,
+            "expected downsampled cache (<{}/2), got {tiny_cached}",
+            full_cached
+        );
+        assert!(tiny_store.inner.downsampled_on_open.load(Ordering::Relaxed));
+        drop(tiny_store);
+        assert_eq!(
+            std::fs::read(&snap_path).unwrap(),
+            saved_bytes,
+            "zero-traffic reduced-cache reopen must preserve original snapshot byte-for-byte"
+        );
+
+        // Single probe miss on a downsampled cache also preserves the richer snapshot.
+        let tiny_probe = Store::open(&store_dir, tiny_opts).unwrap();
+        let _ = tiny_probe.get(true, &slots[slots.len() - 1], 25).unwrap();
+        drop(tiny_probe);
+        assert_eq!(
+            std::fs::read(&snap_path).unwrap(),
+            saved_bytes,
+            "single-probe reduced-cache reopen must preserve original snapshot"
+        );
+
+        // 5. Corrupt snapshot with a forged header claiming 500,000 pages must
+        // NOT prevent a low-occupancy (<5% capacity) store from replacing it (Codex P2 #2).
+        let mut forged = saved_bytes.clone();
+        forged[16..24].copy_from_slice(&500_000u64.to_le_bytes()); // CRC now invalid
+        std::fs::write(&snap_path, &forged).unwrap();
+        let recover_store = Store::open(&store_dir, snap_opts.clone()).unwrap();
+        assert_eq!(recover_store.inner.cache.len(), 0);
+        let _ = recover_store.get(true, &slots[0], 20).unwrap();
+        let recover_pages = recover_store.inner.cache.len();
+        assert!(recover_pages >= 1);
+        drop(recover_store);
+        assert_eq!(
+            decoded_page_count(&snap_path),
+            Some(recover_pages),
+            "corrupt existing snapshot must not block low-watermark replacement"
+        );
+
+        // Restore full snapshot before testing rewrite stale filtering.
+        std::fs::write(&snap_path, &saved_bytes).unwrap();
+
+        // 6. Base rewrite replaces delta segment & rewritten base fids;
+        // reopening filters retired fids cleanly without failing open.
+        let rw = Store::open(&store_dir, opts.clone()).unwrap();
+        rw.rewrite_base().unwrap();
+        drop(rw);
+        let after_rw = Store::open(&store_dir, snap_opts.clone()).unwrap();
+        let got_after = after_rw.get_many(true, &slot_refs, 25).unwrap();
+        assert_eq!(got_after.len(), slot_refs.len());
+        drop(after_rw);
+
+        // 7. Corrupt / truncated / bad-CRC files never block `Store::open`.
+        for bad in [
+            b"short".to_vec(),
+            b"BADMAGIC0000000000000000000000000000".to_vec(),
+            {
+                let mut flipped = saved_bytes.clone();
+                *flipped.last_mut().unwrap() ^= 0xff;
+                flipped
+            },
+        ] {
+            std::fs::write(&snap_path, &bad).unwrap();
+            let s = Store::open(&store_dir, snap_opts.clone()).unwrap();
+            assert_eq!(s.inner.cache.len(), 0);
+            drop(s);
+        }
+
+        // 8. Recreating a fresh store in the same directory rejects old fid metadata
+        // AND allows a 1-page low-occupancy cache to replace the 100%-stale snapshot (Codex P2 #2).
+        std::fs::remove_dir_all(&store_dir).unwrap();
+        Store::create(&store_dir).unwrap();
+        let fresh = Store::open(&store_dir, opts.clone()).unwrap();
+        fresh.apply(1, &[], &[(slots[0], [7u8; 32])]).unwrap();
+        fresh.flush().unwrap();
+        drop(fresh);
+        std::fs::write(&snap_path, &saved_bytes).unwrap();
+        let reopened_fresh = Store::open(&store_dir, snap_opts).unwrap();
+        assert_eq!(
+            reopened_fresh.inner.cache.len(),
+            0,
+            "mismatched (fid, dict_id, data_len) from previous store must not be loaded"
+        );
+        assert_eq!(
+            reopened_fresh.get(true, &slots[0], 1).unwrap().found,
+            Some((1, Val::Storage([7u8; 32])))
+        );
+        let fresh_pages = reopened_fresh.inner.cache.len();
+        assert_eq!(fresh_pages, 1);
+        drop(reopened_fresh);
+        assert_eq!(
+            decoded_page_count(&snap_path),
+            Some(1),
+            "100%-stale snapshot (0 live pages) must not block low-watermark replacement"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hot_pages_codec_enforces_limits_and_rejects_malformed_inputs() {
+        // 1. Empty sections and zero-entry headers are rejected by decoder.
+        let empty_sec = [HotFilePages {
+            fid: 1,
+            dict_id: 0,
+            data_len: 128,
+            storage: true,
+            pages: Vec::new(),
+        }];
+        let mut raw_empty = Vec::new();
+        raw_empty.extend_from_slice(HOT_PAGES_MAGIC);
+        raw_empty.extend_from_slice(&HOT_PAGES_VERSION.to_le_bytes());
+        raw_empty.extend_from_slice(&1u32.to_le_bytes());
+        raw_empty.extend_from_slice(&1u64.to_le_bytes());
+        raw_empty.extend_from_slice(&0u64.to_le_bytes());
+        raw_empty.extend_from_slice(&1u32.to_le_bytes());
+        raw_empty.extend_from_slice(&0u32.to_le_bytes());
+        raw_empty.extend_from_slice(&128u64.to_le_bytes());
+        raw_empty.extend_from_slice(&1u32.to_le_bytes());
+        raw_empty.extend_from_slice(&0u32.to_le_bytes()); // page_count = 0
+        let crc = crc32fast::hash(&raw_empty);
+        raw_empty.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            decode_hot_pages(&raw_empty).err(),
+            Some("empty file section")
+        );
+        let _ = empty_sec;
+
+        // 2. Crafted `page_count = 0x3fff_ffff` with valid CRC is rejected cleanly
+        // without arithmetic overflow on either 32-bit or 64-bit targets (Codex P2 #3).
+        let mut craft = Vec::new();
+        craft.extend_from_slice(HOT_PAGES_MAGIC);
+        craft.extend_from_slice(&HOT_PAGES_VERSION.to_le_bytes());
+        craft.extend_from_slice(&1u32.to_le_bytes());
+        craft.extend_from_slice(&1u64.to_le_bytes());
+        craft.extend_from_slice(&0u64.to_le_bytes());
+        craft.extend_from_slice(&1u32.to_le_bytes());
+        craft.extend_from_slice(&0u32.to_le_bytes());
+        craft.extend_from_slice(&128u64.to_le_bytes());
+        craft.extend_from_slice(&0u32.to_le_bytes());
+        craft.extend_from_slice(&0x3fff_ffffu32.to_le_bytes());
+        let crc = crc32fast::hash(&craft);
+        craft.extend_from_slice(&crc.to_le_bytes());
+        assert!(decode_hot_pages(&craft).is_err());
+
+        // 3. `clamp_hot_page_sections` enforces `HOT_PAGES_MAX_ENTRIES` so the
+        // encoder can never emit a snapshot that `decode_hot_pages` rejects (Codex P3 #5).
+        let over = (HOT_PAGES_MAX_ENTRIES as usize) + 17;
+        let mut big = vec![HotFilePages {
+            fid: 7,
+            dict_id: 2,
+            data_len: 999_999,
+            storage: true,
+            pages: (0..over as u32).collect(),
+        }];
+        let clamped_total = clamp_hot_page_sections(&mut big);
+        assert_eq!(clamped_total, HOT_PAGES_MAX_ENTRIES as usize);
+        let encoded = encode_hot_pages(&big, clamped_total);
+        let decoded = decode_hot_pages(&encoded).expect("clamped max-entry snapshot must decode");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].pages.len(), HOT_PAGES_MAX_ENTRIES as usize);
+
+        // 4. `read_snapshot_bounded` rejects oversized files without reading them into memory.
+        let dir = test_dir("hot-pages-oversize");
+        std::fs::create_dir_all(&dir).unwrap();
+        let big_file = dir.join("oversize.bin");
+        let f = std::fs::File::create(&big_file).unwrap();
+        f.set_len(HOT_PAGES_MAX_FILE_BYTES + 1).unwrap();
+        drop(f);
+        assert_eq!(
+            read_snapshot_bounded(&big_file).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

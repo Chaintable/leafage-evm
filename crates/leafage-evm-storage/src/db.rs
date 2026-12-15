@@ -563,6 +563,9 @@ pub trait StateDBProvider: Send + Sync + 'static {
         let db = self.db_at(block_arg)?;
         Ok(db.map(|db| StateDBWrapper(db)))
     }
+
+    /// Persist advisory runtime caches before graceful shutdown.
+    fn on_shutdown(&self) {}
 }
 
 #[cfg(test)]
