@@ -56,10 +56,7 @@ slh-dsa.workspace = true
 cometbft = { git = "https://github.com/bnb-chain/greenfield-cometbft-rs.git", rev = "1282547" }
 cometbft-light-client-verifier = { git = "https://github.com/bnb-chain/greenfield-cometbft-rs.git", rev = "1282547" }
 cometbft-proto = { git = "https://github.com/bnb-chain/greenfield-cometbft-rs.git", rev = "1282547" }
-cometbft-light-client = { git = "https://github.com/bnb-chain/greenfield-cometbft-rs.git", rev = "1282547" }
-tendermint = { git = "https://github.com/bnb-chain/tendermint-rs-parlia", rev = "8c21ccbd58a174e07eed2c9343e63ccd00f0fbd5", features = [
-    "secp256k1",
-] }
+tendermint = { path = "../../vendor/tendermint-rs-parlia/tendermint", features = ["secp256k1"] }
 bytes = "1.10.1"
 scoped-tls = "1.0"
 ed25519-consensus = { workspace = true }
@@ -78,4 +75,5 @@ sha3 = "0.10"
 blake2s_simd = "1"
 
 [dev-dependencies]
+tendermint-proto = { path = "../../vendor/tendermint-rs-parlia/proto" }
 elliptic-curve.workspace = true
