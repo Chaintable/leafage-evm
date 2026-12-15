@@ -63,6 +63,8 @@
   },
   "ITIP20": {
     "added": [
+      {"inputs":[{"type":"uint8"}],"name":"UnsupportedAddressVersion","type":"error"},
+      {"inputs":[{"type":"uint32"}],"name":"ZoneUnregistered","type":"error"},
       {"inputs":[],"name":"InvalidPayload","type":"error"},
       {"inputs":[],"name":"Unauthorized","type":"error"},
       {"inputs":[],"name":"decimals","outputs":[{"type":"uint8"}],"stateMutability":"pure","type":"function"},
@@ -100,6 +102,16 @@
     ],
     "removed": [
       {"inputs":[{"type":"address"},{"type":"bytes32"}],"name":"getTokenAddress","outputs":[{"type":"address"}],"stateMutability":"view","type":"function"}
+    ]
+  },
+  "ISignatureVerifier": {
+    "added": [
+      {"inputs":[{"type":"address"},{"type":"bytes32"},{"type":"bytes"}],"name":"verifyConfigurableAccount","outputs":[{"type":"bool"}],"stateMutability":"view","type":"function"}
+    ]
+  },
+  "IValidatorConfigV2": {
+    "added": [
+      {"inputs":[{"type":"string"},{"type":"string"}],"name":"InvalidIp","type":"error"}
     ]
   },
   "IValidatorConfig": {

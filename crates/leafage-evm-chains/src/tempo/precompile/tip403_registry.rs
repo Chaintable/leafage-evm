@@ -17,7 +17,7 @@
 
 use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::{SolCall, SolError, SolInterface};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 
 use super::super::address::TempoAddressExt;
 use super::super::hardfork::TempoHardfork;
@@ -530,7 +530,7 @@ impl TIP403Registry {
     }
 
     fn __initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)?;
         Ok(())
     }
@@ -1310,8 +1310,7 @@ const SCHEDULED_SELECTORS: &[([u8; 4], TempoHardfork)] = &[
 impl Precompile for TIP403Registry {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         let spec = self.storage.spec();
@@ -1410,6 +1409,7 @@ impl Precompile for TIP403Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::PATH_USD_ADDRESS;
     use crate::tempo::precompile::storage_types::StorageKey;
@@ -1679,19 +1679,17 @@ mod tests {
         for calldata in [lookup.abi_encode(), migrate.abi_encode()] {
             let output = StorageCtx::enter(&mut provider, || {
                 TIP403Registry::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
-            assert!(output.status.is_revert());
+            });
+            assert!(is_revert(&output));
         }
 
         provider.set_spec(TempoHardfork::T9);
         let lookup_output = StorageCtx::enter(&mut provider, || {
             TIP403Registry::new().call(&lookup.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(lookup_output.is_success());
+        });
+        assert!(lookup_output.is_ok());
         assert_eq!(
-            ITIP403Registry::tokenTransferPolicyIdCall::abi_decode_returns(&lookup_output.bytes)
+            ITIP403Registry::tokenTransferPolicyIdCall::abi_decode_returns(&output_bytes(&lookup_output))
                 .unwrap(),
             ITIP403Registry::tokenTransferPolicyIdReturn {
                 isSet: false,
@@ -1701,12 +1699,11 @@ mod tests {
 
         let migrate_output = StorageCtx::enter(&mut provider, || {
             TIP403Registry::new().call(&migrate.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(migrate_output.is_success());
+        });
+        assert!(migrate_output.is_ok());
         assert_eq!(
             ITIP403Registry::migrateTransferPolicyIdsCall::abi_decode_returns(
-                &migrate_output.bytes
+                &output_bytes(&migrate_output)
             )
             .unwrap(),
             U256::ONE
@@ -1857,10 +1854,9 @@ mod tests {
         let mut provider = TestStorageProvider::new(TempoHardfork::T5);
         let output = StorageCtx::enter(&mut provider, || {
             TIP403Registry::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
-        let error = UnknownFunctionSelector::abi_decode(&output.bytes).unwrap();
+        });
+        assert!(is_revert(&output));
+        let error = UnknownFunctionSelector::abi_decode(&output_bytes(&output)).unwrap();
         assert_eq!(
             error.selector,
             FixedBytes::new(ITIP403Registry::receivePolicyCall::SELECTOR)
@@ -1895,11 +1891,10 @@ mod tests {
             let mut provider = TestStorageProvider::new(spec);
             let output = StorageCtx::enter(&mut provider, || {
                 TIP403Registry::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
-            assert!(output.status.is_revert());
+            });
+            assert!(is_revert(&output));
             assert_eq!(
-                output.bytes.as_ref(),
+                output_bytes(&output).as_ref(),
                 UnknownFunctionSelector {
                     selector: FixedBytes::new(selector),
                 }
@@ -1949,13 +1944,12 @@ mod tests {
                 let mut provider = TestStorageProvider::new(spec);
                 let output = StorageCtx::enter(&mut provider, || {
                     TIP403Registry::new().call(&calldata, user)
-                })
-                .unwrap();
+                });
                 if spec.is_t2() {
-                    assert_ne!(output.bytes.as_ref(), unknown.as_slice());
+                    assert_ne!(output_bytes(&output).as_ref(), unknown.as_slice());
                 } else {
-                    assert!(output.status.is_revert());
-                    assert_eq!(output.bytes.as_ref(), unknown.as_slice());
+                    assert!(is_revert(&output));
+                    assert_eq!(output_bytes(&output).as_ref(), unknown.as_slice());
                     assert!(provider.events(TIP403_REGISTRY_ADDRESS).is_empty());
                 }
             }

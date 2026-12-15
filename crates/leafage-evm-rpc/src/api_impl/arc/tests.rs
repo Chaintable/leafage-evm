@@ -11,6 +11,7 @@ use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::arc::{
     ArcChainConfig, ARC_MAINNET_CHAIN_ID, ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
     ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+    ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
 };
 use leafage_evm_storage::{
     BlockContext, EvmStorageWrapper, EvmStorageWrite, MultiStorage, StateDBProvider,
@@ -684,7 +685,7 @@ async fn arc_multicalls_isolate_subcalls_and_preserve_each_fast_fail_contract() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn arc_simulation_commits_sequential_state_fees_and_exact_fast_stop() {
+async fn arc_simulation_commits_sequential_state_without_fees_and_exact_fast_stop() {
     let fixture = build_arc_fixture(100);
     let addresses = fixture.addresses;
     let initial_funded_balance = U256::ONE << 128;
@@ -745,14 +746,13 @@ async fn arc_simulation_commits_sequential_state_fees_and_exact_fast_stop() {
         output_words(&root_trace_output(&simulated.results[2])),
         vec![transferred]
     );
-    let first_fee = U256::from(simulated.results[0].gas_used) * U256::from(5);
     assert_eq!(
         output_words(&root_trace_output(&simulated.results[3])),
-        vec![initial_funded_balance - transferred - first_fee]
+        vec![initial_funded_balance - transferred]
     );
     assert_eq!(
         output_words(&root_trace_output(&simulated.results[4])),
-        vec![first_fee]
+        vec![U256::ZERO]
     );
 
     let stopped = fixture
@@ -1383,7 +1383,84 @@ async fn arc_normal_and_inspect_paths_share_nca_pq_and_p256_precompiles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
+async fn arc_rpc_methods_execute_ed25519_from_zero9() {
+    // verifyEd25519(bytes,bytes,bytes) with RFC 8032 section 7.1, TEST 2.
+    let mut input = selector("verifyEd25519(bytes,bytes,bytes)").to_vec();
+    for word in [0x60u64, 0xa0, 0xe0, 32] {
+        input.extend_from_slice(&U256::from(word).to_be_bytes::<32>());
+    }
+    input.extend_from_slice(&hex!(
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    ));
+    input.extend_from_slice(&U256::ONE.to_be_bytes::<32>());
+    input.extend_from_slice(&hex!(
+        "7200000000000000000000000000000000000000000000000000000000000000"
+    ));
+    input.extend_from_slice(&U256::from(64).to_be_bytes::<32>());
+    input.extend_from_slice(&hex!(
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    ));
+    let anchor = BlockId::Number(BlockNumberOrTag::Number(ANCHOR_NUMBER));
+
+    for (timestamp, expected) in [
+        (ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - 1, vec![]),
+        (
+            ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+            vec![U256::ONE],
+        ),
+    ] {
+        let fixture = build_arc_fixture_at_timestamp(100, timestamp);
+        let request = request_with_input(
+            fixture.addresses.funded,
+            address!("1800000000000000000000000000000000000006"),
+            input.clone().into(),
+        );
+        let call = fixture
+            .api
+            .call(request.clone(), anchor, None, None)
+            .await
+            .unwrap();
+        assert_eq!(output_words(&call), expected);
+
+        let calls = fixture
+            .api
+            .contract_multi_call(
+                vec![request.clone()],
+                anchor_context(),
+                None,
+                None,
+                Some(false),
+                Some(false),
+                Some(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.results[0].code, 0);
+        assert_eq!(output_words(&calls.results[0].result), expected);
+
+        let simulated = fixture
+            .api
+            .simulate_transactions(vec![request.clone()], anchor_context(), None)
+            .await
+            .unwrap();
+        assert_eq!(simulated.results[0].code, 0);
+        let gas = simulated.results[0].gas_used;
+        if !expected.is_empty() {
+            assert_eq!(
+                output_words(&root_trace_output(&simulated.results[0])),
+                expected
+            );
+        }
+        // The precompile call costs 25,022 gas on top of the intrinsic gas.
+        assert_eq!(gas > 21_000 + 25_022, !expected.is_empty());
+        assert!(estimate(&fixture.api, request, None).await.unwrap() >= U256::from(gas));
+        fixture.close();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arc_rpc_calls_do_not_reserve_business_funds() {
     let fixture =
         build_arc_fixture_at_timestamp(100, ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
     let addresses = fixture.addresses;
@@ -1398,18 +1475,17 @@ async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
         input.extend_from_slice(&address_word(addresses.empty));
         input.extend_from_slice(&amount.to_be_bytes::<32>());
         let mut request = request_with_input(addresses.native_fiat_token, nca, input.into());
-        request.gas = Some(ARC_RPC_GAS_CAP);
         request.gas_price = Some(price);
 
-        // The original high-gas execution consumes business funds in both cases.
-        assert!(matches!(
-            execute_arc_estimate_probe(&fixture.api, request.clone(), None, ARC_RPC_GAS_CAP),
-            ExecutionResult::Revert { .. }
-        ));
+        let anchor = BlockId::Number(BlockNumberOrTag::Number(ANCHOR_NUMBER));
+        fixture
+            .api
+            .call(request.clone(), anchor, None, None)
+            .await
+            .unwrap();
         let mut zero_price = request.clone();
         zero_price.gas_price = Some(0);
         let expected = estimate(&fixture.api, zero_price, None).await.unwrap();
-        // Mixed requests share the API, but must not share the estimation config.
         for _ in 0..4 {
             let (estimated, calls, simulated) = tokio::join!(
                 estimate(&fixture.api, request.clone(), None),
@@ -1431,21 +1507,13 @@ async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
                 expected,
                 "affordable gas: {affordable_gas}"
             );
-            assert_eq!(
-                calls.unwrap().results[0].code,
-                DebankErrorCode::EvmRevert as i32
-            );
-            assert_eq!(
-                simulated.unwrap().results[0].code,
-                DebankErrorCode::EvmRevert as i32
-            );
+            assert_eq!(calls.unwrap().results[0].code, 0);
+            assert_eq!(simulated.unwrap().results[0].code, 0);
         }
         let gas: u64 = expected.try_into().unwrap();
         assert!(gas < 200_000);
-
-        // Writer-style estimation is not a guarantee of fee affordability.
         let normal = execute_arc_estimate_probe(&fixture.api, request.clone(), None, gas);
-        assert_eq!(normal.is_success(), affordable_gas == 200_000);
+        assert!(normal.is_success());
         request.gas = Some(gas);
         let calls = fixture
             .api
@@ -1460,7 +1528,7 @@ async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
             )
             .await
             .unwrap();
-        assert_eq!(calls.results[0].code == 0, normal.is_success());
+        assert_eq!(calls.results[0].code, 0);
         assert_eq!(
             calls.results[0].gas_used,
             i64::try_from(normal.tx_gas_used()).unwrap()
@@ -1470,7 +1538,7 @@ async fn arc_estimate_fee_mode_does_not_reserve_business_funds() {
             .simulate_transactions(vec![request], anchor_context(), None)
             .await
             .unwrap();
-        assert_eq!(simulated.results[0].code == 0, normal.is_success());
+        assert_eq!(simulated.results[0].code, 0);
         assert_eq!(simulated.results[0].gas_used, normal.tx_gas_used());
     }
     fixture.close();
@@ -1559,9 +1627,9 @@ async fn arc_estimate_fee_mode_preserves_prices_and_discards_refund_state() {
             );
             assert_eq!(
                 output_words(&success_output(normal.clone()))[2],
-                balance - U256::from(gas) * U256::from(effective) - U256::from(7)
+                balance - U256::from(7)
             );
-            // Normal calls after estimation still charge fees and see fresh state.
+            // Repeated calls start from the original state.
             assert_eq!(
                 fixture.api.inner.transact(&block_env, &state, tx).unwrap(),
                 normal
@@ -1607,15 +1675,19 @@ async fn arc_estimate_uses_shared_transfer_and_validation_policy() {
             .value(U256::ONE),
         other: Default::default(),
     };
-    // Writer-style estimation does not synthesize a balance to pay tx.value.
-    // Ordinary calls retain their existing balance-check-disabled policy.
-    assert!(execute_arc_estimate_probe(
-        &fixture.api,
-        value_without_balance.clone(),
-        None,
-        MIN_TRANSACTION_GAS,
-    )
-    .is_success());
+    // Like the Writer, neither calls nor estimation synthesize a balance to pay tx.value.
+    assert!(matches!(
+        execute_arc_estimate_probe(
+            &fixture.api,
+            value_without_balance.clone(),
+            None,
+            MIN_TRANSACTION_GAS,
+        ),
+        ExecutionResult::Halt {
+            reason: HaltReason::OutOfFunds,
+            ..
+        }
+    ));
     let insufficient = estimate(&fixture.api, value_without_balance, None)
         .await
         .unwrap_err();

@@ -207,4 +207,9 @@ pub struct ArchiveV4Metrics {
     pub page_cache_usage_bytes: Gauge,
     /// Last block held by a file.
     pub durable_block: Gauge,
+    /// 1 while segment merges or base rewrites wait for lookups to calm down.
+    pub background_paused: Gauge,
+    /// Factor by which this node raises the delta size, and lowers the filter
+    /// memory, that start a base rewrite.
+    pub rewrite_threshold_factor: Gauge,
 }

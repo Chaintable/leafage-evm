@@ -245,6 +245,7 @@ fn small_store() -> Env {
         ("ARCHIVE_V4_DELTA_PERCENT", "30"),
         ("ARCHIVE_V4_REWRITE_MBPS", "0"),
         ("ARCHIVE_V4_REWRITE_CHECK_SECS", "0.02"),
+        ("ARCHIVE_V4_PAUSE_READS", "0"),
     ])
 }
 
@@ -288,7 +289,10 @@ fn v4_answers_as_v3_across_restarts_and_rewrites() {
             assert_eq!(Some(v), want_80.slots.get(k), "slot {k:?}");
         }
         for (k, v) in &got.accounts {
-            assert_eq!(Some(v), want_80.accounts.get(k), "account {k:?}");
+            assert!(
+                Some(v) == want_80.accounts.get(k),
+                "v4 account state differs from v3"
+            );
         }
         for (k, v) in &got.listed {
             assert_eq!(Some(v), want_80.listed.get(k), "slots of {k:?}");
@@ -344,6 +348,7 @@ fn v4_rewind_goes_back_to_a_block_and_takes_another_chain() {
         ("ARCHIVE_V4_TIERS", "8"),
         ("ARCHIVE_V4_BASE_FILE_MB", "0.02"),
         ("ARCHIVE_V4_DELTA_MIN_MB", "1000000"),
+        ("ARCHIVE_V4_PAUSE_READS", "0"),
     ]);
     let first = history(0x5eed_0002, 90);
     let second = history(0x5eed_0003, 90);
@@ -600,6 +605,7 @@ fn v4_restart_goes_back_to_the_last_flushed_block() {
     let _env = Env::set(&[
         ("ARCHIVE_V4_FLUSH_BLOCKS", "1000000"),
         ("ARCHIVE_V4_DELTA_MIN_MB", "1000000"),
+        ("ARCHIVE_V4_PAUSE_READS", "0"),
     ]);
     let first = history(0x5eed_0005, 40);
     let second = history(0x5eed_0006, 40);

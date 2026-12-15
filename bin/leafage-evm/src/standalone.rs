@@ -22,8 +22,8 @@ use leafage_evm_chains::hemi::HemiHardfork;
 use leafage_evm_rpc::InterceptorConfig;
 use leafage_evm_rpc::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
 use leafage_evm_storage::{
-    ArchiveSchema, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
+    ArchiveSchema, Evm2State, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
+    StateTreeConfig, StorageKind,
 };
 use leafage_evm_types::{Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId};
 use metrics::gauge;
@@ -49,6 +49,7 @@ pub struct Command {
         long,
         value_parser = [
             "mainnet",
+            "apertum",
             "hyper",
             "zksync",
             "arc",
@@ -349,7 +350,7 @@ pub struct Command {
     forward_read_precompiles: bool,
 
     /// Upstream RPC of the chain serving full block bodies. Enables
-    /// `trace_debankBlock` on BSC, Ethereum and Arc mainnet archive nodes, which
+    /// `trace_debankBlock` on BSC, Ethereum, Arc and Apertum mainnet archive nodes, which
     /// replays a block on the archive state to regenerate its pipeline traces
     /// and events.
     #[arg(long, value_name = "URL")]
@@ -656,6 +657,27 @@ impl Command {
             bail!("--forward-read-precompiles is only supported with --evm-type=hyper");
         }
         match evm_type.as_str() {
+            "apertum" => {
+                const APERTUM_CHAIN_ID: u64 = 2786;
+                if chain_id != APERTUM_CHAIN_ID {
+                    bail!(
+                        "apertum evm-type only supports --chain-cfg {APERTUM_CHAIN_ID}, got {chain_id}"
+                    );
+                }
+                if self.spec_id != u8::MAX {
+                    bail!(
+                        "apertum follows its on-chain hardfork schedule; --spec-id is not supported"
+                    );
+                }
+                let mut chain_cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+                chain_cfg.disable_balance_check = true;
+                chain_cfg.disable_eip3607 = true;
+                chain_cfg.disable_block_gas_limit = true;
+                chain_cfg.disable_base_fee = true;
+                chain_cfg.chain_id = chain_id;
+                chain_cfg.tx_gas_limit_cap = Some(gas_cap);
+                Ok(MultiChainCfgEnv::Mainnet(chain_cfg))
+            }
             "mainnet" => {
                 let spec = resolve_mainnet_spec(self.spec_id, MainnetSpecId::OSAKA, "mainnet")?;
                 let mut chain_cfg = CfgEnv::new_with_spec(spec);
@@ -1139,7 +1161,11 @@ impl Command {
         // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
         // would blur those boundaries, so disable it for MDBX backends.
         let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
-        let tree = Arc::new(StateTree::new(
+        // A chain's migration to evm2 moves it from the revm entry to the
+        // evm2 entry; the two read the same database.
+        macro_rules! serve {
+            ($state:ty, $builder:ty, $cfg:expr) => {{
+        let tree: Arc<StateTree<_, $state>> = Arc::new(StateTree::new(
             db,
             StateTreeConfig::new(
                 self.diff_depth_limit,
@@ -1156,7 +1182,7 @@ impl Command {
             bail!("--upstream-url must be provided when --forward-simulate, --forward-estimategas or --forward-read-precompiles is enabled");
         }
 
-        let mut rpc_builder = ApiBuilder::new(tree.clone(), chain_cfg.clone())
+        let mut rpc_builder = <$builder>::new(tree.clone(), $cfg)
             .with_ovm_address(self.ovm_address)
             .with_rpc_block_zero(self.rpc_block_zero.clone())
             .with_historical_config(self.historical_rpc.clone(), self.historical_height)
@@ -1201,7 +1227,13 @@ impl Command {
                 token_collector.clone(),
             )
             .await?;
-            rpc_builder = warmup.with_warmup_data(rpc_builder).await;
+            let (replay_blocks, erc20_addresses) = warmup.warmup_data().await;
+            if let Some(blocks) = replay_blocks {
+                rpc_builder = rpc_builder.with_replay_blocks(blocks);
+            }
+            if let Some((owner, tokens)) = erc20_addresses {
+                rpc_builder = rpc_builder.with_warmup_erc20_addresses(owner, tokens);
+            }
             rpc_builder = rpc_builder.with_token_collector(token_collector);
         }
 
@@ -1218,7 +1250,7 @@ impl Command {
             )
             .await?;
 
-        let (updater_handle, mut caught_up) = updater_build(
+        let (updater_handle, caught_up) = updater_build(
             tree.clone(),
             self.rpc_addr.clone(),
             self.kafka_s3_config.clone(),
@@ -1231,6 +1263,19 @@ impl Command {
             std::time::Duration::from_secs(self.catchup_max_lag_secs),
         )
         .await?;
+        (rpc_handle, updater_handle, caught_up)
+            }};
+        }
+        let (rpc_handle, updater_handle, mut caught_up) =
+            if leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
+                serve!(
+                    Evm2State,
+                    leafage_evm_rpc::evm2::ApiBuilder<_>,
+                    chain_cfg.clone().try_into()?
+                )
+            } else {
+                serve!(RevmState, ApiBuilder<_>, chain_cfg.clone())
+            };
 
         // Register to etcd only once the updater has caught up with the chain
         // head, so a backfilling replica is not counted by the consistency
@@ -1334,6 +1379,26 @@ mod chain_config_tests {
             panic!("expected OP configuration")
         };
         cfg
+    }
+
+    #[test]
+    fn apertum_selects_chain_scheduled_evm_rules() {
+        let parse = |args: &[&str]| {
+            Command::try_parse_from(
+                ["standalone", "--db-path=/unused", "--evm-type=apertum"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap()
+            .build_chain_cfg_env()
+        };
+        let MultiChainCfgEnv::Mainnet(cfg) = parse(&["--chain-cfg=2786"]).unwrap() else {
+            panic!("expected mainnet-compatible EVM configuration");
+        };
+        assert_eq!(cfg.chain_id, 2786);
+        assert_eq!(cfg.spec, MainnetSpecId::CANCUN);
+        assert!(parse(&["--chain-cfg=1"]).is_err());
+        assert!(parse(&["--chain-cfg=2786", "--spec-id=17"]).is_err());
     }
 
     #[test]

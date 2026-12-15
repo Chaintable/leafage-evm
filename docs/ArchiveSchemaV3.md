@@ -128,21 +128,24 @@ archive can instead keep its block infos in `BlockNumToBlockInfo` (CF `7`):
 block number (8 bytes BE) -> block hash ‖ the CF `2` value, in 16KB ZSTD
 blocks, so consecutive blocks share data blocks. It has one of the two CFs.
 
-A hash is resolved through an in-memory index of the canonical blocks, split
+A hash is resolved through an index of the canonical blocks, split
 into 256 shards by the hash's first byte. Within a shard the next bits of the
 hash pick a bucket of about 8 blocks on average, and the 8 bits after them are kept as a
 fingerprint next to the block number: 5 bytes per block and 4 per bucket
-(~0.7GB for bsc, ~2.7GB for arb; block numbers must fit in a `u32`). The
+(~0.7GB for bsc, ~2.6GB for arb; block numbers must fit in a `u32`). The
 record carries its hash, so a shared fingerprint only costs another candidate
-(~3% of lookups). Blocks committed later are indexed before their write, and
-merged into the shards, one shard at a time, every 2^20 blocks.
+(~3% of lookups). Blocks committed later are indexed in an in-memory `Recent`
+set before their write, and merged into `LEAFAGE_BLOCK_INDEX` in the background
+every 2^20 blocks.
 
-The index is saved to `LEAFAGE_BLOCK_INDEX` in the database directory after
-each merge, in the background: a temporary file renamed over the old one,
-covered by a CRC32. An open loads it, checks that CF `3` still has its last
-block, and indexes the blocks of CF `3` after it. A missing, damaged or stale
-file (after a rewind, or with more than 16 blocks per bucket on average) is
-rebuilt from CF `3` by 8 threads and saved. A block written at or below the
+The index is saved to `LEAFAGE_BLOCK_INDEX` in the database directory (a
+temporary file renamed over the old one, covered by a CRC32) and mapped
+read-only (`mmap`, `MADV_RANDOM`) so cold pages are reclaimable by the kernel
+instead of consuming permanent heap RSS. An open verifies and maps it, checks
+that CF `3` still has its last block, and indexes the blocks of CF `3` after
+it. A missing, damaged or stale file (after a rewind, or with more than 16
+blocks per bucket on average) is rebuilt from CF `3` by 8 threads, saved and
+mapped. A block written at or below the
 last one merged (after a head-only rewind, which keeps the higher blocks in
 CF `3`) deletes the file before its write. Merges keep the buckets of the
 open, at least 2^16 per shard, so a process that syncs past 2^28 blocks

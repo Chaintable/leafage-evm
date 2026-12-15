@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub(crate) mod call_from;
+mod ed25519;
 mod helpers;
 mod macros;
 mod native_coin_authority;
@@ -16,6 +17,7 @@ use alloy::primitives::Address;
 use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
 use revm::precompile::PrecompileId;
 
+use ed25519::ED25519_ADDRESS;
 pub(crate) use helpers::{
     revert_message_to_bytes, ERR_BLOCKED_ADDRESS, ERR_SELFDESTRUCTED_BALANCE_INCREASED,
     ERR_ZERO_ADDRESS,
@@ -47,6 +49,11 @@ pub(crate) fn extend_arc_precompiles(
         PQ_ADDRESS if hardfork_flags.is_active(ArcHardfork::Zero6) => Some(
             DynPrecompile::new_stateful(PrecompileId::Custom("PQ".into()), move |input| {
                 pq::run_pq(input, hardfork_flags)
+            }),
+        ),
+        ED25519_ADDRESS if hardfork_flags.is_active(ArcHardfork::Zero9) => Some(
+            DynPrecompile::new_stateful(PrecompileId::Custom("ED25519".into()), move |input| {
+                ed25519::run_ed25519(input, hardfork_flags)
             }),
         ),
         _ => None,

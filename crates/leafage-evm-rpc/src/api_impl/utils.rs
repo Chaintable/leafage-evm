@@ -105,6 +105,7 @@ pub fn apply_block_overrides<DB>(
         block_hash,
         blob_base_fee: _,
         beacon_root: _,
+        withdrawals: _,
     } = overrides;
 
     if let Some(block_hashes) = block_hash {

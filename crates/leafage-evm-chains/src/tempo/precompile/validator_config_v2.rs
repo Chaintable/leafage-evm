@@ -32,7 +32,7 @@
 use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy::sol_types::{SolError, SolInterface};
 use ed25519_consensus::{Signature as Ed25519Signature, VerificationKey as Ed25519VerificationKey};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 
 use super::error::{Result, TempoPrecompileError};
 use super::storage::{ContractStorage, StorageCtx, StorageOps};
@@ -215,19 +215,28 @@ fn union_unique(namespace: &[u8], payload: &[u8]) -> Vec<u8> {
 // IP validation
 // ===========================================================================
 
-/// Validates that `input` is of the form `<ip>:<port>`. The error text is the writer's
-/// `IpWithPortParseError` message (V2 only runs from T2, so always `Display`).
-fn ensure_address_is_ip_port(input: &str) -> std::result::Result<(), String> {
-    super::validator_config::ensure_address_is_ip_port(input).map_err(|err| err.to_string())
-}
-
-/// Validates that `input` is a bare IP address (no port). The error text is the
-/// writer's `ip_validation::IpParseError` message.
-fn ensure_address_is_ip(input: &str) -> std::result::Result<(), String> {
-    input
-        .parse::<std::net::IpAddr>()
-        .map(|_| ())
-        .map_err(|_| "input was not a valid IP address".to_string())
+fn validate_endpoint(input: &str, ingress: bool, t14: bool) -> Result<()> {
+    let invalid = |reason: &str| {
+        TempoPrecompileError::Revert(IValidatorConfigV2::InvalidIp {
+            input: input.to_owned(),
+            reason: reason.to_owned(),
+        }.abi_encode().into())
+    };
+    if t14 && input.len() > u8::MAX as usize {
+        return Err(invalid("IP address exceeds 255 bytes"));
+    }
+    let ip = if ingress {
+        input.parse::<std::net::SocketAddr>()
+            .map_err(|_| err_not_ip_port(input.into(), "input was not of the form `<ip>:<port>`".into()))?
+            .ip()
+    } else {
+        input.parse::<std::net::IpAddr>()
+            .map_err(|_| err_not_ip(input.into(), "input was not a valid IP address".into()))?
+    };
+    if t14 && ip.to_canonical() != ip {
+        return Err(invalid("IPv4-mapped IPv6 address; use the IPv4 form"));
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -532,7 +541,7 @@ impl ValidatorConfigV2 {
     }
 
     fn __initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)?;
         Ok(())
     }
@@ -671,13 +680,9 @@ impl ValidatorConfigV2 {
     // Internal helpers
     // =========================================================================
 
-    fn validate_endpoints(ingress: &str, egress: &str) -> Result<()> {
-        ensure_address_is_ip_port(ingress).map_err(|err| {
-            err_not_ip_port(ingress.to_string(), err)
-        })?;
-        ensure_address_is_ip(egress).map_err(|err| {
-            err_not_ip(egress.to_string(), err)
-        })
+    fn validate_endpoints(ingress: &str, egress: &str, t14: bool) -> Result<()> {
+        validate_endpoint(ingress, true, t14)?;
+        validate_endpoint(egress, false, t14)
     }
 
     /// Computes the keccak256 hash of the ingress IP:port for uniqueness checking.
@@ -853,7 +858,7 @@ impl ValidatorConfigV2 {
         self.config.read()?.require_init()?.require_owner(sender)?;
         self.require_new_pubkey(call.publicKey)?;
         self.require_new_address(call.validatorAddress)?;
-        Self::validate_endpoints(&call.ingress, &call.egress)?;
+        Self::validate_endpoints(&call.ingress, &call.egress, self.storage.spec().is_t14())?;
         let ingress_hash = self.require_unique_ingress(&call.ingress)?;
 
         self.verify_validator_signature(
@@ -940,7 +945,7 @@ impl ValidatorConfigV2 {
             .require_init()?
             .require_owner_or_validator(sender, v.validator_address)?;
         self.require_new_pubkey(call.publicKey)?;
-        Self::validate_endpoints(&call.ingress, &call.egress)?;
+        Self::validate_endpoints(&call.ingress, &call.egress, self.storage.spec().is_t14())?;
         self.require_unique_ingress(&call.ingress)?;
 
         self.verify_validator_signature(
@@ -1031,7 +1036,7 @@ impl ValidatorConfigV2 {
             .require_init()?
             .require_owner_or_validator(sender, v.validator_address)?;
 
-        Self::validate_endpoints(&call.ingress, &call.egress)?;
+        Self::validate_endpoints(&call.ingress, &call.egress, self.storage.spec().is_t14())?;
         self.update_ingress_ip_tracking(&v.ingress, &call.ingress)?;
 
         v.ingress = call.ingress.clone();
@@ -1268,8 +1273,7 @@ impl ContractStorage for ValidatorConfigV2 {
 impl Precompile for ValidatorConfigV2 {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         // Pre-T2: behave like an empty contract (call succeeds, no execution).
@@ -1278,11 +1282,7 @@ impl Precompile for ValidatorConfigV2 {
         // empty 0x (matching standard EVM behavior for no-code addresses).
         // Ported from writer: crates/precompiles/src/validator_config_v2/dispatch.rs:16-21
         if !self.storage.spec().is_t2() {
-            return Ok(PrecompileOutput::new(
-                self.storage.gas_used(),
-                Default::default(),
-                0,
-            ));
+            return Ok(evm2::evm::precompile::PrecompileOutput::new(Default::default()));
         }
 
         dispatch_call(
@@ -1376,20 +1376,41 @@ mod tests {
             other => panic!("unexpected result {other:?}"),
         };
 
-        let ingress = revert_data(ValidatorConfigV2::validate_endpoints("bad", "1.2.3.4"));
+        let ingress = revert_data(ValidatorConfigV2::validate_endpoints("bad", "1.2.3.4", false));
         assert_eq!(
             IValidatorConfigV2::NotIpPort::abi_decode(&ingress)
                 .unwrap()
                 .backtrace,
             "input was not of the form `<ip>:<port>`"
         );
-        let egress = revert_data(ValidatorConfigV2::validate_endpoints("1.2.3.4:1", "bad"));
+        let egress = revert_data(ValidatorConfigV2::validate_endpoints("1.2.3.4:1", "bad", false));
         assert_eq!(
             IValidatorConfigV2::NotIp::abi_decode(&egress)
                 .unwrap()
                 .backtrace,
             "input was not a valid IP address"
         );
+    }
+
+    #[test]
+    fn t14_endpoint_validation_preserves_error_order_and_legacy_addresses() {
+        for (ingress, egress, invalid) in [
+            ("[::ffff:127.0.0.1]:8000", "::1", "[::ffff:127.0.0.1]:8000"),
+            ("127.0.0.1:8000", "::ffff:127.0.0.1", "::ffff:127.0.0.1"),
+        ] {
+            ValidatorConfigV2::validate_endpoints(ingress, egress, false).unwrap();
+            let Err(TempoPrecompileError::Revert(data)) =
+                ValidatorConfigV2::validate_endpoints(ingress, egress, true)
+            else { panic!("expected InvalidIp") };
+            assert_eq!(IValidatorConfigV2::InvalidIp::abi_decode(&data).unwrap().input, invalid);
+        }
+        let long = "x".repeat(256);
+        let Err(TempoPrecompileError::Revert(data)) =
+            ValidatorConfigV2::validate_endpoints(&long, "invalid", true)
+        else { panic!("expected ingress length error") };
+        assert_eq!(IValidatorConfigV2::InvalidIp::abi_decode(&data).unwrap().reason,
+                   "IP address exceeds 255 bytes");
+        ValidatorConfigV2::validate_endpoints("[::1]:8000", "127.0.0.1", true).unwrap();
     }
 
     #[test]

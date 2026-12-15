@@ -2,8 +2,8 @@
 // Copyright 2025 Circle Internet Group, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use alloy::primitives::{address, Address, Bytes, U256};
-use alloy::sol_types::{sol, SolCall, SolValue};
+use alloy::primitives::{address, Address, Bytes};
+use alloy::sol_types::{sol, SolCall};
 use alloy_evm::Database;
 use anyhow::{anyhow, ensure, Result};
 use leafage_evm_chains::arc::{
@@ -225,7 +225,8 @@ pub(crate) fn after<DB: Database + DatabaseCommit, I>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::primitives::B256;
+    use alloy::primitives::{B256, U256};
+    use alloy::sol_types::SolValue;
     use alloy_evm::EvmEnv;
     use leafage_evm_chains::arc::{ArcChainConfig, ArcEvmFactory};
     use leafage_evm_types::{BlockEnv, CfgEnv};

@@ -9,16 +9,18 @@ pub enum ArcHardfork {
     Zero6,
     Zero7,
     Zero8,
+    Zero9,
 }
 
 impl ArcHardfork {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Zero3,
         Self::Zero4,
         Self::Zero5,
         Self::Zero6,
         Self::Zero7,
         Self::Zero8,
+        Self::Zero9,
     ];
 }
 
@@ -50,6 +52,7 @@ pub struct ArcHardforkSchedule {
     zero6: ArcForkActivation,
     zero7: ArcForkActivation,
     zero8: ArcForkActivation,
+    zero9: ArcForkActivation,
 }
 
 impl ArcHardforkSchedule {
@@ -60,6 +63,7 @@ impl ArcHardforkSchedule {
         zero6: ArcForkActivation,
         zero7: ArcForkActivation,
         zero8: ArcForkActivation,
+        zero9: ArcForkActivation,
     ) -> Self {
         Self {
             zero3,
@@ -68,6 +72,7 @@ impl ArcHardforkSchedule {
             zero6,
             zero7,
             zero8,
+            zero9,
         }
     }
 
@@ -79,6 +84,7 @@ impl ArcHardforkSchedule {
             ArcHardfork::Zero6 => self.zero6,
             ArcHardfork::Zero7 => self.zero7,
             ArcHardfork::Zero8 => self.zero8,
+            ArcHardfork::Zero9 => self.zero9,
         }
     }
 
@@ -96,6 +102,7 @@ pub struct ArcHardforkFlags {
     zero6: bool,
     zero7: bool,
     zero8: bool,
+    zero9: bool,
 }
 
 impl ArcHardforkFlags {
@@ -124,6 +131,7 @@ impl ArcHardforkFlags {
             ArcHardfork::Zero6 => self.zero6,
             ArcHardfork::Zero7 => self.zero7,
             ArcHardfork::Zero8 => self.zero8,
+            ArcHardfork::Zero9 => self.zero9,
         }
     }
 
@@ -135,6 +143,7 @@ impl ArcHardforkFlags {
             ArcHardfork::Zero6 => self.zero6 = active,
             ArcHardfork::Zero7 => self.zero7 = active,
             ArcHardfork::Zero8 => self.zero8 = active,
+            ArcHardfork::Zero9 => self.zero9 = active,
         }
     }
 }
@@ -165,6 +174,7 @@ mod tests {
             ArcForkActivation::Timestamp(100),
             ArcForkActivation::Block(10),
             ArcForkActivation::Never,
+            ArcForkActivation::Timestamp(100),
         );
 
         let flags = schedule.flags_at(5, 49);
@@ -182,6 +192,7 @@ mod tests {
         assert!(flags.is_active(ArcHardfork::Zero6));
         assert!(flags.is_active(ArcHardfork::Zero7));
         assert!(!flags.is_active(ArcHardfork::Zero8));
+        assert!(flags.is_active(ArcHardfork::Zero9));
     }
 
     #[test]
@@ -189,6 +200,7 @@ mod tests {
         let schedule = ArcHardforkSchedule::new(
             ArcForkActivation::Never,
             ArcForkActivation::Block(0),
+            ArcForkActivation::Never,
             ArcForkActivation::Never,
             ArcForkActivation::Never,
             ArcForkActivation::Never,

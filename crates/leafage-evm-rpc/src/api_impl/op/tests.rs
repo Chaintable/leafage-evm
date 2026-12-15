@@ -334,7 +334,7 @@ fn p256_precompile_follows_op_fork_in_normal_and_trace_execution() {
             U256::from_be_slice(results[1].output().unwrap()),
             U256::from(1)
         );
-        assert_eq!(results[1].gas_used() - results[0].gas_used(), 3450);
+        assert_eq!(results[1].tx_gas_used() - results[0].tx_gas_used(), 3450);
     }
 }
 

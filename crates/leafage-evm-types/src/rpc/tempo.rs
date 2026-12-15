@@ -46,7 +46,7 @@ where
     if let Some(value) = &value {
         if !matches!(
             value.to_ascii_lowercase().as_str(),
-            "secp256k1" | "p256" | "webauthn"
+            "secp256k1" | "p256" | "webauthn" | "configurableaccount"
         ) {
             return Err(serde::de::Error::custom(format!(
                 "unsupported signature type: {value}"
@@ -203,6 +203,9 @@ pub enum TempoPrimitiveSignatureInfo {
     Secp256k1(Signature),
     P256(TempoP256SignatureInfo),
     WebAuthn(TempoWebAuthnSignatureInfo),
+    /// The official RPC serializes configurable grant signatures as RLP bytes.
+    #[serde(untagged)]
+    ConfigurableAccount(Bytes),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

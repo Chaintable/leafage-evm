@@ -1841,9 +1841,20 @@ mod tests {
         assert_eq!(ro_res, full_res);
         let full_reads = full_reads.lock().unwrap();
         let ro_reads = ro_reads.lock().unwrap();
-        for addr in [beneficiary, L1_FEE_RECIPIENT, BASE_FEE_RECIPIENT, OPERATOR_FEE_RECIPIENT] {
-            assert!(full_reads.contains(&addr), "full transact should read {addr}");
-            assert!(!ro_reads.contains(&addr), "transact_read_only must not read {addr}");
+        for (role, addr) in [
+            ("beneficiary", beneficiary),
+            ("L1 fee recipient", L1_FEE_RECIPIENT),
+            ("base fee recipient", BASE_FEE_RECIPIENT),
+            ("operator fee recipient", OPERATOR_FEE_RECIPIENT),
+        ] {
+            assert!(
+                full_reads.contains(&addr),
+                "full transact should read the {role}"
+            );
+            assert!(
+                !ro_reads.contains(&addr),
+                "transact_read_only must not read the {role}"
+            );
         }
     }
 

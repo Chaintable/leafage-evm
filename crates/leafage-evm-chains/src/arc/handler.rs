@@ -11,11 +11,12 @@ use leafage_evm_types::{Address, U256};
 use revm::{
     context::{
         result::{EVMError, HaltReason, InvalidTransaction},
-        Block, ContextTr, JournalTr, Transaction,
+        Block, Cfg, ContextTr, JournalTr, Transaction,
     },
     handler::{EthFrame, EvmTr, FrameTr, Handler, MainnetHandler},
     inspector::{Inspector, InspectorHandler},
     interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
+    primitives::TxKind,
 };
 
 /// Arc transaction handler shared by normal and inspected execution.
@@ -48,14 +49,23 @@ impl<DB: Database, I> ArcHandler<DB, I> {
         &self,
         evm: &mut ArcEvm<DB, I>,
         caller: Address,
-        kind: revm::primitives::TxKind,
+        kind: TxKind,
         value: U256,
+        nonce: u64,
     ) -> Result<(), EVMError<DB::Error>> {
         if self.is_address_blocklisted(evm, caller)? {
             return Err(InvalidTransaction::Str(ERR_BLOCKED_ADDRESS.into()).into());
         }
-        if let revm::primitives::TxKind::Call(to) = kind {
-            if !value.is_zero() && self.is_address_blocklisted(evm, to)? {
+        let recipient = match kind {
+            TxKind::Call(to) => Some(to),
+            TxKind::Create if self.hardfork_flags.is_active(ArcHardfork::Zero9) => {
+                Some(caller.create(nonce))
+            }
+            // Before Zero9 a blocked creation is reverted at frame init instead.
+            TxKind::Create => None,
+        };
+        if let Some(recipient) = recipient {
+            if !value.is_zero() && self.is_address_blocklisted(evm, recipient)? {
                 return Err(InvalidTransaction::Str(ERR_BLOCKED_ADDRESS.into()).into());
             }
         }
@@ -76,16 +86,16 @@ impl<DB: Database, I> Handler for ArcHandler<DB, I> {
         evm: &mut Self::Evm,
         init_and_floor_gas: &mut InitialAndFloorGas,
     ) -> Result<(), Self::Error> {
-        let (caller, kind, value) = {
+        let (caller, kind, value, nonce) = {
             let ctx = evm.ctx();
             let tx = ctx.tx();
-            (tx.caller(), tx.kind(), tx.value())
+            (tx.caller(), tx.kind(), tx.value(), tx.nonce())
         };
 
         evm.ctx_mut()
             .journal_mut()
             .load_account(NATIVE_COIN_CONTROL_ADDRESS)?;
-        self.check_transaction_blocklist(evm, caller, kind, value)?;
+        self.check_transaction_blocklist(evm, caller, kind, value, nonce)?;
         self.mainnet
             .validate_against_state_and_deduct_caller(evm, init_and_floor_gas)
     }
@@ -115,6 +125,11 @@ impl<DB: Database, I> Handler for ArcHandler<DB, I> {
                     InvalidTransaction::Str(ERR_SELFDESTRUCTED_BALANCE_INCREASED.into()).into(),
                 );
             }
+        }
+
+        // The caller was never charged, so there is no fee to credit.
+        if evm.ctx().cfg().is_fee_charge_disabled() {
+            return Ok(());
         }
 
         evm.ctx_mut()
@@ -147,7 +162,6 @@ mod tests {
         handler::FrameResult,
         inspector::NoOpInspector,
         interpreter::{CallOutcome, Gas, InstructionResult, InterpreterResult},
-        primitives::TxKind,
         state::AccountInfo,
     };
 
@@ -224,6 +238,7 @@ mod tests {
             ArcForkActivation::Never,
             activation(zero7),
             activation(zero8),
+            ArcForkActivation::Never,
         )
         .flags_at(0, 0)
     }
@@ -333,10 +348,48 @@ mod tests {
     }
 
     #[test]
+    fn beneficiary_gets_no_fee_when_fee_charge_is_disabled() {
+        let caller = Address::with_last_byte(1);
+        let beneficiary = Address::with_last_byte(9);
+        for flags in [hardfork_flags(true, false), hardfork_flags(true, true)] {
+            let mut evm = evm_with_balance(caller, U256::from(1_000_000));
+            evm.ctx_mut().cfg.disable_fee_charge = true;
+            evm.ctx_mut()
+                .set_tx(value_call(caller, Address::with_last_byte(2), U256::ZERO));
+            let mut result = FrameResult::Call(CallOutcome::new(
+                InterpreterResult::new(
+                    InstructionResult::Return,
+                    Default::default(),
+                    Gas::new_spent_with_reservoir(21_000, 0),
+                ),
+                0..0,
+            ));
+
+            ArcHandler::new(flags)
+                .reward_beneficiary(&mut evm, &mut result)
+                .unwrap();
+
+            let account = evm
+                .ctx_mut()
+                .journal_mut()
+                .load_account(beneficiary)
+                .unwrap();
+            assert_eq!(account.info.balance, U256::ZERO);
+        }
+    }
+
+    #[test]
     fn zero8_rejects_reward_for_beneficiary_selfdestructed_in_this_transaction() {
+        for disable_fee_charge in [false, true] {
+            assert_zero8_rejects_selfdestructed_beneficiary(disable_fee_charge);
+        }
+    }
+
+    fn assert_zero8_rejects_selfdestructed_beneficiary(disable_fee_charge: bool) {
         let caller = Address::with_last_byte(1);
         let beneficiary = Address::with_last_byte(9);
         let mut evm = evm_with_balance(caller, U256::from(1_000_000));
+        evm.ctx_mut().cfg.disable_fee_charge = disable_fee_charge;
         evm.ctx_mut().block.beneficiary = beneficiary;
         evm.ctx_mut()
             .set_tx(value_call(caller, Address::with_last_byte(2), U256::ZERO));

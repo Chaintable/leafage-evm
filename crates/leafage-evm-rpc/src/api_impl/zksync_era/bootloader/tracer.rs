@@ -24,7 +24,6 @@ pub struct VmEvent {
 pub enum CallType {
     Call(CallingMode),
     Create,
-    Near,
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +180,6 @@ pub fn to_debank_trace(call: &Call, tx_hash: B256, trace_addresses: Vec<u32>) ->
         CallType::Call(CallingMode::Delegate) => {
             ("call".to_string(), "delegatecall".to_string())
         }
-        CallType::Near => ("call".to_string(), "call".to_string()),
     };
 
     DebankTrace {

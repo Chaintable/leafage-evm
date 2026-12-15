@@ -13,9 +13,14 @@ use crate::db_impl::error::Error;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -138,8 +143,9 @@ thread_local! {
     });
 }
 
-/// Open `path` for reads with `O_DIRECT`; `None` where the filesystem has
-/// none (tmpfs).
+/// Open `path` for reads with `O_DIRECT`; `None` where the filesystem or
+/// platform has none (tmpfs, non-Linux).
+#[cfg(target_os = "linux")]
 fn open_direct(path: &Path) -> Result<Option<File>, Error> {
     match OpenOptions::new()
         .read(true)
@@ -150,6 +156,31 @@ fn open_direct(path: &Path) -> Result<Option<File>, Error> {
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_direct(_path: &Path) -> Result<Option<File>, Error> {
+    Ok(None)
+}
+
+#[inline]
+fn fadvise_random(file: &File) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+#[inline]
+fn fadvise_dontneed(file: &File) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
 }
 
 /// Decompress a zstd frame written with `dict` (or with none) that holds at
@@ -250,7 +281,7 @@ impl PageFile {
         let file = File::open(&path)?;
         // Lookups read single pages all over the file: no readahead. Advice
         // only.
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        fadvise_random(&file);
         let len = file.metadata()?.len();
         if len != index.data_len() {
             return Err(corrupt(format!(
@@ -835,7 +866,7 @@ impl PageWriter {
         let f = self.data.get_ref();
         f.sync_data()?;
         // Advice only.
-        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        fadvise_dontneed(f);
         self.synced = self.offset;
         Ok(())
     }
@@ -848,7 +879,7 @@ impl PageWriter {
         self.data.flush()?;
         let f = self.data.get_ref();
         f.sync_all()?;
-        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        fadvise_dontneed(f);
         write_file_synced(&index_path(&self.base), &self.index.finish(self.offset)?)?;
         if let Some(b) = &self.bloom {
             write_file_synced(&bloom_path(&self.base), &b.to_bytes())?;

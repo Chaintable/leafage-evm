@@ -5,6 +5,7 @@ use super::{ArcForkActivation, ArcHardforkFlags, ArcHardforkSchedule};
 pub const ARC_MAINNET_CHAIN_ID: u64 = 5042;
 pub const ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET: u64 = 1_789_052_400;
 pub const ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET: u64 = 1_789_052_400;
+pub const ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET: u64 = 1_797_346_800;
 
 /// Ethereum and Arc hardfork state for one execution environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,7 @@ impl ArcChainConfig {
                 ArcForkActivation::Block(0),
                 ArcForkActivation::Timestamp(ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET),
                 ArcForkActivation::Timestamp(ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET),
+                ArcForkActivation::Timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET),
             ),
         }
     }
@@ -77,7 +79,7 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_arc_forks_match_v0_8_0_schedule() {
+    fn mainnet_arc_forks_match_v0_9_0_schedule() {
         let config = ArcChainConfig::mainnet();
 
         for (hardfork, activation) in [
@@ -92,6 +94,10 @@ mod tests {
             (
                 ArcHardfork::Zero8,
                 ArcForkActivation::Timestamp(ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET),
+            ),
+            (
+                ArcHardfork::Zero9,
+                ArcForkActivation::Timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET),
             ),
         ] {
             assert_eq!(config.hardforks().activation(hardfork), activation);
@@ -108,10 +114,22 @@ mod tests {
         }
         assert!(!genesis.arc_flags.is_active(ArcHardfork::Zero7));
         assert!(!genesis.arc_flags.is_active(ArcHardfork::Zero8));
+        assert!(!genesis.arc_flags.is_active(ArcHardfork::Zero9));
 
         let latest = config.execution_spec_at(u64::MAX, u64::MAX);
         assert!(latest.arc_flags.is_active(ArcHardfork::Zero7));
         assert!(latest.arc_flags.is_active(ArcHardfork::Zero8));
+        assert!(latest.arc_flags.is_active(ArcHardfork::Zero9));
+    }
+
+    #[test]
+    fn mainnet_zero9_activates_at_the_timestamp_boundary() {
+        let config = ArcChainConfig::mainnet();
+        for (timestamp, active) in [(1_797_346_799, false), (1_797_346_800, true)] {
+            let flags = config.execution_spec_at(0, timestamp).arc_flags;
+            assert!(flags.is_active(ArcHardfork::Zero8));
+            assert_eq!(flags.is_active(ArcHardfork::Zero9), active);
+        }
     }
 
     #[test]

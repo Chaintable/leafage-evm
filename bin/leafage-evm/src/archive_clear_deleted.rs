@@ -33,7 +33,7 @@ use leafage_evm_chains::bsc::mainnet::{
 };
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CANCUN_BLOCK;
 use leafage_evm_storage::rocksdb::{DBRawIteratorWithThreadMode, Options, ReadOptions, DB};
-use leafage_evm_storage::{ArchiveRocksDBStorage, StateDBProvider, StateDBRead, StateDBWrite};
+use leafage_evm_storage::{ArchiveRocksDBStorage, StateDBProvider, StateDBWrite};
 use leafage_evm_types::{BlockId, BlockNumberOrTag, SlimAccount, H256, KECCAK256_EMPTY};
 use std::collections::HashSet;
 use std::fs::File;
@@ -538,7 +538,7 @@ fn read_plan(path: &PathBuf) -> Result<Vec<(H256, H256, u64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use leafage_evm_storage::{EvmStorageWrite, StateDBWrapper};
+    use leafage_evm_storage::{EvmStorageWrite, StateDBRead, StateDBWrapper};
     use leafage_evm_types::{
         AccountStorageDiff, Block, BlockInfo, BlockStorageDiff, Header, IndexValuePair, NewAccount,
         RawHeader, KECCAK256_EMPTY,

@@ -1,8 +1,8 @@
 use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
-use super::mainnet::trace::EthPipeline;
-use super::tempo::api::TempoEvmCustomConfig;
+use super::mainnet::trace::{ApertumPipeline, EthPipeline};
+use super::mainnet::APERTUM_CHAIN_ID;
 use super::token_collector::TokenCollector;
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
@@ -343,7 +343,9 @@ where
         let traced_chain = match &self.cfg {
             MultiChainCfgEnv::Arc((env, _)) => env.chain_id == ARC_MAINNET_CHAIN_ID,
             MultiChainCfgEnv::Bsc(env) => env.chain_id == BSC_MAINNET_CHAIN_ID,
-            MultiChainCfgEnv::Mainnet(env) => env.chain_id == ETH_MAINNET_CHAIN_ID,
+            MultiChainCfgEnv::Mainnet(env) => {
+                matches!(env.chain_id, ETH_MAINNET_CHAIN_ID | APERTUM_CHAIN_ID)
+            }
             _ => false,
         };
         if trace_block_client.is_some() && !(is_archive && traced_chain) {
@@ -353,14 +355,25 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
+                let is_apertum = env.chain_id == APERTUM_CHAIN_ID;
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
-                    merge_trace(
-                        &mut rpc_module,
-                        api,
-                        EthPipeline,
-                        trace_block_client.take(),
-                        self.trace_block_check_state,
-                    )?;
+                    if is_apertum {
+                        merge_trace(
+                            &mut rpc_module,
+                            api,
+                            ApertumPipeline,
+                            trace_block_client.take(),
+                            self.trace_block_check_state,
+                        )?;
+                    } else {
+                        merge_trace(
+                            &mut rpc_module,
+                            api,
+                            EthPipeline,
+                            trace_block_client.take(),
+                            self.trace_block_check_state,
+                        )?;
+                    }
                 })
             }
             MultiChainCfgEnv::Hyper(env) => {
@@ -466,38 +479,16 @@ where
             MultiChainCfgEnv::Hemi(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
-            MultiChainCfgEnv::Tempo(env) => {
-                // Tempo: set virtual balance placeholder (no native token).
-                // Writer returns this for all eth_getBalance calls.
-                let mut api_impl = ApiImpl::new(
-                    self.db,
-                    env,
-                    Some(TempoEvmCustomConfig),
-                    self.ovm_address.clone(),
-                    self.historical_client.clone(),
-                    self.historical_height,
-                    is_archive,
-                    normalize_state_key,
-                    version.clone(),
-                    estimate_gas_buffer,
-                    self.token_collector.clone(),
-                    exec_limiter.clone(),
-                    state_read_limiter.clone(),
-                );
-                api_impl.evm_cfg.zksync = self.cfg.is_zksync();
-                api_impl.upstream_client = self.upstream_client.clone();
-                api_impl.forward_simulate = self.forward_simulate;
-                api_impl.forward_estimategas = self.forward_estimategas;
-                api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
-                api_impl.rpc_block_zero = self.rpc_block_zero;
-                let api = Api::new(api_impl);
-                warmup_api(
-                    &api,
-                    self.replay_blocks.take(),
-                    self.warmup_erc20_addresses.take(),
-                )
-                .await;
-                register_api(&mut rpc_module, api)?;
+            // Served by the evm2 entry, see `runs_on_evm2`.
+            // [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+            MultiChainCfgEnv::Tempo(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "chain {} is not served by the revm entry",
+                        self.cfg.chain_id()
+                    ),
+                ));
             }
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
