@@ -98,6 +98,8 @@ evm2 = { version = "=1.0.0", default-features = false, features = [
     "asm-keccak",
     "secp256k1",
     "blst",
+    "gmp",
+    "p256-aws-lc-rs",
     "portable",
 ] }
 evm2-inspectors = { version = "=1.0.0", default-features = false, features = ["std"] }
@@ -179,3 +181,5 @@ prost-amino-derive = { path = "vendor/prost-amino-derive" }
 [profile.release]
 opt-level = 3
 debug = true
+lto = "thin"
+codegen-units = 16

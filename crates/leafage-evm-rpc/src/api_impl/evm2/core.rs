@@ -690,6 +690,179 @@ mod tests {
             assert_eq!(allowance, expected);
         }
     }
+
+    /// The evm2 build runs modexp on GMP, P256VERIFY on AWS-LC and KZG point
+    /// evaluation on evm2's own blst code, while revm keeps its own backends.
+    /// Every input, valid or not, must give the same success and output on both.
+    #[test]
+    fn accelerated_precompiles_match_revm() {
+        use alloy::consensus::TxLegacy;
+        use alloy::primitives::{hex, keccak256, Address, Bytes, TxKind, U256};
+        use evm2::ethereum::TxEnvelope;
+        use revm::precompile::Precompiles as RevmPrecompiles;
+
+        const GAS_LIMIT: u64 = 10_000_000;
+        let modexp = Address::with_last_byte(0x05);
+        let point_evaluation = Address::with_last_byte(0x0a);
+        let p256 = Address::left_padding_from(&[0x01, 0x00]);
+
+        // Deterministic filler bytes, so the operands cover odd, even and
+        // multi-limb values.
+        let bytes = |seed: u8, len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            let mut word = keccak256([seed]);
+            while out.len() < len {
+                out.extend_from_slice(word.as_slice());
+                word = keccak256(word);
+            }
+            out.truncate(len);
+            out
+        };
+        let modexp_input = |base: &[u8], exp: &[u8], modulus: &[u8]| -> Vec<u8> {
+            [
+                U256::from(base.len()).to_be_bytes::<32>().as_slice(),
+                U256::from(exp.len()).to_be_bytes::<32>().as_slice(),
+                U256::from(modulus.len()).to_be_bytes::<32>().as_slice(),
+                base,
+                exp,
+                modulus,
+            ]
+            .concat()
+        };
+
+        let mut cases: Vec<(String, Address, Vec<u8>)> = Vec::new();
+        let mut seed = 0u8;
+        for (base_len, exp_len, mod_len) in [
+            (1, 1, 1),
+            (32, 32, 32),
+            (33, 3, 33),
+            (64, 32, 64),
+            (128, 8, 128),
+            (256, 4, 256),
+            (512, 2, 512),
+            (100, 1, 7),
+        ] {
+            seed += 3;
+            let base = bytes(seed, base_len);
+            let exp = bytes(seed + 1, exp_len);
+            let mut odd = bytes(seed + 2, mod_len);
+            *odd.last_mut().unwrap() |= 1;
+            let mut even = odd.clone();
+            *even.last_mut().unwrap() &= !1;
+            for (kind, modulus) in [("odd", odd), ("even", even)] {
+                cases.push((
+                    format!("modexp {base_len}/{exp_len}/{mod_len} {kind}"),
+                    modexp,
+                    modexp_input(&base, &exp, &modulus),
+                ));
+            }
+        }
+        cases.push((
+            "modexp zero modulus".into(),
+            modexp,
+            modexp_input(&[7], &[3], &[0; 32]),
+        ));
+        cases.push((
+            "modexp modulus one".into(),
+            modexp,
+            modexp_input(&[7], &[3], &[1]),
+        ));
+        cases.push((
+            "modexp zero exponent".into(),
+            modexp,
+            modexp_input(&[7], &[0], &[13]),
+        ));
+        cases.push(("modexp empty".into(), modexp, Vec::new()));
+
+        // Daimo P256 verifier vector, also used by the revm-precompile tests.
+        let p256_valid = hex!("4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4da73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d604aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff37618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e").to_vec();
+        let mut p256_bad_sig = p256_valid.clone();
+        p256_bad_sig[40] ^= 1;
+        let mut p256_off_curve = p256_valid.clone();
+        p256_off_curve[159] ^= 1;
+        cases.push(("p256 valid".into(), p256, p256_valid.clone()));
+        cases.push(("p256 bad signature".into(), p256, p256_bad_sig));
+        cases.push(("p256 key off the curve".into(), p256, p256_off_curve));
+        cases.push(("p256 short".into(), p256, p256_valid[..159].to_vec()));
+        cases.push(("p256 zeros".into(), p256, vec![0; 160]));
+
+        // c-kzg-4844 verify_kzg_proof_case_correct_proof_4_4, also used by the
+        // revm-precompile tests.
+        let commitment = hex!("8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7");
+        // 0x01 ++ sha256(commitment)[1..]
+        let versioned_hash =
+            hex!("01e798154708fe7789429634053cbf9f99b619f9f084048927333fce637f549b");
+        let z = hex!("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000");
+        let y = hex!("1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9");
+        let proof = hex!("a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c");
+        let kzg_valid = [
+            &versioned_hash[..],
+            &z[..],
+            &y[..],
+            &commitment[..],
+            &proof[..],
+        ]
+        .concat();
+        let mut kzg_bad_proof = kzg_valid.clone();
+        kzg_bad_proof[192 - 1] ^= 1;
+        let mut kzg_wrong_y = kzg_valid.clone();
+        kzg_wrong_y[95] ^= 1;
+        let mut kzg_wrong_hash = kzg_valid.clone();
+        kzg_wrong_hash[31] ^= 1;
+        cases.push(("kzg valid".into(), point_evaluation, kzg_valid.clone()));
+        cases.push(("kzg bad proof".into(), point_evaluation, kzg_bad_proof));
+        cases.push(("kzg wrong y".into(), point_evaluation, kzg_wrong_y));
+        cases.push((
+            "kzg wrong versioned hash".into(),
+            point_evaluation,
+            kzg_wrong_hash,
+        ));
+        cases.push((
+            "kzg short".into(),
+            point_evaluation,
+            kzg_valid[..191].to_vec(),
+        ));
+
+        let caller = Address::repeat_byte(0x11);
+        let mut state = InMemoryDB::default();
+        state.insert_account_info(
+            &caller,
+            AccountInfo {
+                balance: U256::from(10u128.pow(18)),
+                ..Default::default()
+            },
+        );
+        let api = EthExecutor::default();
+        let revm = RevmPrecompiles::osaka();
+        let mut successes = 0;
+        for (name, to, input) in cases {
+            let tx = alloy::consensus::transaction::Recovered::new_unchecked(
+                TxEnvelope::Legacy(TxLegacy {
+                    gas_limit: GAS_LIMIT,
+                    to: TxKind::Call(to),
+                    input: Bytes::from(input.clone()),
+                    ..Default::default()
+                }),
+                caller,
+            );
+            let evm2_result = api
+                .transact(&mut api.new_evm(block_env(), state.clone()), tx)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let revm_result = revm
+                .get(&to)
+                .unwrap()
+                .execute(&input, GAS_LIMIT, 0)
+                .unwrap_or_else(|e| panic!("{name}: revm {e:?}"));
+            let revm_success = revm_result.status.is_success();
+            assert_eq!(evm2_result.is_success(), revm_success, "{name}: success");
+            if revm_success {
+                assert_eq!(evm2_result.output, revm_result.bytes, "{name}: output");
+                successes += 1;
+            }
+        }
+        // The valid vectors really ran their backends.
+        assert!(successes >= 20, "only {successes} cases succeeded");
+    }
 }
 
 /// A minimal Ethereum executor on evm2's base types, for the evm2 entry's tests.

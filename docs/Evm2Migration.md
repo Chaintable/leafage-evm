@@ -213,15 +213,22 @@ traits, `RevmState`) and every tagged item.
   `asm-keccak`.
 - Leafage: one EVM per request, whose overlay is also the request's read
   cache, and evm2 bytecode cached by code hash.
+- Build: thin LTO with 16 codegen units (reth's `release` profile);
+  `x86-64-v3` with `pclmulqdq` on amd64, as in reth's release images (arm64
+  keeps the default CPU); and
+  the evm2 precompile backends `gmp` (modexp) and `p256-aws-lc-rs`
+  (P256VERIFY). `c-kzg`, which reth enables, is left off: evm2's own blst
+  code for KZG point evaluation precomputes the fixed pairing input and
+  measured about twice as fast. A test checks these precompiles against
+  revm's on valid and invalid inputs.
 
 ### Available through build configuration
 
 | Option | Now | Gain | Cost and risk |
 |---|---|---|---|
-| LTO and `codegen-units = 1` in `[profile.release]` | only `opt-level = 3` | cross-crate inlining, which an inlined interpreter benefits from; applies to the whole binary | longer builds; no semantic change |
-| `target-cpu` (for example `x86-64-v3` on amd64, the Graviton model on arm64) | not set in `RUSTFLAGS` | AVX2, BMI2 and similar instructions for Keccak, `U256` arithmetic and SIMD analysis | the binary fails with SIGILL on a CPU without them; check every production instance type, per architecture |
-| Precompile backends: `gmp` (modexp), `bn254-mcl` (BN254 add, mul and pairing), `p256-aws-lc-rs` (P256VERIFY) | off; the revm build also enables only `secp256k1` and `blst` | faster precompiles only; matters for chains heavy on zk verifiers or passkey wallets | GMP, a C++ toolchain and AWS-LC in the build image; each backend must give identical results; MCL is fastest on x86 with AVX, BMI2 and ADX |
-| Turning off `portable` | on | CPU-specific code in blst (BLS12-381, KZG) | the gain and the CPU requirement are not verified yet |
+| `target-cpu` on arm64 (the Graviton model) | not set | newer instructions for Keccak, `U256` arithmetic and SIMD analysis | the binary fails with SIGILL on an older Graviton; reth does not set it either |
+| `bn254-mcl` (BN254 add, mul and pairing) | off, as in reth | faster BN254 only; matters for chains heavy on zk verifiers | a C++ toolchain in the build image; must give identical results; fastest on x86 with AVX, BMI2 and ADX |
+| Turning off `portable` | on, as in reth | CPU-specific code in blst (BLS12-381, KZG) | the gain and the CPU requirement are not verified yet |
 | `async` host | off | an execution waiting on a state read suspends instead of holding a thread; pays off only when state is read remotely | none for now: Leafage reads state from a local database, synchronously |
 
 ### Aggressive for now, usable once mature
