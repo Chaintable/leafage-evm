@@ -5425,7 +5425,6 @@ dependencies = [
  "tempo-hardfork",
  "tempo-primitives",
  "tendermint",
- "tendermint-proto",
  "tracing",
 ]
 
@@ -8977,6 +8976,7 @@ dependencies = [
 [[package]]
 name = "tendermint"
 version = "0.17.0"
+source = "git+https://github.com/Chaintable/tendermint-rs-parlia?rev=c3fb7942b79e774e5eaf0c562873d8449841655f#c3fb7942b79e774e5eaf0c562873d8449841655f"
 dependencies = [
  "anomaly",
  "async-trait",
@@ -9015,6 +9015,7 @@ dependencies = [
 [[package]]
 name = "tendermint-proto"
 version = "0.17.0"
+source = "git+https://github.com/Chaintable/tendermint-rs-parlia?rev=c3fb7942b79e774e5eaf0c562873d8449841655f#c3fb7942b79e774e5eaf0c562873d8449841655f"
 dependencies = [
  "anomaly",
  "bytes 0.5.6",

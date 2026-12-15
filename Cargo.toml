@@ -1,6 +1,6 @@
 [workspace]
 members = ["bin/leafage-bench","bin/leafage-evm", "crates/*"]
-exclude = ["vendor/ics23/rust", "vendor/prost-amino-derive", "vendor/tendermint-rs-parlia"]
+exclude = ["vendor/ics23/rust", "vendor/prost-amino-derive"]
 resolver = "2"
 
 [workspace.package]
