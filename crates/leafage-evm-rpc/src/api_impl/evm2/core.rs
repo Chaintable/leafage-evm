@@ -834,7 +834,7 @@ mod tests {
         );
         let api = EthExecutor::default();
         let revm = RevmPrecompiles::osaka();
-        let mut successes = 0;
+        let mut valid_vectors = 0;
         for (name, to, input) in cases {
             let tx = alloy::consensus::transaction::Recovered::new_unchecked(
                 TxEnvelope::Legacy(TxLegacy {
@@ -857,11 +857,33 @@ mod tests {
             assert_eq!(evm2_result.is_success(), revm_success, "{name}: success");
             if revm_success {
                 assert_eq!(evm2_result.output, revm_result.bytes, "{name}: output");
-                successes += 1;
+            }
+            // The valid vectors really pass verification, so a broken vector
+            // cannot make both sides fail the same way unnoticed.
+            match name.as_str() {
+                "p256 valid" => {
+                    assert_eq!(
+                        evm2_result.output.as_ref(),
+                        U256::from(1).to_be_bytes::<32>().as_slice(),
+                        "{name}: output"
+                    );
+                    valid_vectors += 1;
+                }
+                "kzg valid" => {
+                    // FIELD_ELEMENTS_PER_BLOB ++ BLS_MODULUS
+                    assert!(evm2_result.is_success(), "{name}: success");
+                    assert_eq!(evm2_result.output.len(), 64, "{name}: output");
+                    assert_eq!(
+                        &evm2_result.output[..32],
+                        U256::from(4096).to_be_bytes::<32>().as_slice(),
+                        "{name}: output"
+                    );
+                    valid_vectors += 1;
+                }
+                _ => {}
             }
         }
-        // The valid vectors really ran their backends.
-        assert!(successes >= 20, "only {successes} cases succeeded");
+        assert_eq!(valid_vectors, 2, "valid P256 and KZG vectors ran");
     }
 }
 

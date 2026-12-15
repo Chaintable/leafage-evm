@@ -89,7 +89,8 @@ op-revm = { path = "crates/op-revm", features = [
 ] }
 revm-inspectors = "0.44.0"
 revm-bytecode = "43.0.0"
-# evm2: native-code backends (gmp, mcl, aws-lc) left out; pure-Rust fallbacks are used.
+# evm2: native-code precompile backends gmp (modexp) and aws-lc (P256VERIFY) on, as in
+# reth; mcl (BN254) and c-kzg left off, KZG runs on evm2's own blst code.
 evm2 = { version = "=1.0.0", default-features = false, features = [
     "std",
     "block",
