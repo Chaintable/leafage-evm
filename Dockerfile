@@ -29,12 +29,12 @@ COPY vendor ./vendor
 RUN cargo chef prepare --recipe-path recipe.json
 
 # amd64 按 x86-64-v3（Haswell 及以后，含 AVX2/BMI2）加 pclmulqdq 编译，同 reth 官方镜像；librocksdb-sys 也据此给 RocksDB 加 -mavx2/-mpclmul。
-# arm64 不指定 target-cpu。cook、build 和 stylus-tests 都继承这里的 RUSTFLAGS，依赖缓存和最终构建用同一组参数。
+# arm64 按 neoverse-n1（Graviton2）编译：LSE 原子指令、crc、aes、sha2 等，Graviton2/3/4 都能跑。cook、build 和 stylus-tests 都继承这里的 RUSTFLAGS，依赖缓存和最终构建用同一组参数。
 FROM chef AS cpu-amd64
 ENV CPU_RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq"
 
 FROM chef AS cpu-arm64
-ENV CPU_RUSTFLAGS=""
+ENV CPU_RUSTFLAGS="-C target-cpu=neoverse-n1"
 
 # BuildKit sets TARGETARCH (amd64 / arm64) for FROM; declaring `ARG TARGETARCH` above would blank it.
 FROM cpu-${TARGETARCH} AS builder

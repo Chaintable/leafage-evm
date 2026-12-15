@@ -214,19 +214,18 @@ traits, `RevmState`) and every tagged item.
 - Leafage: one EVM per request, whose overlay is also the request's read
   cache, and evm2 bytecode cached by code hash.
 - Build: thin LTO with 16 codegen units (reth's `release` profile);
-  `x86-64-v3` with `pclmulqdq` on amd64, as in reth's release images (arm64
-  keeps the default CPU); and
-  the evm2 precompile backends `gmp` (modexp) and `p256-aws-lc-rs`
-  (P256VERIFY). `c-kzg`, which reth enables, is left off: evm2's own blst
-  code for KZG point evaluation precomputes the fixed pairing input and
-  measured about twice as fast. A test checks these precompiles against
-  revm's on valid and invalid inputs.
+  `x86-64-v3` with `pclmulqdq` on amd64, as in reth's release images; `neoverse-n1` on arm64
+  (runs on Graviton2 and later), which reth leaves at the default CPU; and the evm2
+  precompile backends `gmp` (modexp) and `p256-aws-lc-rs` (P256VERIFY).
+  `c-kzg`, which reth enables, is left off: evm2's own blst code for KZG
+  point evaluation precomputes the fixed pairing input and measured about
+  twice as fast. A test checks these precompiles against revm's on valid
+  and invalid inputs.
 
 ### Available through build configuration
 
 | Option | Now | Gain | Cost and risk |
 |---|---|---|---|
-| `target-cpu` on arm64 (the Graviton model) | not set | newer instructions for Keccak, `U256` arithmetic and SIMD analysis | the binary fails with SIGILL on an older Graviton; reth does not set it either |
 | `bn254-mcl` (BN254 add, mul and pairing) | off, as in reth | faster BN254 only; matters for chains heavy on zk verifiers | a C++ toolchain in the build image; must give identical results; fastest on x86 with AVX, BMI2 and ADX |
 | Turning off `portable` | on, as in reth | CPU-specific code in blst (BLS12-381, KZG) | the gain and the CPU requirement are not verified yet |
 | `async` host | off | an execution waiting on a state read suspends instead of holding a thread; pays off only when state is read remotely | none for now: Leafage reads state from a local database, synchronously |
