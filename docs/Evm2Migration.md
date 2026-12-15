@@ -228,11 +228,12 @@ traits, `RevmState`) and every tagged item.
 |---|---|---|---|
 | `bn254-mcl` (BN254 add, mul and pairing) | off, as in reth | faster BN254 only; matters for chains heavy on zk verifiers | a C++ toolchain in the build image; must give identical results; fastest on x86 with AVX, BMI2 and ADX |
 | Turning off `portable` | on, as in reth | CPU-specific code in blst (BLS12-381, KZG) | the gain and the CPU requirement are not verified yet |
+| fat LTO, `codegen-units = 1` (reth's `maxperf`, used for its images) | thin LTO, 16 codegen units | on the ETH archive benchmark: `eth_call` CPU −5.6% against thin, the mixed workload the same | cold build 20 → 38 min on 12 cores; the single-threaded LTO step reruns on every build, even with dependencies cached |
+| PGO (profile-guided optimization) | off; reth's release images do not use it either | on an ETH archive benchmark (x86), on top of the settings above with fat LTO: `eth_call` CPU −15%, a mixed RPC workload −11%; reth #28646 measured −5% to −16%, the most on Graviton4 | a two-pass build (about one more hour in CI) and a training load that matches production traffic; add once production traffic can be captured for training |
+| JIT (`evm2-jit`) | off; reth builds it in by default and turns it on at runtime with `--jit` (off by default) | on the same benchmark, once compilation has caught up: CPU about −10% on top of the stable settings and PGO | LLVM 23 in the build image and a compiler helper process; while the server is saturated, compilation falls behind and competes for CPU; the helper timed out and restarted once per benchmark run; must run with `single_error = false`, otherwise every halt is reported as `OutOfGas` |
 | `async` host | off | an execution waiting on a state read suspends instead of holding a thread; pays off only when state is read remotely | none for now: Leafage reads state from a local database, synchronously |
 
 ### Aggressive for now, usable once mature
 
 - Tail-call dispatch (`nightly` feature): needs a nightly toolchain for the
   production build.
-- JIT (`evm2-jit`): experimental, needs LLVM 23, and by default reports every
-  halt as `OutOfGas`, which changes Leafage's error output.
