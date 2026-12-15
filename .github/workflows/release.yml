@@ -116,7 +116,7 @@ jobs:
       - name: Create and push multi-arch manifest
         run: |
           latest=()
-          if [ "$GITHUB_EVENT_NAME" = release ]; then
+          if [ "$GITHUB_EVENT_NAME" = release ] && [[ "$REVISION" != *-apertum-ct.* ]]; then
             latest=(-t "${REGISTRY}/${IMAGE_NAME}:latest")
           fi
           docker buildx imagetools create \
