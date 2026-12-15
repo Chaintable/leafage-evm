@@ -9,20 +9,7 @@ encoding logic.
 - [prost-amino-derive 0.6.1](https://crates.io/crates/prost-amino-derive/0.6.1),
   Apache-2.0.
 
-## Parlia timestamps
-
-The `tendermint-rs-parlia` directory contains the two library crates from
-[BNB Chain revision 8c21ccbd](https://github.com/bnb-chain/tendermint-rs-parlia/tree/8c21ccbd58a174e07eed2c9343e63ccd00f0fbd5)
-under Apache-2.0. This is the same revision previously used through Git.
-Only the library sources, manifests, READMEs, license and serialization fixtures
-are included.
-
-The fork pins prost-types 0.6 for timestamp conversion. The proto crate uses
-its own timestamp type, so its unused dependency is removed. The Tendermint
-crate normalizes with prost-types 0.12.6, rejects pre-epoch values as before,
-and checks the Chrono range. The wire codec remains prost 0.6 for ICS23 and
-Amino compatibility. The remaining edits update num-derive, fix the README
-path and remove two redundant enum qualifications for Rust 1.100.
-
-When the fork supports fixed timestamp handling, switch back to the Git
-dependency and run the BSC precompile tests before dropping these copies.
+The Parlia libraries and timestamp regression test are maintained in
+[Chaintable/tendermint-rs-parlia](https://github.com/Chaintable/tendermint-rs-parlia).
+The chains crate pins the fork by commit. Keep the two patches above when
+updating that revision and run the BSC precompile tests.
