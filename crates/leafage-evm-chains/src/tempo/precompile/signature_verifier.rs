@@ -17,7 +17,7 @@
 
 use alloy::primitives::{Address, Bytes, B256};
 use alloy::sol_types::{SolCall, SolError, SolInterface};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileError, PrecompileHalt, PrecompileResult};
 
 use super::error::{Result, TempoPrecompileError};
 use super::account_keychain::AccountKeychain;
@@ -324,12 +324,11 @@ impl Precompile for SignatureVerifier {
             } else {
                 [0; 4]
             };
-            return unknown_selector(selector, 0);
+            return unknown_selector(selector);
         }
 
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         if calldata.len() > MAX_CALLDATA_LEN
@@ -341,10 +340,8 @@ impl Precompile for SignatureVerifier {
                 .iter()
                 .any(|selector| calldata.starts_with(selector)))
         {
-            return Ok(revm::precompile::PrecompileOutput::revert(
-                self.storage.gas_used(),
+            return Err(PrecompileError::Revert(
                 ISignatureVerifier::InvalidFormat {}.abi_encode().into(),
-                0,
             ));
         }
 
@@ -388,6 +385,7 @@ impl Precompile for SignatureVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::fee_payer::{KeychainVersion, P256SignatureWithPreHash};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::account_keychain::AuthorizedKey;
@@ -397,11 +395,11 @@ mod tests {
     use crate::tempo::precompile::UnknownFunctionSelector;
     use alloy::primitives::{FixedBytes, Signature};
     use alloy::sol_types::{SolCall, SolError};
-    use revm::database::EmptyDB;
+    use evm2::evm::EmptyDB;
 
     fn run_with_spec<F: FnOnce() -> R, R>(spec: TempoHardfork, f: F) -> R {
         // Stateless precompile — EmptyDB is fine.
-        with_read_only_storage_ctx(&EmptyDB::default(), spec, 4217, f)
+        with_read_only_storage_ctx(&mut EmptyDB::default(), spec, 4217, f)
     }
 
     #[test]
@@ -416,8 +414,8 @@ mod tests {
             SignatureVerifier::new().call(&calldata, Address::ZERO)
         });
 
-        let output = result.expect("precompile call returns Ok");
-        assert!(output.status.is_revert(), "pre-T3 must revert");
+        let output = result;
+        assert!(is_revert(&output), "pre-T3 must revert");
     }
 
     #[test]
@@ -435,16 +433,15 @@ mod tests {
             .abi_encode();
             let output = run_with_spec(TempoHardfork::T3, || {
                 SignatureVerifier::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
-            assert_eq!(output.status.is_revert(), high);
+            });
+            assert_eq!(is_revert(&output), high);
             if high {
                 assert_eq!(
-                    output.bytes.as_ref(),
+                    output_bytes(&output).as_ref(),
                     ISignatureVerifier::InvalidSignature {}.abi_encode()
                 );
             } else {
-                assert_eq!(output.bytes.len(), 32);
+                assert_eq!(output_bytes(&output).len(), 32);
             }
         }
     }
@@ -479,9 +476,9 @@ mod tests {
             SignatureVerifier::new().call(&calldata, Address::ZERO)
         });
 
-        let output = result.expect("oversized call returns an ABI revert");
-        assert!(output.status.is_revert());
-        assert_eq!(&output.bytes[..4], &ISignatureVerifier::InvalidFormat::SELECTOR);
+        let output = result;
+        assert!(is_revert(&output));
+        assert_eq!(&output_bytes(&output)[..4], &ISignatureVerifier::InvalidFormat::SELECTOR);
     }
 
     #[test]
@@ -493,10 +490,9 @@ mod tests {
         };
         let result = run_with_spec(TempoHardfork::T5, || {
             SignatureVerifier::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(result.status.is_revert());
-        let error = UnknownFunctionSelector::abi_decode(&result.bytes).unwrap();
+        });
+        assert!(is_revert(&result));
+        let error = UnknownFunctionSelector::abi_decode(&output_bytes(&result)).unwrap();
         assert_eq!(
             error.selector,
             FixedBytes::new(ISignatureVerifier::verifyKeychainCall::SELECTOR)
@@ -595,11 +591,11 @@ mod tests {
             SignatureVerifier::new().call(&calldata, Address::ZERO)
         });
 
-        let output = result.expect("precompile call returns Ok");
-        assert!(output.status.is_revert(), "invalid sig format must revert");
+        let output = result;
+        assert!(is_revert(&output), "invalid sig format must revert");
         // Revert data should be the InvalidFormat selector.
         let invalid_format_selector = ISignatureVerifier::InvalidFormat::SELECTOR;
-        assert_eq!(&output.bytes[..4], &invalid_format_selector);
+        assert_eq!(&output_bytes(&output)[..4], &invalid_format_selector);
     }
 
     #[test]
@@ -608,8 +604,8 @@ mod tests {
         let result = run_with_spec(TempoHardfork::T3, || {
             SignatureVerifier::new().call(&[0u8; 3], Address::ZERO)
         });
-        let output = result.expect("precompile call returns Ok");
-        assert!(output.status.is_revert());
+        let output = result;
+        assert!(is_revert(&output));
     }
 
     #[test]
@@ -650,10 +646,10 @@ mod tests {
         let result = run_with_spec(TempoHardfork::T3, || {
             SignatureVerifier::new().call(&calldata, Address::ZERO)
         });
-        let output = result.expect("precompile call ok");
-        assert!(output.is_success(), "verify with correct signer must succeed");
+        let output = result;
+        assert!(output.is_ok(), "verify with correct signer must succeed");
 
-        let returns = ISignatureVerifier::verifyCall::abi_decode_returns(&output.bytes)
+        let returns = ISignatureVerifier::verifyCall::abi_decode_returns(&output_bytes(&output))
             .expect("decode verify return");
         assert!(returns, "verify must return true for correct signer");
     }
@@ -667,11 +663,10 @@ mod tests {
             let calldata = [selector.as_slice(), &[0xff; 10]].concat();
             let output = run_with_spec(TempoHardfork::T5, || {
                 SignatureVerifier::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
-            assert!(output.status.is_revert());
+            });
+            assert!(is_revert(&output));
             assert_eq!(
-                output.bytes.as_ref(),
+                output_bytes(&output).as_ref(),
                 UnknownFunctionSelector {
                     selector: FixedBytes::new(selector),
                 }

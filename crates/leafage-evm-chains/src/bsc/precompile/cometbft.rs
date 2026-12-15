@@ -1,14 +1,10 @@
 //! Credits to <https://github.com/bnb-chain/revm/blob/d66170e712460ae766fc26a063f106658ce33e9d/crates/precompile/src/cometbft.rs>
 use crate::bsc::precompile::error::BscPrecompileError;
 use cometbft::{block::signed_header::SignedHeader, validator::Set, vote::Power, PublicKey};
-use cometbft_light_client::{
-    predicates::VerificationPredicates,
-    types::{LightBlock, TrustThreshold},
-};
 use cometbft_light_client_verifier::{
     operations::voting_power::ProdVotingPowerCalculator,
-    predicates::ProdPredicates,
-    types::{Validator, ValidatorSet},
+    predicates::{ProdPredicates, VerificationPredicates},
+    types::{LightBlock, TrustThreshold, Validator, ValidatorSet},
 };
 use cometbft_proto::types::v1::LightBlock as TmLightBlock;
 use leafage_evm_types::Bytes;

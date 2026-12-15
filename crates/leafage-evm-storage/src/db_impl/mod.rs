@@ -572,7 +572,9 @@ mod tests {
                 .unwrap();
             assert!(StateDBRead::supports_batched_reads(&state));
             let wrapped = StateDBWrapper(state);
-            assert!(StateDB::supports_batched_reads(&wrapped));
+            assert!(StateDB::<crate::RevmState>::supports_batched_reads(
+                &wrapped
+            ));
             assert!(EvmStorageWrapper {
                 db: &wrapped,
                 ovm_address: None,
@@ -628,7 +630,10 @@ mod tests {
                     .unwrap();
                 assert_eq!(StateDBRead::supports_batched_reads(&state), expected);
                 let wrapped = StateDBWrapper(state);
-                assert_eq!(StateDB::supports_batched_reads(&wrapped), expected);
+                assert_eq!(
+                    StateDB::<crate::RevmState>::supports_batched_reads(&wrapped),
+                    expected
+                );
             }
             let _ = std::fs::remove_dir_all(&arch_dir);
         }

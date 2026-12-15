@@ -737,7 +737,8 @@ fn v4_hot_pages_snapshot_integrates_with_state_tree_shutdown_env_and_bulk_load()
         use crate::interface::{EvmStorageRead, StateDB as _};
         let storage =
             MultiStorage::open(&v4_dir, 64, StorageKind::Rocksdb, true, false, false).unwrap();
-        let tree = crate::StateTree::new(storage, crate::StateTreeConfig::default()).unwrap();
+        let tree: crate::StateTree<_> =
+            crate::StateTree::new(storage, crate::StateTreeConfig::default()).unwrap();
         let state25 = tree
             .state_at(BlockId::Number(BlockNumberOrTag::Number(25)))
             .unwrap()

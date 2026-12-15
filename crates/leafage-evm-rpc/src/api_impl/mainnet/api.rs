@@ -1,3 +1,4 @@
+use super::APERTUM_CHAIN_ID;
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
 use crate::api_impl::core::{
     ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, GetHaltReason, GetTransactionError,
@@ -8,6 +9,7 @@ use crate::api_impl::ApiImpl;
 use crate::error::rpc_error_with_code;
 use alloy::consensus::BlockHeader;
 use alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS;
+use alloy::primitives::U256;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, MainnetSpecId, H256};
 use revm::context::result::{EVMError, HaltReason, InvalidTransaction};
@@ -22,6 +24,44 @@ use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
 type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, NoneEvmCustomConfig>;
+
+const APERTUM_SHANGHAI_TIMESTAMP: u64 = 1_709_740_800;
+const APERTUM_CANCUN_TIMESTAMP: u64 = 1_734_368_400;
+
+pub(super) fn cfg_for_block(
+    cfg: &CfgEnv<MainnetSpecId>,
+    block_env: &BlockEnv,
+) -> CfgEnv<MainnetSpecId> {
+    if cfg.chain_id != APERTUM_CHAIN_ID {
+        return cfg.clone();
+    }
+
+    let mut cfg = cfg.clone();
+    let spec = if block_env.timestamp >= U256::from(APERTUM_CANCUN_TIMESTAMP) {
+        MainnetSpecId::CANCUN
+    } else if block_env.timestamp >= U256::from(APERTUM_SHANGHAI_TIMESTAMP) {
+        MainnetSpecId::SHANGHAI
+    } else {
+        MainnetSpecId::LONDON
+    };
+    cfg.set_spec_and_mainnet_gas_params(spec);
+    cfg
+}
+
+/// Apertum's header difficulty is exposed to the EVM as PREVRANDAO by Subnet-EVM.
+/// Keep the shared Ethereum conversion unchanged for every other chain.
+pub(super) fn block_env_for_execution(
+    cfg: &CfgEnv<MainnetSpecId>,
+    block_env: &BlockEnv,
+) -> BlockEnv {
+    if cfg.chain_id != APERTUM_CHAIN_ID {
+        return block_env.clone();
+    }
+
+    let mut block_env = block_env.clone();
+    block_env.prevrandao = Some(block_env.difficulty.into());
+    block_env
+}
 
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
 ///
@@ -87,7 +127,9 @@ where
         db: StateDB,
         chain_id: u64,
     ) -> RpcResult<Self::Tx> {
-        create_mainnet_txn_env(block_env, self.evm_cfg.cfg.clone(), request, db, chain_id)
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        create_mainnet_txn_env(&block_env, cfg, request, db, chain_id)
     }
 
     fn transact<StateDB: DatabaseRef>(
@@ -113,12 +155,9 @@ where
             );
         }
 
-        let mut evm = create_main_evm_from_state(
-            block_env.clone(),
-            self.evm_cfg.cfg.clone(),
-            state,
-            NoOpInspector {},
-        );
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        let mut evm = create_main_evm_from_state(block_env, cfg, state, NoOpInspector {});
 
         let res = evm.transact(tx).map(|res| res.result.into());
         res
@@ -140,12 +179,9 @@ where
         if self.evm_cfg.zksync {
             return f(&mut |tx| self.transact(block_env, state.clone(), tx));
         }
-        let mut evm = create_main_evm_from_state(
-            block_env.clone(),
-            self.evm_cfg.cfg.clone(),
-            state,
-            NoOpInspector {},
-        );
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        let mut evm = create_main_evm_from_state(block_env, cfg, state, NoOpInspector {});
         f(&mut |tx| {
             // `transact` finalizes the journal on success and on error, so the
             // next call starts from the unchanged state.
@@ -163,7 +199,9 @@ where
         StateDB: DatabaseCommit + DatabaseRef + Debug,
         StateDB::Error: Sync + Send + 'static,
     {
-        apply_blockhashes_contract_call(&self.evm_cfg.cfg, header.parent_hash(), block_env, state)
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        apply_blockhashes_contract_call(&cfg, header.parent_hash(), &block_env, state)
     }
 
     fn inspect_tx_commit<
@@ -182,12 +220,9 @@ where
         EVMError<StateDB::Error, Self::TransactionError>,
     > {
         let mut inspector = TracingInspector::new(inspector_cfg);
-        let mut evm = create_main_evm_from_state(
-            block_env.clone(),
-            self.evm_cfg.cfg.clone(),
-            state,
-            &mut inspector,
-        );
+        let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
+        let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
+        let mut evm = create_main_evm_from_state(block_env, cfg, state, &mut inspector);
 
         let res = evm
             .inspect_tx_commit(tx)
@@ -238,6 +273,56 @@ impl TxSetter for TxEnv {
     }
 }
 
+#[cfg(test)]
+mod apertum_tests {
+    use super::*;
+
+    #[test]
+    fn uses_apertum_fork_schedule_for_historical_blocks() {
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+        cfg.chain_id = APERTUM_CHAIN_ID;
+        let block_at = |timestamp| BlockEnv {
+            timestamp: U256::from(timestamp),
+            ..Default::default()
+        };
+
+        for (timestamp, spec) in [
+            (1_709_740_799, MainnetSpecId::LONDON),
+            (APERTUM_SHANGHAI_TIMESTAMP, MainnetSpecId::SHANGHAI),
+            (APERTUM_CANCUN_TIMESTAMP, MainnetSpecId::CANCUN),
+        ] {
+            let actual = cfg_for_block(&cfg, &block_at(timestamp));
+            let expected = CfgEnv::new_with_spec(spec);
+            assert_eq!(actual.spec, expected.spec);
+            assert_eq!(actual.gas_params, expected.gas_params);
+        }
+
+        cfg.chain_id = 1;
+        let unchanged = cfg_for_block(&cfg, &block_at(0u64));
+        assert_eq!(unchanged.spec, MainnetSpecId::OSAKA);
+        assert_eq!(unchanged.gas_params, cfg.gas_params);
+    }
+
+    #[test]
+    fn apertum_execution_uses_header_difficulty_as_prevrandao_only_for_apertum() {
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+        cfg.chain_id = APERTUM_CHAIN_ID;
+        let mut env = BlockEnv {
+            difficulty: U256::from(1),
+            ..Default::default()
+        };
+        env.prevrandao = None;
+
+        assert_eq!(
+            block_env_for_execution(&cfg, &env).prevrandao,
+            Some(env.difficulty.into())
+        );
+
+        cfg.chain_id = 1;
+        assert_eq!(block_env_for_execution(&cfg, &env).prevrandao, None);
+    }
+}
+
 impl GetHaltReason for HaltReason {
     fn get_halt_reason(&self) -> Option<HaltReason> {
         Some(self.clone())
@@ -277,5 +362,303 @@ mod tests {
             ..Default::default()
         };
         assert_matches_transact(&api, &block_env, |tx| tx);
+    }
+}
+
+#[cfg(test)]
+mod apertum_precompile_tests {
+    use super::*;
+    use alloy::rpc::types::{TransactionInput, TransactionRequest};
+    use leafage_evm_types::{Address, Bytes};
+    use revm::database::{CacheDB, EmptyDB};
+
+    #[test]
+    fn apertum_p256_follows_granite_in_calls_and_traces() {
+        // Valid RIP-7212 vector; official Apertum eth_call returns 1 after Granite.
+        let valid: Bytes = "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4da73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d604aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff37618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e".parse().unwrap();
+        for inspect in [false, true] {
+            for input in [valid.clone(), Bytes::from(vec![0u8; 160])] {
+                let mut gas = Vec::new();
+                for (chain_id, timestamp, active) in [
+                    (2786, 1_763_567_999, false),
+                    (2786, 1_763_568_000, true),
+                    (2786, 1_790_089_200, true),
+                    (1, 1_763_568_000, false),
+                ] {
+                    let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+                    cfg.chain_id = chain_id;
+                    cfg.disable_balance_check = true;
+                    cfg.disable_base_fee = true;
+                    let api: MainnetApiImpl<()> = ApiImpl::new(
+                        (),
+                        cfg,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                        String::new(),
+                        0,
+                        None,
+                        None,
+                        None,
+                    );
+                    let block = BlockEnv {
+                        timestamp: U256::from(timestamp),
+                        ..Default::default()
+                    };
+                    let mut db = CacheDB::new(EmptyDB::default());
+                    let request = CallRequest {
+                        inner: TransactionRequest::default()
+                            .to(Address::from_word(U256::from(256).into()))
+                            .from(Address::repeat_byte(0x11))
+                            .gas_limit(100_000)
+                            .input(TransactionInput::new(input.clone())),
+                        other: Default::default(),
+                    };
+                    let tx = api
+                        .create_txn_env(&BlockInfo::default(), &block, request, &db, chain_id)
+                        .unwrap();
+                    let result = if inspect {
+                        api.inspect_tx_commit(
+                            &block,
+                            &mut db,
+                            TracingInspectorConfig::default_parity(),
+                            |_| (),
+                            tx,
+                        )
+                        .unwrap()
+                        .0
+                    } else {
+                        api.transact(&block, &db, tx).unwrap()
+                    };
+                    assert!(result.is_success(), "{result:?}");
+                    let expected: Bytes = if active && input == valid {
+                        U256::from(1).to_be_bytes::<32>().to_vec().into()
+                    } else {
+                        Bytes::new()
+                    };
+                    assert_eq!(
+                        result.output().unwrap(),
+                        &expected,
+                        "chain {chain_id}, timestamp {timestamp}, inspect {inspect}"
+                    );
+                    gas.push(result.tx_gas_used());
+                }
+                assert_eq!(gas[1] - gas[0], 6900);
+                assert_eq!(gas[2], gas[1]);
+                assert_eq!(gas[3], gas[0]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod apertum_execution_tests {
+    use super::*;
+    use leafage_evm_types::{Address, Bytes};
+    use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
+
+    fn api(chain_id: u64) -> MainnetApiImpl<()> {
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
+        cfg.chain_id = chain_id;
+        ApiImpl::new(
+            (),
+            cfg,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            0,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn block() -> BlockEnv {
+        BlockEnv {
+            timestamp: U256::from(1_763_568_000u64),
+            gas_limit: 12_000_000,
+            ..Default::default()
+        }
+    }
+
+    fn tx(target: Address) -> TxEnv {
+        TxEnv::builder()
+            .caller(Address::repeat_byte(0x11))
+            .to(target)
+            .gas_limit(100_000)
+            .gas_price(1)
+            .chain_id(None)
+            .build()
+            .unwrap()
+    }
+
+    fn state() -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            Address::repeat_byte(0x11),
+            AccountInfo {
+                balance: U256::from(1_000_000),
+                ..Default::default()
+            },
+        );
+        db
+    }
+
+    #[test]
+    fn apertum_stateful_precompiles_request_fallback_in_calls_and_traces() {
+        for suffix in [1, 3, 4, 5] {
+            let mut bytes = [0u8; 20];
+            bytes[0] = 2;
+            bytes[19] = suffix;
+            let target = Address::from(bytes);
+            // Test both direct calls and all four EVM call opcodes. A nested
+            // failure must abort the RPC, even if the contract ignores success.
+            for opcode in [None, Some(0xf1), Some(0xf2), Some(0xf4), Some(0xfa)] {
+                for inspect in [false, true] {
+                    for chain_id in [2786, 1] {
+                        let mut db = state();
+                        let to = if let Some(opcode) = opcode {
+                            let wrapper = Address::repeat_byte(0x22);
+                            let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0];
+                            if opcode == 0xf1 || opcode == 0xf2 {
+                                code.extend([0x60, 0]);
+                            }
+                            code.push(0x73);
+                            code.extend(target.as_slice());
+                            code.extend([0x61, 0xff, 0xff, opcode, 0x50, 0]);
+                            db.insert_account_info(
+                                wrapper,
+                                AccountInfo::from_bytecode(Bytecode::new_raw(code.into())),
+                            );
+                            wrapper
+                        } else {
+                            target
+                        };
+                        let api = api(chain_id);
+                        let result = if inspect {
+                            api.inspect_tx_commit(
+                                &block(),
+                                &mut db,
+                                TracingInspectorConfig::default_parity(),
+                                |_| (),
+                                tx(to),
+                            )
+                            .map(|(result, _)| result)
+                        } else {
+                            api.transact(&block(), &db, tx(to))
+                        };
+                        if chain_id == 2786 {
+                            let error = result.unwrap_err();
+                            assert_eq!(
+                                error.to_rpc_error().code(),
+                                -39008,
+                                "{target}, opcode={opcode:?}, inspect={inspect}: {error:?}"
+                            );
+                            assert!(error.to_string().contains(&target.to_string()));
+                        } else {
+                            assert!(result.unwrap().is_success());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apertum_fallback_does_not_leak_state_into_next_call() {
+        let api = api(2786);
+        let db = state();
+        let target: Address = "0200000000000000000000000000000000000005".parse().unwrap();
+        api.with_call_executor(&block(), &db, |execute| {
+            for _ in 0..2 {
+                assert_eq!(
+                    execute(tx(target)).unwrap_err().to_rpc_error().code(),
+                    -39008
+                );
+                assert!(execute(tx(Address::repeat_byte(0x33)))
+                    .unwrap()
+                    .is_success());
+            }
+        });
+    }
+
+    #[test]
+    fn apertum_disables_storage_refunds_but_returns_unused_gas() {
+        let target = Address::repeat_byte(0x22);
+        // Clear a nonzero slot; reset an initially zero slot; revert a clear.
+        for (code, original, expected_refund, success) in [
+            (vec![0x60, 0, 0x60, 0, 0x55, 0], 1, 4_800, true),
+            (
+                vec![0x60, 1, 0x60, 0, 0x55, 0x60, 0, 0x60, 0, 0x55, 0],
+                0,
+                19_900,
+                true,
+            ),
+            (
+                vec![0x60, 0, 0x60, 0, 0x55, 0x60, 0, 0x60, 0, 0xfd],
+                1,
+                0,
+                false,
+            ),
+        ] {
+            for inspect in [false, true] {
+                let mut results = Vec::new();
+                for chain_id in [2786, 1] {
+                    let mut db = state();
+                    db.insert_account_info(
+                        target,
+                        AccountInfo::from_bytecode(Bytecode::new_raw(Bytes::from(code.clone()))),
+                    );
+                    db.insert_account_storage(target, U256::ZERO, U256::from(original))
+                        .unwrap();
+                    let api = api(chain_id);
+                    let result = if inspect {
+                        api.inspect_tx_commit(
+                            &block(),
+                            &mut db,
+                            TracingInspectorConfig::default_parity(),
+                            |_| (),
+                            tx(target),
+                        )
+                        .unwrap()
+                        .0
+                    } else {
+                        api.transact(&block(), &db, tx(target)).unwrap()
+                    };
+                    assert_eq!(result.is_success(), success);
+                    let expected = if chain_id == 2786 {
+                        0
+                    } else {
+                        expected_refund.min(result.gas().total_gas_spent() / 5)
+                    };
+                    assert_eq!(
+                        result.gas().inner_refunded(),
+                        expected,
+                        "chain={chain_id}, inspect={inspect}, code={code:?}"
+                    );
+                    assert!(result.tx_gas_used() < 100_000);
+                    if inspect {
+                        // With gas_price=1 the sender pays only gas actually used,
+                        // not the entire gas limit. The RPC state is ephemeral.
+                        assert_eq!(
+                            db.cache.accounts[&Address::repeat_byte(0x11)].info.balance,
+                            U256::from(1_000_000 - result.tx_gas_used())
+                        );
+                    }
+                    results.push(result);
+                }
+                assert_eq!(
+                    results[0].gas().total_gas_spent(),
+                    results[1].gas().total_gas_spent()
+                );
+            }
+        }
     }
 }

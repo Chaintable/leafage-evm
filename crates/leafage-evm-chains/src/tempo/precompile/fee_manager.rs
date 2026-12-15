@@ -20,7 +20,7 @@
 
 use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy::sol_types::{SolError, SolInterface, SolValue};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 
 use super::error::{Result, TempoPrecompileError};
 use super::storage::StorageOps;
@@ -177,7 +177,7 @@ impl TipFeeManager {
     }
 
     fn __initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)?;
         Ok(())
     }
@@ -763,8 +763,7 @@ impl TipFeeManagerCall {
 impl Precompile for TipFeeManager {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         dispatch_call(calldata, TipFeeManagerCall::valid_selector, TipFeeManagerCall::decode, |call| match call {

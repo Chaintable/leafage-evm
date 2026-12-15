@@ -14,6 +14,11 @@ pub use api_impl::{
     set_multicall_prefetch_mode, ApiBuilder, MultiChainCfgEnv, MulticallPrefetchMode,
     TokenCollector,
 };
+/// The builder of chains that execute on evm2.
+pub mod evm2 {
+    pub use crate::api_impl::core::runs_on_evm2;
+    pub use crate::api_impl::evm2::{ApiBuilder, MultiChainCfgEnv};
+}
 
 mod metrics;
 

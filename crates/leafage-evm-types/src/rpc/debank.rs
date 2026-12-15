@@ -2,6 +2,7 @@ use crate::{Address, Block, BlockId, BlockInfo, Bytes, H256, U256};
 use alloy::primitives::{BlockHash, TxKind};
 use alloy::rpc::types::TransactionRequest;
 use alloy::sol_types::decode_revert_reason;
+use evm2::interpreter::InstrStop;
 use op_revm::OpHaltReason;
 use revm::context::result::{ExecutionResult, HaltReason};
 use revm_bytecode::opcode::OpCode;
@@ -148,6 +149,17 @@ impl From<HaltReason> for DebankErrorCode {
     }
 }
 
+impl From<InstrStop> for DebankErrorCode {
+    fn from(stop: InstrStop) -> Self {
+        match stop {
+            InstrStop::OutOfFunds => DebankErrorCode::BalanceExhausted,
+            InstrStop::NonceOverflow => DebankErrorCode::NonceError,
+            stop if stop.is_out_of_gas() => DebankErrorCode::GasExhausted,
+            _ => DebankErrorCode::EvmFailed,
+        }
+    }
+}
+
 impl From<OpHaltReason> for DebankErrorCode {
     fn from(err: OpHaltReason) -> Self {
         match err {
@@ -200,6 +212,43 @@ where
                 gas_used: gas.tx_gas_used() as i64,
                 time_cost: 0.0,
             },
+        };
+        res
+    }
+}
+
+impl<E: crate::evm2::RpcHalt> From<evm2::TxResultExt<E>> for DebankSingleCallResult {
+    fn from(exec_res: evm2::TxResultExt<E>) -> Self {
+        let gas_used = exec_res.tx_gas_used();
+        let res = if exec_res.is_success() {
+            DebankSingleCallResult {
+                code: 0,
+                err: "".to_string(),
+                from_cache: false,
+                result: exec_res.output.0.into(),
+                gas_used: gas_used as i64,
+                time_cost: 0.0,
+            }
+        } else if exec_res.is_revert() {
+            let output = exec_res.output;
+            DebankSingleCallResult {
+                code: DebankErrorCode::EvmRevert as i32,
+                err: decode_revert_reason(&output).unwrap_or("execution revert".to_string()),
+                from_cache: false,
+                // Custom errors carry no reason string, and EIP-3668 clients need the raw data.
+                result: output,
+                gas_used: gas_used as i64,
+                time_cost: 0.0,
+            }
+        } else {
+            DebankSingleCallResult {
+                code: E::debank_code(&exec_res) as i32,
+                err: format!("Halted: {}", E::halt_text(&exec_res)),
+                from_cache: false,
+                result: Bytes::default(),
+                gas_used: gas_used as i64,
+                time_cost: 0.0,
+            }
         };
         res
     }
@@ -272,6 +321,37 @@ where
                 };
                 pre_res
             }
+        }
+    }
+}
+
+impl<E: crate::evm2::RpcHalt> From<evm2::TxResultExt<E>> for DebankSingleSimulateResult {
+    fn from(exec_res: evm2::TxResultExt<E>) -> Self {
+        if exec_res.is_revert() {
+            let reason =
+                decode_revert_reason(&exec_res.output).unwrap_or("execution revert".to_string());
+            let pre_res = DebankSingleSimulateResult {
+                code: DebankErrorCode::EvmRevert as i32,
+                err: reason,
+                gas_used: exec_res.tx_gas_used(),
+                ..Default::default()
+            };
+            pre_res
+        } else if !exec_res.is_success() {
+            let code = E::debank_code(&exec_res);
+            let pre_res = DebankSingleSimulateResult {
+                code: code as i32,
+                err: format!("Halted: {}", E::halt_text(&exec_res)),
+                gas_used: exec_res.tx_gas_used(),
+                ..Default::default()
+            };
+            pre_res
+        } else {
+            let pre_res = DebankSingleSimulateResult {
+                gas_used: exec_res.tx_gas_used(),
+                ..Default::default()
+            };
+            pre_res
         }
     }
 }
@@ -432,8 +512,81 @@ impl From<&CallTraceNode> for DebankTrace {
     }
 }
 
+impl From<&evm2_inspectors::tracing::types::CallTraceNode> for DebankTrace {
+    fn from(call_trace: &evm2_inspectors::tracing::types::CallTraceNode) -> Self {
+        use evm2::interpreter::opcode::OpCode;
+        use evm2_inspectors::tracing::types::CallKind;
+
+        let trace = &call_trace.trace;
+        let mut debank_trace = DebankTrace {
+            id: "".to_string(),
+            from_addr: trace.caller,
+            gas_limit: trace.gas_limit,
+            input: trace.data.clone(),
+            to_addr: trace.address,
+            value: trace.value,
+            gas_used: trace.gas_used,
+            output: trace.output.clone(),
+            call_create_type: match trace.kind {
+                CallKind::Call
+                | CallKind::StaticCall
+                | CallKind::CallCode
+                | CallKind::DelegateCall
+                | CallKind::AuthCall => "call".to_string(),
+                CallKind::Create | CallKind::Create2 => "create".to_string(),
+            },
+            call_type: match trace.kind {
+                CallKind::Call
+                | CallKind::StaticCall
+                | CallKind::CallCode
+                | CallKind::DelegateCall
+                | CallKind::AuthCall => trace.kind.to_string(),
+                _ => "".to_string(),
+            },
+            ..Default::default()
+        };
+        if call_trace.is_selfdestruct() {
+            debank_trace.call_create_type = "suicide".to_string();
+        }
+        for op in trace.steps.iter() {
+            if op.op == OpCode::SSTORE {
+                debank_trace.self_storage_change = true;
+                debank_trace.storage_change = true;
+            }
+        }
+        debank_trace
+    }
+}
+
 impl From<&CallLog> for DebankEvent {
     fn from(log: &CallLog) -> Self {
+        let selector = log
+            .raw_log
+            .topics()
+            .first()
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+        let topics = if log.raw_log.topics().len() > 1 {
+            log.raw_log.topics()[1..]
+                .iter()
+                .map(|h| h.to_string())
+                .collect()
+        } else {
+            vec![]
+        };
+
+        DebankEvent {
+            contract_id: log.address,
+            selector,
+            topics,
+            data: log.raw_log.data.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<&evm2_inspectors::tracing::types::CallLog> for DebankEvent {
+    fn from(log: &evm2_inspectors::tracing::types::CallLog) -> Self {
         let selector = log
             .raw_log
             .topics()

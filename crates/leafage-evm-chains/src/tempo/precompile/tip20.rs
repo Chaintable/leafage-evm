@@ -37,7 +37,7 @@
 
 use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy::sol_types::{SolCall, SolError, SolInterface, SolValue};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 use std::sync::LazyLock;
 
 use super::error::{Result, TempoPrecompileError};
@@ -306,7 +306,7 @@ impl TIP20Token {
     }
 
     fn __initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)?;
         Ok(())
     }
@@ -2082,8 +2082,7 @@ impl TIP20Call {
 impl Precompile for TIP20Token {
     fn call(&mut self, calldata: &[u8], msg_sender: Address) -> PrecompileResult {
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         // Ensure that the token is initialized (has bytecode). Like official, a failed
@@ -2091,17 +2090,17 @@ impl Precompile for TIP20Token {
         let initialized = match self.is_initialized() {
             Ok(initialized) => initialized,
             Err(_) if !self.storage.spec().is_t4() => false,
-            Err(err) => return err.into_precompile_result(self.storage.gas_used(), 0),
+            Err(err) => return err.into_precompile_result(),
         };
         if !initialized {
             return TempoPrecompileError::Revert(ITIP20::Uninitialized {}.abi_encode().into())
-                .into_precompile_result(self.storage.gas_used(), 0);
+                .into_precompile_result();
         }
 
         // Fork-gated selectors are rejected before ABI decode, like official `dispatch!`.
         if let Some(&selector) = calldata.first_chunk::<4>() {
             if selector_is_disabled(self.storage.spec(), selector) {
-                return unknown_selector(selector, self.storage.gas_used());
+                return unknown_selector(selector);
             }
         }
 
@@ -2282,6 +2281,7 @@ impl Precompile for TIP20Token {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::storage::AccessLogProvider;
     use crate::tempo::precompile::test_utils::TestStorageProvider;
@@ -2355,26 +2355,24 @@ mod tests {
                     .mint(admin, ITIP20::mintCall { to: admin, amount: U256::from(10) })
                     .unwrap();
                 let role = token
-                    .call(&ITIP20::BURN_AT_ROLECall {}.abi_encode(), admin)
-                    .unwrap();
+                    .call(&ITIP20::BURN_AT_ROLECall {}.abi_encode(), admin);
                 let burn = token
                     .call(
                         &ITIP20::burnAtCall { from: admin, amount: U256::ONE }.abi_encode(),
                         admin,
-                    )
-                    .unwrap();
+                    );
                 if spec.is_t12() {
-                    assert!(role.is_success());
+                    assert!(role.is_ok());
                     assert_eq!(
-                        ITIP20::BURN_AT_ROLECall::abi_decode_returns(&role.bytes).unwrap(),
+                        ITIP20::BURN_AT_ROLECall::abi_decode_returns(&output_bytes(&role)).unwrap(),
                         keccak256("BURN_AT_ROLE")
                     );
-                    assert!(burn.is_success());
+                    assert!(burn.is_ok());
                     assert_eq!(token.get_balance(admin).unwrap(), U256::from(9));
                 } else {
                     for output in [role, burn] {
-                        assert!(output.status.is_revert());
-                        UnknownFunctionSelector::abi_decode(&output.bytes).unwrap();
+                        assert!(is_revert(&output));
+                        UnknownFunctionSelector::abi_decode(&output_bytes(&output)).unwrap();
                     }
                     assert_eq!(token.get_balance(admin).unwrap(), U256::from(10));
                     assert_eq!(token.total_supply().unwrap(), U256::from(10));
@@ -2692,9 +2690,8 @@ mod tests {
         let pre_t5 = StorageCtx::enter(&mut provider, || {
             TIP20Token::from_address_unchecked(PATH_USD_ADDRESS)
                 .call(&ITIP20::logoURICall {}.abi_encode(), admin)
-        })
-        .unwrap();
-        assert!(pre_t5.status.is_revert());
+        });
+        assert!(is_revert(&pre_t5));
         assert_eq!(
             provider.storage(PATH_USD_ADDRESS, U256::from(5)),
             U256::ZERO
@@ -2709,17 +2706,15 @@ mod tests {
                 .abi_encode(),
                 admin,
             )
-        })
-        .unwrap();
-        assert!(set_result.is_success());
+        });
+        assert!(set_result.is_ok());
 
         let view_result = StorageCtx::enter(&mut provider, || {
             TIP20Token::from_address_unchecked(PATH_USD_ADDRESS)
                 .call(&ITIP20::logoURICall {}.abi_encode(), admin)
-        })
-        .unwrap();
-        assert!(view_result.is_success());
-        assert_eq!(String::abi_decode(&view_result.bytes).unwrap(), uri);
+        });
+        assert!(view_result.is_ok());
+        assert_eq!(String::abi_decode(&output_bytes(&view_result)).unwrap(), uri);
     }
 
     #[test]
@@ -2774,14 +2769,13 @@ mod tests {
                 provider.set_spec(spec);
                 let output = StorageCtx::enter(&mut provider, || {
                     TIP20Token::from_address_unchecked(PATH_USD_ADDRESS).call(&calldata, admin)
-                })
-                .unwrap();
+                });
                 if spec >= activation {
                     continue;
                 }
-                assert!(output.status.is_revert(), "{selector:?} at {spec:?}");
+                assert!(is_revert(&output), "{selector:?} at {spec:?}");
                 assert_eq!(
-                    UnknownFunctionSelector::abi_decode(&output.bytes)
+                    UnknownFunctionSelector::abi_decode(&output_bytes(&output))
                         .unwrap()
                         .selector,
                     selector,
@@ -2806,10 +2800,9 @@ mod tests {
                     .call(&ITIP20::noncesCall { owner: admin }.abi_encode(), admin),
             )
         })
-        .unwrap()
         .unwrap();
-        assert!(nonce.is_success());
-        assert_eq!(U256::abi_decode(&nonce.bytes).unwrap(), U256::ZERO);
+        assert!(nonce.is_ok());
+        assert_eq!(U256::abi_decode(&output_bytes(&nonce)).unwrap(), U256::ZERO);
     }
 
     #[test]
@@ -2914,12 +2907,14 @@ mod tests {
             })
         };
 
-        let pre_t4 = call(TempoHardfork::T3).unwrap();
-        assert!(pre_t4.status.is_revert());
-        assert_eq!(pre_t4.bytes, ITIP20::Uninitialized {}.abi_encode());
+        let pre_t4 = call(TempoHardfork::T3);
+        assert!(is_revert(&pre_t4));
+        assert_eq!(output_bytes(&pre_t4), ITIP20::Uninitialized {}.abi_encode());
         assert!(matches!(
             call(TempoHardfork::T4),
-            Ok(ref output) if output.status == revm::precompile::PrecompileStatus::Halt(revm::precompile::PrecompileHalt::OutOfGas)
+            Err(evm2::precompiles::PrecompileError::Halt(
+                evm2::precompiles::PrecompileHalt::OutOfGas
+            ))
         ));
     }
 

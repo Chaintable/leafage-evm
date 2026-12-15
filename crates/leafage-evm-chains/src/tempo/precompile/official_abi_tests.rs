@@ -1,6 +1,6 @@
 //! Fixed wire-schema snapshot captured from Leafage 4d16f6b before replacing local definitions.
 //! Parameter/internal type names are not wire data; tuple shapes and indexed flags are. Mutability is reviewed as ABI metadata.
-use super::test_utils::TestStorageProvider;
+use super::test_utils::{is_revert, output_bytes, TestStorageProvider};
 use super::tip20::{IRolesAuth, TIP20Token, DEFAULT_ADMIN_ROLE, ITIP20};
 use super::tip20_factory::{compute_tip20_address, ITIP20Factory, TIP20Factory};
 use super::validator_config::{IValidatorConfig, ValidatorConfig};
@@ -194,17 +194,17 @@ fn official_has_role_order_is_used_by_dispatch() {
                     }
                     .abi_encode()
                 );
-                let output = token.call(&data, admin).unwrap();
-                assert!(output.is_success());
-                assert_eq!(output.bytes.as_ref(), expected.abi_encode());
+                let output = token.call(&data, admin);
+                assert!(output.is_ok());
+                assert_eq!(output_bytes(&output).as_ref(), expected.abi_encode());
             }
             let legacy = raw_call(
                 "hasRole(bytes32,address)",
                 (DEFAULT_ADMIN_ROLE, admin).abi_encode(),
             );
-            let output = token.call(&legacy, admin).unwrap();
-            assert!(output.status.is_revert());
-            assert_eq!(&output.bytes[..4], &UnknownFunctionSelector::SELECTOR);
+            let output = token.call(&legacy, admin);
+            assert!(is_revert(&output));
+            assert_eq!(&output_bytes(&output)[..4], &UnknownFunctionSelector::SELECTOR);
         });
     }
 }
@@ -231,18 +231,18 @@ fn trailing_calldata_is_dispatched_only_from_t12() {
             for suffix in [&[0xff][..], &[0; 32][..]] {
                 let mut data = has_role.clone();
                 data.extend_from_slice(suffix);
-                let output = token.call(&data, admin).unwrap();
-                assert_eq!(output.status.is_revert(), !fork.is_t12(), "{fork:?}");
+                let output = token.call(&data, admin);
+                assert_eq!(is_revert(&output), !fork.is_t12(), "{fork:?}");
                 if fork.is_t12() {
-                    assert_eq!(output.bytes.as_ref(), true.abi_encode());
+                    assert_eq!(output_bytes(&output).as_ref(), true.abi_encode());
                 }
 
                 let mut data = owner.clone();
                 data.extend_from_slice(suffix);
-                let output = config.call(&data, admin).unwrap();
-                assert_eq!(output.status.is_revert(), !fork.is_t12(), "{fork:?}");
+                let output = config.call(&data, admin);
+                assert_eq!(is_revert(&output), !fork.is_t12(), "{fork:?}");
                 if fork.is_t12() {
-                    assert_eq!(output.bytes.as_ref(), admin.abi_encode());
+                    assert_eq!(output_bytes(&output).as_ref(), admin.abi_encode());
                 }
             }
         });
@@ -286,28 +286,28 @@ fn official_validator_index_is_uint64_and_activates_at_t1() {
                 }
                 .abi_encode()
             );
-            let output = config.call(&data, owner).unwrap();
-            assert_eq!(output.status.is_revert(), !fork.is_t1());
+            let output = config.call(&data, owner);
+            assert_eq!(is_revert(&output), !fork.is_t1());
             assert_eq!(config.validators(validator).unwrap().active, !fork.is_t1());
             if !fork.is_t1() {
-                assert_eq!(&output.bytes[..4], &UnknownFunctionSelector::SELECTOR);
+                assert_eq!(&output_bytes(&output)[..4], &UnknownFunctionSelector::SELECTOR);
                 // Gate before decoding malformed calldata.
-                assert_eq!(config.call(&data[..4], owner).unwrap().bytes, output.bytes);
+                assert_eq!(output_bytes(&config.call(&data[..4], owner)), output_bytes(&output));
             } else {
                 let max = raw_call(
                     "changeValidatorStatusByIndex(uint64,bool)",
                     (u64::MAX, false).abi_encode(),
                 );
-                let output = config.call(&max, owner).unwrap();
-                assert!(output.status.is_revert());
+                let output = config.call(&max, owner);
+                assert!(is_revert(&output));
                 assert_eq!(
-                    &output.bytes[..4],
+                    &output_bytes(&output)[..4],
                     &IValidatorConfig::ValidatorNotFound::SELECTOR
                 );
-                let output = config.call(&data, validator).unwrap();
-                assert!(output.status.is_revert());
+                let output = config.call(&data, validator);
+                assert!(is_revert(&output));
                 assert_eq!(
-                    &output.bytes[..4],
+                    &output_bytes(&output)[..4],
                     &IValidatorConfig::Unauthorized::SELECTOR
                 );
             }
@@ -316,7 +316,7 @@ fn official_validator_index_is_uint64_and_activates_at_t1() {
                 (U256::ZERO, false).abi_encode(),
             );
             assert_eq!(
-                &config.call(&legacy, owner).unwrap().bytes[..4],
+                &output_bytes(&config.call(&legacy, owner))[..4],
                 &UnknownFunctionSelector::SELECTOR
             );
         });
@@ -368,20 +368,20 @@ fn official_factory_logo_overload_preserves_gate_state_and_events() {
             );
             assert_eq!(data, call.abi_encode());
             let output = StorageCtx::enter(&mut provider, || {
-                TIP20Factory::new().call(&data, creator).unwrap()
+                TIP20Factory::new().call(&data, creator)
             });
             if !fork.is_t5() {
-                assert!(output.status.is_revert());
-                assert_eq!(&output.bytes[..4], &UnknownFunctionSelector::SELECTOR);
+                assert!(is_revert(&output));
+                assert_eq!(&output_bytes(&output)[..4], &UnknownFunctionSelector::SELECTOR);
                 let malformed = StorageCtx::enter(&mut provider, || {
-                    TIP20Factory::new().call(&data[..4], creator).unwrap()
+                    TIP20Factory::new().call(&data[..4], creator)
                 });
-                assert_eq!(malformed.bytes, output.bytes);
+                assert_eq!(output_bytes(&malformed), output_bytes(&output));
                 assert!(provider.account(token_address).is_none());
                 continue;
             }
-            assert!(output.is_success(), "{fork:?}: {output:?}");
-            assert_eq!(Address::abi_decode(&output.bytes).unwrap(), token_address);
+            assert!(output.is_ok(), "{fork:?}: {output:?}");
+            assert_eq!(Address::abi_decode(&output_bytes(&output)).unwrap(), token_address);
             StorageCtx::enter(&mut provider, || {
                 let token = TIP20Token::from_address(token_address).unwrap();
                 assert_eq!(token.logo_uri().unwrap(), logo);
@@ -415,11 +415,11 @@ fn official_factory_logo_overload_preserves_gate_state_and_events() {
                 );
             }
             let duplicate = StorageCtx::enter(&mut provider, || {
-                TIP20Factory::new().call(&data, creator).unwrap()
+                TIP20Factory::new().call(&data, creator)
             });
-            assert!(duplicate.status.is_revert());
+            assert!(is_revert(&duplicate));
             assert_eq!(
-                &duplicate.bytes[..4],
+                &output_bytes(&duplicate)[..4],
                 &ITIP20Factory::TokenAlreadyExists::SELECTOR
             );
         }
@@ -452,10 +452,9 @@ fn official_factory_rejects_bad_logo_before_creating_state_and_static_calls() {
             let output = StorageCtx::enter(&mut provider, || {
                 TIP20Factory::new()
                     .call(&call.abi_encode(), creator)
-                    .unwrap()
             });
-            assert!(output.status.is_revert());
-            assert_eq!(&output.bytes[..4], &selector);
+            assert!(is_revert(&output));
+            assert_eq!(&output_bytes(&output)[..4], &selector);
             assert!(provider.account(address).is_none());
             assert!(provider.events(address).is_empty());
             assert!(provider.events(super::TIP20_FACTORY_ADDRESS).is_empty());
@@ -469,10 +468,9 @@ fn official_factory_rejects_bad_logo_before_creating_state_and_static_calls() {
         let output = StorageCtx::enter(&mut provider, || {
             TIP20Factory::new()
                 .call(&call.abi_encode(), creator)
-                .unwrap()
         });
-        assert!(output.status.is_revert());
-        assert_eq!(&output.bytes[..4], &super::StaticCallNotAllowed::SELECTOR);
+        assert!(is_revert(&output));
+        assert_eq!(&output_bytes(&output)[..4], &super::StaticCallNotAllowed::SELECTOR);
         assert!(provider.account(address).is_none());
     }
 }

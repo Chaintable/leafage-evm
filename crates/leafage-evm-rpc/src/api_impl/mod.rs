@@ -55,3 +55,7 @@ pub(crate) mod zksync_era;
 
 pub(crate) mod token_collector;
 pub use token_collector::TokenCollector;
+
+// No chain dispatches to the evm2 entry yet.
+#[allow(dead_code)]
+pub(crate) mod evm2;
