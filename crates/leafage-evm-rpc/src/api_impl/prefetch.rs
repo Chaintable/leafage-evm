@@ -84,7 +84,7 @@ pub fn reset_multicall_prefetch_caches() {
     SLOT_PREDICTOR.clear();
 }
 
-const MAX_PREFETCH_CALLS: usize = 32;
+const MAX_PREFETCH_CALLS: usize = 256;
 const MAX_PREFETCH_CALLS_FAST_FAIL: usize = 8;
 
 /// EIP-1967 logic implementation slot: `keccak256("eip1967.proxy.implementation") - 1`.
@@ -156,7 +156,10 @@ impl CodePrefetchProfile {
 
     #[inline]
     fn proxy_beacon_slot(&self) -> Option<U256> {
-        if (self.flags & FLAG_EIP1967_BEACON) != 0 {
+        let has_impl_slot = (self.flags
+            & (FLAG_EIP1967_IMPL | FLAG_OZ_LEGACY_IMPL | FLAG_EIP1822_PROXIABLE))
+            != 0;
+        if !has_impl_slot && (self.flags & FLAG_EIP1967_BEACON) != 0 {
             Some(U256::from_be_bytes(EIP1967_BEACON_SLOT_BYTES))
         } else {
             None
@@ -990,8 +993,10 @@ pub(crate) fn prefetch_multi_call<S: StateDB>(
     };
     let window = &requests[..requests.len().min(window_cap)];
 
-    // Stage 1: Collect unique uncached caller + target addresses across the window.
+    // Stage 1: Collect unique uncached caller + target addresses across the window
+    // (including native ETH pseudo-ERC20 `0xeeee...` `balanceOf(address)` targets).
     let mut addresses: Vec<Address> = Vec::with_capacity(window.len() + 2);
+    let mut raw_only_addresses: Vec<Address> = Vec::new();
     let mut targets: Vec<Address> = Vec::with_capacity(window.len());
     for req in window {
         let caller = req.from.unwrap_or_default();
@@ -1005,10 +1010,24 @@ pub(crate) fn prefetch_multi_call<S: StateDB>(
                 if !cache_db.cache.accounts.contains_key(&to) {
                     push_unique_addr(&mut addresses, to);
                 }
+            } else if let Some(data) = req.input.input() {
+                if data.len() >= 36 && data[..4] == [0x70, 0xa0, 0x82, 0x31] {
+                    let user_addr = Address::from_slice(&data[16..36]);
+                    if user_addr != *utils::NATIVE_TOKEN_SENTINEL {
+                        if !cache_db.cache.accounts.contains_key(&user_addr) {
+                            push_unique_addr(&mut addresses, user_addr);
+                        } else {
+                            push_unique_addr(&mut raw_only_addresses, user_addr);
+                        }
+                    }
+                }
             }
         }
     }
 
+    if !raw_only_addresses.is_empty() {
+        let _ = cache_db.db.basic_many_ref(&raw_only_addresses);
+    }
     if !batch_load_accounts_and_codes(cache_db, &addresses, &targets, cancel_token) {
         return 0;
     }
@@ -1247,6 +1266,26 @@ mod tests {
         embedded.extend_from_slice(&EIP1967_IMPL_SLOT_BYTES);
         let p_embedded = analyze_bytecode(&embedded);
         assert!(p_embedded.proxy_impl_slot().is_none());
+
+        // Bytecode embedding both EIP-1967 implementation and beacon constants
+        // (e.g. OpenZeppelin `ERC1967Utils`) must only probe `impl_slot` first
+        // and skip redundant `beacon_slot` absent-page lookups.
+        let mut both_slots = vec![0x7f];
+        both_slots.extend_from_slice(&EIP1967_IMPL_SLOT_BYTES);
+        both_slots.push(0x7f);
+        both_slots.extend_from_slice(&EIP1967_BEACON_SLOT_BYTES);
+        let p_both = analyze_bytecode(&both_slots);
+        assert!(p_both.proxy_impl_slot().is_some());
+        assert!(p_both.proxy_beacon_slot().is_none());
+
+        let mut beacon_only = vec![0x7f];
+        beacon_only.extend_from_slice(&EIP1967_BEACON_SLOT_BYTES);
+        let p_beacon = analyze_bytecode(&beacon_only);
+        assert!(p_beacon.proxy_impl_slot().is_none());
+        assert_eq!(
+            p_beacon.proxy_beacon_slot(),
+            Some(U256::from_be_bytes(EIP1967_BEACON_SLOT_BYTES))
+        );
     }
 
     #[test]

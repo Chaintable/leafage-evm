@@ -533,9 +533,13 @@ where
         if let Some(txkind) = request.to {
             if let Some(address) = txkind.to() {
                 if *address == *utils::NATIVE_TOKEN_SENTINEL {
-                    let mut res = db.with_raw_db(|raw_db| {
-                        Self::debank_eth_erc20_handle(&block.header, raw_db, request)
-                    });
+                    let mut res = if db.has_state_overrides() {
+                        db.with_raw_db(|raw_db| {
+                            Self::debank_eth_erc20_handle(&block.header, raw_db, request)
+                        })
+                    } else {
+                        Self::debank_eth_erc20_handle(&block.header, db, request)
+                    };
                     res.time_cost = start.elapsed().as_secs_f64();
                     return Ok(res);
                 }
@@ -605,6 +609,7 @@ where
                 block.header.clone(),
             );
         }
+        let has_state_overrides = state_override.is_some();
         if let Some(state_override) = state_override {
             super::utils::apply_state_overrides(state_override, &mut cache_db)?;
         }
@@ -623,6 +628,7 @@ where
                 &block,
                 &block_env,
                 cache_db,
+                has_state_overrides,
                 Arc::new(requests),
                 fast_fail,
                 workers,
@@ -632,7 +638,7 @@ where
             stats.success = results.iter().all(|res| res.code == 0);
             return Ok(DebankMultiCallResp { stats, results });
         }
-        let db = utils::RequestCacheDB::new(cache_db);
+        let db = utils::RequestCacheDB::new_with_overrides(cache_db, has_state_overrides);
         // run in sequence, on one executor for the whole multicall
         let results = self.inner.with_call_executor(&block_env, &db, |exec| {
             let mut results: Vec<DebankSingleCallResult> = Vec::with_capacity(requests.len());
@@ -732,8 +738,8 @@ where
             if stop_after.load(Ordering::SeqCst) < index {
                 continue;
             }
-            let obs = if index == 0 && (observe_mask & 1) != 0 {
-                prefetch::should_observe_call(db, &requests[0])
+            let obs = if index < 64 && (observe_mask & (1u64 << index)) != 0 {
+                prefetch::should_observe_call(db, &requests[index])
             } else {
                 None
             };
@@ -751,7 +757,11 @@ where
                 let observed = db.finish_slot_observation();
                 if let Ok(ref ok_res) = res {
                     if ok_res.code == 0 {
-                        let calldata = requests[0].input.input().map(|b| b.as_ref()).unwrap_or(&[]);
+                        let calldata = requests[index]
+                            .input
+                            .input()
+                            .map(|b| b.as_ref())
+                            .unwrap_or(&[]);
                         prefetch::observe_and_prefetch_tail(
                             db,
                             to,
@@ -828,6 +838,7 @@ where
         block: &Arc<BlockInfo>,
         block_env: &BlockEnv,
         base_db: CacheDB<EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>>,
+        has_state_overrides: bool,
         requests: Arc<Vec<CallRequest>>,
         fast_fail: bool,
         workers: usize,
@@ -858,7 +869,10 @@ where
                 let this = self.clone();
                 let block = block.clone();
                 let block_env = block_env.clone();
-                let db = utils::RequestCacheDB::new(base_db.clone());
+                let db = utils::RequestCacheDB::new_with_overrides(
+                    base_db.clone(),
+                    has_state_overrides,
+                );
                 let requests = requests.clone();
                 let slots = slots.clone();
                 let next = next.clone();
@@ -886,7 +900,7 @@ where
                 })
             })
             .collect();
-        let parent_db = utils::RequestCacheDB::new(base_db);
+        let parent_db = utils::RequestCacheDB::new_with_overrides(base_db, has_state_overrides);
         self.multicall_worker_loop(
             block.as_ref(),
             block_env,

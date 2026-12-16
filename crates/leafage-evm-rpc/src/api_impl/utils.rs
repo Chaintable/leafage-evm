@@ -34,17 +34,28 @@ pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> =
 /// task, which the `RefCell` makes explicit.
 pub(crate) struct RequestCacheDB<DB: DatabaseRef> {
     inner: RefCell<CacheDB<DB>>,
+    has_state_overrides: bool,
     observing: std::cell::Cell<bool>,
     observer: RefCell<Option<(Address, Vec<U256>)>>,
 }
 
 impl<DB: DatabaseRef> RequestCacheDB<DB> {
     pub(crate) fn new(db: CacheDB<DB>) -> Self {
+        Self::new_with_overrides(db, false)
+    }
+
+    pub(crate) fn new_with_overrides(db: CacheDB<DB>, has_state_overrides: bool) -> Self {
         Self {
             inner: RefCell::new(db),
+            has_state_overrides,
             observing: std::cell::Cell::new(false),
             observer: RefCell::new(None),
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_state_overrides(&self) -> bool {
+        self.has_state_overrides
     }
 
     /// Borrow the underlying database bypassing any request-scoped cache or

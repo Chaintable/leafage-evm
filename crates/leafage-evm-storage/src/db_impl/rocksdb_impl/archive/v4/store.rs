@@ -317,6 +317,88 @@ impl PageBatchJob {
     }
 }
 
+/// Global physical page-read concurrency gate.
+///
+/// Bounds concurrent device `pread` + zstd page decompressions across all RPC
+/// and `PageReadPool` threads (`ARCHIVE_V4_MAX_CONCURRENT_READS`, default
+/// `(cores * 4).clamp(16, 32)`, `0` = unbounded). Page-cache hits return before
+/// touching this gate; during cold-cache traffic bursts (e.g. hundreds of
+/// unbounded `spawn_blocking` workers), capping in-flight reads prevents block
+/// queue flooding and speculative `POSIX_FADV_WILLNEED` storms from inflating
+/// single-page latency by 50x+.
+struct IoReadGate {
+    limit: usize,
+    in_flight: AtomicUsize,
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct IoReadPermit {
+    gate: Option<&'static IoReadGate>,
+}
+
+impl Drop for IoReadPermit {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate {
+            let mut cur = gate.active.lock().unwrap();
+            *cur -= 1;
+            gate.in_flight.store(*cur, Ordering::Relaxed);
+            let wake = *cur < gate.limit;
+            drop(cur);
+            if wake {
+                gate.cv.notify_one();
+            }
+        }
+    }
+}
+
+impl IoReadGate {
+    fn global() -> &'static Self {
+        static GATE: std::sync::LazyLock<IoReadGate> = std::sync::LazyLock::new(|| {
+            let default_limit = std::thread::available_parallelism()
+                .map_or(16, |n| n.get().saturating_mul(4))
+                .clamp(16, 32);
+            let limit = std::env::var("ARCHIVE_V4_MAX_CONCURRENT_READS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(default_limit);
+            IoReadGate {
+                limit,
+                in_flight: AtomicUsize::new(0),
+                active: Mutex::new(0),
+                cv: Condvar::new(),
+            }
+        });
+        &GATE
+    }
+
+    #[inline]
+    fn acquire(&'static self) -> IoReadPermit {
+        if self.limit == 0 {
+            return IoReadPermit { gate: None };
+        }
+        let mut cur = self.active.lock().unwrap();
+        while *cur >= self.limit {
+            cur = self.cv.wait(cur).unwrap();
+        }
+        *cur += 1;
+        self.in_flight.store(*cur, Ordering::Relaxed);
+        drop(cur);
+        IoReadPermit { gate: Some(self) }
+    }
+
+    #[inline]
+    fn is_congested(&self) -> bool {
+        self.limit > 0 && self.in_flight.load(Ordering::Relaxed) >= (self.limit / 2).max(1)
+    }
+
+    #[inline]
+    fn is_saturated(&self) -> bool {
+        self.limit > 0 && self.in_flight.load(Ordering::Relaxed) >= self.limit
+    }
+}
+
 /// Shared bounded worker pool for parallel page reads and zstd dictionary
 /// decompression on multi-page cache misses. Persistent threads keep their
 /// thread-local `READ_CTX` (`AlignedBuf` + `zstd::DCtx` + scratch buffer) warm
@@ -373,10 +455,13 @@ impl PageReadPool {
 
     fn fetch_all(&self, inner: &Arc<Inner>, reqs: Vec<UncachedPageReq>) -> Vec<PageFetchResult> {
         let n = reqs.len();
-        for req in &reqs {
-            req.file.advise_willneed(req.page_idx);
+        let gate = IoReadGate::global();
+        if n >= 2 && !gate.is_congested() {
+            for req in reqs.iter().take(8) {
+                req.file.advise_willneed(req.page_idx);
+            }
         }
-        if n < 4 || self.workers == 0 {
+        if n < 4 || self.workers == 0 || gate.is_saturated() {
             return reqs
                 .into_iter()
                 .map(|req| {
@@ -1216,7 +1301,10 @@ impl Inner {
         match self.cache.get_value_or_guard(&ck, None) {
             GuardResult::Value(v) => Ok(v),
             GuardResult::Guard(g) => {
-                let page = f.read_page(c)?;
+                let permit = IoReadGate::global().acquire();
+                let page_res = f.read_page(c);
+                drop(permit);
+                let page = page_res?;
                 *reads += 1;
                 self.lookup_reads.fetch_add(1, Ordering::Relaxed);
                 let _ = g.insert(page.clone());
