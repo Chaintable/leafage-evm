@@ -1179,6 +1179,13 @@ fn decode_apertum_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error> {
         }
     }
 
+    // Apertum's RPC normalizes omitted historical EIP-4844 fields to zero,
+    // while those fields may be absent from older Subnet-EVM RLP headers.
+    // Keep this normalization scoped to Apertum's archive decoder.
+    header.blob_gas_used.get_or_insert(0);
+    header.excess_blob_gas.get_or_insert(0);
+    header.parent_beacon_block_root.get_or_insert(H256::ZERO);
+
     // Preserve the JSON suffix and skip Granite's fields and any future
     // Subnet-EVM header extensions that are not part of Ethereum's RPC header.
     *buf = &data[rlp_head.payload_length..];
@@ -4595,6 +4602,14 @@ mod tests {
     /// Encode Apertum's Subnet-EVM HeaderSerializable layout, including the
     /// chain-specific blockGasCost slot between baseFee and the Cancun fields.
     fn encode_apertum_subnet_header(block_info: &BlockInfo, granite_fields: bool) -> Vec<u8> {
+        encode_apertum_subnet_header_with_eip_fields(block_info, granite_fields, 3)
+    }
+
+    fn encode_apertum_subnet_header_with_eip_fields(
+        block_info: &BlockInfo,
+        granite_fields: bool,
+        eip4844_field_count: usize,
+    ) -> Vec<u8> {
         let header = &block_info.header.inner;
         let mut payload = Vec::new();
         header.parent_hash.encode(&mut payload);
@@ -4614,17 +4629,25 @@ mod tests {
         header.nonce.encode(&mut payload);
         header.base_fee_per_gas.unwrap().encode(&mut payload);
         U256::from(42).encode(&mut payload); // blockGasCost
-        header.blob_gas_used.unwrap().encode(&mut payload);
-        header.excess_blob_gas.unwrap().encode(&mut payload);
-        header
-            .parent_beacon_block_root
-            .unwrap()
-            .encode(&mut payload);
+        if eip4844_field_count >= 1 {
+            header.blob_gas_used.unwrap().encode(&mut payload);
+        }
+        if eip4844_field_count >= 2 {
+            header.excess_blob_gas.unwrap().encode(&mut payload);
+        }
+        if eip4844_field_count >= 3 {
+            header
+                .parent_beacon_block_root
+                .unwrap()
+                .encode(&mut payload);
+        }
         if granite_fields {
             1_763_568_001u64.encode(&mut payload); // timestampMilliseconds
             7u64.encode(&mut payload); // minDelayExcess
         }
-        99u64.encode(&mut payload); // A later Subnet-EVM extension
+        if eip4844_field_count >= 3 {
+            99u64.encode(&mut payload); // A later Subnet-EVM extension
+        }
 
         let mut encoded = Vec::new();
         alloy_rlp::Header {
@@ -4763,6 +4786,32 @@ mod tests {
             decoded.other.get("l1FeeRate"),
             original.other.get("l1FeeRate")
         );
+    }
+
+    #[test]
+    fn apertum_decoder_defaults_omitted_eip4844_header_fields_to_zero() {
+        let original = make_block_info_with_other();
+
+        for encoded_eip4844_fields in [0, 1] {
+            let encoded = encode_apertum_subnet_header_with_eip_fields(
+                &original,
+                false,
+                encoded_eip4844_fields,
+            );
+            let decoded = decode_block_info(
+                original.header.hash,
+                &encoded,
+                ArchiveHeaderMode::ApertumExtended,
+            )
+            .expect("Subnet-EVM header should decode with omitted optional fields");
+
+            assert_eq!(decoded.header.inner.blob_gas_used, Some(0));
+            assert_eq!(decoded.header.inner.excess_blob_gas, Some(0));
+            assert_eq!(
+                decoded.header.inner.parent_beacon_block_root,
+                Some(H256::ZERO)
+            );
+        }
     }
 
     #[test]
