@@ -4701,8 +4701,7 @@ mod tests {
         assert!(decoded.other.is_empty());
     }
 
-    #[test]
-    fn v3_apertum_archive_index_decodes_extended_headers() {
+    fn assert_apertum_archive_index_decodes_extended_headers(schema: udt::ArchiveSchema) {
         let _g = ARCHIVE_DB_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -4726,21 +4725,25 @@ mod tests {
         std::env::set_var("ARCHIVE_BLOCK_INFO_CACHE", "0");
         std::env::set_var("ARCHIVE_BLOCK_INDEX", "1");
 
+        let schema_name = match schema {
+            udt::ArchiveSchema::V3 => "v3",
+            udt::ArchiveSchema::V4 => "v4",
+            _ => panic!("test only covers archive schemas v3 and v4"),
+        };
         let dir = std::env::temp_dir().join(format!(
-            "leafage-apertum-v3-header-index-{}",
+            "leafage-apertum-{schema_name}-header-index-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        udt::init_archive_schema(&dir, udt::ArchiveSchema::V3).unwrap();
+        udt::init_archive_schema(&dir, schema).unwrap();
         set_inverted_block_encoding(true);
         let db = Arc::new(DataBaseRef::open_with_apertum_header_compatibility(
             &dir, 64, false, false,
         ));
-        assert!(
-            db.block_index.is_some(),
-            "schema v3 must read through its index"
-        );
+        assert_eq!(db.v4.is_some(), schema == udt::ArchiveSchema::V4);
+        assert!(db.block_index.is_some(), "must read through its index");
+
         let original = make_block_info_with_other();
         let hash = original.header.hash;
         let mut batch = db.prepare_write_batch().unwrap();
@@ -4748,18 +4751,22 @@ mod tests {
             .unwrap();
         db.write_block_info(&mut batch, original.clone()).unwrap();
         db.write_latest_block_hash(&mut batch, hash).unwrap();
-        let cf = db
-            .db
-            .cf_handle(StorageTypeColumn::BlockNumToBlockInfo.to_str())
-            .unwrap();
-        batch.inner.put_cf(
-            cf,
-            block_index::key(original.header.number),
-            block_index::record(
-                hash,
-                &encode_block_info_with_unknown_header_field(&original),
-            ),
-        );
+        let encoded = encode_block_info_with_unknown_header_field(&original);
+        if schema == udt::ArchiveSchema::V4 {
+            let (_, stored_hash, info) = batch.v4_infos.last_mut().unwrap();
+            assert_eq!(*stored_hash, hash);
+            *info = encoded;
+        } else {
+            let cf = db
+                .db
+                .cf_handle(StorageTypeColumn::BlockNumToBlockInfo.to_str())
+                .unwrap();
+            batch.inner.put_cf(
+                cf,
+                block_index::key(original.header.number),
+                block_index::record(hash, &encoded),
+            );
+        }
         db.commit(batch).unwrap();
 
         let decoded = db.read_block_info(hash).unwrap().unwrap();
@@ -4768,12 +4775,38 @@ mod tests {
             original.header.inner.base_fee_per_gas
         );
         assert_eq!(
+            decoded.header.inner.blob_gas_used,
+            original.header.inner.blob_gas_used
+        );
+        assert_eq!(
+            decoded.header.inner.excess_blob_gas,
+            original.header.inner.excess_blob_gas
+        );
+        assert_eq!(
+            decoded.header.inner.parent_beacon_block_root,
+            original.header.inner.parent_beacon_block_root
+        );
+        assert_eq!(
+            decoded.header.inner.requests_hash,
+            original.header.inner.requests_hash
+        );
+        assert_eq!(
             decoded.other.get("l1FeeRate"),
             original.other.get("l1FeeRate")
         );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_apertum_archive_index_decodes_extended_headers() {
+        assert_apertum_archive_index_decodes_extended_headers(udt::ArchiveSchema::V3);
+    }
+
+    #[test]
+    fn v4_apertum_archive_index_decodes_extended_headers() {
+        assert_apertum_archive_index_decodes_extended_headers(udt::ArchiveSchema::V4);
     }
 
     #[test]
