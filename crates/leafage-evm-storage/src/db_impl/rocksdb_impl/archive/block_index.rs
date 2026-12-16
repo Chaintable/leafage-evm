@@ -1400,7 +1400,7 @@ impl DataBaseRef {
                     .read_block_by_number_latency
                     .record(start.elapsed().as_secs_f64());
                 if let Some((_, info)) = block.filter(|block| block.0 == hash.0) {
-                    return decode_block_info(hash, &info, ArchiveHeaderMode::Standard).map(Some);
+                    return decode_block_info(hash, &info, self.archive_header_mode).map(Some);
                 }
             }
             return Ok(None);
@@ -1418,8 +1418,7 @@ impl DataBaseRef {
                 .read_block_by_number_latency
                 .record(start.elapsed().as_secs_f64());
             if let Some(record) = record.filter(|r| r.starts_with(hash.as_slice())) {
-                return decode_block_info(hash, &record[32..], ArchiveHeaderMode::Standard)
-                    .map(Some);
+                return decode_block_info(hash, &record[32..], self.archive_header_mode).map(Some);
             }
         }
         Ok(None)

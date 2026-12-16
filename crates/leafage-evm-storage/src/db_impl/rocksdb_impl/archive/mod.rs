@@ -4702,6 +4702,81 @@ mod tests {
     }
 
     #[test]
+    fn v3_apertum_archive_index_decodes_extended_headers() {
+        let _g = ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct EnvGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _env = EnvGuard(
+            ["ARCHIVE_BLOCK_INFO_CACHE", "ARCHIVE_BLOCK_INDEX"]
+                .into_iter()
+                .map(|name| (name, std::env::var(name).ok()))
+                .collect(),
+        );
+        std::env::set_var("ARCHIVE_BLOCK_INFO_CACHE", "0");
+        std::env::set_var("ARCHIVE_BLOCK_INDEX", "1");
+
+        let dir = std::env::temp_dir().join(format!(
+            "leafage-apertum-v3-header-index-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        udt::init_archive_schema(&dir, udt::ArchiveSchema::V3).unwrap();
+        set_inverted_block_encoding(true);
+        let db = Arc::new(DataBaseRef::open_with_apertum_header_compatibility(
+            &dir, 64, false, false,
+        ));
+        assert!(
+            db.block_index.is_some(),
+            "schema v3 must read through its index"
+        );
+        let original = make_block_info_with_other();
+        let hash = original.header.hash;
+        let mut batch = db.prepare_write_batch().unwrap();
+        db.write_block_hash(&mut batch, original.header.number, hash)
+            .unwrap();
+        db.write_block_info(&mut batch, original.clone()).unwrap();
+        db.write_latest_block_hash(&mut batch, hash).unwrap();
+        let cf = db
+            .db
+            .cf_handle(StorageTypeColumn::BlockNumToBlockInfo.to_str())
+            .unwrap();
+        batch.inner.put_cf(
+            cf,
+            block_index::key(original.header.number),
+            block_index::record(
+                hash,
+                &encode_block_info_with_unknown_header_field(&original),
+            ),
+        );
+        db.commit(batch).unwrap();
+
+        let decoded = db.read_block_info(hash).unwrap().unwrap();
+        assert_eq!(
+            decoded.header.inner.base_fee_per_gas,
+            original.header.inner.base_fee_per_gas
+        );
+        assert_eq!(
+            decoded.other.get("l1FeeRate"),
+            original.other.get("l1FeeRate")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_archive_block_info_roundtrip_without_other_fields() {
         let block = Block {
             header: Header {
