@@ -70,6 +70,19 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
+    /// Creates the JSON-RPC error for an EVM `eth_call` revert. Most chains
+    /// keep the existing error envelope; chains that expose revert bytes may
+    /// override this without changing the shared call implementation.
+    fn eth_call_revert_error(
+        &self,
+        message: String,
+        _output: &[u8],
+    ) -> jsonrpsee::types::ErrorObjectOwned {
+        crate::error::rpc_error_with_code(
+            leafage_evm_types::DebankErrorCode::EvmRevert as i32,
+            message,
+        )
+    }
 }
 
 pub(crate) trait ApiBase: Sync + Send + 'static {
