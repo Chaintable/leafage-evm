@@ -50,7 +50,7 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: arn:aws:iam::294354037686:role/chaintable-leafage-evm-ecr-public-pull
+          role-to-assume: arn:aws:iam::294354037686:role/delegated/chaintable-leafage-evm-ecr-public-pull
           aws-region: us-east-1
 
       - name: Login to Public ECR
