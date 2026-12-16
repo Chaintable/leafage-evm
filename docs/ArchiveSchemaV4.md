@@ -191,7 +191,10 @@ levels, the small one without a decompression per lookup, the large one
 sized by the kernel to the memory that is free and kept over a restart of
 the process. `--db-cache` is the memory of the store itself: the page
 index, the filters, the tables of the block and code files and the cache of
-block chunks take what they need, the cache of pages the rest. It stays at
+block chunks take what they need, the cache of pages the rest. Serving nodes
+persist the hot `(fid, page_idx)` coordinates of this page cache to
+`<db>/LEAFAGE_V4_HOT_PAGES` every 10 minutes and on graceful shutdown, and
+preload those pages with coalesced reads on open. `--db-cache` stays at
 what a v3 archive is given (8192 on bsc); the memory beyond it is the
 kernel's. An earlier build read with `O_DIRECT` into a cache of its own
 that had to be given most of the memory (22000 of 30 GiB in most runs
@@ -570,8 +573,6 @@ replicas from the snapshot, as for v2 → v3. `--db-cache` stays as it is.
 | `ARCHIVE_V4_BASE_FILE_MB` | 2048 | size at which a base file is closed: what a rewrite that is interrupted loses, and the free space a pass needs beside the delta. A larger file of an older archive is cut when a pass rewrites it |
 | `ARCHIVE_V4_BASE_ZSTD_LEVEL` | 3 | zstd level of base files (15 – 19: about 3 % smaller, 5 – 10 times slower to write) |
 | `ARCHIVE_V4_BLOCK_CACHE_MB` | 64 | memory for decoded chunks of block infos |
-| `ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_PATH` | `<db>/LEAFAGE_V4_HOT_PAGES` | file where a serving node persists hot `(fid, page_idx)` coordinates for warm restarts (`""`, `0`, `off`, or `false`: disabled; never read or written by bulk-load or maintenance commands) |
-| `ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_SECS` | 600 | interval (seconds) between periodic background updates of the hot-page snapshot while serving (`0`: save on graceful shutdown only) |
 
 `ARCHIVE_STATE_CACHE_MB` and `ARCHIVE_CODE_CACHE_MB` work as on v3. The
 block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the

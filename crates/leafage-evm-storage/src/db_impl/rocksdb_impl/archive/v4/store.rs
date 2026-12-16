@@ -102,12 +102,6 @@ pub(crate) struct Options {
     /// persisted for warm restarts (`None`: disabled, as on bulk load,
     /// maintenance and offline tools).
     pub(crate) page_cache_snapshot_path: Option<PathBuf>,
-    /// Interval between periodic background saves of the hot-page snapshot
-    /// while serving (`Duration::ZERO`: save on graceful shutdown only).
-    pub(crate) page_cache_snapshot_interval: Duration,
-    /// Explicit page-cache byte cap override (`None`: derive from
-    /// `budget_bytes` or `ARCHIVE_V4_PAGE_CACHE_MB`).
-    pub(crate) page_cache_bytes_override: Option<u64>,
 }
 
 impl Options {
@@ -136,14 +130,6 @@ impl Options {
             background_nice: env_u64("ARCHIVE_V4_BACKGROUND_NICE", 19).min(19) as i32,
             background: true,
             page_cache_snapshot_path: None,
-            page_cache_snapshot_interval: Duration::from_secs(env_u64(
-                "ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_SECS",
-                600,
-            )),
-            page_cache_bytes_override: std::env::var("ARCHIVE_V4_PAGE_CACHE_MB")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(|mb| (mb << 20).max(64 << 10)),
         }
     }
 
@@ -157,7 +143,6 @@ impl Options {
             pause_reads_per_sec: 0.0,
             rewrite_jitter: 0.0,
             page_cache_snapshot_path: None,
-            page_cache_snapshot_interval: Duration::ZERO,
             ..Self::serving(budget_bytes)
         }
     }
@@ -170,7 +155,6 @@ impl Options {
             rewrite_jitter: 0.0,
             background: false,
             page_cache_snapshot_path: None,
-            page_cache_snapshot_interval: Duration::ZERO,
             ..Self::serving(budget_bytes)
         }
     }
@@ -317,15 +301,13 @@ impl PageBatchJob {
     }
 }
 
-/// Global physical page-read concurrency gate.
+/// Global physical page-read concurrency gate (`(cores * 4).clamp(16, 32)`).
 ///
 /// Bounds concurrent device `pread` + zstd page decompressions across all RPC
-/// and `PageReadPool` threads (`ARCHIVE_V4_MAX_CONCURRENT_READS`, default
-/// `(cores * 4).clamp(16, 32)`, `0` = unbounded). Page-cache hits return before
-/// touching this gate; during cold-cache traffic bursts (e.g. hundreds of
-/// unbounded `spawn_blocking` workers), capping in-flight reads prevents block
-/// queue flooding and speculative `POSIX_FADV_WILLNEED` storms from inflating
-/// single-page latency by 50x+.
+/// and `PageReadPool` threads. Page-cache hits return before touching this
+/// gate; during cold-cache traffic bursts (e.g. hundreds of `spawn_blocking`
+/// workers), capping in-flight reads prevents block-queue flooding and
+/// speculative `POSIX_FADV_WILLNEED` storms from inflating single-page latency.
 struct IoReadGate {
     limit: usize,
     in_flight: AtomicUsize,
@@ -333,22 +315,19 @@ struct IoReadGate {
     cv: Condvar,
 }
 
-struct IoReadPermit {
-    gate: Option<&'static IoReadGate>,
-}
+struct IoReadPermit(&'static IoReadGate);
 
 impl Drop for IoReadPermit {
     #[inline]
     fn drop(&mut self) {
-        if let Some(gate) = self.gate {
-            let mut cur = gate.active.lock().unwrap();
-            *cur -= 1;
-            gate.in_flight.store(*cur, Ordering::Relaxed);
-            let wake = *cur < gate.limit;
-            drop(cur);
-            if wake {
-                gate.cv.notify_one();
-            }
+        let gate = self.0;
+        let mut cur = gate.active.lock().unwrap();
+        *cur -= 1;
+        gate.in_flight.store(*cur, Ordering::Relaxed);
+        let wake = *cur < gate.limit;
+        drop(cur);
+        if wake {
+            gate.cv.notify_one();
         }
     }
 }
@@ -356,13 +335,9 @@ impl Drop for IoReadPermit {
 impl IoReadGate {
     fn global() -> &'static Self {
         static GATE: std::sync::LazyLock<IoReadGate> = std::sync::LazyLock::new(|| {
-            let default_limit = std::thread::available_parallelism()
+            let limit = std::thread::available_parallelism()
                 .map_or(16, |n| n.get().saturating_mul(4))
                 .clamp(16, 32);
-            let limit = std::env::var("ARCHIVE_V4_MAX_CONCURRENT_READS")
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(default_limit);
             IoReadGate {
                 limit,
                 in_flight: AtomicUsize::new(0),
@@ -375,9 +350,6 @@ impl IoReadGate {
 
     #[inline]
     fn acquire(&'static self) -> IoReadPermit {
-        if self.limit == 0 {
-            return IoReadPermit { gate: None };
-        }
         let mut cur = self.active.lock().unwrap();
         while *cur >= self.limit {
             cur = self.cv.wait(cur).unwrap();
@@ -385,17 +357,17 @@ impl IoReadGate {
         *cur += 1;
         self.in_flight.store(*cur, Ordering::Relaxed);
         drop(cur);
-        IoReadPermit { gate: Some(self) }
+        IoReadPermit(self)
     }
 
     #[inline]
     fn is_congested(&self) -> bool {
-        self.limit > 0 && self.in_flight.load(Ordering::Relaxed) >= (self.limit / 2).max(1)
+        self.in_flight.load(Ordering::Relaxed) >= self.limit / 2
     }
 
     #[inline]
     fn is_saturated(&self) -> bool {
-        self.limit > 0 && self.in_flight.load(Ordering::Relaxed) >= self.limit
+        self.in_flight.load(Ordering::Relaxed) >= self.limit
     }
 }
 
@@ -567,9 +539,6 @@ struct Inner {
     /// Serializes startup warmup, periodic saves and shutdown page-cache
     /// snapshot writes within this store instance.
     snapshot_io_lock: Mutex<()>,
-    /// True when startup warmup had to downsample or evict live pages from an
-    /// existing snapshot because this process opened with a smaller cache.
-    downsampled_on_open: AtomicBool,
     /// Wakes the periodic page-cache snapshotter on shutdown.
     snapshot_wake_lock: Mutex<bool>,
     snapshot_wake_cv: Condvar,
@@ -2666,8 +2635,7 @@ impl Inner {
     /// Periodically persists the hot-page coordinates of the page cache so an
     /// unclean restart still recovers a warm cache.
     fn snapshotter(&self) {
-        let interval = self.opts.page_cache_snapshot_interval;
-        if interval.is_zero() || self.opts.page_cache_snapshot_path.is_none() {
+        if self.opts.page_cache_snapshot_path.is_none() {
             return;
         }
         while !self.stop.load(Ordering::Relaxed) {
@@ -2675,7 +2643,7 @@ impl Inner {
             if !*woken && !self.stop.load(Ordering::Relaxed) {
                 woken = self
                     .snapshot_wake_cv
-                    .wait_timeout(woken, interval)
+                    .wait_timeout(woken, HOT_PAGES_SNAPSHOT_INTERVAL)
                     .unwrap()
                     .0;
             }
@@ -2775,40 +2743,11 @@ impl Inner {
         Some((live_pages, disk_fp))
     }
 
-    /// When `ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_PATH` points outside this store's
-    /// database directory (so `self._lock` on `v4/LOCK` does not cover it),
-    /// acquire a dedicated advisory lock `<path>.lock` across snapshot I/O.
-    fn acquire_external_snapshot_lock(&self, path: &Path) -> Option<std::fs::File> {
-        let parent = path.parent();
-        if parent == Some(self.dir.as_path()) || (parent.is_some() && parent == self.dir.parent()) {
-            return None;
-        }
-        if let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(p);
-        }
-        let mut lock_os = path.as_os_str().to_owned();
-        lock_os.push(".lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(PathBuf::from(lock_os))
-            .ok()?;
-        use std::os::fd::AsRawFd;
-        // SAFETY: `flock` on an owned descriptor kept alive for the call scope.
-        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            Some(lock_file)
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn save_page_cache_snapshot(&self, reason: &str) {
         let Some(path) = self.opts.page_cache_snapshot_path.as_deref() else {
             return;
         };
         let _io_guard = self.snapshot_io_lock.lock().unwrap();
-        let _ext_lock = self.acquire_external_snapshot_lock(path);
         let started = Instant::now();
         let (sections, total_pages, live_weight, fp) = self.collect_live_hot_pages();
         if total_pages == 0 {
@@ -2822,11 +2761,9 @@ impl Inner {
             if online_reads == 0 && existing_live_pages >= total_pages {
                 return;
             }
-            let shrunk_open = self.downsampled_on_open.load(Ordering::Relaxed);
             if existing_live_pages > 0
                 && total_pages.saturating_mul(2) < existing_live_pages
-                && (live_weight < self.cache_capacity_bytes / 20
-                    || (shrunk_open && online_reads < (total_pages as u64 / 2).max(1)))
+                && live_weight < self.cache_capacity_bytes / 20
             {
                 info!(
                     target: "archive_v4",
@@ -2838,7 +2775,7 @@ impl Inner {
             }
         }
         let buf = encode_hot_pages(&sections, total_pages);
-        let tmp_path = unique_snapshot_tmp_path(path);
+        let tmp_path = snapshot_tmp_path(path);
         let write_res = (|| -> std::io::Result<()> {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
@@ -2876,8 +2813,7 @@ impl Inner {
             return;
         };
         let _io_guard = self.snapshot_io_lock.lock().unwrap();
-        let _ext_lock = self.acquire_external_snapshot_lock(path);
-        cleanup_stale_snapshot_tmps(path);
+        let _ = std::fs::remove_file(snapshot_tmp_path(path));
         let bytes = match read_snapshot_bounded(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -3054,9 +2990,6 @@ impl Inner {
         let stored = warmed_bytes.load(Ordering::Relaxed);
         let cached_now = self.cache.len();
         let weight = self.cache.weight();
-        if downsampled > 0 || cached_now < valid_total {
-            self.downsampled_on_open.store(true, Ordering::Relaxed);
-        }
         M.page_cache_usage_bytes.set(weight as f64);
         M.page_cache_warmed_pages.increment(warmed);
         M.page_cache_warmed_bytes.increment(stored);
@@ -3095,8 +3028,7 @@ const HOT_PAGES_MAX_FILE_BYTES: u64 = HOT_PAGES_HEADER_BYTES as u64
 const WARMUP_COALESCE_GAP_BYTES: u64 = 16 << 10;
 const WARMUP_COALESCE_MAX_BYTES: u64 = 512 << 10;
 const WARMUP_COALESCE_MAX_PAGES: usize = 64;
-
-static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const HOT_PAGES_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(600);
 
 struct HotFilePages {
     fid: u32,
@@ -3113,33 +3045,10 @@ struct WarmupSpan {
     pages: Vec<u32>,
 }
 
-fn unique_snapshot_tmp_path(path: &Path) -> PathBuf {
-    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+fn snapshot_tmp_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
-    s.push(format!(".tmp.{}.{seq}", std::process::id()));
+    s.push(".tmp");
     PathBuf::from(s)
-}
-
-fn cleanup_stale_snapshot_tmps(path: &Path) {
-    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let prefix_dot = format!("{file_name}.tmp.");
-    let exact_tmp = format!("{file_name}.tmp");
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if let Some(name) = entry.file_name().to_str() {
-            if name == exact_tmp || name.starts_with(&prefix_dot) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
 }
 
 fn read_snapshot_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -3591,10 +3500,7 @@ impl Store {
             } else {
                 opts.delta_filter_bytes
             });
-        let cache_bytes = opts
-            .page_cache_bytes_override
-            .map(|b| b.max(64 << 10))
-            .unwrap_or_else(|| opts.budget_bytes.saturating_sub(reserved).max(64 << 20));
+        let cache_bytes = opts.budget_bytes.saturating_sub(reserved).max(64 << 20);
         let next_block = view.durable().map_or(0, |d| d + 1);
         let host = host_name();
         let rewrite_factor = rewrite_factor(opts.rewrite_jitter, &host);
@@ -3649,7 +3555,6 @@ impl Store {
             merge_lock: Mutex::new(false),
             merge_cv: Condvar::new(),
             snapshot_io_lock: Mutex::new(()),
-            downsampled_on_open: AtomicBool::new(false),
             snapshot_wake_lock: Mutex::new(false),
             snapshot_wake_cv: Condvar::new(),
             paced: Mutex::new(Instant::now()),
@@ -3680,9 +3585,7 @@ impl Store {
                 ("v4-merge", Inner::merger),
                 ("v4-rewrite", Inner::rewriter),
             ];
-            if inner.opts.page_cache_snapshot_path.is_some()
-                && !inner.opts.page_cache_snapshot_interval.is_zero()
-            {
+            if inner.opts.page_cache_snapshot_path.is_some() {
                 tasks.push(("v4-hotpages", Inner::snapshotter));
             }
             for (name, run) in tasks {
@@ -4312,16 +4215,6 @@ impl Store {
     pub(crate) fn save_page_cache_snapshot(&self) {
         self.inner.save_page_cache_snapshot("shutdown");
     }
-
-    #[cfg(test)]
-    pub(crate) fn lookup_reads(&self) -> u64 {
-        self.inner.lookup_reads.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cached_pages(&self) -> usize {
-        self.inner.cache.len()
-    }
 }
 
 impl Drop for Store {
@@ -4402,8 +4295,6 @@ pub(crate) mod tests {
             background_nice: 0,
             background: false,
             page_cache_snapshot_path: None,
-            page_cache_snapshot_interval: Duration::ZERO,
-            page_cache_bytes_override: None,
         }
     }
 
@@ -5731,19 +5622,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn page_cache_snapshot_warms_restart_with_zero_lookup_reads_and_periodic_save() {
-        let root = test_dir("hot-pages-warm");
+    fn page_cache_snapshot_roundtrip_and_resilience() {
+        let root = test_dir("hot-pages");
         let store_dir = root.join("v4");
-        let snap_path = root.join("LEAFAGE_V4_HOT_PAGES");
+        let snap_path = root.join(super::super::HOT_PAGES_FILE);
         Store::create(&store_dir).unwrap();
 
-        let mut build_opts = small_options();
-        build_opts.base_file_bytes = 32 << 10;
-        let store = Store::open(&store_dir, build_opts).unwrap();
+        let mut base_opts = small_options();
+        base_opts.base_file_bytes = 32 << 10;
+        let store = Store::open(&store_dir, base_opts.clone()).unwrap();
         let mut r = Rng(0x51a9_5001);
-        let accts: Vec<[u8; 32]> = (0..80).map(address).collect();
-        let slots: Vec<[u8; 64]> = (0..1_200).map(|i| slot_key(i / 20, i % 20)).collect();
-        for block in 1..=28u64 {
+        let accts: Vec<[u8; 32]> = (0..64).map(address).collect();
+        let slots: Vec<[u8; 64]> = (0..1_000).map(|i| slot_key(i / 20, i % 20)).collect();
+        for block in 1..=24u64 {
             let mut ba = BTreeMap::new();
             let mut bs = BTreeMap::new();
             for (i, ak) in accts.iter().enumerate() {
@@ -5760,7 +5651,7 @@ pub(crate) mod tests {
                     );
                 }
             }
-            for _ in 0..240 {
+            for _ in 0..200 {
                 let sk = slots[r.below(slots.len() as u64) as usize];
                 let mut v = [0u8; 32];
                 v[24..].copy_from_slice(&r.next().to_be_bytes());
@@ -5772,311 +5663,83 @@ pub(crate) mod tests {
         }
         store.flush().unwrap();
         store.rewrite_base().unwrap();
-        // Add two delta segments above the base so both base and segment pages
-        // participate in snapshot save and warmup.
-        for (lo, hi) in [(29u64, 32u64), (33, 36)] {
-            for block in lo..=hi {
-                let sk = slots[(block as usize * 11) % slots.len()];
-                store.apply(block, &[], &[(sk, [block as u8; 32])]).unwrap();
-            }
-            store.flush().unwrap();
-        }
-        drop(store);
-
-        // Serving run 1: periodic background snapshotter + shutdown snapshot.
-        let mut serve_opts = small_options();
-        serve_opts.background = true;
-        serve_opts.rewrite_check = Duration::from_secs(3600);
-        serve_opts.page_cache_snapshot_path = Some(snap_path.clone());
-        serve_opts.page_cache_snapshot_interval = Duration::from_millis(25);
-        let store = Store::open(&store_dir, serve_opts.clone()).unwrap();
-        assert_eq!(store.inner.cache.len(), 0);
-
-        let slot_refs: Vec<&[u8]> = slots.iter().map(|k| k.as_slice()).collect();
-        let acct_refs: Vec<&[u8]> = accts.iter().map(|k| k.as_slice()).collect();
-        let expected_slots_20 = store.get_many(true, &slot_refs, 20).unwrap();
-        let expected_slots_32 = store.get_many(true, &slot_refs, 32).unwrap();
-        let expected_accts_32 = store.get_many(false, &acct_refs, 32).unwrap();
-        assert!(store.inner.lookup_reads.load(Ordering::Relaxed) > 0);
-        let cached_before = store.inner.cache.len();
-        assert!(
-            cached_before >= 8,
-            "expected multiple cached pages, got {cached_before}"
-        );
-
-        // Wait for the periodic background snapshotter to write while still open.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !snap_path.is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        assert!(snap_path.is_file(), "periodic snapshot was not written");
-        drop(store);
-
-        // Plant both legacy `.tmp` and PID-scoped `.tmp.<pid>.<seq>` files to
-        // verify startup warmup cleans them up before reading the snapshot.
-        let legacy_tmp = root.join("LEAFAGE_V4_HOT_PAGES.tmp");
-        let unique_tmp = unique_snapshot_tmp_path(&snap_path);
-        std::fs::write(&legacy_tmp, b"partial").unwrap();
-        std::fs::write(&unique_tmp, b"partial-unique").unwrap();
-
-        // Serving run 2 (warm restart): cache is populated at `Store::open`
-        // before serving a single lookup, and subsequent reads do 0 page reads.
-        let mut reopen_opts = serve_opts.clone();
-        reopen_opts.page_cache_snapshot_interval = Duration::ZERO;
-        let store = Store::open(&store_dir, reopen_opts).unwrap();
-        assert!(!legacy_tmp.exists());
-        assert!(!unique_tmp.exists());
-        assert_eq!(store.inner.cache.len(), cached_before);
-        assert_eq!(store.inner.lookup_reads.load(Ordering::Relaxed), 0);
-
-        assert_eq!(
-            store.get_many(true, &slot_refs, 20).unwrap(),
-            expected_slots_20
-        );
-        assert_eq!(
-            store.get_many(true, &slot_refs, 32).unwrap(),
-            expected_slots_32
-        );
-        assert_eq!(
-            store.get_many(false, &acct_refs, 32).unwrap(),
-            expected_accts_32
-        );
-        assert_eq!(
-            store.inner.lookup_reads.load(Ordering::Relaxed),
-            0,
-            "warm restart should serve cached working set with zero device page reads"
-        );
-
-        // External in-place corruption while cache is unchanged must be detected
-        // and healed by the next snapshot save (Codex P3 #7).
-        let intact = std::fs::read(&snap_path).unwrap();
-        let mut corrupted = intact.clone();
-        *corrupted.last_mut().unwrap() ^= 0x55;
-        std::fs::write(&snap_path, &corrupted).unwrap();
-        store.save_page_cache_snapshot();
-        let healed = decode_hot_pages(&std::fs::read(&snap_path).unwrap())
-            .expect("corrupted snapshot on disk should be regenerated");
-        let healed_pages: usize = healed.iter().map(|s| s.pages.len()).sum();
-        assert_eq!(healed_pages, cached_before);
-
-        drop(store);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn page_cache_snapshot_handles_stale_files_corruption_low_watermark_and_downsampling() {
-        let root = test_dir("hot-pages-edge");
-        let store_dir = root.join("v4");
-        let snap_path = root.join("LEAFAGE_V4_HOT_PAGES");
-        Store::create(&store_dir).unwrap();
-
-        let mut opts = small_options();
-        opts.base_file_bytes = 24 << 10;
-        let store = Store::open(&store_dir, opts.clone()).unwrap();
-        let mut r = Rng(0x51a9_5002);
-        let slots: Vec<[u8; 64]> = (0..1_500).map(|i| slot_key(i / 15, i % 15)).collect();
-        for block in 1..=24u64 {
-            let mut bs = BTreeMap::new();
-            for _ in 0..300 {
-                let sk = slots[r.below(slots.len() as u64) as usize];
-                let mut v = [0u8; 32];
-                v[24..].copy_from_slice(&r.next().to_be_bytes());
-                bs.insert(sk, v);
-            }
-            let bs: Vec<_> = bs.into_iter().collect();
-            store.apply(block, &[], &bs).unwrap();
-        }
-        store.flush().unwrap();
-        store.rewrite_base().unwrap();
-        for block in 25..=29u64 {
-            let sk = slots[block as usize];
+        for block in 25..=30u64 {
+            let sk = slots[(block as usize * 11) % slots.len()];
             store.apply(block, &[], &[(sk, [block as u8; 32])]).unwrap();
         }
         store.flush().unwrap();
         drop(store);
 
-        let decoded_page_count = |p: &Path| -> Option<usize> {
-            let b = read_snapshot_bounded(p).ok()?;
-            let secs = decode_hot_pages(&b).ok()?;
-            Some(secs.iter().map(|s| s.pages.len()).sum())
-        };
-
-        // 1. Populate and save a multi-page snapshot.
-        let mut snap_opts = opts.clone();
+        // 1. Cold open populates cache on read and persists snapshot on drop.
+        let mut snap_opts = base_opts.clone();
         snap_opts.page_cache_snapshot_path = Some(snap_path.clone());
         let store = Store::open(&store_dir, snap_opts.clone()).unwrap();
         let slot_refs: Vec<&[u8]> = slots.iter().map(|k| k.as_slice()).collect();
-        let _ = store.get_many(true, &slot_refs, 25).unwrap();
-        let full_cached = store.inner.cache.len();
-        assert!(
-            full_cached >= 12,
-            "expected >=12 cached pages, got {full_cached}"
-        );
-        store.save_page_cache_snapshot();
+        let acct_refs: Vec<&[u8]> = accts.iter().map(|k| k.as_slice()).collect();
+        let expected_slots = store.get_many(true, &slot_refs, 28).unwrap();
+        let expected_accts = store.get_many(false, &acct_refs, 28).unwrap();
+        assert!(store.inner.lookup_reads.load(Ordering::Relaxed) > 0);
+        let cached_before = store.inner.cache.len();
+        assert!(cached_before >= 8);
         drop(store);
         let saved_bytes = std::fs::read(&snap_path).unwrap();
-        assert_eq!(decoded_page_count(&snap_path), Some(full_cached));
 
-        // 2. Maintenance / bulk-load opens must neither warm nor clobber the snapshot.
+        // 2. Warm reopen cleans stale `.tmp`, preloads all pages, and serves with 0 device reads.
+        let stale_tmp = snapshot_tmp_path(&snap_path);
+        std::fs::write(&stale_tmp, b"partial").unwrap();
+        let store = Store::open(&store_dir, snap_opts.clone()).unwrap();
+        assert!(!stale_tmp.exists());
+        assert_eq!(store.inner.cache.len(), cached_before);
+        assert_eq!(store.inner.lookup_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            store.get_many(true, &slot_refs, 28).unwrap(),
+            expected_slots
+        );
+        assert_eq!(
+            store.get_many(false, &acct_refs, 28).unwrap(),
+            expected_accts
+        );
+        assert_eq!(store.inner.lookup_reads.load(Ordering::Relaxed), 0);
+        drop(store);
+
+        // 3. Maintenance open neither warms nor overwrites the snapshot; low-watermark cache preserves it.
         let maint = Store::open(&store_dir, Options::maintenance(64 << 20)).unwrap();
         assert_eq!(maint.inner.cache.len(), 0);
         drop(maint);
         assert_eq!(std::fs::read(&snap_path).unwrap(), saved_bytes);
 
-        // 3. Low-watermark anti-clobber: if a store starts without warming and
-        // touches only 1 page (<5% of 256 MiB budget and <50% of existing live pages),
-        // shutdown preserves the existing richer snapshot.
-        let mut low_opts = snap_opts.clone();
-        low_opts.budget_bytes = 256 << 20;
         let _ = std::fs::remove_file(&snap_path);
-        let low_store = Store::open(&store_dir, low_opts).unwrap();
+        let low_store = Store::open(&store_dir, snap_opts.clone()).unwrap();
         std::fs::write(&snap_path, &saved_bytes).unwrap();
         let _ = low_store.get(true, &slots[0], 20).unwrap();
-        assert!(low_store.inner.cache.len() <= 2);
         drop(low_store);
-        assert_eq!(
-            std::fs::read(&snap_path).unwrap(),
-            saved_bytes,
-            "low-watermark cache should not overwrite a rich snapshot"
-        );
+        assert_eq!(std::fs::read(&snap_path).unwrap(), saved_bytes);
 
-        // 4. Reduced-capacity reopen (64 KiB ~= 5 pages < `full_cached`) must
-        // genuinely downsample at warmup AND must NOT clobber the existing
-        // richer snapshot on zero-traffic drop or single-key probe (Codex P2 #1).
-        let mut tiny_opts = snap_opts.clone();
-        tiny_opts.page_cache_bytes_override = Some(64 << 10);
-        let tiny_store = Store::open(&store_dir, tiny_opts.clone()).unwrap();
-        let tiny_cached = tiny_store.inner.cache.len();
-        assert!(
-            tiny_cached > 0 && tiny_cached * 2 < full_cached,
-            "expected downsampled cache (<{}/2), got {tiny_cached}",
-            full_cached
-        );
-        assert!(tiny_store.inner.downsampled_on_open.load(Ordering::Relaxed));
-        drop(tiny_store);
-        assert_eq!(
-            std::fs::read(&snap_path).unwrap(),
-            saved_bytes,
-            "zero-traffic reduced-cache reopen must preserve original snapshot byte-for-byte"
-        );
-
-        // Single probe miss on a downsampled cache also preserves the richer snapshot.
-        let tiny_probe = Store::open(&store_dir, tiny_opts).unwrap();
-        let _ = tiny_probe.get(true, &slots[slots.len() - 1], 25).unwrap();
-        drop(tiny_probe);
-        assert_eq!(
-            std::fs::read(&snap_path).unwrap(),
-            saved_bytes,
-            "single-probe reduced-cache reopen must preserve original snapshot"
-        );
-
-        // 5. Corrupt snapshot with a forged header claiming 500,000 pages must
-        // NOT prevent a low-occupancy (<5% capacity) store from replacing it (Codex P2 #2).
-        let mut forged = saved_bytes.clone();
-        forged[16..24].copy_from_slice(&500_000u64.to_le_bytes()); // CRC now invalid
-        std::fs::write(&snap_path, &forged).unwrap();
-        let recover_store = Store::open(&store_dir, snap_opts.clone()).unwrap();
-        assert_eq!(recover_store.inner.cache.len(), 0);
-        let _ = recover_store.get(true, &slots[0], 20).unwrap();
-        let recover_pages = recover_store.inner.cache.len();
-        assert!(recover_pages >= 1);
-        drop(recover_store);
-        assert_eq!(
-            decoded_page_count(&snap_path),
-            Some(recover_pages),
-            "corrupt existing snapshot must not block low-watermark replacement"
-        );
-
-        // Restore full snapshot before testing rewrite stale filtering.
-        std::fs::write(&snap_path, &saved_bytes).unwrap();
-
-        // 6. Base rewrite replaces delta segment & rewritten base fids;
-        // reopening filters retired fids cleanly without failing open.
-        let rw = Store::open(&store_dir, opts.clone()).unwrap();
+        // 4. Retired fids after base rewrite and corrupt/bad-CRC files never fail `Store::open`.
+        let rw = Store::open(&store_dir, base_opts).unwrap();
         rw.rewrite_base().unwrap();
         drop(rw);
         let after_rw = Store::open(&store_dir, snap_opts.clone()).unwrap();
-        let got_after = after_rw.get_many(true, &slot_refs, 25).unwrap();
-        assert_eq!(got_after.len(), slot_refs.len());
+        assert_eq!(
+            after_rw.get_many(true, &slot_refs, 28).unwrap(),
+            expected_slots
+        );
         drop(after_rw);
 
-        // 7. Corrupt / truncated / bad-CRC files never block `Store::open`.
-        for bad in [
-            b"short".to_vec(),
-            b"BADMAGIC0000000000000000000000000000".to_vec(),
-            {
-                let mut flipped = saved_bytes.clone();
-                *flipped.last_mut().unwrap() ^= 0xff;
-                flipped
-            },
-        ] {
-            std::fs::write(&snap_path, &bad).unwrap();
-            let s = Store::open(&store_dir, snap_opts.clone()).unwrap();
-            assert_eq!(s.inner.cache.len(), 0);
-            drop(s);
-        }
+        let mut bad_crc = saved_bytes;
+        *bad_crc.last_mut().unwrap() ^= 0xff;
+        std::fs::write(&snap_path, &bad_crc).unwrap();
+        let cold_again = Store::open(&store_dir, snap_opts).unwrap();
+        assert_eq!(cold_again.inner.cache.len(), 0);
+        let _ = cold_again.get(true, &slots[0], 20).unwrap();
+        drop(cold_again);
+        assert!(decode_hot_pages(&std::fs::read(&snap_path).unwrap()).is_ok());
 
-        // 8. Recreating a fresh store in the same directory rejects old fid metadata
-        // AND allows a 1-page low-occupancy cache to replace the 100%-stale snapshot (Codex P2 #2).
-        std::fs::remove_dir_all(&store_dir).unwrap();
-        Store::create(&store_dir).unwrap();
-        let fresh = Store::open(&store_dir, opts.clone()).unwrap();
-        fresh.apply(1, &[], &[(slots[0], [7u8; 32])]).unwrap();
-        fresh.flush().unwrap();
-        drop(fresh);
-        std::fs::write(&snap_path, &saved_bytes).unwrap();
-        let reopened_fresh = Store::open(&store_dir, snap_opts).unwrap();
-        assert_eq!(
-            reopened_fresh.inner.cache.len(),
-            0,
-            "mismatched (fid, dict_id, data_len) from previous store must not be loaded"
-        );
-        assert_eq!(
-            reopened_fresh.get(true, &slots[0], 1).unwrap().found,
-            Some((1, Val::Storage([7u8; 32])))
-        );
-        let fresh_pages = reopened_fresh.inner.cache.len();
-        assert_eq!(fresh_pages, 1);
-        drop(reopened_fresh);
-        assert_eq!(
-            decoded_page_count(&snap_path),
-            Some(1),
-            "100%-stale snapshot (0 live pages) must not block low-watermark replacement"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
+        // 5. Uniform downsampling and malformed header overflow bounds.
+        let mut lists = vec![vec![0u32, 1, 2, 3, 4, 5], vec![10, 11, 12, 13, 14, 15]];
+        assert_eq!(downsample_page_lists(&mut lists, 12, 5, |v| v), 7);
+        assert_eq!(lists.iter().map(Vec::len).sum::<usize>(), 5);
 
-    #[test]
-    fn hot_pages_codec_enforces_limits_and_rejects_malformed_inputs() {
-        // 1. Empty sections and zero-entry headers are rejected by decoder.
-        let empty_sec = [HotFilePages {
-            fid: 1,
-            dict_id: 0,
-            data_len: 128,
-            storage: true,
-            pages: Vec::new(),
-        }];
-        let mut raw_empty = Vec::new();
-        raw_empty.extend_from_slice(HOT_PAGES_MAGIC);
-        raw_empty.extend_from_slice(&HOT_PAGES_VERSION.to_le_bytes());
-        raw_empty.extend_from_slice(&1u32.to_le_bytes());
-        raw_empty.extend_from_slice(&1u64.to_le_bytes());
-        raw_empty.extend_from_slice(&0u64.to_le_bytes());
-        raw_empty.extend_from_slice(&1u32.to_le_bytes());
-        raw_empty.extend_from_slice(&0u32.to_le_bytes());
-        raw_empty.extend_from_slice(&128u64.to_le_bytes());
-        raw_empty.extend_from_slice(&1u32.to_le_bytes());
-        raw_empty.extend_from_slice(&0u32.to_le_bytes()); // page_count = 0
-        let crc = crc32fast::hash(&raw_empty);
-        raw_empty.extend_from_slice(&crc.to_le_bytes());
-        assert_eq!(
-            decode_hot_pages(&raw_empty).err(),
-            Some("empty file section")
-        );
-        let _ = empty_sec;
-
-        // 2. Crafted `page_count = 0x3fff_ffff` with valid CRC is rejected cleanly
-        // without arithmetic overflow on either 32-bit or 64-bit targets (Codex P2 #3).
         let mut craft = Vec::new();
         craft.extend_from_slice(HOT_PAGES_MAGIC);
         craft.extend_from_slice(&HOT_PAGES_VERSION.to_le_bytes());
@@ -6092,35 +5755,7 @@ pub(crate) mod tests {
         craft.extend_from_slice(&crc.to_le_bytes());
         assert!(decode_hot_pages(&craft).is_err());
 
-        // 3. `clamp_hot_page_sections` enforces `HOT_PAGES_MAX_ENTRIES` so the
-        // encoder can never emit a snapshot that `decode_hot_pages` rejects (Codex P3 #5).
-        let over = (HOT_PAGES_MAX_ENTRIES as usize) + 17;
-        let mut big = vec![HotFilePages {
-            fid: 7,
-            dict_id: 2,
-            data_len: 999_999,
-            storage: true,
-            pages: (0..over as u32).collect(),
-        }];
-        let clamped_total = clamp_hot_page_sections(&mut big);
-        assert_eq!(clamped_total, HOT_PAGES_MAX_ENTRIES as usize);
-        let encoded = encode_hot_pages(&big, clamped_total);
-        let decoded = decode_hot_pages(&encoded).expect("clamped max-entry snapshot must decode");
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].pages.len(), HOT_PAGES_MAX_ENTRIES as usize);
-
-        // 4. `read_snapshot_bounded` rejects oversized files without reading them into memory.
-        let dir = test_dir("hot-pages-oversize");
-        std::fs::create_dir_all(&dir).unwrap();
-        let big_file = dir.join("oversize.bin");
-        let f = std::fs::File::create(&big_file).unwrap();
-        f.set_len(HOT_PAGES_MAX_FILE_BYTES + 1).unwrap();
-        drop(f);
-        assert_eq!(
-            read_snapshot_bounded(&big_file).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

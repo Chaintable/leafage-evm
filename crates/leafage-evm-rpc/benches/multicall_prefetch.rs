@@ -26,10 +26,7 @@ use alloy::primitives::keccak256;
 use alloy::rpc::types::{TransactionInput, TransactionRequest};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use leafage_evm_rpc::{
-    reset_multicall_prefetch_caches, set_multicall_prefetch_mode, ApiBuilder, DebankApiClient,
-    MultiChainCfgEnv, MulticallPrefetchMode,
-};
+use leafage_evm_rpc::{ApiBuilder, DebankApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     init_archive_schema, set_inverted_block_encoding, ArchiveSchema, EvmStorageWrite, MultiStorage,
     StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig, StorageKind,
@@ -251,9 +248,6 @@ fn run_multicall(fixture: &Fixture, set: usize) {
 }
 
 fn bench_multicall(c: &mut Criterion) {
-    set_multicall_prefetch_mode(MulticallPrefetchMode::Full);
-    reset_multicall_prefetch_caches();
-
     let mut group = c.benchmark_group("multicall_20");
     group.throughput(Throughput::Elements(CALLS as u64));
 
@@ -309,124 +303,6 @@ fn erc20_balance_impl_code() -> Bytes {
 
 fn user_addr(n: usize) -> Address {
     Address::from_slice(&keccak256((1_000_000 + n as u64).to_be_bytes())[..20])
-}
-
-fn setup_archive_v4_multi_contract(sets: usize, addr: &str) -> Fixture {
-    let dir = std::env::temp_dir().join(format!(
-        "leafage-bench-v4-multicall-prefetch-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    init_archive_schema(&dir, ArchiveSchema::V4).unwrap();
-    set_inverted_block_encoding(true);
-
-    let alice = Address::repeat_byte(0x11);
-    let mut diff1 = BlockStorageDiff::default();
-    diff1.new_accounts.push(NewAccount {
-        address: keccak256(alice.as_slice()),
-        balance: U256::from(1_000_000_000_000_000_000u128),
-        nonce: 0,
-        code_hash: H256::ZERO,
-    });
-    for n in 0..sets * CALLS {
-        let code = sload0_code(n);
-        diff1.new_codes.push(NewCode {
-            code_hash: keccak256(&code),
-            code: code.clone(),
-        });
-        diff1.new_accounts.push(NewAccount {
-            address: keccak256(contract(n).as_slice()),
-            balance: U256::ZERO,
-            nonce: 1,
-            code_hash: keccak256(&code),
-        });
-        diff1.storage_diffs.push(AccountStorageDiff {
-            address: keccak256(contract(n).as_slice()),
-            diffs: vec![IndexValuePair {
-                index: keccak256([0u8; 32]),
-                value: U256::from(n as u64 + 1),
-            }],
-        });
-    }
-
-    let db = MultiStorage::open(&dir, 1, StorageKind::Rocksdb, true, false, false).unwrap();
-    StateDBWrapper(
-        db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
-            .unwrap()
-            .unwrap(),
-    )
-    .update_block(block_info(1, H256::repeat_byte(0xa1), H256::ZERO), diff1)
-    .unwrap();
-    if let MultiStorage::RocksDBArchive(ref arch) = db {
-        arch.flush().unwrap();
-        arch.compact().unwrap();
-    }
-
-    let tree =
-        Arc::new(StateTree::new(db, StateTreeConfig::new(2, 1000, 1000, 1000, false)).unwrap());
-    tree.update_block(
-        block_info(2, H256::repeat_byte(0xa2), H256::repeat_byte(0xa1)),
-        BlockStorageDiff::default(),
-    )
-    .unwrap();
-
-    let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::AMSTERDAM);
-    cfg.disable_balance_check = true;
-    cfg.disable_eip3607 = true;
-    cfg.disable_block_gas_limit = true;
-    cfg.disable_base_fee = true;
-    cfg.chain_id = 1;
-    cfg.tx_gas_limit_cap = Some(100_000_000);
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap();
-    let handle = rt
-        .block_on(
-            ApiBuilder::new(tree, MultiChainCfgEnv::Mainnet(cfg)).build_and_run(
-                addr,
-                100,
-                Duration::from_secs(10),
-                false,
-                false,
-                "bench-v4".to_string(),
-                100,
-                1024,
-            ),
-        )
-        .unwrap();
-    let client = HttpClientBuilder::default()
-        .build(format!("http://{addr}"))
-        .unwrap();
-
-    let request_sets = (0..sets)
-        .map(|s| {
-            (0..CALLS)
-                .map(|i| CallRequest {
-                    inner: TransactionRequest::default()
-                        .from(alice)
-                        .to(contract(s * CALLS + i)),
-                    other: Default::default(),
-                })
-                .collect()
-        })
-        .collect();
-    // Query historical block 1 so reads bypass StateTree diff layer 2 and hit Archive v4.
-    let ctx = DebankBlockContext {
-        block_id: BlockId::Number(BlockNumberOrTag::Number(1)),
-        block_type: leafage_evm_types::BlockType::Equals,
-    };
-    Fixture {
-        rt,
-        client,
-        request_sets,
-        ctx,
-        _handle: handle,
-        dir,
-    }
 }
 
 fn setup_proxy_erc20(archive_v4: bool, sets: usize, addr: &str) -> Fixture {
@@ -593,68 +469,33 @@ fn setup_proxy_erc20(archive_v4: bool, sets: usize, addr: &str) -> Fixture {
     }
 }
 
-fn bench_archive_v4_and_proxy_erc20(c: &mut Criterion) {
-    let modes = [
-        ("off", MulticallPrefetchMode::Off),
-        (
-            "accounts_code_only",
-            MulticallPrefetchMode::AccountsAndCodeOnly,
-        ),
-        ("full_proxy_and_slots", MulticallPrefetchMode::Full),
-    ];
-
-    {
-        let mut group = c.benchmark_group("archive_v4_multicall_20");
-        group.throughput(Throughput::Elements(CALLS as u64));
-        let v4_multi = setup_archive_v4_multi_contract(500, "127.0.0.1:18584");
-        for (label, mode) in modes {
-            set_multicall_prefetch_mode(mode);
-            reset_multicall_prefetch_caches();
-            let next = Cell::new(0usize);
-            group.bench_function(label, |b| {
-                b.iter(|| {
-                    let set = next.get();
-                    next.set((set + 1) % v4_multi.request_sets.len());
-                    run_multicall(&v4_multi, set)
-                })
-            });
-        }
-        drop(v4_multi);
-        group.finish();
-    }
-
+fn bench_proxy_erc20(c: &mut Criterion) {
+    let mut group = c.benchmark_group("proxy_erc20_balance_of_20");
+    group.throughput(Throughput::Elements(CALLS as u64));
     for (backend_name, is_v4, addr) in [
         ("snapshot_rocksdb", false, "127.0.0.1:18585"),
         ("archive_v4", true, "127.0.0.1:18586"),
     ] {
-        let mut group = c.benchmark_group(format!("proxy_erc20_balance_of_20/{backend_name}"));
-        group.throughput(Throughput::Elements(CALLS as u64));
         // 4,000 sets * 20 calls = 80,000 distinct balance slots (~5.1 MiB raw),
         // exceeding the 1 MiB RocksDB block cache / v4 page cache budget so the
         // cold storage / uncached regime exercises real batched multi-reads.
         let fixture = setup_proxy_erc20(is_v4, 4000, addr);
-        for (label, mode) in modes {
-            set_multicall_prefetch_mode(mode);
-            reset_multicall_prefetch_caches();
-            let next = Cell::new(0usize);
-            group.bench_function(label, |b| {
-                b.iter(|| {
-                    let set = next.get();
-                    next.set((set + 1) % fixture.request_sets.len());
-                    run_multicall(&fixture, set)
-                })
-            });
-        }
+        let next = Cell::new(0usize);
+        group.bench_function(backend_name, |b| {
+            b.iter(|| {
+                let set = next.get();
+                next.set((set + 1) % fixture.request_sets.len());
+                run_multicall(&fixture, set)
+            })
+        });
         drop(fixture);
-        group.finish();
     }
-
-    set_multicall_prefetch_mode(MulticallPrefetchMode::Full);
+    group.finish();
 }
 
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(30);
-    targets = bench_multicall, bench_archive_v4_and_proxy_erc20
+    targets = bench_multicall, bench_proxy_erc20
 }
 criterion_main!(benches);

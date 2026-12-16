@@ -5,10 +5,6 @@ mod eth;
 
 mod utils;
 mod prefetch;
-pub use prefetch::{
-    multicall_prefetch_mode, reset_multicall_prefetch_caches, set_multicall_prefetch_mode,
-    MulticallPrefetchMode,
-};
 
 mod build;
 pub use build::ApiBuilder;

@@ -1223,7 +1223,7 @@ impl DataBaseRef {
             v4::Options::serving(budget)
         };
         if serving {
-            options.page_cache_snapshot_path = resolve_v4_page_cache_snapshot_path(path);
+            options.page_cache_snapshot_path = Some(path.join(v4::HOT_PAGES_FILE));
         }
         let store = v4::Store::open(&store_dir, options)?;
         // Requests name blocks by hash; the files hold them by number.
@@ -1927,11 +1927,6 @@ impl DataBaseRef {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn v4_lookup_reads(&self) -> u64 {
-        self.v4.as_ref().map_or(0, |v4| v4.lookup_reads())
-    }
-
     /// Whether account and storage versions can be bulk-loaded as SST files
     /// ([`Self::write_account_sst`]): only schemas v1 and v2. The others
     /// take them through write batches committed in block order.
@@ -2234,36 +2229,6 @@ impl DataBaseRef {
 
 fn v4_no_latest_scan() -> Error {
     Error::UnSupported("latest-state scans of a schema v4 archive are not implemented".into())
-}
-
-/// Resolve the hot-page snapshot path for a serving schema v4 archive.
-/// Defaults to `<db_path>/LEAFAGE_V4_HOT_PAGES`; setting
-/// `ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_PATH` to `""`, `"0"`, `"off"`, or `"false"`
-/// disables persistence, while any other path overrides the default file.
-fn resolve_v4_page_cache_snapshot_path(db_path: &Path) -> Option<std::path::PathBuf> {
-    parse_v4_page_cache_snapshot_path(
-        db_path,
-        env::var("ARCHIVE_V4_PAGE_CACHE_SNAPSHOT_PATH")
-            .ok()
-            .as_deref(),
-    )
-}
-
-pub(super) fn parse_v4_page_cache_snapshot_path(
-    db_path: &Path,
-    raw: Option<&str>,
-) -> Option<std::path::PathBuf> {
-    match raw {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || matches!(trimmed, "0" | "off" | "OFF" | "false" | "FALSE") {
-                None
-            } else {
-                Some(std::path::PathBuf::from(trimmed))
-            }
-        }
-        None => Some(db_path.join(v4::HOT_PAGES_FILE)),
-    }
 }
 
 /// The span a schema v4 read proves: from the version read (0 if none) up

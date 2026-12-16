@@ -617,7 +617,8 @@ where
         // Schema v4; legacy RocksDB Archive v1-v3, MDBX, and OVM stay lazy).
         // Warms accounts, codes, zero-false-positive proxy implementation
         // targets, and cryptographically learned mapping / verified hot slots.
-        let observe_mask = if cache_db.db.supports_batched_reads() {
+        let can_prefetch = cache_db.db.supports_batched_reads();
+        let observe_mask = if can_prefetch {
             prefetch::prefetch_multi_call(&requests, &mut cache_db, fast_fail, &cancel_token)
         } else {
             0
@@ -632,6 +633,7 @@ where
                 Arc::new(requests),
                 fast_fail,
                 workers,
+                can_prefetch,
                 observe_mask,
                 &cancel_token,
             )?;
@@ -657,11 +659,12 @@ where
                     results.push(res);
                     continue;
                 }
-                let may_observe = if idx < 64 {
-                    (observe_mask & (1u64 << idx)) != 0
-                } else {
-                    prefetch::multicall_prefetch_mode() == prefetch::MulticallPrefetchMode::Full
-                };
+                let may_observe = can_prefetch
+                    && if idx < 64 {
+                        (observe_mask & (1u64 << idx)) != 0
+                    } else {
+                        true
+                    };
                 let obs = if may_observe {
                     prefetch::should_observe_call(&db, &request)
                 } else {
@@ -724,6 +727,7 @@ where
         next: &AtomicUsize,
         stop_after: &AtomicUsize,
         fast_fail: bool,
+        can_prefetch: bool,
         observe_mask: u64,
         cancel_token: &CancellationToken,
     ) {
@@ -738,7 +742,13 @@ where
             if stop_after.load(Ordering::SeqCst) < index {
                 continue;
             }
-            let obs = if index < 64 && (observe_mask & (1u64 << index)) != 0 {
+            let may_observe = can_prefetch
+                && if index < 64 {
+                    (observe_mask & (1u64 << index)) != 0
+                } else {
+                    true
+                };
+            let obs = if may_observe {
                 prefetch::should_observe_call(db, &requests[index])
             } else {
                 None
@@ -842,6 +852,7 @@ where
         requests: Arc<Vec<CallRequest>>,
         fast_fail: bool,
         workers: usize,
+        can_prefetch: bool,
         observe_mask: u64,
         cancel_token: &CancellationToken,
     ) -> RpcResult<Vec<DebankSingleCallResult>> {
@@ -869,10 +880,8 @@ where
                 let this = self.clone();
                 let block = block.clone();
                 let block_env = block_env.clone();
-                let db = utils::RequestCacheDB::new_with_overrides(
-                    base_db.clone(),
-                    has_state_overrides,
-                );
+                let db =
+                    utils::RequestCacheDB::new_with_overrides(base_db.clone(), has_state_overrides);
                 let requests = requests.clone();
                 let slots = slots.clone();
                 let next = next.clone();
@@ -894,6 +903,7 @@ where
                         &next,
                         &stop_after,
                         fast_fail,
+                        can_prefetch,
                         observe_mask,
                         &cancel_token,
                     )
@@ -910,6 +920,7 @@ where
             &next,
             &stop_after,
             fast_fail,
+            can_prefetch,
             observe_mask,
             cancel_token,
         );

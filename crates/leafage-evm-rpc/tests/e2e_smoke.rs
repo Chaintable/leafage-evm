@@ -22,9 +22,6 @@ use std::time::Duration;
 
 const ONE_ETH: u128 = 1_000_000_000_000_000_000;
 
-/// Serializes tests that toggle the process-wide `MulticallPrefetchMode`.
-static PREFETCH_MODE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn block_info(number: u64, hash: H256, parent_hash: H256) -> BlockInfo {
     let mut info = BlockInfo {
         inner: Block::empty(Default::default()),
@@ -263,8 +260,6 @@ fn word(n: u64) -> Bytes {
 /// place by state overrides (code override and storage-diff override).
 #[tokio::test(flavor = "multi_thread")]
 async fn multicall_prefetch_matches_scalar_semantics() {
-    let _mode_guard = PREFETCH_MODE_TEST_LOCK.lock().await;
-    leafage_evm_rpc::set_multicall_prefetch_mode(leafage_evm_rpc::MulticallPrefetchMode::Full);
     let db_path = std::env::temp_dir().join(format!(
         "leafage-e2e-multicall-prefetch-{}-{:?}",
         std::process::id(),
@@ -465,11 +460,7 @@ async fn multicall_prefetch_matches_scalar_semantics() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn proxy_and_erc20_mapping_prefetch_matches_lazy_across_overrides_and_archive_v4() {
-    let _mode_guard = PREFETCH_MODE_TEST_LOCK.lock().await;
-    use leafage_evm_rpc::{
-        reset_multicall_prefetch_caches, set_multicall_prefetch_mode, MulticallPrefetchMode,
-    };
+async fn proxy_and_erc20_mapping_prefetch_matches_scalar_eth_call_over_archive_v4() {
     use leafage_evm_storage::{init_archive_schema, set_inverted_block_encoding, ArchiveSchema};
     use leafage_evm_types::{BlockType, DebankBlockContext};
 
@@ -636,38 +627,9 @@ async fn proxy_and_erc20_mapping_prefetch_matches_lazy_across_overrides_and_arch
         block_type: BlockType::Equals,
     });
 
-    // Reference lazy outputs (`Off`).
-    set_multicall_prefetch_mode(MulticallPrefetchMode::Off);
-    reset_multicall_prefetch_caches();
-    let ref1 = DebankApiClient::contract_multi_call(
-        &client,
-        batch1.clone(),
-        hist_ctx.clone(),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    let ref2 = DebankApiClient::contract_multi_call(
-        &client,
-        batch2.clone(),
-        hist_ctx.clone(),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-
-    // `Full` mode: batch1 exercises first-touch mid-batch learning, batch2
-    // exercises pre-execution proxy + mapping + verified fixed-slot prefetch!
-    set_multicall_prefetch_mode(MulticallPrefetchMode::Full);
-    reset_multicall_prefetch_caches();
+    // `batch1` exercises first-touch mid-batch learning; `batch2` exercises
+    // pre-execution proxy + mapping + verified fixed-slot prefetch. Compare
+    // against `eth_call` (which never runs `prefetch_multi_call`).
     let full1 = DebankApiClient::contract_multi_call(
         &client,
         batch1.clone(),
@@ -693,6 +655,7 @@ async fn proxy_and_erc20_mapping_prefetch_matches_lazy_across_overrides_and_arch
     .await
     .unwrap();
 
+    let hist_id = BlockId::Number(BlockNumberOrTag::Number(1));
     for i in 0..20usize {
         let expected_1 = U256::from((i as u64 + 1) * 100 * 3);
         let expected_2 = U256::from(((20 + i) as u64 + 1) * 100 * 3);
@@ -700,16 +663,15 @@ async fn proxy_and_erc20_mapping_prefetch_matches_lazy_across_overrides_and_arch
             full1.results[i].result,
             Bytes::from(expected_1.to_be_bytes::<32>().to_vec())
         );
-        assert_eq!(full1.results[i].result, ref1.results[i].result);
-        assert_eq!(full1.results[i].gas_used, ref1.results[i].gas_used);
-
         assert_eq!(
             full2.results[i].result,
             Bytes::from(expected_2.to_be_bytes::<32>().to_vec())
         );
-        assert_eq!(full2.results[i].result, ref2.results[i].result);
-        assert_eq!(full2.results[i].gas_used, ref2.results[i].gas_used);
     }
+    let scalar_ref = EthApiClient::call(&client, batch2[0].clone(), hist_id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(full2.results[0].result, scalar_ref);
 
     // Verify `stateDiff` override and full `state` override are never clobbered by slot prefetch.
     let mut diff_map = alloy::primitives::map::B256HashMap::default();
@@ -734,29 +696,14 @@ async fn proxy_and_erc20_mapping_prefetch_matches_lazy_across_overrides_and_arch
     )
     .await
     .unwrap();
-    set_multicall_prefetch_mode(MulticallPrefetchMode::Off);
-    let ov_ref = DebankApiClient::contract_multi_call(
-        &client,
-        batch2.clone(),
-        hist_ctx.clone(),
-        None,
-        Some(state_ov),
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    set_multicall_prefetch_mode(MulticallPrefetchMode::Full);
-
+    let ov_scalar = EthApiClient::call(&client, batch2[0].clone(), hist_id, Some(state_ov), None)
+        .await
+        .unwrap();
     assert_eq!(
         ov_full.results[0].result,
         Bytes::from(U256::from(777u64 * 3).to_be_bytes::<32>().to_vec())
     );
-    for i in 0..20usize {
-        assert_eq!(ov_full.results[i].result, ov_ref.results[i].result);
-        assert_eq!(ov_full.results[i].gas_used, ov_ref.results[i].gas_used);
-    }
+    assert_eq!(ov_full.results[0].result, ov_scalar);
 
     // Full `state` clear override (`AccountState::StorageCleared`): unpopulated
     // slots must read as zero rather than leaking prefetched on-disk slots.

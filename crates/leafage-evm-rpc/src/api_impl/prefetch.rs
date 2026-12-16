@@ -32,57 +32,8 @@ use leafage_evm_storage::{EvmStorageWrapper, StateDB};
 use leafage_evm_types::{Bytecode, CallRequest, H256, U256};
 use revm::database::{AccountState, CacheDB, DbAccount};
 use revm::primitives::{keccak256, Address, HashMap, KECCAK_EMPTY};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, RwLock};
 use tokio_util::sync::CancellationToken;
-
-/// Controls which stages of `contractMultiCall` state prefetching run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum MulticallPrefetchMode {
-    /// Disable all eager multicall prefetching; every read resolves lazily.
-    Off = 0,
-    /// Prefetch top-level `from` / `to` accounts and bytecodes only.
-    AccountsAndCodeOnly = 1,
-    /// Full prefetch: accounts/code + proxy penetration + learned mapping and
-    /// verified fixed hot-slot batching (default).
-    Full = 2,
-}
-
-static PREFETCH_MODE: LazyLock<AtomicU8> = LazyLock::new(|| {
-    let initial = match std::env::var("LEAFAGE_MULTICALL_PREFETCH")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        Some("0") | Some("off") | Some("OFF") | Some("false") => MulticallPrefetchMode::Off,
-        Some("accounts") | Some("1") => MulticallPrefetchMode::AccountsAndCodeOnly,
-        _ => MulticallPrefetchMode::Full,
-    };
-    AtomicU8::new(initial as u8)
-});
-
-#[inline]
-pub fn multicall_prefetch_mode() -> MulticallPrefetchMode {
-    match PREFETCH_MODE.load(Ordering::Relaxed) {
-        0 => MulticallPrefetchMode::Off,
-        1 => MulticallPrefetchMode::AccountsAndCodeOnly,
-        _ => MulticallPrefetchMode::Full,
-    }
-}
-
-/// Override the active [`MulticallPrefetchMode`] (primarily for benchmarks and
-/// A/B integration tests).
-pub fn set_multicall_prefetch_mode(mode: MulticallPrefetchMode) {
-    PREFETCH_MODE.store(mode as u8, Ordering::Relaxed);
-}
-
-/// Clear all learned bytecode profiles and contract slot patterns (used by
-/// benchmarks and deterministic unit tests).
-pub fn reset_multicall_prefetch_caches() {
-    CODE_PROFILES.clear();
-    SLOT_PREDICTOR.clear();
-}
 
 const MAX_PREFETCH_CALLS: usize = 256;
 const MAX_PREFETCH_CALLS_FAST_FAIL: usize = 8;
@@ -156,9 +107,8 @@ impl CodePrefetchProfile {
 
     #[inline]
     fn proxy_beacon_slot(&self) -> Option<U256> {
-        let has_impl_slot = (self.flags
-            & (FLAG_EIP1967_IMPL | FLAG_OZ_LEGACY_IMPL | FLAG_EIP1822_PROXIABLE))
-            != 0;
+        let has_impl_slot =
+            (self.flags & (FLAG_EIP1967_IMPL | FLAG_OZ_LEGACY_IMPL | FLAG_EIP1822_PROXIABLE)) != 0;
         if !has_impl_slot && (self.flags & FLAG_EIP1967_BEACON) != 0 {
             Some(U256::from_be_bytes(EIP1967_BEACON_SLOT_BYTES))
         } else {
@@ -273,22 +223,9 @@ impl<K: Copy + Eq + std::hash::Hash, V: Copy, const CAP: usize> ShardedBoundedMa
             .copied()
     }
 
+    #[inline]
     fn insert(&self, shard_idx: usize, key: K, val: V) {
-        let mut shard = self.shards[shard_idx & 63].write().unwrap();
-        if let Some(existing) = shard.map.get_mut(&key) {
-            *existing = val;
-            return;
-        }
-        if shard.ring.len() < CAP {
-            shard.ring.push(key);
-        } else {
-            let cur = shard.cursor;
-            let evicted = shard.ring[cur];
-            shard.map.remove(&evicted);
-            shard.ring[cur] = key;
-            shard.cursor = (cur + 1) % CAP;
-        }
-        shard.map.insert(key, val);
+        self.update_with(shard_idx, key, |_| val);
     }
 
     fn update_with(&self, shard_idx: usize, key: K, f: impl FnOnce(Option<V>) -> V) {
@@ -308,15 +245,6 @@ impl<K: Copy + Eq + std::hash::Hash, V: Copy, const CAP: usize> ShardedBoundedMa
             shard.cursor = (cur + 1) % CAP;
         }
         shard.map.insert(key, next);
-    }
-
-    fn clear(&self) {
-        for shard in &self.shards {
-            let mut g = shard.write().unwrap();
-            g.map.clear();
-            g.ring.clear();
-            g.cursor = 0;
-        }
     }
 }
 
@@ -707,9 +635,6 @@ pub(crate) fn should_observe_call<S: StateDB>(
     db: &RequestCacheDB<EvmStorageWrapper<S>>,
     req: &CallRequest,
 ) -> Option<(Address, H256, [u8; 4])> {
-    if multicall_prefetch_mode() != MulticallPrefetchMode::Full {
-        return None;
-    }
     let to = req.to.and_then(|k| k.to().copied())?;
     if to == *utils::NATIVE_TOKEN_SENTINEL {
         return None;
@@ -982,8 +907,7 @@ pub(crate) fn prefetch_multi_call<S: StateDB>(
     fast_fail: bool,
     cancel_token: &CancellationToken,
 ) -> u64 {
-    let mode = multicall_prefetch_mode();
-    if mode == MulticallPrefetchMode::Off || requests.is_empty() {
+    if requests.is_empty() {
         return 0;
     }
     let window_cap = if fast_fail {
@@ -1029,9 +953,6 @@ pub(crate) fn prefetch_multi_call<S: StateDB>(
         let _ = cache_db.db.basic_many_ref(&raw_only_addresses);
     }
     if !batch_load_accounts_and_codes(cache_db, &addresses, &targets, cancel_token) {
-        return 0;
-    }
-    if mode == MulticallPrefetchMode::AccountsAndCodeOnly {
         return 0;
     }
 
