@@ -123,8 +123,8 @@ pub struct ArbitrumPrecompiles {
     eth: EthPrecompiles,
     env: ArbitrumPrecompileEnv,
     /// Standard + active Arbitrum precompile addresses. Both depend only on
-    /// `env.current_arbos_version`, which is fixed at construction.
-    warm_addresses: AddressSet,
+    /// `(execution_mode, env.current_arbos_version)`, cached statically per band.
+    warm_addresses: &'static AddressSet,
 }
 
 impl ArbitrumPrecompiles {
@@ -132,28 +132,62 @@ impl ArbitrumPrecompiles {
         self.env.execution_mode == crate::arbitrum::ArbitrumExecutionMode::Classic
     }
 
+    pub fn set_current_l1_block_number(&mut self, l1_block_number: u64) {
+        self.env.current_l1_block_number = l1_block_number;
+    }
+
     pub fn new(spec: ArbitrumHardfork) -> Self {
         Self::new_with_env(spec, ArbitrumPrecompileEnv::default())
     }
 
     pub fn new_with_env(spec: ArbitrumHardfork, mut env: ArbitrumPrecompileEnv) -> Self {
-        if env.execution_mode == crate::arbitrum::ArbitrumExecutionMode::Classic {
+        let is_classic = env.execution_mode == crate::arbitrum::ArbitrumExecutionMode::Classic;
+        if is_classic {
             env.current_arbos_version = 0;
         }
         let mut eth = EthPrecompiles::new(spec.into());
         eth.precompiles = Self::eth_precompiles(env.current_arbos_version);
-        let warm_addresses = if env.execution_mode == crate::arbitrum::ArbitrumExecutionMode::Classic {
-            let mut addresses = eth.precompiles.addresses_set().clone();
-            addresses.extend(classic::addresses());
-            addresses
-        } else {
-            Self::build_warm_addresses(eth.precompiles, env.current_arbos_version)
-        };
+        let warm_addresses =
+            Self::cached_warm_addresses(is_classic, eth.precompiles, env.current_arbos_version);
         Self {
             eth,
             env,
             warm_addresses,
         }
+    }
+
+    fn cached_warm_addresses(
+        is_classic: bool,
+        eth: &Precompiles,
+        arbos_version: u64,
+    ) -> &'static AddressSet {
+        static BANDS: [std::sync::OnceLock<AddressSet>; 6] = [
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        ];
+        if is_classic {
+            return BANDS[0].get_or_init(|| {
+                let mut addresses = eth.addresses_set().clone();
+                addresses.extend(classic::addresses());
+                addresses
+            });
+        }
+        let band = if arbos_version >= ARBOS_VERSION_TRANSACTION_FILTERING {
+            5
+        } else if arbos_version >= ARBOS_VERSION_BLS_PRECOMPILES {
+            4
+        } else if arbos_version >= ARBOS_VERSION_NATIVE_TOKEN {
+            3
+        } else if arbos_version >= ARBOS_VERSION_STYLUS {
+            2
+        } else {
+            1
+        };
+        BANDS[band].get_or_init(|| Self::build_warm_addresses(eth, arbos_version))
     }
 
     fn build_warm_addresses(eth: &Precompiles, arbos_version: u64) -> AddressSet {
@@ -378,7 +412,7 @@ impl<DB: Database + DatabaseRef> PrecompileProvider<ArbitrumContext<DB>> for Arb
     }
 
     fn warm_addresses(&self) -> &AddressSet {
-        &self.warm_addresses
+        self.warm_addresses
     }
 
     fn contains(&self, address: &RevmAddress) -> bool {

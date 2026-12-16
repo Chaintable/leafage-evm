@@ -105,6 +105,32 @@ pub struct ArbitrumEvmConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub chain_config: Option<Box<RawValue>>,
+
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub chain_config_cache: CachedChainConfig,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct CachedChainConfig(std::sync::OnceLock<(usize, usize, alloy::primitives::Bytes)>);
+
+impl ArbitrumEvmConfig {
+    /// Returns the raw `chain_config` JSON bytes, caching the `Bytes` buffer so
+    /// repeated `eth_call` / `contractMultiCall` setups do not reallocate it.
+    pub fn chain_config_bytes(&self) -> Option<alloy::primitives::Bytes> {
+        let raw = self.chain_config.as_ref()?.get().as_bytes();
+        let ptr = raw.as_ptr() as usize;
+        let len = raw.len();
+        let (cached_ptr, cached_len, cached_bytes) = self.chain_config_cache.0.get_or_init(|| {
+            (ptr, len, alloy::primitives::Bytes::copy_from_slice(raw))
+        });
+        if *cached_ptr == ptr && *cached_len == len {
+            Some(cached_bytes.clone())
+        } else {
+            Some(alloy::primitives::Bytes::copy_from_slice(raw))
+        }
+    }
 }
 
 #[cfg(test)]

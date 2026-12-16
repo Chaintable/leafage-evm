@@ -1,5 +1,5 @@
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
-use crate::api_impl::core::GetHaltReason;
+use crate::api_impl::core::{CallExecutor, GetHaltReason};
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::{ApiCore, ApiImpl, EvmExecutor, GasFeeHandler};
 use crate::error::invalid_params_rpc_err;
@@ -12,7 +12,7 @@ use revm::context::TxEnv;
 use revm::database::WrapDatabaseRef;
 use revm::inspector::NoOpInspector;
 use revm::primitives::hardfork::SpecId as EthSpecId;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
+use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
@@ -96,7 +96,22 @@ where
         let evm_env = self.evm_env(block_env);
         let wrap_database_ref = WrapDatabaseRef(state);
         let mut evm = MonadEvm::new(evm_env, wrap_database_ref, NoOpInspector {});
-        evm.transact(tx).map(|res| res.result)
+        evm.transact_read_only(tx)
+    }
+
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let evm_env = self.evm_env(block_env);
+        let mut evm = MonadEvm::new(evm_env, WrapDatabaseRef(state), NoOpInspector {});
+        f(&mut |tx| evm.transact_read_only(tx))
     }
 
     fn inspect_tx_commit<StateDB, R, F>(

@@ -1,7 +1,7 @@
 use crate::cosmos::CosmosHardfork;
-use once_cell::race::OnceBox;
 use revm::handler::EthPrecompiles;
 use revm::precompile::{PrecompileSpecId, Precompiles};
+use std::sync::OnceLock;
 
 mod bech32;
 pub(crate) mod p256;
@@ -22,12 +22,13 @@ impl CosmosPrecompiles {
     }
 
     fn init_precompiles(spec: CosmosHardfork) -> &'static Precompiles {
-        static INSTANCE: OnceBox<Precompiles> = OnceBox::new();
-        INSTANCE.get_or_init(|| {
-            let mut precompiles =
-                Precompiles::new(PrecompileSpecId::from_spec_id(spec.into())).clone();
+        static INSTANCES: [OnceLock<Precompiles>; PrecompileSpecId::NEXT as usize + 1] =
+            [const { OnceLock::new() }; PrecompileSpecId::NEXT as usize + 1];
+        let precompile_spec = PrecompileSpecId::from_spec_id(spec.into());
+        INSTANCES[precompile_spec as usize].get_or_init(|| {
+            let mut precompiles = Precompiles::new(precompile_spec).clone();
             precompiles.extend([p256::P256_VERIFY, bech32::BECH32]);
-            Box::new(precompiles)
+            precompiles
         })
     }
 
@@ -62,5 +63,32 @@ pub(crate) mod unsupported {
 
     pub fn is_unsupported(addr: &Address) -> bool {
         UNSUPPORTED_LIST.contains(addr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leafage_evm_types::MainnetSpecId;
+    use revm::precompile::u64_to_address;
+
+    #[test]
+    fn cosmos_precompiles_cache_independently_per_hardfork() {
+        let berlin = CosmosPrecompiles::new(CosmosHardfork::from(MainnetSpecId::BERLIN));
+        let prague = CosmosPrecompiles::new(CosmosHardfork::from(MainnetSpecId::PRAGUE));
+
+        // KZG point evaluation (0x0a) and BLS12-381 G1ADD (0x0b) activate in
+        // Cancun/Prague and must not be frozen out by an earlier Berlin call.
+        let kzg_addr = u64_to_address(0x0a);
+        let bls_g1_add = u64_to_address(0x0b);
+        assert!(!berlin.precompiles().contains(&kzg_addr));
+        assert!(!berlin.precompiles().contains(&bls_g1_add));
+        assert!(prague.precompiles().contains(&kzg_addr));
+        assert!(prague.precompiles().contains(&bls_g1_add));
+        // Both include Cosmos custom P256 (0x100) and Bech32 (0x400).
+        assert!(berlin.precompiles().contains(&u64_to_address(0x100)));
+        assert!(berlin.precompiles().contains(&u64_to_address(0x400)));
+        assert!(prague.precompiles().contains(&u64_to_address(0x100)));
+        assert!(prague.precompiles().contains(&u64_to_address(0x400)));
     }
 }

@@ -12,7 +12,7 @@ use revm::context::result::{EVMError, ExecutionResult, InvalidTransaction, Resul
 use revm::context::{BlockEnv, TxEnv};
 use revm::context_interface::cfg::gas::calculate_initial_tx_gas_for_tx;
 use revm::inspector::NoOpInspector;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm, Inspector};
+use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm, Inspector};
 
 type LegacyResult<E> = Result<ExecutionResult<OpHaltReason>, EVMError<E, OpTransactionError>>;
 
@@ -98,8 +98,8 @@ pub(super) fn transact<StateDB: DatabaseRef>(
     }
     let mut evm = create_main_evm_from_state(block, cfg, state, NoOpInspector {});
     evm.instruction = op_legacy_instructions(spec);
-    evm.transact(tx)
-        .map(|res| res.result.map_haltreason(OpHaltReason::Base))
+    leafage_evm_chains::transact_main_read_only(&mut evm, tx)
+        .map(|res| res.map_haltreason(OpHaltReason::Base))
         .map_err(op_error)
 }
 

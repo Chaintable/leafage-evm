@@ -68,3 +68,7 @@ harness = false
 [[bench]]
 name = "multicall_parallel"
 harness = false
+
+[[bench]]
+name = "evm_exec_hotpaths"
+harness = false

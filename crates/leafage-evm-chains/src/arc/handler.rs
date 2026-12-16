@@ -118,6 +118,26 @@ impl<DB: Database, I> Handler for ArcHandler<DB, I> {
         let effective_used = gas.used().saturating_sub(gas.reservoir());
         let total_fee = U256::from(effective_gas_price) * U256::from(effective_used);
 
+        // The caller was never charged, so there is no fee to credit. Avoid a
+        // redundant DB load of `beneficiary`: an account can only be marked
+        // selfdestructed during this transaction if it is already present in
+        // `journaled_state.state`.
+        if evm.ctx().cfg().is_fee_charge_disabled() {
+            if self.hardfork_flags.is_active(ArcHardfork::Zero8)
+                && evm
+                    .ctx()
+                    .journaled_state
+                    .state
+                    .get(&beneficiary)
+                    .is_some_and(|account| account.is_selfdestructed())
+            {
+                return Err(
+                    InvalidTransaction::Str(ERR_SELFDESTRUCTED_BALANCE_INCREASED.into()).into(),
+                );
+            }
+            return Ok(());
+        }
+
         if self.hardfork_flags.is_active(ArcHardfork::Zero8) {
             let account = evm.ctx_mut().journal_mut().load_account(beneficiary)?;
             if account.is_selfdestructed() {
@@ -125,11 +145,6 @@ impl<DB: Database, I> Handler for ArcHandler<DB, I> {
                     InvalidTransaction::Str(ERR_SELFDESTRUCTED_BALANCE_INCREASED.into()).into(),
                 );
             }
-        }
-
-        // The caller was never charged, so there is no fee to credit.
-        if evm.ctx().cfg().is_fee_charge_disabled() {
-            return Ok(());
         }
 
         evm.ctx_mut()

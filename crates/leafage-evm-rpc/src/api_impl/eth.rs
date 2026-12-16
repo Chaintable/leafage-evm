@@ -87,6 +87,7 @@ where
         if let Some(state_override) = state_override {
             super::utils::apply_state_overrides(state_override, &mut db)?;
         }
+        let db = super::utils::RequestCacheDB::new(db);
         let tx = self.inner.create_txn_env(
             &block,
             &block_env,
@@ -626,5 +627,99 @@ mod tests {
 
         assert_eq!(balance_of_account(&data[..35]), None);
         assert_eq!(balance_of_account(&data[..4]), None);
+    }
+
+    #[test]
+    fn request_cache_db_eliminates_duplicate_caller_reads_across_call_setup_and_execution() {
+        use crate::api_impl::{api_impl::NoneEvmCustomConfig, core::EvmExecutor, ApiImpl};
+        use leafage_evm_types::{AccountInfo, BlockInfo, Bytecode, CfgEnv, MainnetSpecId};
+        use revm::database::InMemoryDB;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug)]
+        struct CountingDb {
+            inner: InMemoryDB,
+            basic_reads: Arc<Mutex<Vec<Address>>>,
+        }
+
+        impl DatabaseRef for CountingDb {
+            type Error = <InMemoryDB as DatabaseRef>::Error;
+
+            fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                self.basic_reads.lock().unwrap().push(address);
+                self.inner.basic_ref(address)
+            }
+
+            fn code_by_hash_ref(&self, code_hash: H256) -> Result<Bytecode, Self::Error> {
+                self.inner.code_by_hash_ref(code_hash)
+            }
+
+            fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+                self.inner.storage_ref(address, index)
+            }
+
+            fn block_hash_ref(&self, number: u64) -> Result<H256, Self::Error> {
+                self.inner.block_hash_ref(number)
+            }
+        }
+
+        let caller = Address::repeat_byte(0xca);
+        let target = Address::repeat_byte(0x42);
+        let mut inner = InMemoryDB::default();
+        inner.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(1_000_000_000u64),
+                nonce: 3,
+                ..Default::default()
+            },
+        );
+        let code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]));
+        inner.insert_account_info(target, AccountInfo::from_bytecode(code));
+
+        let counting = CountingDb {
+            inner,
+            basic_reads: Arc::new(Mutex::new(Vec::new())),
+        };
+        let api = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
+            (),
+            CfgEnv::new_with_spec(MainnetSpecId::OSAKA),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        let mut block = BlockInfo::default();
+        block.inner.header.inner.gas_limit = 15_000_000;
+        let block_env = block_env_from_block(&block);
+        let db = super::super::utils::RequestCacheDB::new(CacheDB::new(&counting));
+
+        let mut req = CallRequest::default();
+        req.inner.from = Some(caller);
+        req.inner.to = Some(alloy::primitives::TxKind::Call(target));
+
+        let tx1 = api.create_txn_env(&block, &block_env, req.clone(), &db, 1).unwrap();
+        let res1 = api.transact(&block_env, &db, tx1).unwrap();
+        assert!(res1.is_success());
+
+        let tx2 = api.create_txn_env(&block, &block_env, req, &db, 1).unwrap();
+        let res2 = api.transact(&block_env, &db, tx2).unwrap();
+        assert!(res2.is_success());
+
+        let caller_reads = counting
+            .basic_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&addr| addr == caller)
+            .count();
+        assert_eq!(caller_reads, 1, "caller must be read from underlying DB only once");
     }
 }

@@ -173,6 +173,12 @@ fn create_whitelisted<const IS_CREATE2: bool, H: Host + ?Sized>(
     ctx: InstructionContext<'_, H, EthInterpreter>,
 ) -> InstructionExecResult {
     let deployer = ctx.interpreter.input.target_address();
+    // revm 43's `Host::sload` assumes the target account is already loaded in
+    // the journal (`sload_assume_account_present`), so load the external
+    // whitelist contract first.
+    ctx.host
+        .load_account_info_skip_cold_load(OVM_DEPLOYER_WHITELIST, false, false)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
     let allowed = deployer_allowed(
         |key| {
             ctx.host

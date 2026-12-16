@@ -17,11 +17,12 @@
 //! ```
 
 use crate::arbitrum::arbos_state::ArbPricing;
-use alloy::primitives::{U256, keccak256};
+use alloy::primitives::{B256, U256, keccak256};
 use alloy_rlp::Encodable;
 use once_cell::sync::Lazy;
 use revm::context::TxEnv;
 use revm::context_interface::transaction::TransactionType;
+use std::cell::Cell;
 
 /// EIP-2028 non-zero calldata byte gas; Nitro charges this per compressed byte.
 const TX_DATA_NON_ZERO_GAS: u64 = 16;
@@ -147,10 +148,43 @@ fn fake_tx_bytes(tx: &TxEnv, mode: PosterDataMode) -> Vec<u8> {
     out
 }
 
+#[derive(Default)]
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+thread_local! {
+    /// Caches the most recent `(brotli_level, input_len, keccak256(input), compressed_len)`
+    /// on this worker thread so `estimateGas` binary-search probes (which pass
+    /// byte-identical `PosterDataMode::Estimate` fake transactions across 10-16
+    /// iterations) run `libbrotli` once instead of on every probe.
+    static LAST_BROTLI_LEN: Cell<Option<(u64, usize, B256, usize)>> = const { Cell::new(None) };
+}
+
 fn brotli_len(input: &[u8], level: u64) -> Option<usize> {
     use brotlic::encode::BrotliEncoderOptions;
     use brotlic::{CompressorWriter, Quality, WindowSize};
     use std::io::Write;
+
+    let digest = keccak256(input);
+    if let Some((cached_level, cached_in_len, cached_digest, cached_out_len)) =
+        LAST_BROTLI_LEN.with(Cell::get)
+    {
+        if cached_level == level && cached_in_len == input.len() && cached_digest == digest {
+            return Some(cached_out_len);
+        }
+    }
 
     // Nitro compresses the fake tx with Google libbrotli at the ArbOS brotli
     // level and `BROTLI_DEFAULT_WINDOW` (22), empty dictionary
@@ -163,9 +197,11 @@ fn brotli_len(input: &[u8], level: u64) -> Option<usize> {
         .window_size(WindowSize::new(22).ok()?)
         .build()
         .ok()?;
-    let mut writer = CompressorWriter::with_encoder(encoder, Vec::new());
+    let mut writer = CompressorWriter::with_encoder(encoder, CountingWriter::default());
     writer.write_all(input).ok()?;
-    Some(writer.into_inner().ok()?.len())
+    let compressed_len = writer.into_inner().ok()?.0;
+    LAST_BROTLI_LEN.with(|slot| slot.set(Some((level, input.len(), digest, compressed_len))));
+    Some(compressed_len)
 }
 
 impl ArbPricing {
@@ -574,5 +610,22 @@ mod tests {
             p.current_tx_l1_fee(&tx, U256::from(1u64)),
             U256::from(u64::MAX)
         );
+    }
+
+    #[test]
+    fn brotli_len_cache_matches_uncompressed_and_level_variations() {
+        let payload_a: Vec<u8> = (0..512).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let payload_b: Vec<u8> = (0..512).map(|i| ((i * 73 + 5) % 253) as u8).collect();
+
+        let len_a_lvl1_first = brotli_len(&payload_a, 1).unwrap();
+        let len_a_lvl1_cached = brotli_len(&payload_a, 1).unwrap();
+        assert_eq!(len_a_lvl1_first, len_a_lvl1_cached);
+
+        // Changing compression level or payload invalidates the thread-local cache cleanly.
+        let len_a_lvl6 = brotli_len(&payload_a, 6).unwrap();
+        assert!(len_a_lvl6 <= len_a_lvl1_first);
+        let len_b_lvl1 = brotli_len(&payload_b, 1).unwrap();
+        assert!(len_b_lvl1 > 0);
+        assert_eq!(brotli_len(&payload_a, 1).unwrap(), len_a_lvl1_first);
     }
 }

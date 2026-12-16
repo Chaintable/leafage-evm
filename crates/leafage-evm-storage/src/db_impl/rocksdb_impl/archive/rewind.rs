@@ -422,9 +422,6 @@ mod tests {
             .is_none());
         drop(db);
         drop(raw);
-        unsafe {
-            super::super::DATA_BASE = None;
-        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -559,9 +556,6 @@ mod tests {
         assert_eq!(raw.read_latest_block_hash().unwrap(), H256::repeat_byte(1));
         drop(db);
         drop(raw);
-        unsafe {
-            super::super::DATA_BASE = None;
-        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

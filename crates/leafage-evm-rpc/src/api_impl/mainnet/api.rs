@@ -16,7 +16,6 @@ use revm::context::result::{EVMError, HaltReason, InvalidTransaction};
 use revm::context::{result::ExecutionResult, BlockEnv, CfgEnv, TxEnv};
 use revm::inspector::NoOpInspector;
 use revm::primitives::hardfork::SpecId;
-use revm::ExecuteEvm;
 use revm::InspectCommitEvm;
 use revm::SystemCallEvm;
 use revm::{DatabaseCommit, DatabaseRef};
@@ -159,8 +158,7 @@ where
         let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
         let mut evm = create_main_evm_from_state(block_env, cfg, state, NoOpInspector {});
 
-        let res = evm.transact(tx).map(|res| res.result.into());
-        res
+        leafage_evm_chains::transact_main_read_only(&mut evm, tx)
     }
 
     /// Keeps one EVM for the whole run, so its frame stack, instruction table
@@ -182,11 +180,7 @@ where
         let cfg = cfg_for_block(&self.evm_cfg.cfg, block_env);
         let block_env = block_env_for_execution(&self.evm_cfg.cfg, block_env);
         let mut evm = create_main_evm_from_state(block_env, cfg, state, NoOpInspector {});
-        f(&mut |tx| {
-            // `transact` finalizes the journal on success and on error, so the
-            // next call starts from the unchanged state.
-            evm.transact(tx).map(|res| res.result)
-        })
+        f(&mut |tx| leafage_evm_chains::transact_main_read_only(&mut evm, tx))
     }
 
     fn apply_pre_execution_changes<StateDB>(

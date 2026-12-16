@@ -12,7 +12,7 @@ use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransa
 use revm::database::WrapDatabaseRef;
 use revm::inspector::NoOpInspector;
 use revm::primitives::hardfork::SpecId;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
+use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
@@ -100,8 +100,7 @@ where
         let evm_env = EvmEnv::new(block_cfg(&self.evm_cfg.cfg, block_env), block_env.clone());
         let wrap_database_ref = WrapDatabaseRef(state);
         let mut evm = BscEvm::new(evm_env, wrap_database_ref, NoOpInspector {}, false);
-        let res = evm.transact(tx).map(|res| res.result.into());
-        res
+        evm.transact_read_only(tx)
     }
 
     /// Keeps one EVM for the whole run, so its precompile map, instruction
@@ -119,11 +118,7 @@ where
         let cfg = block_cfg(&self.evm_cfg.cfg, block_env);
         let evm_env = EvmEnv::new(cfg, block_env.clone());
         let mut evm = BscEvm::new(evm_env, WrapDatabaseRef(state), NoOpInspector {}, false);
-        f(&mut |tx| {
-            // `transact` finalizes the journal on success and on error, so the
-            // next call starts from the unchanged state.
-            evm.transact(tx).map(|res| res.result)
-        })
+        f(&mut |tx| evm.transact_read_only(tx))
     }
 
     fn inspect_tx_commit<StateDB, R, F>(

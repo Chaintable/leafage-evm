@@ -1,5 +1,5 @@
 use super::trace::{record_subcall_trace_completion, ArcSubcallTraceSidecar};
-use crate::api_impl::core::{ApiCore, EvmExecutor, GasFeeHandler};
+use crate::api_impl::core::{ApiCore, CallExecutor, EvmExecutor, GasFeeHandler};
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::ApiImpl;
 use alloy_evm::EvmEnv;
@@ -11,7 +11,7 @@ use revm::{
     context::TxEnv,
     database::WrapDatabaseRef,
     inspector::NoOpInspector,
-    DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm,
+    DatabaseCommit, DatabaseRef, InspectCommitEvm,
 };
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
@@ -81,7 +81,32 @@ where
         let mut evm = factory
             .create(env, WrapDatabaseRef(state), NoOpInspector {})
             .map_err(|err| EVMError::Custom(err.to_string()))?;
-        evm.transact(tx).map(|result| result.result)
+        evm.transact_read_only(tx)
+    }
+
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let factory = match self.arc_factory() {
+            Ok(factory) => factory,
+            Err(err) => return f(&mut |_tx| Err(EVMError::Custom(err.clone()))),
+        };
+        let env = self.rpc_env(block_env);
+        let mut evm = match factory.create(env, WrapDatabaseRef(state), NoOpInspector {}) {
+            Ok(evm) => evm,
+            Err(err) => {
+                let msg = err.to_string();
+                return f(&mut |_tx| Err(EVMError::Custom(msg.clone())));
+            }
+        };
+        f(&mut |tx| evm.transact_read_only(tx))
     }
 
     fn transact_for_estimation<StateDB>(
@@ -107,7 +132,7 @@ where
             .create(env, WrapDatabaseRef(state), NoOpInspector {})
             .map_err(|err| EVMError::Custom(err.to_string()))?;
         // Discard all state, including refunds: no probe may fund the next one.
-        evm.transact(tx).map(|result| result.result)
+        evm.transact_read_only(tx)
     }
 
     fn inspect_tx_commit<StateDB, R, F>(

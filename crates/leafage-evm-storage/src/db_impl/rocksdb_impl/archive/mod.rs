@@ -91,8 +91,6 @@ static ITERATOR_TRACKER: LazyLock<Arc<IteratorTracker>> = LazyLock::new(|| {
     tracker
 });
 
-static mut DATA_BASE: Option<DataBaseInner> = None;
-
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum StorageTypeColumn {
@@ -310,20 +308,28 @@ impl Display for StorageTypeColumn {
 }
 
 #[derive(Debug)]
-struct DataBaseInner {
+pub(super) struct DataBaseInner {
     _cols: Vec<(StorageTypeColumn, NonNull<ColumnFamily>)>,
     db: DB,
 }
 
 /// The archive's RocksDB. A schema v4 archive has none: every path that
 /// reaches for it there is a bug, and panics.
-#[derive(Clone, Copy, Debug)]
-struct Rocks(Option<&'static DB>);
+#[derive(Clone, Debug)]
+struct Rocks(Option<Arc<DataBaseInner>>);
 
 impl Rocks {
-    /// The database, for what outlives the borrow of its holder.
-    fn get(self) -> &'static DB {
-        self.0.expect("a schema v4 archive has no RocksDB")
+    /// Borrow the underlying RocksDB instance.
+    fn get(&self) -> &DB {
+        &self.0.as_ref().expect("a schema v4 archive has no RocksDB").db
+    }
+
+    /// Clone the `Arc<DataBaseInner>` keepalive for iterators that outlive `&self`.
+    fn arc(&self) -> Arc<DataBaseInner> {
+        self.0
+            .as_ref()
+            .expect("a schema v4 archive has no RocksDB")
+            .clone()
     }
 }
 
@@ -331,7 +337,7 @@ impl std::ops::Deref for Rocks {
     type Target = DB;
 
     fn deref(&self) -> &DB {
-        self.0.expect("a schema v4 archive has no RocksDB")
+        self.get()
     }
 }
 
@@ -451,9 +457,6 @@ impl Drop for DataBaseRef {
         // Flush every named CF. See `DataBaseRef::flush` for why `db.flush()`
         // alone is insufficient.
         self.flush().unwrap();
-        unsafe {
-            DATA_BASE = None;
-        }
     }
 }
 
@@ -1355,10 +1358,9 @@ impl DataBaseRef {
                 (col, NonNull::new(cf as *const _ as *mut _).unwrap())
             })
             .collect();
-        unsafe { DATA_BASE = Some(DataBaseInner { _cols: cols, db }) }
-        let db: &'static DB = unsafe { &(*(&raw const DATA_BASE)).as_ref().unwrap().db };
+        let inner = Arc::new(DataBaseInner { _cols: cols, db });
         let db_ref = Self {
-            db: Rocks(Some(db)),
+            db: Rocks(Some(inner)),
             code_cache: build_code_cache(),
             block_info_cache: build_block_info_cache(),
             block_index,
@@ -1455,7 +1457,7 @@ impl DataBaseRef {
     /// inverted reader (forward `seek` to the real head) never uses them, and
     /// keeping them would shadow the real newest version.
     ///
-    /// Uses raw `rocksdb::DB` handles rather than the `DATA_BASE` singleton, so
+    /// Uses raw `rocksdb::DB` handles directly, so
     /// source and destination can be open at once; the source is opened
     /// read-only and is never modified. The destination is created fresh with
     /// the standard archive CF options, so it is option-compatible with a
@@ -2292,24 +2294,62 @@ fn skip_version_tails() -> bool {
 
 /// The two latest-state scans, in the variant that reads every version
 /// ([`skip_version_tails`] explains when each is used).
+/// Owns a RocksDB column-family iterator together with an `Arc<DataBaseInner>`
+/// keepalive. Field declaration order ensures `iter` drops before `_db`.
+struct OwnedCfIter {
+    iter: rocksdb::DBIteratorWithThreadMode<'static, DB>,
+    _db: Arc<DataBaseInner>,
+}
+
+impl OwnedCfIter {
+    fn new(
+        db: Arc<DataBaseInner>,
+        column: StorageTypeColumn,
+        read_options: ReadOptions,
+        mode: IteratorMode<'_>,
+    ) -> Self {
+        let cf = db.db.cf_handle(column.to_str()).unwrap();
+        let iter = db.db.iterator_cf_opt(cf, read_options, mode);
+        // SAFETY: `db.db` lives on the heap inside `Arc<DataBaseInner>` and is
+        // never moved or dropped before `iter` because `iter` precedes `_db` in
+        // `OwnedCfIter`'s field declaration order.
+        let iter = unsafe {
+            std::mem::transmute::<
+                rocksdb::DBIteratorWithThreadMode<'_, DB>,
+                rocksdb::DBIteratorWithThreadMode<'static, DB>,
+            >(iter)
+        };
+        Self { iter, _db: db }
+    }
+
+    fn set_mode(&mut self, mode: IteratorMode<'_>) {
+        self.iter.set_mode(mode);
+    }
+}
+
+impl Iterator for OwnedCfIter {
+    type Item = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next()
+    }
+}
+
 impl DataBaseRef {
     /// account address -> raw account
     /// Returns the latest state for each address (the record with highest block_num)
     fn account_iter_walking(&self) -> impl Iterator<Item = Result<(H256, NewAccount), Error>> {
-        let rocks = self.db.get();
         // Records for the same address are consecutive. The newest version is
         // the FIRST record of the prefix under inverted (newest-first) encoding,
         // and the LAST record under legacy ascending encoding.
         let inverted = inverted_block_encoding();
-        let mut iter = rocks
-            .iterator_cf_opt(
-                rocks
-                    .cf_handle(StorageTypeColumn::AddressToAccount.to_str())
-                    .unwrap(),
-                latest_state_scan_read_options(true),
-                IteratorMode::Start,
-            )
-            .peekable();
+        let mut iter = OwnedCfIter::new(
+            self.db.arc(),
+            StorageTypeColumn::AddressToAccount,
+            latest_state_scan_read_options(true),
+            IteratorMode::Start,
+        )
+        .peekable();
 
         // Address prefix whose newest version has already been handled (inverted).
         let mut consumed_prefix: Option<[u8; 32]> = None;
@@ -2416,10 +2456,9 @@ impl DataBaseRef {
         &self,
         column: StorageTypeColumn,
     ) -> impl Iterator<Item = Result<([u8; PREFIX_LEN], Box<[u8]>), Error>> {
-        // `db` is `&'static`, so the returned iterator borrows nothing of `self`.
-        let db = self.db.get();
-        let mut iter = db.iterator_cf_opt(
-            db.cf_handle(column.to_str()).unwrap(),
+        let mut iter = OwnedCfIter::new(
+            self.db.arc(),
+            column,
             latest_state_scan_read_options(false),
             IteratorMode::Start,
         );
@@ -2515,20 +2554,17 @@ impl DataBaseRef {
     /// account address | storage index -> storage value
     /// Returns the latest state for each (address, index) pair (the record with highest block_num)
     fn storage_iter_walking(&self) -> impl Iterator<Item = Result<(H256, H256, U256), Error>> {
-        let rocks = self.db.get();
         // Records for the same (address, index) are consecutive. The newest is
         // the FIRST record of the prefix under inverted encoding, the LAST under
         // legacy ascending encoding.
         let inverted = inverted_block_encoding();
-        let mut iter = rocks
-            .iterator_cf_opt(
-                rocks
-                    .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
-                    .unwrap(),
-                latest_state_scan_read_options(true),
-                IteratorMode::Start,
-            )
-            .peekable();
+        let mut iter = OwnedCfIter::new(
+            self.db.arc(),
+            StorageTypeColumn::AddressToStorage,
+            latest_state_scan_read_options(true),
+            IteratorMode::Start,
+        )
+        .peekable();
 
         // (address || index) prefix whose newest has been handled (inverted).
         let mut consumed_prefix: Option<[u8; 64]> = None;
@@ -3010,7 +3046,8 @@ fn new_state_iterators(
     let storage_iterator = rocks
         .raw_iterator_cf_opt(address_to_storage_cf, rocksdb_read_options());
     (
-        SharedIterators::new(account_iterator, storage_iterator),
+        // SAFETY: Both raw iterators were created from `db.db` (`rocks`).
+        unsafe { SharedIterators::new(account_iterator, storage_iterator, db.db.arc()) },
         cache_view,
     )
 }
@@ -4152,9 +4189,8 @@ fn put_storage_version(
     }
 }
 
-/// Serializes tests that call [`DataBaseRef::open`]. The archive backend keeps
-/// the open DB in a process-global `static mut DATA_BASE` and hands out a
-/// pointer into it, so two concurrent opens invalidate each other's reference.
+/// Serializes tests that call [`DataBaseRef::open`], since archive tests share
+/// process-global block-height key encoding flags (`set_inverted_block_encoding`).
 /// Every test that opens an archive DB must hold this lock for its duration.
 #[cfg(test)]
 pub(crate) static ARCHIVE_DB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -5527,5 +5563,41 @@ mod scan_completeness_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         crate::db_impl::archive_encoding::set_inverted_block_encoding(false);
+    }
+
+    #[test]
+    fn multiple_archive_dbs_coexist_without_clobbering() {
+        let _lock = ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::db_impl::archive_encoding::set_inverted_block_encoding(false);
+        let dir_a = std::env::temp_dir()
+            .join(format!("leafage-archive-coexist-a-{}", std::process::id()));
+        let dir_b = std::env::temp_dir()
+            .join(format!("leafage-archive-coexist-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        {
+            let db_a = Arc::new(DataBaseRef::open(&dir_a, 16, false, false));
+            let db_b = Arc::new(DataBaseRef::open(&dir_b, 16, false, false));
+            let slot = H256::repeat_byte(0x07);
+
+            let mut batch_a = db_a.prepare_write_batch().unwrap();
+            db_a.write_storage(&mut batch_a, addr(1), slot, 1, U256::from(111u64))
+                .unwrap();
+            db_a.commit(batch_a).unwrap();
+
+            let mut batch_b = db_b.prepare_write_batch().unwrap();
+            db_b.write_storage(&mut batch_b, addr(1), slot, 1, U256::from(222u64))
+                .unwrap();
+            db_b.commit(batch_b).unwrap();
+
+            let items_a: Vec<_> = db_a.storage_iter_walking().map(Result::unwrap).collect();
+            let items_b: Vec<_> = db_b.storage_iter_walking().map(Result::unwrap).collect();
+            assert_eq!(items_a, vec![(addr(1), slot, U256::from(111u64))]);
+            assert_eq!(items_b, vec![(addr(1), slot, U256::from(222u64))]);
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

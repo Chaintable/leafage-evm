@@ -6,7 +6,7 @@ use leafage_evm_types::BlockEnv;
 use revm::{
     context::{
         result::{EVMError, ExecutionResult, ResultAndState},
-        ContextSetters, ContextTr, TxEnv,
+        ContextSetters, ContextTr, LocalContextTr, TxEnv,
     },
     handler::Handler,
     inspector::{InspectCommitEvm, InspectEvm, Inspector, InspectorHandler},
@@ -49,6 +49,17 @@ impl<DB: Database, I> ExecuteEvm for ArcEvm<DB, I> {
         );
         self.subcall_continuations.clear();
         result.map(|result| ResultAndState::new(result, self.finalize()))
+    }
+}
+
+impl<DB: Database, I> ArcEvm<DB, I> {
+    pub fn transact_read_only(&mut self, tx: TxEnv) -> Result<ExecutionResult, EVMError<DB::Error>> {
+        let res = self.transact_one(tx);
+        let _ = self.finalize();
+        self.inner.ctx.local.clear();
+        self.inner.frame_stack.clear();
+        self.inner.ctx.error = Ok(());
+        res
     }
 }
 
