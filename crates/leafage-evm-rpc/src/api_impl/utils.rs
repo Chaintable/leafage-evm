@@ -22,9 +22,8 @@ use tokio_util::sync::CancellationToken;
 /// The pseudo token address debank clients use to query the chain's
 /// native token through ERC20-shaped calls. Parsed once instead of per
 /// request on the multicall hot path.
-pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> = LazyLock::new(|| {
-    Address::from_str("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap()
-});
+pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> =
+    LazyLock::new(|| Address::from_str("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap());
 
 /// Adapter exposing revm's caching `Database` methods (`&mut self`)
 /// through `DatabaseRef`, so repeated reads inside one RPC request —
@@ -33,11 +32,61 @@ pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> = LazyLock::new(|| {
 /// re-walking the layered state (keccak + diff layers + shared cache)
 /// every time. Single-threaded by design: it lives inside one blocking
 /// task, which the `RefCell` makes explicit.
-pub(crate) struct RequestCacheDB<DB: DatabaseRef>(RefCell<CacheDB<DB>>);
+pub(crate) struct RequestCacheDB<DB: DatabaseRef> {
+    inner: RefCell<CacheDB<DB>>,
+    has_state_overrides: bool,
+    observing: std::cell::Cell<bool>,
+    observer: RefCell<Option<(Address, Vec<U256>)>>,
+}
 
 impl<DB: DatabaseRef> RequestCacheDB<DB> {
     pub(crate) fn new(db: CacheDB<DB>) -> Self {
-        Self(RefCell::new(db))
+        Self::new_with_overrides(db, false)
+    }
+
+    pub(crate) fn new_with_overrides(db: CacheDB<DB>, has_state_overrides: bool) -> Self {
+        Self {
+            inner: RefCell::new(db),
+            has_state_overrides,
+            observing: std::cell::Cell::new(false),
+            observer: RefCell::new(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_state_overrides(&self) -> bool {
+        self.has_state_overrides
+    }
+
+    /// Borrow the underlying database bypassing any request-scoped cache or
+    /// state overrides.
+    #[inline]
+    pub(crate) fn with_raw_db<R>(&self, f: impl FnOnce(&DB) -> R) -> R {
+        f(&self.inner.borrow().db)
+    }
+
+    /// Borrow the request-scoped [`CacheDB`] mutably (used to populate
+    /// mid-batch prefetched slots between sequential multicall executions).
+    #[inline]
+    pub(crate) fn with_cache_db_mut<R>(&self, f: impl FnOnce(&mut CacheDB<DB>) -> R) -> R {
+        f(&mut self.inner.borrow_mut())
+    }
+
+    /// Record up to 16 distinct storage slot reads on `target` during the next
+    /// call for one-time mapping/hot-slot pattern learning.
+    #[inline]
+    pub(crate) fn begin_slot_observation(&self, target: Address) {
+        *self.observer.borrow_mut() = Some((target, Vec::with_capacity(8)));
+        self.observing.set(true);
+    }
+
+    #[inline]
+    pub(crate) fn finish_slot_observation(&self) -> Vec<U256> {
+        self.observing.set(false);
+        self.observer
+            .borrow_mut()
+            .take()
+            .map_or_else(Vec::new, |(_, slots)| slots)
     }
 }
 
@@ -51,22 +100,28 @@ impl<DB: DatabaseRef> DatabaseRef for RequestCacheDB<DB> {
     type Error = DB::Error;
 
     fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        self.0.borrow_mut().basic(address)
+        self.inner.borrow_mut().basic(address)
     }
 
     fn code_by_hash_ref(&self, code_hash: H256) -> Result<Bytecode, Self::Error> {
-        self.0.borrow_mut().code_by_hash(code_hash)
+        self.inner.borrow_mut().code_by_hash(code_hash)
     }
 
     fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        self.0.borrow_mut().storage(address, index)
+        if self.observing.get() {
+            if let Some((watched, ref mut slots)) = *self.observer.borrow_mut() {
+                if address == watched && slots.len() < 16 && !slots.contains(&index) {
+                    slots.push(index);
+                }
+            }
+        }
+        self.inner.borrow_mut().storage(address, index)
     }
 
     fn block_hash_ref(&self, number: u64) -> Result<H256, Self::Error> {
-        self.0.borrow_mut().block_hash(number)
+        self.inner.borrow_mut().block_hash(number)
     }
 }
-
 
 /// Applies the given block overrides to the [`CacheDB`] and [`BlockEnv`].
 ///
@@ -467,13 +522,19 @@ mod tests {
 
         // Values pass through unchanged...
         assert_eq!(db.basic_ref(addr).unwrap().unwrap().nonce, 7);
-        assert_eq!(db.storage_ref(addr, U256::from(5u64)).unwrap(), U256::from(42u64));
+        assert_eq!(
+            db.storage_ref(addr, U256::from(5u64)).unwrap(),
+            U256::from(42u64)
+        );
         let after_first = counting.reads.load(atomic::Ordering::SeqCst);
 
         // ...and repeats are served from the request-local cache.
         for _ in 0..10 {
             assert_eq!(db.basic_ref(addr).unwrap().unwrap().nonce, 7);
-            assert_eq!(db.storage_ref(addr, U256::from(5u64)).unwrap(), U256::from(42u64));
+            assert_eq!(
+                db.storage_ref(addr, U256::from(5u64)).unwrap(),
+                U256::from(42u64)
+            );
         }
         assert_eq!(counting.reads.load(atomic::Ordering::SeqCst), after_first);
     }
@@ -512,14 +573,16 @@ mod tests {
             }),
         )
         .await;
-        assert!(res.is_err(), "task must still be running when the timeout fires");
+        assert!(
+            res.is_err(),
+            "task must still be running when the timeout fires"
+        );
 
-        let cancelled = tokio::task::spawn_blocking(move || {
-            done_rx.recv_timeout(Duration::from_secs(5))
-        })
-        .await
-        .unwrap()
-        .expect("blocking task did not finish");
+        let cancelled =
+            tokio::task::spawn_blocking(move || done_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .expect("blocking task did not finish");
         assert!(cancelled, "blocking task must observe cancellation");
         assert!(iterations.load(atomic::Ordering::SeqCst) < MAX_ITERATIONS);
     }

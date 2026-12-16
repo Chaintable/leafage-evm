@@ -168,104 +168,98 @@ impl Display for StorageTypeColumn {
     }
 }
 
-#[derive(Debug)]
 pub struct DataBase {
+    cfs: [NonNull<ColumnFamily>; 6],
+    read_options: ReadOptions,
     db: DB,
-    _cols: Vec<(StorageTypeColumn, NonNull<ColumnFamily>)>,
+}
+
+impl std::fmt::Debug for DataBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataBase")
+            .field("db", &self.db)
+            .finish_non_exhaustive()
+    }
 }
 
 unsafe impl Send for DataBase {}
 unsafe impl Sync for DataBase {}
 
+impl DataBase {
+    #[inline]
+    fn cf(&self, col: StorageTypeColumn) -> &ColumnFamily {
+        // SAFETY: Every column family in `StorageTypeColumn` (1..=6) is opened
+        // alongside `self.db` and remains valid for the lifetime of `self.db`.
+        unsafe { self.cfs[col as usize - 1].as_ref() }
+    }
+}
+
 impl StateDBRead for DataBase {
     fn read_block_hash(&self, block_num: u64) -> Result<H256, Error> {
         let start = std::time::Instant::now();
-        let block_num_to_block_hash_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::BlockNumToBlockHash.to_str())
-            .unwrap();
-        let block_num_bytes: [u8; 32] = U256::from(block_num).to_be_bytes();
+        let block_num_to_block_hash_cf = self.cf(StorageTypeColumn::BlockNumToBlockHash);
+        let block_num_bytes = state_block_num_key(block_num);
         let block_hash_bytes = self.db.get_pinned_cf_opt(
             block_num_to_block_hash_cf,
             block_num_bytes,
-            &rocksdb_read_options(),
+            &self.read_options,
         )?;
         STORAGE_METRICS
             .read_block_hash_latency
             .record(start.elapsed().as_secs_f64());
-        if block_hash_bytes.is_none() {
+        let Some(block_hash_bytes) = block_hash_bytes else {
             return Ok(H256::ZERO);
-        }
-        let block_hash_bytes = block_hash_bytes.unwrap();
-        let block_hash = H256::from_slice(block_hash_bytes.as_ref());
-        Ok(block_hash)
+        };
+        Ok(H256::from_slice(block_hash_bytes.as_ref()))
     }
 
     fn read_block_info(&self, block_hash: H256) -> Result<Option<BlockInfo>, Error> {
         let start = std::time::Instant::now();
-        let block_hash_to_block_info_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::BlockHashToBlockInfo.to_str())
-            .unwrap();
+        let block_hash_to_block_info_cf = self.cf(StorageTypeColumn::BlockHashToBlockInfo);
         let block_hash_bytes: [u8; 32] = block_hash.into();
         let block_info_bytes = self.db.get_pinned_cf_opt(
             block_hash_to_block_info_cf,
             block_hash_bytes,
-            &rocksdb_read_options(),
+            &self.read_options,
         )?;
         STORAGE_METRICS
             .read_block_latency
             .record(start.elapsed().as_secs_f64());
-        if block_info_bytes.is_none() {
+        let Some(block_info_bytes) = block_info_bytes else {
             return Ok(None);
-        }
-        let block_info_bytes = block_info_bytes.unwrap();
-        let block_info_slice = block_info_bytes.as_ref();
-        let block_info = from_slice::<BlockInfo>(block_info_slice)?;
+        };
+        let block_info = from_slice::<BlockInfo>(block_info_bytes.as_ref())?;
         Ok(Some(block_info))
     }
 
     fn read_latest_block_hash(&self) -> Result<H256, Error> {
         let start = std::time::Instant::now();
-        let latest_block_hash_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::LatestBlockHash.to_str())
-            .unwrap();
-        let block_hash_bytes = self.db.get_cf_opt(
-            latest_block_hash_cf,
-            [1u8].to_vec(),
-            &rocksdb_read_options(),
-        )?;
+        let latest_block_hash_cf = self.cf(StorageTypeColumn::LatestBlockHash);
+        let block_hash_bytes =
+            self.db
+                .get_pinned_cf_opt(latest_block_hash_cf, [1u8], &self.read_options)?;
         STORAGE_METRICS
             .read_latest_block_hash_latency
             .record(start.elapsed().as_secs_f64());
-        if block_hash_bytes.is_none() {
+        let Some(block_hash_bytes) = block_hash_bytes else {
             return Ok(H256::ZERO);
-        }
-        let block_hash_bytes = block_hash_bytes.unwrap();
-        let block_hash = H256::from_slice(block_hash_bytes.as_slice());
-        Ok(block_hash)
+        };
+        Ok(H256::from_slice(block_hash_bytes.as_ref()))
     }
 
     fn read_account(&self, address: H256) -> Result<Option<NewAccount>, Error> {
         let start = std::time::Instant::now();
-        let address_to_account_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::AddressToAccount.to_str())
-            .unwrap();
+        let address_to_account_cf = self.cf(StorageTypeColumn::AddressToAccount);
         let address_bytes: [u8; 32] = address.into();
-        let raw_account_bytes = self.db.get_pinned_cf_opt(
-            address_to_account_cf,
-            address_bytes,
-            &rocksdb_read_options(),
-        )?;
+        let raw_account_bytes =
+            self.db
+                .get_pinned_cf_opt(address_to_account_cf, address_bytes, &self.read_options)?;
         STORAGE_METRICS
             .read_account_latency
             .record(start.elapsed().as_secs_f64());
-        if raw_account_bytes.is_none() {
+        let Some(raw_account_bytes) = raw_account_bytes else {
             return Ok(None);
-        }
-        let raw_account_bytes = raw_account_bytes.unwrap();
+        };
         Ok(Some(decode_slim_account(
             address,
             raw_account_bytes.as_ref(),
@@ -274,45 +268,31 @@ impl StateDBRead for DataBase {
 
     fn read_storage(&self, address: H256, key: H256) -> Result<U256, Error> {
         let start = std::time::Instant::now();
-        let address_to_storage_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
-            .unwrap();
-        let address_bytes: [u8; 32] = address.into();
-        let key_bytes: [u8; 32] = key.into();
-        let value_bytes = self.db.get_pinned_cf_opt(
-            address_to_storage_cf,
-            [address_bytes.as_ref(), &key_bytes].concat(),
-            &rocksdb_read_options(),
-        )?;
+        let address_to_storage_cf = self.cf(StorageTypeColumn::AddressToStorage);
+        let storage_key = state_storage_key(address, key);
+        let value_bytes =
+            self.db
+                .get_pinned_cf_opt(address_to_storage_cf, storage_key, &self.read_options)?;
         STORAGE_METRICS
             .read_storage_latency
             .record(start.elapsed().as_secs_f64());
-        if value_bytes.is_none() {
+        let Some(value_bytes) = value_bytes else {
             return Ok(U256::ZERO);
-        }
-        let value_bytes = value_bytes.unwrap();
-        let value = U256::from_be_slice(value_bytes.as_ref());
-        Ok(value)
+        };
+        Ok(U256::from_be_slice(value_bytes.as_ref()))
     }
 
     fn read_code(&self, code_hash: H256) -> Result<Option<Bytes>, Error> {
         let start = std::time::Instant::now();
-        let address_to_code_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::HashToCode.to_str())
-            .unwrap();
+        let address_to_code_cf = self.cf(StorageTypeColumn::HashToCode);
         let code_hash_bytes: [u8; 32] = code_hash.into();
         let code =
             self.db
-                .get_cf_opt(address_to_code_cf, code_hash_bytes, &rocksdb_read_options())?;
+                .get_pinned_cf_opt(address_to_code_cf, code_hash_bytes, &self.read_options)?;
         STORAGE_METRICS
             .read_code_latency
             .record(start.elapsed().as_secs_f64());
-        if code.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(Bytes::from(code.unwrap())))
+        Ok(code.map(|pinned| Bytes::copy_from_slice(pinned.as_ref())))
     }
 
     // Batched point reads over one CF, backed by RocksDB MultiGet: one
@@ -327,16 +307,13 @@ impl StateDBRead for DataBase {
             return Ok(Vec::new());
         }
         let start = std::time::Instant::now();
-        let address_to_account_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::AddressToAccount.to_str())
-            .unwrap();
+        let address_to_account_cf = self.cf(StorageTypeColumn::AddressToAccount);
         let keys: Vec<[u8; 32]> = addresses.iter().map(|address| (*address).into()).collect();
         let raw = self.db.batched_multi_get_cf_opt(
             address_to_account_cf,
             keys.iter(),
             false,
-            &rocksdb_read_options(),
+            &self.read_options,
         );
         let mut out = Vec::with_capacity(addresses.len());
         for (address, value) in addresses.iter().zip(raw) {
@@ -353,20 +330,17 @@ impl StateDBRead for DataBase {
             return Ok(Vec::new());
         }
         let start = std::time::Instant::now();
-        let hash_to_code_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::HashToCode.to_str())
-            .unwrap();
+        let hash_to_code_cf = self.cf(StorageTypeColumn::HashToCode);
         let keys: Vec<[u8; 32]> = code_hashes.iter().map(|hash| (*hash).into()).collect();
         let raw = self.db.batched_multi_get_cf_opt(
             hash_to_code_cf,
             keys.iter(),
             false,
-            &rocksdb_read_options(),
+            &self.read_options,
         );
         let mut out = Vec::with_capacity(code_hashes.len());
         for value in raw {
-            out.push(value?.map(|bytes| Bytes::from(bytes.as_ref().to_vec())));
+            out.push(value?.map(|bytes| Bytes::copy_from_slice(bytes.as_ref())));
         }
         STORAGE_METRICS
             .read_code_many_latency
@@ -379,24 +353,16 @@ impl StateDBRead for DataBase {
             return Ok(Vec::new());
         }
         let start = std::time::Instant::now();
-        let address_to_storage_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
-            .unwrap();
+        let address_to_storage_cf = self.cf(StorageTypeColumn::AddressToStorage);
         let raw_keys: Vec<[u8; 64]> = keys
             .iter()
-            .map(|(address, key)| {
-                let mut raw = [0u8; 64];
-                raw[..32].copy_from_slice(address.as_slice());
-                raw[32..].copy_from_slice(key.as_slice());
-                raw
-            })
+            .map(|(address, key)| state_storage_key(*address, *key))
             .collect();
         let raw = self.db.batched_multi_get_cf_opt(
             address_to_storage_cf,
             raw_keys.iter(),
             false,
-            &rocksdb_read_options(),
+            &self.read_options,
         );
         let mut out = Vec::with_capacity(keys.len());
         for value in raw {
@@ -427,10 +393,7 @@ impl StateDBWrite for DataBase {
         block_num: u64,
         block_hash: H256,
     ) -> Result<(), Error> {
-        let block_num_to_block_hash_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::BlockNumToBlockHash.to_str())
-            .unwrap();
+        let block_num_to_block_hash_cf = self.cf(StorageTypeColumn::BlockNumToBlockHash);
         let block_hash_bytes: [u8; 32] = block_hash.into();
         batch.put_cf(
             block_num_to_block_hash_cf,
@@ -445,10 +408,7 @@ impl StateDBWrite for DataBase {
         batch: &mut Self::DBWriteBatch,
         block_info: BlockInfo,
     ) -> Result<(), Error> {
-        let block_hash_to_block_info_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::BlockHashToBlockInfo.to_str())
-            .unwrap();
+        let block_hash_to_block_info_cf = self.cf(StorageTypeColumn::BlockHashToBlockInfo);
         batch.delete_cf(
             block_hash_to_block_info_cf,
             block_info.header.parent_hash.as_slice(),
@@ -470,10 +430,7 @@ impl StateDBWrite for DataBase {
         _block_num: u64,
         raw_account: Option<NewAccount>,
     ) -> Result<(), Error> {
-        let address_to_account_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::AddressToAccount.to_str())
-            .unwrap();
+        let address_to_account_cf = self.cf(StorageTypeColumn::AddressToAccount);
         let address_bytes = address.as_slice();
         if let Some(raw_account) = raw_account {
             batch.put_cf(
@@ -495,22 +452,13 @@ impl StateDBWrite for DataBase {
         _block_num: u64,
         value: U256,
     ) -> Result<(), Error> {
-        let address_to_storage_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
-            .unwrap();
-        let address_bytes = address.as_slice();
-        let key_bytes: [u8; 32] = key.into();
+        let address_to_storage_cf = self.cf(StorageTypeColumn::AddressToStorage);
+        let storage_key = state_storage_key(address, key);
         if value == U256::ZERO {
-            batch.delete_cf(address_to_storage_cf, [address_bytes, &key_bytes].concat());
-            return Ok(());
+            batch.delete_cf(address_to_storage_cf, storage_key);
         } else {
             let value_bytes: [u8; 32] = value.to_be_bytes();
-            batch.put_cf(
-                address_to_storage_cf,
-                [address_bytes, &key_bytes].concat(),
-                value_bytes,
-            );
+            batch.put_cf(address_to_storage_cf, storage_key, value_bytes);
         }
         Ok(())
     }
@@ -521,10 +469,7 @@ impl StateDBWrite for DataBase {
         code_hash: H256,
         code: Bytes,
     ) -> Result<(), Error> {
-        let address_to_code_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::HashToCode.to_str())
-            .unwrap();
+        let address_to_code_cf = self.cf(StorageTypeColumn::HashToCode);
         let code_hash_bytes = code_hash.as_slice();
         batch.put_cf(address_to_code_cf, code_hash_bytes, code);
         Ok(())
@@ -535,11 +480,8 @@ impl StateDBWrite for DataBase {
         batch: &mut Self::DBWriteBatch,
         block_hash: H256,
     ) -> Result<(), Error> {
-        let latest_block_hash_cf = self
-            .db
-            .cf_handle(StorageTypeColumn::LatestBlockHash.to_str())
-            .unwrap();
-        batch.put_cf(latest_block_hash_cf, [1u8].to_vec(), block_hash.as_slice());
+        let latest_block_hash_cf = self.cf(StorageTypeColumn::LatestBlockHash);
+        batch.put_cf(latest_block_hash_cf, [1u8], block_hash.as_slice());
         Ok(())
     }
 
@@ -661,57 +603,22 @@ impl DataBase {
         ];
         let db_opt = rocksdb_options();
         let db = DB::open_cf_descriptors(&db_opt, path, cfs).unwrap();
-        let cols = vec![
-            (
-                StorageTypeColumn::LatestBlockHash,
-                NonNull::new(
-                    db.cf_handle(StorageTypeColumn::LatestBlockHash.to_str())
-                        .unwrap() as *const _ as *mut _,
-                )
-                .unwrap(),
-            ),
-            (
-                StorageTypeColumn::BlockHashToBlockInfo,
-                NonNull::new(
-                    db.cf_handle(StorageTypeColumn::BlockHashToBlockInfo.to_str())
-                        .unwrap() as *const _ as *mut _,
-                )
-                .unwrap(),
-            ),
-            (
-                StorageTypeColumn::BlockNumToBlockHash,
-                NonNull::new(
-                    db.cf_handle(StorageTypeColumn::BlockNumToBlockHash.to_str())
-                        .unwrap() as *const _ as *mut _,
-                )
-                .unwrap(),
-            ),
-            (
-                StorageTypeColumn::AddressToAccount,
-                NonNull::new(
-                    db.cf_handle(StorageTypeColumn::AddressToAccount.to_str())
-                        .unwrap() as *const _ as *mut _,
-                )
-                .unwrap(),
-            ),
-            (
-                StorageTypeColumn::AddressToStorage,
-                NonNull::new(
-                    db.cf_handle(StorageTypeColumn::AddressToStorage.to_str())
-                        .unwrap() as *const _ as *mut _,
-                )
-                .unwrap(),
-            ),
-            (
-                StorageTypeColumn::HashToCode,
-                NonNull::new(
-                    db.cf_handle(StorageTypeColumn::HashToCode.to_str())
-                        .unwrap() as *const _ as *mut _,
-                )
-                .unwrap(),
-            ),
+        let cf_ptr = |col: StorageTypeColumn| {
+            NonNull::new(db.cf_handle(col.to_str()).unwrap() as *const _ as *mut _).unwrap()
+        };
+        let cfs = [
+            cf_ptr(StorageTypeColumn::LatestBlockHash),
+            cf_ptr(StorageTypeColumn::BlockHashToBlockInfo),
+            cf_ptr(StorageTypeColumn::BlockNumToBlockHash),
+            cf_ptr(StorageTypeColumn::AddressToAccount),
+            cf_ptr(StorageTypeColumn::AddressToStorage),
+            cf_ptr(StorageTypeColumn::HashToCode),
         ];
-        Self { db, _cols: cols }
+        Self {
+            cfs,
+            read_options: rocksdb_read_options(),
+            db,
+        }
     }
 }
 
