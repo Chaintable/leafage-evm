@@ -360,6 +360,8 @@ pub struct DataBaseRef {
     /// Schema v3: account/storage versions keyed by a user-defined timestamp
     /// (see [`udt`]), read with timestamped point lookups.
     udt: bool,
+    /// Opt-in for Apertum's extended-header fallback during block-info reads.
+    apertum_header_compatibility: bool,
     /// Schema v4: everything is in the files of this store (see [`v4`]),
     /// and there is no RocksDB.
     v4: Option<v4::Store>,
@@ -1073,10 +1075,17 @@ fn reencode_versioned_cf(
     ))
 }
 
-/// Decode a stored block info: the RLP header, then the JSON `OtherFields`
-/// if any.
-fn decode_block_info(hash: H256, mut buf: &[u8]) -> Result<BlockInfo, Error> {
-    let header = decode_archive_header(&mut buf)?;
+/// Decode a stored block info: the RLP header, then the JSON `OtherFields`.
+fn decode_block_info(
+    hash: H256,
+    mut buf: &[u8],
+    apertum_header_compatibility: bool,
+) -> Result<BlockInfo, Error> {
+    let header = if apertum_header_compatibility {
+        decode_apertum_archive_header(&mut buf)?
+    } else {
+        decode_archive_header(&mut buf)?
+    };
     let other = if buf.is_empty() {
         Default::default()
     } else {
@@ -1096,6 +1105,17 @@ fn decode_block_info(hash: H256, mut buf: &[u8]) -> Result<BlockInfo, Error> {
 }
 
 pub(crate) fn decode_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error> {
+    decode_archive_header_inner(buf, false)
+}
+
+fn decode_apertum_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error> {
+    decode_archive_header_inner(buf, true)
+}
+
+fn decode_archive_header_inner(
+    buf: &mut &[u8],
+    apertum_header_compatibility: bool,
+) -> Result<RawHeader, Error> {
     let original = *buf;
     Ok(match RawHeader::decode(buf) {
         Ok(header) => header,
@@ -1105,23 +1125,75 @@ pub(crate) fn decode_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error>
             if !rlp_head.list {
                 Err(alloy_rlp::Error::NonCanonicalSingleByte)?;
             }
-            RawHeader {
-                parent_hash: Decodable::decode(buf)?,
-                ommers_hash: Decodable::decode(buf)?,
-                beneficiary: Decodable::decode(buf)?,
-                state_root: Decodable::decode(buf)?,
-                transactions_root: Decodable::decode(buf)?,
-                receipts_root: Decodable::decode(buf)?,
-                logs_bloom: Decodable::decode(buf)?,
-                difficulty: Decodable::decode(buf)?,
-                number: u64::decode(buf)?,
-                gas_limit: u64::decode(buf)?,
-                gas_used: u64::decode(buf)?,
-                timestamp: Decodable::decode(buf)?,
-                extra_data: Decodable::decode(buf)?,
-                mix_hash: Decodable::decode(buf)?,
-                nonce: B64::decode(buf)?,
-                ..Default::default()
+            if !apertum_header_compatibility {
+                // Keep the established fallback behavior for every other chain.
+                RawHeader {
+                    parent_hash: Decodable::decode(buf)?,
+                    ommers_hash: Decodable::decode(buf)?,
+                    beneficiary: Decodable::decode(buf)?,
+                    state_root: Decodable::decode(buf)?,
+                    transactions_root: Decodable::decode(buf)?,
+                    receipts_root: Decodable::decode(buf)?,
+                    logs_bloom: Decodable::decode(buf)?,
+                    difficulty: Decodable::decode(buf)?,
+                    number: u64::decode(buf)?,
+                    gas_limit: u64::decode(buf)?,
+                    gas_used: u64::decode(buf)?,
+                    timestamp: u64::decode(buf)?,
+                    extra_data: Decodable::decode(buf)?,
+                    mix_hash: Decodable::decode(buf)?,
+                    nonce: B64::decode(buf)?,
+                    ..Default::default()
+                }
+            } else {
+                let data = *buf;
+                let payload = data
+                    .get(..rlp_head.payload_length)
+                    .ok_or(alloy_rlp::Error::InputTooShort)?;
+                let mut header_buf = payload;
+                let mut header = RawHeader {
+                    parent_hash: Decodable::decode(&mut header_buf)?,
+                    ommers_hash: Decodable::decode(&mut header_buf)?,
+                    beneficiary: Decodable::decode(&mut header_buf)?,
+                    state_root: Decodable::decode(&mut header_buf)?,
+                    transactions_root: Decodable::decode(&mut header_buf)?,
+                    receipts_root: Decodable::decode(&mut header_buf)?,
+                    logs_bloom: Decodable::decode(&mut header_buf)?,
+                    difficulty: Decodable::decode(&mut header_buf)?,
+                    number: u64::decode(&mut header_buf)?,
+                    gas_limit: u64::decode(&mut header_buf)?,
+                    gas_used: u64::decode(&mut header_buf)?,
+                    timestamp: u64::decode(&mut header_buf)?,
+                    extra_data: Decodable::decode(&mut header_buf)?,
+                    mix_hash: Decodable::decode(&mut header_buf)?,
+                    nonce: B64::decode(&mut header_buf)?,
+                    ..Default::default()
+                };
+                let mut decode_optionals = true;
+                macro_rules! decode_optional {
+                    ($field:ident, $ty:ty) => {
+                        if decode_optionals && !header_buf.is_empty() {
+                            match <$ty>::decode(&mut header_buf) {
+                                Ok(value) => header.$field = Some(value),
+                                Err(_) => decode_optionals = false,
+                            }
+                        }
+                    };
+                }
+                decode_optional!(base_fee_per_gas, u64);
+                decode_optional!(withdrawals_root, H256);
+                decode_optional!(blob_gas_used, u64);
+                decode_optional!(excess_blob_gas, u64);
+                decode_optional!(parent_beacon_block_root, H256);
+                decode_optional!(requests_hash, H256);
+                decode_optional!(block_access_list_hash, H256);
+                if decode_optionals && !header_buf.is_empty() {
+                    header.slot_number = u64::decode(&mut header_buf).ok();
+                }
+                // Advance past the complete RLP list, including fields unknown
+                // to this decoder, so the following JSON suffix is preserved.
+                *buf = &data[rlp_head.payload_length..];
+                header
             }
         }
     })
@@ -1148,8 +1220,28 @@ impl DataBaseRef {
             false,
             archive_zstd_compression,
             false,
+            false,
         )
         .expect("Failed to open archive RocksDB")
+    }
+
+    /// Open an Apertum archive, enabling the Apertum-only extended-header fallback.
+    pub fn open_with_apertum_header_compatibility<P: AsRef<Path>>(
+        path: P,
+        cache_size: usize,
+        disable_auto_compactions: bool,
+        archive_zstd_compression: bool,
+    ) -> Self {
+        Self::open_inner(
+            path,
+            cache_size,
+            disable_auto_compactions,
+            false,
+            archive_zstd_compression,
+            false,
+            true,
+        )
+        .expect("Failed to open Apertum archive RocksDB")
     }
 
     /// Open the archive RocksDB tuned for bulk ingest:
@@ -1186,12 +1278,13 @@ impl DataBaseRef {
             true,
             archive_zstd_compression,
             false,
+            false,
         )
         .expect("Failed to open archive RocksDB for bulk load")
     }
 
     pub(crate) fn open_for_rewind(path: &Path, cache_size: usize) -> Result<Self, Error> {
-        Self::open_inner(path, cache_size, false, false, false, true)
+        Self::open_inner(path, cache_size, false, false, false, true, false)
     }
 
     /// Open a schema v4 archive: the files of its store, and the index from
@@ -1202,6 +1295,7 @@ impl DataBaseRef {
         cache_size: usize,
         bulk_load: bool,
         maintenance: bool,
+        apertum_header_compatibility: bool,
     ) -> Result<Self, Error> {
         let store_dir = path.join(v4::STORE_DIR);
         if path.join("CURRENT").exists() {
@@ -1239,6 +1333,7 @@ impl DataBaseRef {
                 None
             },
             udt: false,
+            apertum_header_compatibility,
             v4: Some(store),
         };
         // The write path encodes keys as schema v2 does.
@@ -1256,11 +1351,18 @@ impl DataBaseRef {
         bulk_load: bool,
         archive_zstd_compression: bool,
         maintenance: bool,
+        apertum_header_compatibility: bool,
     ) -> Result<Self, Error> {
         let path = path.as_ref();
         let schema = udt::schema_file(path)?;
         if schema == Some(4) {
-            return Self::open_v4(path, cache_size, bulk_load, maintenance);
+            return Self::open_v4(
+                path,
+                cache_size,
+                bulk_load,
+                maintenance,
+                apertum_header_compatibility,
+            );
         }
         let udt = schema == Some(3);
         let total_cache_size = cache_size;
@@ -1371,6 +1473,7 @@ impl DataBaseRef {
                 None
             },
             udt,
+            apertum_header_compatibility,
             v4: None,
         };
         // Self-describing encoding: if the DB records its block-height key
@@ -1718,7 +1821,7 @@ impl DataBaseRef {
             .read_block_latency
             .record(start.elapsed().as_secs_f64());
         block_info_bytes
-            .map(|bytes| decode_block_info(block_hash, &bytes))
+            .map(|bytes| decode_block_info(block_hash, &bytes, self.apertum_header_compatibility))
             .transpose()
     }
 
@@ -2721,13 +2824,14 @@ impl LatestStateDBIterator for DataBaseRef {
 impl BlockIterator for DataBaseRef {
     fn block_info_iter(&self) -> impl Iterator<Item = Result<BlockInfo, Error>> {
         if let Some(store) = &self.v4 {
+            let apertum_header_compatibility = self.apertum_header_compatibility;
             let infos: Box<dyn Iterator<Item = Result<BlockInfo, Error>> + '_> =
                 Box::new(v4_block_hashes(store).map(move |block| {
                     let (number, hash) = block?;
                     let (_, info) = store.block(number)?.ok_or_else(|| {
                         Error::ArchiveV4(format!("block {number} is gone while it is read"))
                     })?;
-                    decode_block_info(hash, &info)
+                    decode_block_info(hash, &info, apertum_header_compatibility)
                 }));
             return infos;
         }
@@ -2774,6 +2878,7 @@ fn v4_block_hashes(store: &v4::Store) -> impl Iterator<Item = Result<(u64, H256)
 
 impl DataBaseRef {
     fn block_info_iter_rocks(&self) -> impl Iterator<Item = Result<BlockInfo, Error>> + '_ {
+        let apertum_header_compatibility = self.apertum_header_compatibility;
         // Without `BlockHashToBlockInfo`, its records lead the values of
         // `BlockNumToBlockInfo`.
         let (cf, hash_in_value) = match self
@@ -2797,7 +2902,7 @@ impl DataBaseRef {
                 } else {
                     (&key[..], &value[..])
                 };
-                decode_block_info(H256::from_slice(hash), info)
+                decode_block_info(H256::from_slice(hash), info, apertum_header_compatibility)
             })
     }
 
@@ -4430,6 +4535,36 @@ mod tests {
         bytes
     }
 
+    /// Add a future RLP header field that this version does not know how to decode.
+    fn encode_block_info_with_unknown_header_field(block_info: &BlockInfo) -> Vec<u8> {
+        let encoded = encode_block_info(block_info);
+        let mut rest = &encoded[..];
+        let header = alloy_rlp::Header::decode(&mut rest).unwrap();
+        assert!(header.list);
+        let prefix_len = encoded.len() - rest.len();
+        let payload_end = prefix_len + header.payload_length;
+        let payload = &encoded[prefix_len..payload_end];
+        let other_fields = &encoded[payload_end..];
+
+        let mut extension_fields = Vec::new();
+        // Fill the two optional fields currently known after `requests_hash`
+        // so the final hash is genuinely unknown to this decoder.
+        H256::ZERO.encode(&mut extension_fields);
+        0u64.encode(&mut extension_fields);
+        H256::ZERO.encode(&mut extension_fields);
+
+        let mut result = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload.len() + extension_fields.len(),
+        }
+        .encode(&mut result);
+        result.extend_from_slice(payload);
+        result.extend_from_slice(&extension_fields);
+        result.extend_from_slice(other_fields);
+        result
+    }
+
     /// Simulate the read_block_info decoding: RLP decode + JSON other
     fn decode_block_info_bytes(
         block_hash: H256,
@@ -4492,6 +4627,54 @@ mod tests {
             original.other.get("l1FeeRate"),
             "l1FeeRate should survive roundtrip"
         );
+    }
+
+    #[test]
+    fn archive_decoder_preserves_optional_fields_with_unknown_header_extension() {
+        let original = make_block_info_with_other();
+        let encoded = encode_block_info_with_unknown_header_field(&original);
+        let mut raw = &encoded[..];
+        assert!(RawHeader::decode(&mut raw).is_err());
+
+        let decoded = decode_block_info(original.header.hash, &encoded, true)
+            .expect("production archive decoder should decode block info");
+
+        assert_eq!(
+            decoded.header.inner.base_fee_per_gas,
+            original.header.inner.base_fee_per_gas
+        );
+        assert_eq!(
+            decoded.header.inner.blob_gas_used,
+            original.header.inner.blob_gas_used
+        );
+        assert_eq!(
+            decoded.header.inner.excess_blob_gas,
+            original.header.inner.excess_blob_gas
+        );
+        assert_eq!(
+            decoded.header.inner.parent_beacon_block_root,
+            original.header.inner.parent_beacon_block_root
+        );
+        assert_eq!(
+            decoded.header.inner.requests_hash,
+            original.header.inner.requests_hash
+        );
+        assert_eq!(
+            decoded.other.get("l1FeeRate"),
+            original.other.get("l1FeeRate")
+        );
+    }
+
+    #[test]
+    fn generic_archive_decoder_keeps_legacy_extended_header_fallback() {
+        let original = make_block_info_with_other();
+        let encoded = encode_block_info_with_unknown_header_field(&original);
+        let decoded = decode_block_info(original.header.hash, &encoded, false)
+            .expect("generic fallback should retain its established behavior");
+
+        assert_eq!(decoded.header.inner.base_fee_per_gas, None);
+        assert_eq!(decoded.header.inner.blob_gas_used, None);
+        assert!(decoded.other.is_empty());
     }
 
     #[test]

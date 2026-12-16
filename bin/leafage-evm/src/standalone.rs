@@ -36,6 +36,8 @@ use std::sync::Arc;
 use tokio::time;
 use tracing::{error, info};
 
+const APERTUM_CHAIN_ID: u64 = 2786;
+
 /// `leafage-evm standalone` command
 #[derive(Debug, Parser)]
 pub struct Command {
@@ -660,7 +662,6 @@ impl Command {
         }
         match evm_type.as_str() {
             "apertum" => {
-                const APERTUM_CHAIN_ID: u64 = 2786;
                 if chain_id != APERTUM_CHAIN_ID {
                     bail!(
                         "apertum evm-type only supports --chain-cfg {APERTUM_CHAIN_ID}, got {chain_id}"
@@ -1119,14 +1120,27 @@ impl Command {
                 self.archive_schema,
                 self.inverted_block_encoding,
             )?;
-        let db = MultiStorage::open(
-            self.db_path.as_path(),
-            self.db_cache,
-            self.db_type,
-            self.archive,
-            self.disable_auto_compactions,
-            self.archive_zstd_compression,
-        )?;
+        let db = if self.archive
+            && self.evm_type == "apertum"
+            && self.chain_cfg == APERTUM_CHAIN_ID
+            && matches!(self.db_type, StorageKind::Rocksdb)
+        {
+            MultiStorage::open_apertum_archive(
+                self.db_path.as_path(),
+                self.db_cache,
+                self.disable_auto_compactions,
+                self.archive_zstd_compression,
+            )?
+        } else {
+            MultiStorage::open(
+                self.db_path.as_path(),
+                self.db_cache,
+                self.db_type,
+                self.archive,
+                self.disable_auto_compactions,
+                self.archive_zstd_compression,
+            )?
+        };
 
         // Stamp the block-height encoding marker on an archive DB that predates
         // it, so later opens detect the layout from the DB instead of relying on

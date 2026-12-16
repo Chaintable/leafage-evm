@@ -66,6 +66,22 @@ impl FromStr for StorageKind {
 }
 
 impl MultiStorage {
+    /// Open Apertum's archive with its chain-scoped extended-header fallback.
+    pub fn open_apertum_archive<P: AsRef<Path>>(
+        path: P,
+        cache_size: usize,
+        disable_auto_compactions: bool,
+        archive_zstd_compression: bool,
+    ) -> Result<Self, StorageError> {
+        let db = ArchiveRocksDBStorage::open_with_apertum_header_compatibility(
+            path,
+            cache_size,
+            disable_auto_compactions,
+            archive_zstd_compression,
+        );
+        Ok(MultiStorage::RocksDBArchive(Arc::new(db)))
+    }
+
     pub fn open<P: AsRef<Path>>(
         path: P,
         cache_size: usize,
