@@ -32,6 +32,11 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # ---------- Docker ----------
+      # The hosted runner may carry a stale Docker Hub login that makes pulls
+      # of public BuildKit images fail with "incorrect username or password".
+      - name: Clear Docker Hub credentials
+        run: docker logout docker.io || true
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
