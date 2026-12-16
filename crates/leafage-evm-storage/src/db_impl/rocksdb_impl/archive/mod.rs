@@ -1116,17 +1116,76 @@ fn decode_block_info(
 }
 
 pub(crate) fn decode_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error> {
-    decode_archive_header_inner(buf, ArchiveHeaderMode::Standard)
+    decode_archive_header_inner(buf)
 }
 
 fn decode_apertum_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error> {
-    decode_archive_header_inner(buf, ArchiveHeaderMode::ApertumExtended)
+    let rlp_head = alloy_rlp::Header::decode(buf)?;
+    if !rlp_head.list {
+        return Err(alloy_rlp::Error::NonCanonicalSingleByte.into());
+    }
+
+    let data = *buf;
+    let payload = data
+        .get(..rlp_head.payload_length)
+        .ok_or(alloy_rlp::Error::InputTooShort)?;
+    let mut header_buf = payload;
+    let mut header = RawHeader {
+        parent_hash: Decodable::decode(&mut header_buf)?,
+        ommers_hash: Decodable::decode(&mut header_buf)?,
+        beneficiary: Decodable::decode(&mut header_buf)?,
+        state_root: Decodable::decode(&mut header_buf)?,
+        transactions_root: Decodable::decode(&mut header_buf)?,
+        receipts_root: Decodable::decode(&mut header_buf)?,
+        logs_bloom: Decodable::decode(&mut header_buf)?,
+        difficulty: Decodable::decode(&mut header_buf)?,
+        number: u64::decode(&mut header_buf)?,
+        gas_limit: u64::decode(&mut header_buf)?,
+        gas_used: u64::decode(&mut header_buf)?,
+        timestamp: u64::decode(&mut header_buf)?,
+        extra_data: Decodable::decode(&mut header_buf)?,
+        mix_hash: Decodable::decode(&mut header_buf)?,
+        nonce: B64::decode(&mut header_buf)?,
+        ..Default::default()
+    };
+
+    // Subnet-EVM's HeaderSerializable inserts blockGasCost after baseFeePerGas
+    // and does not encode Ethereum's withdrawalsRoot. Its optional field order
+    // is baseFee, blockGasCost, blobGasUsed, excessBlobGas, parentBeaconRoot,
+    // then Granite's timestampMilliseconds and minDelayExcess (see
+    // customtypes/header_ext.go).
+    // Decode that layout directly: Alloy's Ethereum Header decoder either
+    // rejects this RLP or interprets blockGasCost as withdrawalsRoot.
+    let mut decode_optionals = true;
+    macro_rules! decode_optional {
+        ($field:ident, $ty:ty) => {
+            if decode_optionals && !header_buf.is_empty() {
+                match <$ty>::decode(&mut header_buf) {
+                    Ok(value) => header.$field = Some(value),
+                    Err(_) => decode_optionals = false,
+                }
+            }
+        };
+    }
+    decode_optional!(base_fee_per_gas, u64);
+    if decode_optionals && !header_buf.is_empty() && U256::decode(&mut header_buf).is_err() {
+        decode_optionals = false;
+    } // Subnet-EVM blockGasCost
+    decode_optional!(blob_gas_used, u64);
+    decode_optional!(excess_blob_gas, u64);
+    if decode_optionals && !header_buf.is_empty() {
+        if let Ok(value) = H256::decode(&mut header_buf) {
+            header.parent_beacon_block_root = Some(value);
+        }
+    }
+
+    // Preserve the JSON suffix and skip Granite's fields and any future
+    // Subnet-EVM header extensions that are not part of Ethereum's RPC header.
+    *buf = &data[rlp_head.payload_length..];
+    Ok(header)
 }
 
-fn decode_archive_header_inner(
-    buf: &mut &[u8],
-    mode: ArchiveHeaderMode,
-) -> Result<RawHeader, Error> {
+fn decode_archive_header_inner(buf: &mut &[u8]) -> Result<RawHeader, Error> {
     let original = *buf;
     Ok(match RawHeader::decode(buf) {
         Ok(header) => header,
@@ -1136,75 +1195,24 @@ fn decode_archive_header_inner(
             if !rlp_head.list {
                 Err(alloy_rlp::Error::NonCanonicalSingleByte)?;
             }
-            if matches!(mode, ArchiveHeaderMode::Standard) {
-                // Keep the established fallback behavior for every other chain.
-                RawHeader {
-                    parent_hash: Decodable::decode(buf)?,
-                    ommers_hash: Decodable::decode(buf)?,
-                    beneficiary: Decodable::decode(buf)?,
-                    state_root: Decodable::decode(buf)?,
-                    transactions_root: Decodable::decode(buf)?,
-                    receipts_root: Decodable::decode(buf)?,
-                    logs_bloom: Decodable::decode(buf)?,
-                    difficulty: Decodable::decode(buf)?,
-                    number: u64::decode(buf)?,
-                    gas_limit: u64::decode(buf)?,
-                    gas_used: u64::decode(buf)?,
-                    timestamp: u64::decode(buf)?,
-                    extra_data: Decodable::decode(buf)?,
-                    mix_hash: Decodable::decode(buf)?,
-                    nonce: B64::decode(buf)?,
-                    ..Default::default()
-                }
-            } else {
-                let data = *buf;
-                let payload = data
-                    .get(..rlp_head.payload_length)
-                    .ok_or(alloy_rlp::Error::InputTooShort)?;
-                let mut header_buf = payload;
-                let mut header = RawHeader {
-                    parent_hash: Decodable::decode(&mut header_buf)?,
-                    ommers_hash: Decodable::decode(&mut header_buf)?,
-                    beneficiary: Decodable::decode(&mut header_buf)?,
-                    state_root: Decodable::decode(&mut header_buf)?,
-                    transactions_root: Decodable::decode(&mut header_buf)?,
-                    receipts_root: Decodable::decode(&mut header_buf)?,
-                    logs_bloom: Decodable::decode(&mut header_buf)?,
-                    difficulty: Decodable::decode(&mut header_buf)?,
-                    number: u64::decode(&mut header_buf)?,
-                    gas_limit: u64::decode(&mut header_buf)?,
-                    gas_used: u64::decode(&mut header_buf)?,
-                    timestamp: u64::decode(&mut header_buf)?,
-                    extra_data: Decodable::decode(&mut header_buf)?,
-                    mix_hash: Decodable::decode(&mut header_buf)?,
-                    nonce: B64::decode(&mut header_buf)?,
-                    ..Default::default()
-                };
-                let mut decode_optionals = true;
-                macro_rules! decode_optional {
-                    ($field:ident, $ty:ty) => {
-                        if decode_optionals && !header_buf.is_empty() {
-                            match <$ty>::decode(&mut header_buf) {
-                                Ok(value) => header.$field = Some(value),
-                                Err(_) => decode_optionals = false,
-                            }
-                        }
-                    };
-                }
-                decode_optional!(base_fee_per_gas, u64);
-                decode_optional!(withdrawals_root, H256);
-                decode_optional!(blob_gas_used, u64);
-                decode_optional!(excess_blob_gas, u64);
-                decode_optional!(parent_beacon_block_root, H256);
-                decode_optional!(requests_hash, H256);
-                decode_optional!(block_access_list_hash, H256);
-                if decode_optionals && !header_buf.is_empty() {
-                    header.slot_number = u64::decode(&mut header_buf).ok();
-                }
-                // Advance past the complete RLP list, including fields unknown
-                // to this decoder, so the following JSON suffix is preserved.
-                *buf = &data[rlp_head.payload_length..];
-                header
+            // Keep the established fallback behavior for every other chain.
+            RawHeader {
+                parent_hash: Decodable::decode(buf)?,
+                ommers_hash: Decodable::decode(buf)?,
+                beneficiary: Decodable::decode(buf)?,
+                state_root: Decodable::decode(buf)?,
+                transactions_root: Decodable::decode(buf)?,
+                receipts_root: Decodable::decode(buf)?,
+                logs_bloom: Decodable::decode(buf)?,
+                difficulty: Decodable::decode(buf)?,
+                number: u64::decode(buf)?,
+                gas_limit: u64::decode(buf)?,
+                gas_used: u64::decode(buf)?,
+                timestamp: u64::decode(buf)?,
+                extra_data: Decodable::decode(buf)?,
+                mix_hash: Decodable::decode(buf)?,
+                nonce: B64::decode(buf)?,
+                ..Default::default()
             }
         }
     })
@@ -4584,6 +4592,53 @@ mod tests {
         result
     }
 
+    /// Encode Apertum's Subnet-EVM HeaderSerializable layout, including the
+    /// chain-specific blockGasCost slot between baseFee and the Cancun fields.
+    fn encode_apertum_subnet_header(block_info: &BlockInfo, granite_fields: bool) -> Vec<u8> {
+        let header = &block_info.header.inner;
+        let mut payload = Vec::new();
+        header.parent_hash.encode(&mut payload);
+        header.ommers_hash.encode(&mut payload);
+        header.beneficiary.encode(&mut payload);
+        header.state_root.encode(&mut payload);
+        header.transactions_root.encode(&mut payload);
+        header.receipts_root.encode(&mut payload);
+        header.logs_bloom.encode(&mut payload);
+        header.difficulty.encode(&mut payload);
+        header.number.encode(&mut payload);
+        header.gas_limit.encode(&mut payload);
+        header.gas_used.encode(&mut payload);
+        header.timestamp.encode(&mut payload);
+        header.extra_data.encode(&mut payload);
+        header.mix_hash.encode(&mut payload);
+        header.nonce.encode(&mut payload);
+        header.base_fee_per_gas.unwrap().encode(&mut payload);
+        U256::from(42).encode(&mut payload); // blockGasCost
+        header.blob_gas_used.unwrap().encode(&mut payload);
+        header.excess_blob_gas.unwrap().encode(&mut payload);
+        header
+            .parent_beacon_block_root
+            .unwrap()
+            .encode(&mut payload);
+        if granite_fields {
+            1_763_568_001u64.encode(&mut payload); // timestampMilliseconds
+            7u64.encode(&mut payload); // minDelayExcess
+        }
+        99u64.encode(&mut payload); // A later Subnet-EVM extension
+
+        let mut encoded = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut encoded);
+        encoded.extend_from_slice(&payload);
+        if !block_info.other.is_empty() {
+            encoded.extend_from_slice(&serde_json::to_vec(&block_info.other).unwrap());
+        }
+        encoded
+    }
+
     /// Simulate the read_block_info decoding: RLP decode + JSON other
     fn decode_block_info_bytes(
         block_hash: H256,
@@ -4651,7 +4706,7 @@ mod tests {
     #[test]
     fn archive_decoder_preserves_optional_fields_with_unknown_header_extension() {
         let original = make_block_info_with_other();
-        let encoded = encode_block_info_with_unknown_header_field(&original);
+        let encoded = encode_apertum_subnet_header(&original, true);
         let mut raw = &encoded[..];
         assert!(RawHeader::decode(&mut raw).is_err());
 
@@ -4678,9 +4733,31 @@ mod tests {
             decoded.header.inner.parent_beacon_block_root,
             original.header.inner.parent_beacon_block_root
         );
+        assert_eq!(decoded.header.inner.withdrawals_root, None);
+        assert_eq!(decoded.header.inner.requests_hash, None);
         assert_eq!(
-            decoded.header.inner.requests_hash,
-            original.header.inner.requests_hash
+            decoded.other.get("l1FeeRate"),
+            original.other.get("l1FeeRate")
+        );
+    }
+
+    #[test]
+    fn apertum_decoder_handles_pre_granite_subnet_header_layout() {
+        let original = make_block_info_with_other();
+        let encoded = encode_apertum_subnet_header(&original, false);
+        let decoded = decode_block_info(
+            original.header.hash,
+            &encoded,
+            ArchiveHeaderMode::ApertumExtended,
+        )
+        .expect("Subnet-EVM header should decode without Granite fields");
+
+        assert_eq!(decoded.header.inner.base_fee_per_gas, Some(0x342770c0));
+        assert_eq!(decoded.header.inner.blob_gas_used, Some(0));
+        assert_eq!(decoded.header.inner.excess_blob_gas, Some(0));
+        assert_eq!(
+            decoded.header.inner.parent_beacon_block_root,
+            Some(H256::ZERO)
         );
         assert_eq!(
             decoded.other.get("l1FeeRate"),
@@ -4751,7 +4828,7 @@ mod tests {
             .unwrap();
         db.write_block_info(&mut batch, original.clone()).unwrap();
         db.write_latest_block_hash(&mut batch, hash).unwrap();
-        let encoded = encode_block_info_with_unknown_header_field(&original);
+        let encoded = encode_apertum_subnet_header(&original, true);
         if schema == udt::ArchiveSchema::V4 {
             let (_, stored_hash, info) = batch.v4_infos.last_mut().unwrap();
             assert_eq!(*stored_hash, hash);
@@ -4786,10 +4863,8 @@ mod tests {
             decoded.header.inner.parent_beacon_block_root,
             original.header.inner.parent_beacon_block_root
         );
-        assert_eq!(
-            decoded.header.inner.requests_hash,
-            original.header.inner.requests_hash
-        );
+        assert_eq!(decoded.header.inner.withdrawals_root, None);
+        assert_eq!(decoded.header.inner.requests_hash, None);
         assert_eq!(
             decoded.other.get("l1FeeRate"),
             original.other.get("l1FeeRate")
