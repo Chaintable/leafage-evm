@@ -335,6 +335,12 @@ impl std::ops::Deref for Rocks {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ArchiveHeaderMode {
+    Standard,
+    ApertumExtended,
+}
+
 #[derive(Debug)]
 pub struct DataBaseRef {
     db: Rocks,
@@ -360,8 +366,8 @@ pub struct DataBaseRef {
     /// Schema v3: account/storage versions keyed by a user-defined timestamp
     /// (see [`udt`]), read with timestamped point lookups.
     udt: bool,
-    /// Opt-in for Apertum's extended-header fallback during block-info reads.
-    apertum_header_compatibility: bool,
+    /// Header format compatibility used while reading stored block infos.
+    archive_header_mode: ArchiveHeaderMode,
     /// Schema v4: everything is in the files of this store (see [`v4`]),
     /// and there is no RocksDB.
     v4: Option<v4::Store>,
@@ -1079,12 +1085,11 @@ fn reencode_versioned_cf(
 fn decode_block_info(
     hash: H256,
     mut buf: &[u8],
-    apertum_header_compatibility: bool,
+    archive_header_mode: ArchiveHeaderMode,
 ) -> Result<BlockInfo, Error> {
-    let header = if apertum_header_compatibility {
-        decode_apertum_archive_header(&mut buf)?
-    } else {
-        decode_archive_header(&mut buf)?
+    let header = match archive_header_mode {
+        ArchiveHeaderMode::Standard => decode_archive_header(&mut buf)?,
+        ArchiveHeaderMode::ApertumExtended => decode_apertum_archive_header(&mut buf)?,
     };
     let other = if buf.is_empty() {
         Default::default()
@@ -1105,16 +1110,16 @@ fn decode_block_info(
 }
 
 pub(crate) fn decode_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error> {
-    decode_archive_header_inner(buf, false)
+    decode_archive_header_inner(buf, ArchiveHeaderMode::Standard)
 }
 
 fn decode_apertum_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error> {
-    decode_archive_header_inner(buf, true)
+    decode_archive_header_inner(buf, ArchiveHeaderMode::ApertumExtended)
 }
 
 fn decode_archive_header_inner(
     buf: &mut &[u8],
-    apertum_header_compatibility: bool,
+    mode: ArchiveHeaderMode,
 ) -> Result<RawHeader, Error> {
     let original = *buf;
     Ok(match RawHeader::decode(buf) {
@@ -1125,7 +1130,7 @@ fn decode_archive_header_inner(
             if !rlp_head.list {
                 Err(alloy_rlp::Error::NonCanonicalSingleByte)?;
             }
-            if !apertum_header_compatibility {
+            if matches!(mode, ArchiveHeaderMode::Standard) {
                 // Keep the established fallback behavior for every other chain.
                 RawHeader {
                     parent_hash: Decodable::decode(buf)?,
@@ -1220,7 +1225,7 @@ impl DataBaseRef {
             false,
             archive_zstd_compression,
             false,
-            false,
+            ArchiveHeaderMode::Standard,
         )
         .expect("Failed to open archive RocksDB")
     }
@@ -1239,7 +1244,7 @@ impl DataBaseRef {
             false,
             archive_zstd_compression,
             false,
-            true,
+            ArchiveHeaderMode::ApertumExtended,
         )
         .expect("Failed to open Apertum archive RocksDB")
     }
@@ -1278,13 +1283,21 @@ impl DataBaseRef {
             true,
             archive_zstd_compression,
             false,
-            false,
+            ArchiveHeaderMode::Standard,
         )
         .expect("Failed to open archive RocksDB for bulk load")
     }
 
     pub(crate) fn open_for_rewind(path: &Path, cache_size: usize) -> Result<Self, Error> {
-        Self::open_inner(path, cache_size, false, false, false, true, false)
+        Self::open_inner(
+            path,
+            cache_size,
+            false,
+            false,
+            false,
+            true,
+            ArchiveHeaderMode::Standard,
+        )
     }
 
     /// Open a schema v4 archive: the files of its store, and the index from
@@ -1295,7 +1308,7 @@ impl DataBaseRef {
         cache_size: usize,
         bulk_load: bool,
         maintenance: bool,
-        apertum_header_compatibility: bool,
+        archive_header_mode: ArchiveHeaderMode,
     ) -> Result<Self, Error> {
         let store_dir = path.join(v4::STORE_DIR);
         if path.join("CURRENT").exists() {
@@ -1333,7 +1346,7 @@ impl DataBaseRef {
                 None
             },
             udt: false,
-            apertum_header_compatibility,
+            archive_header_mode,
             v4: Some(store),
         };
         // The write path encodes keys as schema v2 does.
@@ -1351,7 +1364,7 @@ impl DataBaseRef {
         bulk_load: bool,
         archive_zstd_compression: bool,
         maintenance: bool,
-        apertum_header_compatibility: bool,
+        archive_header_mode: ArchiveHeaderMode,
     ) -> Result<Self, Error> {
         let path = path.as_ref();
         let schema = udt::schema_file(path)?;
@@ -1361,7 +1374,7 @@ impl DataBaseRef {
                 cache_size,
                 bulk_load,
                 maintenance,
-                apertum_header_compatibility,
+                archive_header_mode,
             );
         }
         let udt = schema == Some(3);
@@ -1473,7 +1486,7 @@ impl DataBaseRef {
                 None
             },
             udt,
-            apertum_header_compatibility,
+            archive_header_mode,
             v4: None,
         };
         // Self-describing encoding: if the DB records its block-height key
@@ -1821,7 +1834,7 @@ impl DataBaseRef {
             .read_block_latency
             .record(start.elapsed().as_secs_f64());
         block_info_bytes
-            .map(|bytes| decode_block_info(block_hash, &bytes, self.apertum_header_compatibility))
+            .map(|bytes| decode_block_info(block_hash, &bytes, self.archive_header_mode))
             .transpose()
     }
 
@@ -2824,14 +2837,14 @@ impl LatestStateDBIterator for DataBaseRef {
 impl BlockIterator for DataBaseRef {
     fn block_info_iter(&self) -> impl Iterator<Item = Result<BlockInfo, Error>> {
         if let Some(store) = &self.v4 {
-            let apertum_header_compatibility = self.apertum_header_compatibility;
+            let archive_header_mode = self.archive_header_mode;
             let infos: Box<dyn Iterator<Item = Result<BlockInfo, Error>> + '_> =
                 Box::new(v4_block_hashes(store).map(move |block| {
                     let (number, hash) = block?;
                     let (_, info) = store.block(number)?.ok_or_else(|| {
                         Error::ArchiveV4(format!("block {number} is gone while it is read"))
                     })?;
-                    decode_block_info(hash, &info, apertum_header_compatibility)
+                    decode_block_info(hash, &info, archive_header_mode)
                 }));
             return infos;
         }
@@ -2878,7 +2891,7 @@ fn v4_block_hashes(store: &v4::Store) -> impl Iterator<Item = Result<(u64, H256)
 
 impl DataBaseRef {
     fn block_info_iter_rocks(&self) -> impl Iterator<Item = Result<BlockInfo, Error>> + '_ {
-        let apertum_header_compatibility = self.apertum_header_compatibility;
+        let archive_header_mode = self.archive_header_mode;
         // Without `BlockHashToBlockInfo`, its records lead the values of
         // `BlockNumToBlockInfo`.
         let (cf, hash_in_value) = match self
@@ -2902,7 +2915,7 @@ impl DataBaseRef {
                 } else {
                     (&key[..], &value[..])
                 };
-                decode_block_info(H256::from_slice(hash), info, apertum_header_compatibility)
+                decode_block_info(H256::from_slice(hash), info, archive_header_mode)
             })
     }
 
@@ -4636,8 +4649,12 @@ mod tests {
         let mut raw = &encoded[..];
         assert!(RawHeader::decode(&mut raw).is_err());
 
-        let decoded = decode_block_info(original.header.hash, &encoded, true)
-            .expect("production archive decoder should decode block info");
+        let decoded = decode_block_info(
+            original.header.hash,
+            &encoded,
+            ArchiveHeaderMode::ApertumExtended,
+        )
+        .expect("production archive decoder should decode block info");
 
         assert_eq!(
             decoded.header.inner.base_fee_per_gas,
@@ -4669,8 +4686,9 @@ mod tests {
     fn generic_archive_decoder_keeps_legacy_extended_header_fallback() {
         let original = make_block_info_with_other();
         let encoded = encode_block_info_with_unknown_header_field(&original);
-        let decoded = decode_block_info(original.header.hash, &encoded, false)
-            .expect("generic fallback should retain its established behavior");
+        let decoded =
+            decode_block_info(original.header.hash, &encoded, ArchiveHeaderMode::Standard)
+                .expect("generic fallback should retain its established behavior");
 
         assert_eq!(decoded.header.inner.base_fee_per_gas, None);
         assert_eq!(decoded.header.inner.blob_gas_used, None);

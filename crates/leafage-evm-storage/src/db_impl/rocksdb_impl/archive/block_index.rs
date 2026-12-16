@@ -1400,7 +1400,7 @@ impl DataBaseRef {
                     .read_block_by_number_latency
                     .record(start.elapsed().as_secs_f64());
                 if let Some((_, info)) = block.filter(|block| block.0 == hash.0) {
-                    return decode_block_info(hash, &info, false).map(Some);
+                    return decode_block_info(hash, &info, ArchiveHeaderMode::Standard).map(Some);
                 }
             }
             return Ok(None);
@@ -1418,7 +1418,8 @@ impl DataBaseRef {
                 .read_block_by_number_latency
                 .record(start.elapsed().as_secs_f64());
             if let Some(record) = record.filter(|r| r.starts_with(hash.as_slice())) {
-                return decode_block_info(hash, &record[32..], false).map(Some);
+                return decode_block_info(hash, &record[32..], ArchiveHeaderMode::Standard)
+                    .map(Some);
             }
         }
         Ok(None)
@@ -1659,7 +1660,15 @@ mod tests {
             db.db.delete_cf(cf, hash(4, false)).unwrap();
         }
         std::env::set_var("ARCHIVE_BLOCK_INDEX", "1");
-        let opened = DataBaseRef::open_inner(&dir, 64, false, false, false, false, false);
+        let opened = DataBaseRef::open_inner(
+            &dir,
+            64,
+            false,
+            false,
+            false,
+            false,
+            ArchiveHeaderMode::Standard,
+        );
         std::env::remove_var("ARCHIVE_BLOCK_INDEX");
         let err = opened.unwrap_err().to_string();
         assert!(err.contains("copied 9 of 10"), "{err}");
@@ -2038,7 +2047,15 @@ mod tests {
             db.db.delete_cf(cf, hash(4, false)).unwrap();
         }
         std::env::set_var("ARCHIVE_BLOCK_INDEX", "1");
-        let opened = DataBaseRef::open_inner(&dir, 64, false, false, false, false, false);
+        let opened = DataBaseRef::open_inner(
+            &dir,
+            64,
+            false,
+            false,
+            false,
+            false,
+            ArchiveHeaderMode::Standard,
+        );
         std::env::remove_var("ARCHIVE_BLOCK_INDEX");
         assert!(opened.is_err());
         assert!(dir.join(FILE).exists());
