@@ -335,6 +335,12 @@ impl std::ops::Deref for Rocks {
     }
 }
 
+/// Selects the fallback decoder for persisted archive block headers.
+///
+/// `Standard` preserves Leafage's existing behavior for other chains.
+/// `ApertumExtended` is selected only by the Apertum (chain ID 2786) RocksDB
+/// archive path; it decodes known optional fields and skips unknown RLP
+/// extensions so historical block fields remain available as headers evolve.
 #[derive(Debug, Clone, Copy)]
 enum ArchiveHeaderMode {
     Standard,
