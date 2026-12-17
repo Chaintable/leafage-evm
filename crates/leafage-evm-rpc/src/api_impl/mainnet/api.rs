@@ -1,8 +1,8 @@
-use super::APERTUM_CHAIN_ID;
+use super::{apertum_genesis_base_fee, APERTUM_CHAIN_ID};
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
 use crate::api_impl::core::{
-    ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, GetHaltReason, GetTransactionError,
-    ToJsonRpcError, TxSetter,
+    ApiBase, ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, GetHaltReason,
+    GetTransactionError, ToJsonRpcError, TxSetter,
 };
 use crate::api_impl::mainnet::evm::{create_main_evm_from_state, create_mainnet_txn_env};
 use crate::api_impl::ApiImpl;
@@ -11,7 +11,7 @@ use alloy::consensus::BlockHeader;
 use alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS;
 use alloy::primitives::U256;
 use jsonrpsee::core::RpcResult;
-use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, MainnetSpecId, H256};
+use leafage_evm_types::{BlockInfo, CallRequest, DebankBlock, DebankErrorCode, MainnetSpecId, H256};
 use revm::context::result::{EVMError, HaltReason, InvalidTransaction};
 use revm::context::{result::ExecutionResult, BlockEnv, CfgEnv, TxEnv};
 use revm::inspector::NoOpInspector;
@@ -329,7 +329,19 @@ impl GetHaltReason for HaltReason {
     }
 }
 
-impl<DB> ApiCore for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
+impl<DB> ApiCore for MainnetApiImpl<DB>
+where
+    DB: Sync + Send + 'static,
+{
+    fn debank_block_response(&self, mut block: DebankBlock) -> DebankBlock {
+        if let Some(base_fee) =
+            apertum_genesis_base_fee(self.evm_cfg().cfg.chain_id, block.height)
+        {
+            block.base_fee_per_gas = base_fee;
+        }
+        block
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -72,6 +72,11 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
+    /// Allows a chain implementation to adjust block metadata returned by
+    /// Debank APIs. Most chains use the stored `DebankBlock` unchanged.
+    fn debank_block_response(&self, block: DebankBlock) -> DebankBlock {
+        block
+    }
 }
 
 pub(crate) trait ApiBase: Sync + Send + 'static {

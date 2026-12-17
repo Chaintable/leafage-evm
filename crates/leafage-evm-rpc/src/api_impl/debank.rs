@@ -7,7 +7,6 @@ use crate::api_impl::core::{
 use crate::api_impl::historical_overload::{
     historical_rpc_overloaded_error, is_historical_rpc_overloaded,
 };
-use crate::api_impl::mainnet::apertum_genesis_base_fee;
 use crate::api_impl::utils::build_debank_traces;
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err, rpc_error_with_code};
 
@@ -122,15 +121,6 @@ where
         Ok(self.inner.evm_cfg().version.clone())
     }
 
-    fn with_apertum_genesis_base_fee(&self, mut block: DebankBlock) -> DebankBlock {
-        if let Some(base_fee) =
-            apertum_genesis_base_fee(self.inner.evm_cfg().cfg.chain_id, block.height)
-        {
-            block.base_fee_per_gas = base_fee;
-        }
-        block
-    }
-
     pub(crate) fn debank_get_state_by_ctx_impl(
         &self,
         block_ctx: Option<DebankBlockContext>,
@@ -192,7 +182,7 @@ where
             })?;
 
         let block = block.unwrap();
-        Ok(self.with_apertum_genesis_base_fee(block.into()))
+        Ok(self.inner.debank_block_response(block.into()))
     }
 
     async fn debank_get_latest_block_impl(&self) -> RpcResult<DebankBlock> {
@@ -218,7 +208,7 @@ where
             })?;
         if block.is_none() {
             if let Some(block) = self.inner.block_zero_at(number) {
-                return Ok(self.with_apertum_genesis_base_fee(block.clone()));
+                return Ok(self.inner.debank_block_response(block.clone()));
             }
             if self.inner.evm_cfg().is_archive {
                 return Err(rpc_error_with_code(
@@ -234,7 +224,7 @@ where
         }
 
         let block = block.unwrap();
-        Ok(self.with_apertum_genesis_base_fee(block.into()))
+        Ok(self.inner.debank_block_response(block.into()))
     }
 
     async fn debank_get_block_by_height_impl(&self, height: U256) -> RpcResult<DebankBlock> {
@@ -268,7 +258,7 @@ where
             }
         }
         let block = block.unwrap();
-        Ok(self.with_apertum_genesis_base_fee(block.into()))
+        Ok(self.inner.debank_block_response(block.into()))
     }
 
     async fn debank_get_block_by_id_impl(&self, id: H256) -> RpcResult<DebankBlock> {
