@@ -460,6 +460,7 @@ where
                 &self.kafka_s3_cfg.s3_chain_id,
                 &self.kafka_s3_cfg.version,
                 self.state_diff_key,
+                Some(parent_state_root),
                 next_block_number,
                 current_bundle_end,
                 self.bundle_range_size_mib,

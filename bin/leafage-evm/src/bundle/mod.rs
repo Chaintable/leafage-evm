@@ -7,7 +7,7 @@ use aws_sdk_s3::{
 use clap::Args;
 use flate2::read::GzDecoder;
 use leafage_evm_types::{
-    BlockInfo, BlockStorageDiff, BundleStorageDiffIndex, STATE_DIFF_ENTRY_CAPACITY,
+    BlockInfo, BlockStorageDiff, BundleStorageDiffIndex, H256, STATE_DIFF_ENTRY_CAPACITY,
     STATE_DIFF_INDEX_BYTES,
 };
 use std::{future::Future, io::Read};
@@ -56,6 +56,7 @@ pub(crate) async fn s3_read_bundle<F, Fut>(
     s3_chain_id: &str,
     version: &str,
     state_diff_key_mode: StateDiffKey,
+    start_parent_root: Option<H256>,
     start_block: u64,
     end_block: u64,
     bundle_range_size_mib: u32,
@@ -188,22 +189,27 @@ where
             }
 
             let block_info = headers[entry_position].clone();
-            if block_diff.hash != block_info.header.state_root {
+            let header = &block_info.header;
+            let parent_root = if entry_position > 0 {
+                Some(headers[entry_position - 1].header.state_root)
+            } else if state_diff_key_mode == StateDiffKey::BlockHash {
+                // At a bundle boundary the caller knows the parent root, except at genesis.
+                start_parent_root
+            } else {
+                None
+            };
+
+            // Check complete pairs: a block hash must never be paired with a state root.
+            let root_pair = block_diff.hash == header.state_root
+                && parent_root.is_none_or(|root| block_diff.parent_hash == root);
+            let block_pair = state_diff_key_mode == StateDiffKey::BlockHash
+                && block_diff.hash == header.hash
+                && block_diff.parent_hash == header.parent_hash;
+            if !root_pair && !block_pair {
                 bail!(
-                    "StateDiff bundle {bundle_id} entry {entry_position} root {} does not match Header root {}",
-                    block_diff.hash,
-                    block_info.header.state_root
+                    "StateDiff bundle {bundle_id} entry {entry_position} invalid {state_diff_key_mode:?} pair ({}, {}), Header roots ({}, {parent_root:?}), block hashes ({}, {})",
+                    block_diff.hash, block_diff.parent_hash, header.state_root, header.hash, header.parent_hash
                 );
-            }
-            if entry_position > 0 {
-                let expected_parent_root = headers[entry_position - 1].header.state_root;
-                if block_diff.parent_hash != expected_parent_root {
-                    bail!(
-                        "StateDiff bundle {bundle_id} entry {entry_position} parent root {} does not match previous Header root {}",
-                        block_diff.parent_hash,
-                        expected_parent_root
-                    );
-                }
             }
 
             process_block(block_info.clone(), block_diff)
@@ -524,7 +530,6 @@ pub(crate) mod tests {
         Router,
     };
     use flate2::{write::GzEncoder, Compression};
-    use leafage_evm_types::H256;
     use std::{
         collections::HashMap,
         io::Write,
@@ -675,6 +680,12 @@ pub(crate) mod tests {
     }
 
     fn full_bundle_objects() -> HashMap<String, Vec<u8>> {
+        full_bundle_with(|_, _| {})
+    }
+
+    fn full_bundle_with(
+        customize: impl Fn(&mut BlockInfo, &mut BlockStorageDiff),
+    ) -> HashMap<String, Vec<u8>> {
         let mut headers = Vec::with_capacity(STATE_DIFF_ENTRY_CAPACITY);
         let mut state_diff = vec![0xff; STATE_DIFF_INDEX_BYTES];
         state_diff[BITMAP_BYTES..].fill(0);
@@ -687,13 +698,13 @@ pub(crate) mod tests {
             block.header.hash = test_hash(number);
             block.header.parent_hash = test_hash(number - 1);
             block.header.state_root = test_hash(10_000 + number);
-            headers.push(block.clone());
-
-            let diff = BlockStorageDiff {
+            let mut diff = BlockStorageDiff {
                 hash: block.header.state_root,
                 parent_hash: test_hash(10_000 + number - 1),
                 ..Default::default()
             };
+            customize(&mut block, &mut diff);
+            headers.push(block);
             diff.encode(&mut payload);
             let offset_start = BITMAP_BYTES + (position + 1) * 8;
             state_diff[offset_start..offset_start + 8]
@@ -752,6 +763,7 @@ pub(crate) mod tests {
                     "1",
                     "",
                     StateDiffKey::BlockHash,
+                    None,
                     start,
                     end,
                     32,
@@ -771,6 +783,92 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn validates_complete_diff_pairs_including_the_bundle_boundary() {
+        use StateDiffKey::{BlockHash, StateRoot};
+        let block = test_hash(1);
+        let parent = test_hash(0);
+        let root = test_hash(10_001);
+        let parent_root = test_hash(10_000);
+        let wrong = test_hash(42);
+        for (mode, hash, parent_hash, valid) in [
+            (BlockHash, block, parent, true),
+            (BlockHash, root, parent_root, true),
+            (BlockHash, block, parent_root, false),
+            (BlockHash, root, parent, false),
+            (BlockHash, wrong, parent, false),
+            (BlockHash, block, wrong, false),
+            (BlockHash, root, wrong, false),
+            (StateRoot, block, parent, false),
+            (StateRoot, root, parent_root, true),
+        ] {
+            let objects = full_bundle_with(|info, diff| {
+                if info.header.number == 1 {
+                    diff.hash = hash;
+                    diff.parent_hash = parent_hash;
+                }
+            });
+            let (client, server) = mock_client(MockS3::with_objects(objects)).await;
+            let mut called = false;
+            let result = s3_read_bundle(
+                &client,
+                "bundle",
+                "1",
+                "",
+                mode,
+                Some(parent_root),
+                1,
+                1,
+                32,
+                |_, _| {
+                    called = true;
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await;
+            server.abort();
+            assert_eq!(called, valid, "{mode:?} {hash} {parent_hash}");
+            if valid {
+                assert!(result.unwrap().is_some());
+            } else {
+                assert!(result.unwrap_err().to_string().contains("entry 0 invalid"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_block_hash_pairs_with_zero_roots_from_a_partial_bundle() {
+        let objects = full_bundle_with(|info, diff| {
+            info.header.state_root = H256::ZERO;
+            diff.hash = info.header.hash;
+            diff.parent_hash = info.header.parent_hash;
+        });
+        let (client, server) = mock_client(MockS3::with_objects(objects)).await;
+        let mut seen = Vec::new();
+        s3_read_bundle(
+            &client,
+            "bundle",
+            "1",
+            "",
+            StateDiffKey::BlockHash,
+            Some(H256::ZERO),
+            654,
+            655,
+            32,
+            |info, diff| {
+                assert_eq!(diff.hash, info.header.hash);
+                assert_eq!(diff.parent_hash, info.header.parent_hash);
+                seen.push(info.header.number);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        assert_eq!(seen, [654, 655]);
     }
 
     #[test]
@@ -815,6 +913,7 @@ pub(crate) mod tests {
             "1",
             "",
             StateDiffKey::StateRoot,
+            None,
             0,
             0,
             DEFAULT_BUNDLE_RANGE_SIZE_MIB,
@@ -873,6 +972,7 @@ pub(crate) mod tests {
             "1",
             "",
             StateDiffKey::StateRoot,
+            None,
             10,
             12,
             DEFAULT_BUNDLE_RANGE_SIZE_MIB,
@@ -915,6 +1015,7 @@ pub(crate) mod tests {
             "1",
             "",
             StateDiffKey::StateRoot,
+            None,
             0,
             0,
             DEFAULT_BUNDLE_RANGE_SIZE_MIB,
@@ -943,6 +1044,7 @@ pub(crate) mod tests {
             "1",
             "",
             StateDiffKey::StateRoot,
+            None,
             1,
             1,
             DEFAULT_BUNDLE_RANGE_SIZE_MIB,
@@ -970,6 +1072,7 @@ pub(crate) mod tests {
             "1",
             "",
             StateDiffKey::StateRoot,
+            None,
             1,
             1,
             DEFAULT_BUNDLE_RANGE_SIZE_MIB,
@@ -998,6 +1101,7 @@ pub(crate) mod tests {
             "1",
             "",
             StateDiffKey::StateRoot,
+            None,
             0,
             0,
             DEFAULT_BUNDLE_RANGE_SIZE_MIB,
