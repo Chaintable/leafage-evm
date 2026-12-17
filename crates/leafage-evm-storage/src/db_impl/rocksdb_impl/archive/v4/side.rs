@@ -839,20 +839,27 @@ pub(crate) struct CodeScan {
     dict: Arc<Dict>,
     /// The hash and where the code is, sorted by hash.
     entries: std::vec::IntoIter<([u8; 32], u64)>,
+    /// The hash given last.
+    last: Option<[u8; 32]>,
 }
 
 impl CodeScan {
     pub(crate) fn next(&mut self) -> Result<Option<Code>, Error> {
-        let Some((hash, packed)) = self.entries.next() else {
-            return Ok(None);
-        };
-        let code = read_code_record(&self.dat, packed, &self.dict)?;
-        // The hash in `code.dat` is outside the checksummed frame: it must
-        // be the one of the table.
-        if code.0 != hash {
-            return Err(corrupt("archive v4 code index points at another code"));
+        for (hash, packed) in self.entries.by_ref() {
+            // Every entry is read, a repeat too: one that points at another
+            // code is found, not dropped as a repeat.
+            let code = read_code_record(&self.dat, packed, &self.dict)?;
+            // The hash in `code.dat` is outside the checksummed frame: it
+            // must be the one of the table.
+            if code.0 != hash {
+                return Err(corrupt("archive v4 code index points at another code"));
+            }
+            if self.last != Some(hash) {
+                self.last = Some(hash);
+                return Ok(Some(code));
+            }
         }
-        Ok(Some(code))
+        Ok(None)
     }
 }
 
@@ -1018,12 +1025,11 @@ impl Codes {
             at += n as u64;
         }
         entries.sort_unstable();
-        // A code written twice is read once.
-        entries.dedup_by_key(|e| e.0);
         Ok(CodeScan {
             dat: self.dat.clone(),
             dict: st.dict.clone(),
             entries: entries.into_iter(),
+            last: None,
         })
     }
 

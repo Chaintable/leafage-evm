@@ -4919,23 +4919,34 @@ pub(crate) mod tests {
         assert!(store.codes().is_err());
         drop(store);
         // A record whose hash is not the one its index entry has.
-        let path = dir.join("code.dat");
-        let mut dat = std::fs::read(&path).unwrap();
-        // The last byte: the table in memory has only the first 8.
-        let at = dat.windows(32).position(|w| w == code(9, 3).0).unwrap();
-        dat[at + 31] ^= 0x40;
-        std::fs::write(&path, dat).unwrap();
-        let store = Store::open(&dir, small_options()).unwrap();
-        let mut scan = store.codes().unwrap();
-        let err = loop {
-            match scan.next() {
-                Ok(Some(_)) => {}
-                Ok(None) => panic!("the damaged record was read as a code"),
-                Err(e) => break e,
-            }
+        let damaged = |file: &str, from: [u8; 32], to: [u8; 32]| {
+            let path = dir.join(file);
+            let good = std::fs::read(&path).unwrap();
+            let mut bad = good.clone();
+            let at = bad.windows(32).position(|w| w == from).unwrap();
+            bad[at..at + 32].copy_from_slice(&to);
+            std::fs::write(&path, bad).unwrap();
+            let store = Store::open(&dir, small_options()).unwrap();
+            let mut scan = store.codes().unwrap();
+            let err = loop {
+                match scan.next() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("{file}: the damaged record was read as a code"),
+                    Err(e) => break e,
+                }
+            };
+            assert!(err.to_string().contains("points at another code"), "{err}");
+            drop(store);
+            std::fs::write(&path, good).unwrap();
         };
-        assert!(err.to_string().contains("points at another code"), "{err}");
-        drop(store);
+        // In the record, past the 8 bytes the table in memory has.
+        let mut other = code(9, 3).0;
+        other[31] ^= 0x40;
+        damaged("code.dat", code(9, 3).0, other);
+        // In the index: an entry with the hash of another code is read, not
+        // dropped as a repeat.
+        // Code 1/2 came after 1/7: its entry sorts after the real one.
+        damaged("code.idx", code(1, 2).0, code(1, 7).0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
