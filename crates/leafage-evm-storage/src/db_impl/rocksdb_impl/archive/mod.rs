@@ -4422,16 +4422,41 @@ mod tests {
     }
 
     #[test]
-    fn archive_header_apertum_genesis_roundtrip() {
-        // Actual NodeX S3 genesis block for chain 2786, version 1b7e3283.
-        let original: BlockInfo =
-            serde_json::from_str(include_str!("testdata/apertum-genesis.json")).unwrap();
-        assert_eq!(original.header.inner.base_fee_per_gas, Some(25_000_000_000));
-        assert_eq!(original.header.inner.withdrawals_root, None);
-        let bytes = encode_block_info(&original);
-        let decoded = decode_block_info(original.header.hash, &bytes).unwrap();
-        assert_eq!(decoded.header.inner, original.header.inner);
-        assert_eq!(decoded.other, original.other);
+    fn archive_header_real_blocks_roundtrip() {
+        // Real NodeX S3 genesis and official RPC headers cited in PR #371.
+        for (json, number, fee) in [
+            (
+                include_str!("testdata/apertum-genesis.json"),
+                0,
+                25_000_000_000,
+            ),
+            (
+                include_str!("testdata/apertum-13496858.json"),
+                13_496_858,
+                25_000_000_000,
+            ),
+            (
+                include_str!("testdata/avax-103327126.json"),
+                103_327_126,
+                7_500_000_000,
+            ),
+        ] {
+            let original: BlockInfo = serde_json::from_str(json).unwrap();
+            assert_eq!(original.header.inner.number, number);
+            assert_eq!(original.header.inner.base_fee_per_gas, Some(fee));
+            assert_eq!(original.header.inner.withdrawals_root, None);
+            let bytes = encode_block_info(&original);
+            let decoded = decode_block_info(original.header.hash, &bytes).unwrap();
+            assert_eq!(
+                decoded.header.inner, original.header.inner,
+                "block {number}"
+            );
+            assert_eq!(decoded.other, original.other, "block {number}");
+            eprintln!(
+                "block {number}: baseFee {fee} -> {:?}; header and OtherFields match",
+                decoded.header.inner.base_fee_per_gas
+            );
+        }
     }
 
     #[test]
