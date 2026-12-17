@@ -1105,6 +1105,24 @@ pub(crate) fn decode_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error>
             if !rlp_head.list {
                 Err(alloy_rlp::Error::NonCanonicalSingleByte)?;
             }
+            if buf.len() < rlp_head.payload_length {
+                Err(alloy_rlp::Error::InputTooShort)?;
+            }
+            let (payload, remaining) = buf.split_at(rlp_head.payload_length);
+            *buf = remaining;
+            let buf = &mut &payload[..];
+
+            // Some chains omit withdrawalsRoot while retaining later optional
+            // fields. Distinguish 32-byte hashes from u64 RLP integers, and
+            // keep the trailing JSON outside the header payload. Unknown tail
+            // fields remain tolerated by the archive/rewind reader.
+            fn hash(buf: &mut &[u8]) -> Option<H256> {
+                (buf.first() == Some(&0xa0)).then(|| H256::decode(buf).ok())?
+            }
+            fn int(buf: &mut &[u8]) -> Option<u64> {
+                buf.first().filter(|byte| **byte <= 0x88)?;
+                u64::decode(buf).ok()
+            }
             RawHeader {
                 parent_hash: Decodable::decode(buf)?,
                 ommers_hash: Decodable::decode(buf)?,
@@ -1121,7 +1139,14 @@ pub(crate) fn decode_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error>
                 extra_data: Decodable::decode(buf)?,
                 mix_hash: Decodable::decode(buf)?,
                 nonce: B64::decode(buf)?,
-                ..Default::default()
+                base_fee_per_gas: int(buf),
+                withdrawals_root: hash(buf),
+                blob_gas_used: int(buf),
+                excess_blob_gas: int(buf),
+                parent_beacon_block_root: hash(buf),
+                requests_hash: hash(buf),
+                block_access_list_hash: hash(buf),
+                slot_number: int(buf),
             }
         }
     })
@@ -4363,6 +4388,89 @@ mod tests {
     use alloy::serde::OtherFields;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn archive_header_optional_fields_roundtrip() {
+        for value in [0, 0x7f, 0x80, u64::MAX] {
+            for withdrawals in [false, true] {
+                for fields in 0..=7 {
+                    let header = RawHeader {
+                        number: 42,
+                        base_fee_per_gas: (fields >= 1).then_some(value),
+                        withdrawals_root: withdrawals.then_some(H256::repeat_byte(1)),
+                        blob_gas_used: (fields >= 2).then_some(value),
+                        excess_blob_gas: (fields >= 3).then_some(value),
+                        parent_beacon_block_root: (fields >= 4).then_some(H256::repeat_byte(2)),
+                        requests_hash: (fields >= 5).then_some(H256::repeat_byte(3)),
+                        block_access_list_hash: (fields >= 6).then_some(H256::repeat_byte(4)),
+                        slot_number: (fields >= 7).then_some(value),
+                        ..Default::default()
+                    };
+                    let mut bytes = Vec::new();
+                    header.encode(&mut bytes);
+                    let other = br#"{"chainField":"preserved"}"#;
+                    bytes.extend_from_slice(other);
+                    let mut buf = bytes.as_slice();
+                    assert_eq!(decode_archive_header(&mut buf).unwrap(), header);
+                    assert_eq!(buf, other);
+                    let decoded = decode_block_info(H256::ZERO, &bytes).unwrap();
+                    assert_eq!(decoded.header.inner, header);
+                    assert_eq!(decoded.other.get("chainField"), Some(&json!("preserved")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn archive_header_real_blocks_roundtrip() {
+        // Real NodeX S3 genesis and official RPC headers cited in PR #371.
+        for (json, number, fee) in [
+            (
+                include_str!("testdata/apertum-genesis.json"),
+                0,
+                25_000_000_000,
+            ),
+            (
+                include_str!("testdata/apertum-13496858.json"),
+                13_496_858,
+                25_000_000_000,
+            ),
+            (
+                include_str!("testdata/avax-103327126.json"),
+                103_327_126,
+                7_500_000_000,
+            ),
+        ] {
+            let original: BlockInfo = serde_json::from_str(json).unwrap();
+            assert_eq!(original.header.inner.number, number);
+            assert_eq!(original.header.inner.base_fee_per_gas, Some(fee));
+            assert_eq!(original.header.inner.withdrawals_root, None);
+            let bytes = encode_block_info(&original);
+            let decoded = decode_block_info(original.header.hash, &bytes).unwrap();
+            assert_eq!(
+                decoded.header.inner, original.header.inner,
+                "block {number}"
+            );
+            assert_eq!(decoded.other, original.other, "block {number}");
+            eprintln!(
+                "block {number}: baseFee {fee} -> {:?}; header and OtherFields match",
+                decoded.header.inner.base_fee_per_gas
+            );
+        }
+    }
+
+    #[test]
+    fn archive_header_rejects_truncated_payload() {
+        let header = RawHeader {
+            base_fee_per_gas: Some(25_000_000_000),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        header.encode(&mut bytes);
+        bytes.pop();
+        assert!(decode_archive_header(&mut bytes.as_slice()).is_err());
+    }
 
     #[test]
     fn test_balanced_split_keys() {
