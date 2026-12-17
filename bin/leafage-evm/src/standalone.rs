@@ -25,7 +25,9 @@ use leafage_evm_storage::{
     ArchiveSchema, Evm2State, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
     StateTreeConfig, StorageKind,
 };
-use leafage_evm_types::{Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId};
+use leafage_evm_types::{
+    Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId,
+};
 use metrics::gauge;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -723,7 +725,9 @@ impl Command {
                     );
                 }
                 if self.spec_id != u8::MAX {
-                    bail!("arc evm-type does not accept --spec-id; its spec follows the Arc hardfork schedule");
+                    bail!(
+                        "arc evm-type does not accept --spec-id; its spec follows the Arc hardfork schedule"
+                    );
                 }
                 let mut chain_cfg = CfgEnv::new_with_spec(arc_config.ethereum_spec());
                 chain_cfg.disable_balance_check = true;
@@ -771,7 +775,9 @@ impl Command {
                     bail!("celo evm-type only supports --chain-cfg {CELO_CHAIN_ID}");
                 }
                 if self.spec_id != u8::MAX {
-                    bail!("celo evm-type follows its mainnet fork schedule; --spec-id is not supported");
+                    bail!(
+                        "celo evm-type follows its mainnet fork schedule; --spec-id is not supported"
+                    );
                 }
                 let custom: CeloEvmConfig =
                     serde_json::from_str(custom_evm_cfg.as_deref().unwrap_or("{}"))?;
@@ -965,6 +971,7 @@ impl Command {
         tokio::sync::watch::Sender<()>,
         jsonrpsee::server::ServerHandle,
         tokio::sync::watch::Sender<()>,
+        MultiStorage,
     )> {
         info!(target:"updater", "{:?}", self);
         info!(target:"updater", "start leafage server at {}, max_connections: {}, update_interval {:?}", self.listen_addr, self.max_connections, self.update_interval);
@@ -1083,7 +1090,9 @@ impl Command {
             };
             let offset_file = format!("{offset_dir}/offset");
             match std::fs::remove_file(&offset_file) {
-                Ok(()) => info!(target: "updater", "removed the offset file {offset_file} of an earlier version"),
+                Ok(()) => {
+                    info!(target: "updater", "removed the offset file {offset_file} of an earlier version")
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -1161,6 +1170,7 @@ impl Command {
         // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
         // would blur those boundaries, so disable it for MDBX backends.
         let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
+        let shutdown_db = db.clone();
         // A chain's migration to evm2 moves it from the revm entry to the
         // evm2 entry; the two read the same database.
         macro_rules! serve {
@@ -1179,7 +1189,9 @@ impl Command {
         if (self.forward_simulate || self.forward_estimategas || self.forward_read_precompiles)
             && self.upstream_url.is_none()
         {
-            bail!("--upstream-url must be provided when --forward-simulate, --forward-estimategas or --forward-read-precompiles is enabled");
+            bail!(
+                "--upstream-url must be provided when --forward-simulate, --forward-estimategas or --forward-read-precompiles is enabled"
+            );
         }
 
         let mut rpc_builder = <$builder>::new(tree.clone(), $cfg)
@@ -1326,7 +1338,7 @@ impl Command {
         ready.store(true, std::sync::atomic::Ordering::SeqCst);
         info!(target:"updater", "leafage server started");
 
-        Ok((updater_handle, rpc_handle, registry_handle))
+        Ok((updater_handle, rpc_handle, registry_handle, shutdown_db))
     }
 
     pub async fn run(&mut self) -> Result<()> {
@@ -1336,7 +1348,7 @@ impl Command {
 
         // Fix the versioned-key encoding mode before any archive DB access.
         leafage_evm_storage::set_inverted_block_encoding(self.inverted_block_encoding);
-        let (updater_handle, rpc_handle, resgitry_handle) =
+        let (updater_handle, rpc_handle, resgitry_handle, shutdown_db) =
             self.start(self.build_chain_cfg_env()?).await?;
         run_until_ctrl_c(async move {
             info!("stopping leafage server...");
@@ -1354,6 +1366,8 @@ impl Command {
             ))
             .await;
             let _ = rpc_handle.stop();
+            let _ = time::timeout(std::time::Duration::from_secs(2), rpc_handle.stopped()).await;
+            shutdown_db.on_shutdown();
             Ok(())
         })
         .await?;
@@ -1613,7 +1627,10 @@ mod tests {
             "--forward-estimategas",
             "--forward-read-precompiles",
         ]);
-        assert_eq!(command.upstream_url.as_deref(), Some("http://127.0.0.1:8545"));
+        assert_eq!(
+            command.upstream_url.as_deref(),
+            Some("http://127.0.0.1:8545")
+        );
         assert!(command.forward_simulate);
         assert!(command.forward_estimategas);
         assert!(command.forward_read_precompiles);

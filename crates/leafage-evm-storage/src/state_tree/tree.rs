@@ -113,6 +113,10 @@ impl<DB, T: StateTypes> StateTree<DB, T>
 where
     DB: StateDBProvider,
 {
+    /// Persist advisory runtime caches on graceful shutdown.
+    pub fn on_shutdown(&self) {
+        self.db.on_shutdown();
+    }
     pub fn new(db: DB, config: StateTreeConfig) -> Result<Self, Error<StorageError>> {
         let mut hash_diffs = HashMap::new();
         let mut num_diffs = HashMap::new();
@@ -162,6 +166,14 @@ where
         block_info: BlockInfo,
         block_diff: BlockStorageDiff,
     ) -> Result<(), Self::Error> {
+        self.update_block_arc(block_info, Arc::new(block_diff))
+    }
+
+    fn update_block_arc(
+        &self,
+        block_info: BlockInfo,
+        block_diff: Arc<BlockStorageDiff>,
+    ) -> Result<(), Self::Error> {
         let _update_guard = self.update_lock.lock().unwrap();
         let current_index = self.index.load_full();
         let latest_statedb = self
@@ -194,7 +206,7 @@ where
                     block_info.header.parent_hash,
                 ))?;
 
-            let new_diff_layer = Arc::new(LinkedDiffLayer::DiffLayer(DiffLayer::new(
+            let new_diff_layer = Arc::new(LinkedDiffLayer::DiffLayer(DiffLayer::new_arc(
                 block_info.clone(),
                 block_diff,
                 parent_view.head().clone(),

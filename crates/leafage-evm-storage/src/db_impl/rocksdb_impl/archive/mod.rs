@@ -1216,18 +1216,21 @@ impl DataBaseRef {
                 path.display()
             )));
         }
+        let serving = !bulk_load && !maintenance;
         let budget = (cache_size as u64) << 20;
-        let options = if maintenance {
+        let mut options = if maintenance {
             v4::Options::maintenance(budget)
         } else if bulk_load {
             v4::Options::bulk_load(budget)
         } else {
             v4::Options::serving(budget)
         };
+        if serving {
+            options.page_cache_snapshot_path = Some(path.join(v4::HOT_PAGES_FILE));
+        }
         let store = v4::Store::open(&store_dir, options)?;
         // Requests name blocks by hash; the files hold them by number.
         let block_index = Arc::new(BlockIndex::open(&store, path)?);
-        let serving = !bulk_load && !maintenance;
         let db_ref = Self {
             db: Rocks(None),
             code_cache: build_code_cache(),
@@ -1805,7 +1808,7 @@ impl DataBaseRef {
             .enumerate()
             .filter_map(|(i, hit)| hit.is_none().then_some(i))
             .collect();
-        if pending.len() < udt::MIN_MULTIGET_KEYS || self.v4.is_some() {
+        if pending.len() < udt::MIN_MULTIGET_KEYS {
             for i in pending {
                 out[i] = self.read_code(hashes[i])?;
             }
@@ -1815,6 +1818,21 @@ impl DataBaseRef {
             STORAGE_METRICS
                 .code_cache_misses
                 .increment(pending.len() as u64);
+        }
+        if let Some(v4) = &self.v4 {
+            let pending_hashes: Vec<&[u8; 32]> = pending.iter().map(|&i| &hashes[i].0).collect();
+            let start = std::time::Instant::now();
+            let found = v4.code_many(&pending_hashes)?;
+            STORAGE_METRICS
+                .read_code_many_latency
+                .record(start.elapsed().as_secs_f64());
+            for (i, code) in pending.into_iter().zip(found) {
+                out[i] = code.map(Bytes::from);
+                if let (Some(cache), Some(code)) = (&self.code_cache, &out[i]) {
+                    cache.insert(hashes[i], code.clone());
+                }
+            }
+            return Ok(out);
         }
         let cf = self
             .db
@@ -1901,6 +1919,14 @@ impl DataBaseRef {
     /// Whether this is a schema v4 archive (`docs/ArchiveSchemaV4.md`).
     pub fn is_schema_v4(&self) -> bool {
         self.v4.is_some()
+    }
+
+    /// Persist advisory runtime caches (such as the schema v4 page-cache
+    /// hot-page snapshot) during graceful shutdown.
+    pub fn on_shutdown(&self) {
+        if let Some(v4) = &self.v4 {
+            v4.save_page_cache_snapshot();
+        }
     }
 
     /// Whether account and storage versions can be bulk-loaded as SST files
@@ -2914,6 +2940,10 @@ impl StateDBProvider for Arc<DataBaseRef> {
             udt_head: std::sync::OnceLock::new(),
         }))
     }
+
+    fn on_shutdown(&self) {
+        DataBaseRef::on_shutdown(self);
+    }
 }
 
 /// Seek the greatest version `<= block_num` of `address`'s account: the
@@ -3038,13 +3068,11 @@ fn new_state_iterators(
     let address_to_account_cf = rocks
         .cf_handle(StorageTypeColumn::AddressToAccount.to_str())
         .unwrap();
-    let account_iterator = rocks
-        .raw_iterator_cf_opt(address_to_account_cf, rocksdb_read_options());
+    let account_iterator = rocks.raw_iterator_cf_opt(address_to_account_cf, rocksdb_read_options());
     let address_to_storage_cf = rocks
         .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
         .unwrap();
-    let storage_iterator = rocks
-        .raw_iterator_cf_opt(address_to_storage_cf, rocksdb_read_options());
+    let storage_iterator = rocks.raw_iterator_cf_opt(address_to_storage_cf, rocksdb_read_options());
     (
         // SAFETY: Both raw iterators were created from `db.db` (`rocks`).
         unsafe { SharedIterators::new(account_iterator, storage_iterator, db.db.arc()) },
@@ -3250,6 +3278,97 @@ impl StateDB {
         }
         Ok(out)
     }
+
+    /// Schema v4: read only cache misses in a batch through [`v4::Store::get_many`],
+    /// recording the learned span of every missed key into `StateCache` without
+    /// extra head probes.
+    fn read_v4_many<const N: usize, V>(
+        &self,
+        store: &v4::Store,
+        storage: bool,
+        keys: &[[u8; N]],
+        table: Option<&Table<N, V>>,
+        default_val: V,
+        decode: impl Fn(&v4::Read) -> Result<(V, Option<u64>), Error>,
+    ) -> Result<Vec<V>, Error>
+    where
+        V: Copy + PartialEq + Debug + Send + Sync + 'static,
+    {
+        disable_perf_counters();
+        self.check_timeout()?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (hits, misses, found_cnt, missing_cnt, op_sys_cnt, latency) = if storage {
+            (
+                &STORAGE_METRICS.storage_cache_hits,
+                &STORAGE_METRICS.storage_cache_misses,
+                &STORAGE_METRICS.archive_storage_gets_found,
+                &STORAGE_METRICS.archive_storage_gets_missing,
+                &STORAGE_METRICS.archive_op_system_storage_gets,
+                &STORAGE_METRICS.read_storage_many_latency,
+            )
+        } else {
+            (
+                &STORAGE_METRICS.account_cache_hits,
+                &STORAGE_METRICS.account_cache_misses,
+                &STORAGE_METRICS.archive_account_gets_found,
+                &STORAGE_METRICS.archive_account_gets_missing,
+                &STORAGE_METRICS.archive_op_system_account_gets,
+                &STORAGE_METRICS.read_account_many_latency,
+            )
+        };
+        let cache = self.cache_view.as_ref().zip(table);
+        let mut out = vec![default_val; keys.len()];
+        let mut pending: Vec<usize> = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            if let Some((_, table)) = cache {
+                match table.lookup(key, self.block_num) {
+                    Lookup::Hit(span) => {
+                        hits.increment(1);
+                        out[i] = span.value;
+                        continue;
+                    }
+                    Lookup::Miss(entry) => {
+                        misses.increment(1);
+                        record_state_cache_miss(&entry, self.block_num);
+                    }
+                }
+            }
+            if is_op_system_address(key[..32].try_into().unwrap()) {
+                op_sys_cnt.increment(1);
+            }
+            pending.push(i);
+        }
+        if !pending.is_empty() {
+            let raw_keys: Vec<&[u8]> = pending.iter().map(|&i| keys[i].as_slice()).collect();
+            let start = std::time::Instant::now();
+            let reads = store.get_many(storage, &raw_keys, self.block_num)?;
+            latency.record(start.elapsed().as_secs_f64());
+            let mut found_n = 0u64;
+            let mut missing_n = 0u64;
+            for (i, read) in pending.into_iter().zip(reads) {
+                let (val, version) = decode(&read)?;
+                if version.is_some() {
+                    found_n += 1;
+                } else {
+                    missing_n += 1;
+                }
+                out[i] = val;
+                if let Some((view, table)) = cache {
+                    let (span, ended) = v4_span(&read, version, val, view);
+                    table.record(keys[i], span, ended);
+                }
+            }
+            if found_n > 0 {
+                found_cnt.increment(found_n);
+            }
+            if missing_n > 0 {
+                missing_cnt.increment(missing_n);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Record whether a state-cache miss was cold or warm (above/below/gap and volatile).
@@ -3263,7 +3382,9 @@ fn record_state_cache_miss<V>(entry: &Option<Arc<Entry<V>>>, block: u64) {
                 MissReason::Gap => STORAGE_METRICS.state_cache_warm_misses_gap.increment(1),
             }
             if entry.is_volatile() {
-                STORAGE_METRICS.state_cache_warm_misses_volatile.increment(1);
+                STORAGE_METRICS
+                    .state_cache_warm_misses_volatile
+                    .increment(1);
             }
         }
     }
@@ -3277,10 +3398,18 @@ fn record_state_cache_miss<V>(entry: &Option<Arc<Entry<V>>>, block: u64) {
 /// - `0x420000000000000000000000000000000000001B` (OperatorFeeVault)
 static OP_SYSTEM_ADDR_HASHES: LazyLock<[[u8; 32]; 4]> = LazyLock::new(|| {
     const ADDRS: [[u8; 20]; 4] = [
-        [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15],
-        [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x19],
-        [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1a],
-        [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1b],
+        [
+            0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15,
+        ],
+        [
+            0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x19,
+        ],
+        [
+            0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1a,
+        ],
+        [
+            0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1b,
+        ],
     ];
     ADDRS.map(|a| keccak256(a).0)
 });
@@ -3372,7 +3501,11 @@ impl StateDB {
 
         if let Some(reader) = &self.udt {
             let start = std::time::Instant::now();
-            let found = reader.get(self.db.db.get(), StorageTypeColumn::AddressToStorage, &slot_key)?;
+            let found = reader.get(
+                self.db.db.get(),
+                StorageTypeColumn::AddressToStorage,
+                &slot_key,
+            )?;
             STORAGE_METRICS
                 .read_storage_latency
                 .record(start.elapsed().as_secs_f64());
@@ -3639,6 +3772,41 @@ impl StateDBRead for StateDB {
     }
 
     fn read_account_many(&self, addresses: &[H256]) -> Result<Vec<Option<NewAccount>>, Error> {
+        if let Some(store) = &self.db.v4 {
+            let keys: Vec<[u8; 32]> = addresses.iter().map(|address| address.0).collect();
+            let accounts = self.read_v4_many(
+                store,
+                false,
+                &keys,
+                self.db.state_cache.as_ref().map(|cache| &cache.accounts),
+                None,
+                |read| match read.found {
+                    Some((
+                        block,
+                        v4::Val::Account {
+                            nonce,
+                            balance,
+                            code_hash,
+                        },
+                    )) => Ok((
+                        Some(CachedAccount {
+                            balance: U256::from_be_bytes(balance),
+                            nonce,
+                            code_hash: H256::from(code_hash),
+                        }),
+                        Some(block),
+                    )),
+                    Some((block, v4::Val::Deleted)) => Ok((None, Some(block))),
+                    None => Ok((None, None)),
+                    Some(_) => Err(Error::ArchiveV4("slot value under an account".into())),
+                },
+            )?;
+            return Ok(addresses
+                .iter()
+                .zip(accounts)
+                .map(|(address, account)| account.map(|account| account.with_address(*address)))
+                .collect());
+        }
         let Some(reader) = &self.udt else {
             return addresses
                 .iter()
@@ -3661,6 +3829,31 @@ impl StateDBRead for StateDB {
     }
 
     fn read_storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Error> {
+        if let Some(store) = &self.db.v4 {
+            let raw_keys: Vec<[u8; 64]> = keys
+                .iter()
+                .map(|(address, slot)| {
+                    let mut key = [0; 64];
+                    key[..32].copy_from_slice(address.as_slice());
+                    key[32..].copy_from_slice(slot.as_slice());
+                    key
+                })
+                .collect();
+            return self.read_v4_many(
+                store,
+                true,
+                &raw_keys,
+                self.db.state_cache.as_ref().map(|cache| &cache.storage),
+                U256::ZERO,
+                |read| match read.found {
+                    Some((block, v4::Val::Storage(value))) => {
+                        Ok((U256::from_be_bytes(value), Some(block)))
+                    }
+                    None => Ok((U256::ZERO, None)),
+                    Some(_) => Err(Error::ArchiveV4("account value under a slot".into())),
+                },
+            );
+        }
         let Some(reader) = &self.udt else {
             return keys
                 .iter()
@@ -3685,8 +3878,13 @@ impl StateDBRead for StateDB {
         )
     }
 
-    // Leave supports_batched_reads at its conservative default: explicit
-    // batches benefit, without enabling speculative multicall prefetch.
+    // Schema v4 supports native page-grouped and parallel batched reads across
+    // accounts, storage, and code (`Store::get_many` / `Store::code_many`),
+    // enabling RPC multicall prefetch while keeping legacy RocksDB archive
+    // schemas conservative.
+    fn supports_batched_reads(&self) -> bool {
+        self.db.v4.is_some()
+    }
 
     fn read_block_hash(&self, block_num: u64) -> Result<H256, Error> {
         if let Some(info) = &self.block_info {

@@ -173,9 +173,8 @@ fn create_whitelisted<const IS_CREATE2: bool, H: Host + ?Sized>(
     ctx: InstructionContext<'_, H, EthInterpreter>,
 ) -> InstructionExecResult {
     let deployer = ctx.interpreter.input.target_address();
-    // revm 43's `Host::sload` assumes the target account is already loaded in
-    // the journal (`sload_assume_account_present`), so load the external
-    // whitelist contract first.
+    // `Host::sload` only reads accounts already in the journal, and nothing else
+    // loads the whitelist contract during a call.
     ctx.host
         .load_account_info_skip_cold_load(OVM_DEPLOYER_WHITELIST, false, false)
         .map_err(|_| InstructionResult::FatalExternalError)?;
@@ -303,5 +302,90 @@ mod tests {
         let plain_berlin =
             EthInstructions::<EthInterpreter, Ctx>::new_mainnet_with_spec(SpecId::BERLIN);
         assert_eq!(berlin.gas_table(), plain_berlin.gas_table());
+    }
+
+    /// CREATE / CREATE2 inside a call: nothing else touches the whitelist
+    /// contract, so the check has to bring it into the journal itself.
+    #[test]
+    fn create_opcodes_check_the_whitelist_inside_a_call() {
+        use revm::context::{CfgEnv, TxEnv};
+        use revm::database::{CacheDB, EmptyDB};
+        use revm::primitives::TxKind;
+        use revm::state::{AccountInfo, Bytecode};
+        use revm::{Context, ExecuteEvm, MainBuilder, MainContext};
+
+        let factory = address!("2222222222222222222222222222222222222222");
+        let spec = SpecId::ISTANBUL;
+        for (owner, listed, created) in [
+            // No owner: the whitelist is off.
+            (U256::ZERO, false, true),
+            (U256::from(0xabcu64), false, false),
+            (U256::from(0xabcu64), true, true),
+        ] {
+            for create2 in [false, true] {
+                // CREATE(0, 0, 0) or CREATE2(0, 0, 0, 0); MSTORE(0, address);
+                // MSTORE(32, RETURNDATASIZE); RETURN(0, 64)
+                let mut code = [0x60, 0].repeat(if create2 { 4 } else { 3 });
+                code.push(if create2 {
+                    opcode::CREATE2
+                } else {
+                    opcode::CREATE
+                });
+                code.extend([
+                    0x60, 0, 0x52, 0x3d, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60, 0, 0xf3,
+                ]);
+
+                let mut db = CacheDB::new(EmptyDB::default());
+                db.insert_account_info(
+                    factory,
+                    AccountInfo::default().with_code(Bytecode::new_raw(code.into())),
+                );
+                db.insert_account_storage(OVM_DEPLOYER_WHITELIST, U256::ZERO, owner)
+                    .unwrap();
+                db.insert_account_storage(
+                    OVM_DEPLOYER_WHITELIST,
+                    whitelist_key(factory),
+                    U256::from(listed as u8),
+                )
+                .unwrap();
+
+                let mut evm = Context::mainnet()
+                    .with_cfg(CfgEnv::new_with_spec_and_gas_params(
+                        spec,
+                        op_legacy_gas_params(spec),
+                    ))
+                    .with_db(db)
+                    .build_mainnet();
+                evm.instruction = op_legacy_instructions(spec);
+                let result = evm
+                    .transact(TxEnv {
+                        caller: address!("1111111111111111111111111111111111111111"),
+                        kind: TxKind::Call(factory),
+                        gas_limit: 1_000_000,
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .result;
+
+                let case = format!("owner {owner}, listed {listed}, create2 {create2}");
+                assert!(result.is_success(), "{case}: {result:?}");
+                let out = result.output().unwrap();
+                assert_eq!(
+                    !U256::from_be_slice(&out[..32]).is_zero(),
+                    created,
+                    "{case}"
+                );
+                let rejection = if created {
+                    0
+                } else {
+                    not_whitelisted_output(factory).len()
+                };
+                assert_eq!(
+                    U256::from_be_slice(&out[32..]),
+                    U256::from(rejection),
+                    "{case}"
+                );
+            }
+        }
     }
 }

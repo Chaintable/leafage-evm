@@ -172,6 +172,14 @@ where
         self.0.code_by_hash_many(code_hashes)
     }
 
+    fn raw_code_by_hash(&self, code_hash: H256) -> Result<Bytes, Self::Error> {
+        self.0.raw_code_by_hash(code_hash)
+    }
+
+    fn raw_code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytes>, Self::Error> {
+        self.0.raw_code_by_hash_many(code_hashes)
+    }
+
     fn storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Self::Error> {
         self.0.storage_many(keys)
     }

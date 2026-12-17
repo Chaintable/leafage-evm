@@ -28,13 +28,22 @@ COPY vendor ./vendor
 
 RUN cargo chef prepare --recipe-path recipe.json
 
-FROM chef AS builder
+# amd64 按 x86-64-v3（Haswell 及以后，含 AVX2/BMI2）加 pclmulqdq 编译，同 reth 官方镜像；librocksdb-sys 也据此给 RocksDB 加 -mavx2/-mpclmul。
+# arm64 按 neoverse-n1（Graviton2）编译：LSE 原子指令、crc、aes、sha2 等，Graviton2/3/4 都能跑。cook、build 和 stylus-tests 都继承这里的 RUSTFLAGS，依赖缓存和最终构建用同一组参数。
+FROM chef AS cpu-amd64
+ENV CPU_RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq"
+
+FROM chef AS cpu-arm64
+ENV CPU_RUSTFLAGS="-C target-cpu=neoverse-n1"
+
+# BuildKit sets TARGETARCH (amd64 / arm64) for FROM; declaring `ARG TARGETARCH` above would blank it.
+FROM cpu-${TARGETARCH} AS builder
 
 # lld 加速链接；force-frame-pointers 供 pprof 栈展开使用。
 # debuginfo 走 Cargo.toml 的 profile.release.debug=true，最终由下方 `strip --strip-debug` 去除。
 # CXXFLAGS：RocksDB 为每个 SST 缓存预处理好的 ZSTD 字典（ROCKSDB_ZSTD_DDICT），同 .cargo/config.toml。
 # cook 阶段还没有 .cargo/，所以这里也要设。
-ENV RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=-fuse-ld=lld --cfg tokio_unstable" \
+ENV RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=-fuse-ld=lld --cfg tokio_unstable ${CPU_RUSTFLAGS}" \
     CXXFLAGS="-DZSTD_STATIC_LINKING_ONLY" \
     CARGO_INCREMENTAL=0 \
     CARGO_TERM_COLOR=never

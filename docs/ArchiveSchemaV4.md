@@ -76,6 +76,7 @@ Differences in representation only:
 <db>/v4/code.dat    .idx  .dict          contract code by hash
 <db>/v4/LOCK                         held (flock) by the process that has the store open
 <db>/LEAFAGE_BLOCK_INDEX             saved index from block hash to number (as on v3)
+<db>/LEAFAGE_V4_HOT_PAGES            saved hot `(fid, page_idx)` coordinates of the page cache (serving nodes)
 <db>/LEAFAGE_ARCHIVE_SCHEMA          4
 ```
 
@@ -190,7 +191,10 @@ levels, the small one without a decompression per lookup, the large one
 sized by the kernel to the memory that is free and kept over a restart of
 the process. `--db-cache` is the memory of the store itself: the page
 index, the filters, the tables of the block and code files and the cache of
-block chunks take what they need, the cache of pages the rest. It stays at
+block chunks take what they need, the cache of pages the rest. Serving nodes
+persist the hot `(fid, page_idx)` coordinates of this page cache to
+`<db>/LEAFAGE_V4_HOT_PAGES` every 10 minutes and on graceful shutdown, and
+preload those pages with coalesced reads on open. `--db-cache` stays at
 what a v3 archive is given (8192 on bsc); the memory beyond it is the
 kernel's. An earlier build read with `O_DIRECT` into a cache of its own
 that had to be given most of the memory (22000 of 30 GiB in most runs
@@ -578,7 +582,8 @@ block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the
 
 `leafage_archive_v4_*`: `page_reads`, `page_read_bytes`, `page_read_latency`,
 `absent_page_reads`, `extra_pages`, `memtable_hits`, `segment_probes`,
-`segment_hits`, `flushes`, `merges`, `rewrites`, `rewrite_bytes` (counters;
+`segment_hits`, `flushes`, `merges`, `rewrites`, `rewrite_bytes`,
+`page_cache_warmed_pages`, `page_cache_warmed_bytes`, `page_cache_snapshots` (counters;
 `page_read_latency` is a histogram);
 `memtable_versions`, `segments`, `delta_bytes`, `base_files`, `base_bytes`,
 `index_bytes`, `segment_filter_bytes`, `page_cache_capacity_bytes`, `page_cache_usage_bytes`, `durable_block`

@@ -495,6 +495,23 @@ fn v4_reads_give_the_state_cache_whole_spans() {
         (U256::from(3), Some(61))
     );
     assert_eq!(cached(60), Some((37, 60, true, U256::from(2))));
+
+    // Batched reads learn whole spans for missed keys too.
+    let (a2, s2) = (addrs()[3], slot(3, 2));
+    let key2 = {
+        let mut k = [0u8; 64];
+        k[..32].copy_from_slice(a2.as_slice());
+        k[32..].copy_from_slice(s2.as_slice());
+        k
+    };
+    let got_batch = at(&db, 20)
+        .read_storage_many(&[(a, s), (a2, s2), (a2, s2)])
+        .unwrap();
+    assert_eq!(got_batch, vec![U256::from(1), U256::ZERO, U256::ZERO]);
+    assert!(
+        matches!(cache.storage.lookup(&key2, 60), Lookup::Hit(sp) if !sp.found && sp.lo == 0 && sp.hi >= 60)
+    );
+
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -650,5 +667,61 @@ fn v4_restart_goes_back_to_the_last_flushed_block() {
     assert_eq!(answers(&db, 40), want);
     drop(db);
     let _ = std::fs::remove_dir_all(&v3_dir);
+    let _ = std::fs::remove_dir_all(&v4_dir);
+}
+
+#[test]
+fn v4_hot_pages_snapshot_persists_on_state_tree_shutdown() {
+    let _g = ARCHIVE_DB_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = small_store();
+    let v4_dir = test_dir("hot-pages-e2e");
+    let default_snap = v4_dir.join(v4::HOT_PAGES_FILE);
+
+    init_archive_schema(&v4_dir, ArchiveSchema::V4).unwrap();
+    set_inverted_block_encoding(true);
+
+    let diffs = history(0x5eed_7701, 40);
+    let want = {
+        let db = open(&v4_dir);
+        db.write_encoding_marker(true).unwrap();
+        write(&db, 1, &diffs, 0);
+        flush(&db);
+        db.v4_compact().unwrap();
+        answers(&db, 40)
+    };
+    let _ = std::fs::remove_file(&default_snap);
+
+    {
+        use crate::interface::{EvmStorageRead, StateDB as _};
+        let storage =
+            MultiStorage::open(&v4_dir, 64, StorageKind::Rocksdb, true, false, false).unwrap();
+        let tree: crate::StateTree<_> =
+            crate::StateTree::new(storage, crate::StateTreeConfig::default()).unwrap();
+        let state25 = tree
+            .state_at(BlockId::Number(BlockNumberOrTag::Number(25)))
+            .unwrap()
+            .unwrap();
+        for (i, a) in addrs().into_iter().enumerate() {
+            let _ = state25.basic(a).unwrap();
+            let slots: Vec<(H256, H256)> = (0..slots_of(i)).map(|s| (a, slot(i, s))).collect();
+            let _ = state25.storage_many(&slots).unwrap();
+        }
+        assert!(!default_snap.exists());
+        tree.on_shutdown();
+        assert!(default_snap.is_file());
+    }
+    let snap_bytes = std::fs::read(&default_snap).unwrap();
+
+    // Warm reopen and bulk-load non-clobbering.
+    {
+        let db = open(&v4_dir);
+        assert_eq!(answers(&db, 40), want);
+    }
+    let _ = DataBaseRef::open_for_bulk_load(&v4_dir, 64, false);
+    assert!(default_snap.is_file());
+    assert!(!snap_bytes.is_empty());
+
     let _ = std::fs::remove_dir_all(&v4_dir);
 }

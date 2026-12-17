@@ -4,6 +4,7 @@ pub(crate) use api_impl::ApiImpl;
 mod eth;
 
 mod utils;
+mod prefetch;
 
 mod build;
 pub use build::ApiBuilder;

@@ -7,10 +7,10 @@ use alloy::sol_types::{decode_revert_reason, SolValue};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead};
 use leafage_evm_types::{
-    block_env_from_block, calc_next_block_base_fee, Address, BaseFeeParams, Block, BlockId, BlockInfo,
-    BlockNumberOrTag, BlockOverrides, Bytes, CallRequest, DebankErrorCode, Header, JsonStorageKey,
-    MultiCallErrorCode, MultiCallResp, MultiCallStats, SingleCallResult, H256, KECCAK256_EMPTY,
-    U256,
+    block_env_from_block, calc_next_block_base_fee, Address, BaseFeeParams, Block, BlockId,
+    BlockInfo, BlockNumberOrTag, BlockOverrides, Bytes, CallRequest, DebankErrorCode, Header,
+    JsonStorageKey, MultiCallErrorCode, MultiCallResp, MultiCallStats, SingleCallResult, H256,
+    KECCAK256_EMPTY, U256,
 };
 use revm::context::result::ExecutionResult;
 use revm::database::{CacheDB, DatabaseRef};
@@ -75,7 +75,7 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let mut block_env = block_env_from_block(&block);
-        let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
+        let mut db = CacheDB::new(self.inner.wrap_storage(state));
         if let Some(overrides) = block_overrides {
             super::utils::apply_block_overrides(
                 overrides,
@@ -273,7 +273,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let state = self.inner.wrap_storage(state.clone());
+        let state = self.inner.wrap_storage(state);
         let block_env = block_env_from_block(&block);
         let mut stats = MultiCallStats {
             block_num: block.header.number,
@@ -311,7 +311,7 @@ where
             if let Some(txkind) = request.to {
                 if let Some(address) = txkind.to() {
                     if *address == *utils::NATIVE_TOKEN_SENTINEL {
-                        let mut res = Self::eth_erc20_handle(&block.header, state.clone(), request);
+                        let mut res = Self::eth_erc20_handle(&block.header, &state, request);
                         if res.code != MultiCallErrorCode::Success as i32 {
                             stats.success = false;
                         }
@@ -325,13 +325,13 @@ where
                 &block,
                 &block_env,
                 request,
-                state.clone(),
+                &state,
                 self.inner.evm_cfg().cfg.chain_id,
             )?;
 
             let mut res: SingleCallResult = self
                 .inner
-                .transact(&block_env, state.clone(), tx)
+                .transact(&block_env, &state, tx)
                 .map_err(|e| e.to_rpc_error())?
                 .into();
             res.time_cost = start.elapsed().as_secs_f64();
@@ -363,10 +363,7 @@ where
 
     fn get_balance_inner(&self, address: Address, block_id: BlockId) -> RpcResult<U256> {
         let state = self.resolve_state(block_id)?;
-        Self::get_balance_from_state(
-            self.inner.wrap_storage(state),
-            address,
-        )
+        Self::get_balance_from_state(self.inner.wrap_storage(state), address)
     }
 
     async fn get_balance_impl(&self, address: Address, block_id: BlockId) -> RpcResult<U256> {
@@ -439,9 +436,9 @@ where
                 return Ok(Bytes::new());
             }
             let code = state
-                .code_by_hash_ref(account.code_hash)
+                .raw_code_by_hash_ref(account.code_hash)
                 .map_err(|e| database_rpc_err(e.to_string()))?;
-            Ok(code.original_bytes().0.clone().into())
+            Ok(code)
         }
     }
 
