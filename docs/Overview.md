@@ -227,7 +227,7 @@ Block N ──► Block N-1 ──► ... ──► Block N-63 ──►  CacheD
 
 - **In-memory diff tree.** The latest 64 blocks are stored as a linked list of `DiffLayer` nodes. Each layer holds only the state changes (diff) relative to its parent. Queries walk the chain from newest to oldest until the key is found.
 - **Fork support.** Fork blocks exist in `hash_diff_map` but not in `num_diff_map` (which tracks only the canonical chain). Queries by block hash can access fork states.
-- **Disk persistence.** When a block's depth exceeds 64, its accumulated state is flushed to RocksDB/MDBX.
+- **Disk persistence.** When a block's depth exceeds 64, its accumulated state is flushed to RocksDB.
 
 **Two node types:**
 

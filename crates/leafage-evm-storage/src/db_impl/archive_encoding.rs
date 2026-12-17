@@ -1,8 +1,7 @@
 //! Shared encoding helpers for archive storage keys/values.
 //!
-//! Both MDBX and RocksDB archive backends use the same on-disk encoding,
-//! so callers (e.g. bulk archive ingest) can pre-compute encoded entries
-//! off the writer thread and feed them directly into a batch.
+//! Callers (e.g. bulk archive ingest) can pre-compute encoded entries off
+//! the writer thread and feed them directly into a batch.
 //!
 //! # Versioned key ordering: descending (inverted) block height
 //!

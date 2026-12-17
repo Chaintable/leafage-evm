@@ -4,7 +4,7 @@
 use super::super::udt::{init_archive_schema, ArchiveSchema};
 use super::super::*;
 use crate::db::{StateDBRead, StateDBWrapper};
-use crate::db_impl::{set_inverted_block_encoding, MultiStorage, StorageKind};
+use crate::db_impl::{set_inverted_block_encoding, MultiStorage};
 use crate::interface::EvmStorageWrite;
 use leafage_evm_types::{AccountStorageDiff, BlockStorageDiff, IndexValuePair};
 use std::collections::BTreeMap;
@@ -367,7 +367,6 @@ fn v4_rewind_goes_back_to_a_block_and_takes_another_chain() {
         let rewound = MultiStorage::rewind_archive_offline(
             &v4_dir,
             64,
-            StorageKind::Rocksdb,
             target,
             None,
             &v4_dir.join("no-offset"),
@@ -400,15 +399,9 @@ fn v4_rewind_goes_back_to_a_block_and_takes_another_chain() {
     assert_eq!(head(&db), 90);
     assert_eq!(answers(&db, 90), want);
     drop(db);
-    let rewound = MultiStorage::rewind_archive_offline(
-        &v4_dir,
-        64,
-        StorageKind::Rocksdb,
-        50,
-        None,
-        &v4_dir.join("no-offset"),
-    )
-    .unwrap();
+    let rewound =
+        MultiStorage::rewind_archive_offline(&v4_dir, 64, 50, None, &v4_dir.join("no-offset"))
+            .unwrap();
     assert_eq!(rewound.header.number, 50);
     let db = open(&v3_dir);
     let want = answers(&db, 50);
@@ -695,8 +688,7 @@ fn v4_hot_pages_snapshot_persists_on_state_tree_shutdown() {
 
     {
         use crate::interface::{EvmStorageRead, StateDB as _};
-        let storage =
-            MultiStorage::open(&v4_dir, 64, StorageKind::Rocksdb, true, false, false).unwrap();
+        let storage = MultiStorage::open(&v4_dir, 64, true, false, false).unwrap();
         let tree: crate::StateTree<_> =
             crate::StateTree::new(storage, crate::StateTreeConfig::default()).unwrap();
         let state25 = tree

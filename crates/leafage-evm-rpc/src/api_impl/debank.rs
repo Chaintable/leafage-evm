@@ -614,7 +614,7 @@ where
             super::utils::apply_state_overrides(state_override, &mut cache_db)?;
         }
         // Prefetch only on backends that opt in (Snapshot RocksDB and Archive
-        // Schema v4; legacy RocksDB Archive v1-v3, MDBX, and OVM stay lazy).
+        // Schema v4; legacy RocksDB Archive v1-v3 and OVM stay lazy).
         // Warms accounts, codes, zero-false-positive proxy implementation
         // targets, and cryptographically learned mapping / verified hot slots.
         let can_prefetch = cache_db.db.supports_batched_reads();

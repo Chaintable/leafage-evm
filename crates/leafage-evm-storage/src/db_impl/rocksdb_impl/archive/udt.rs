@@ -1613,7 +1613,7 @@ mod tests {
     /// alike), then replay a different chain: v3 must answer as v2.
     #[test]
     fn test_udt_rewind_matches_v2() {
-        use crate::{MultiStorage, StorageKind};
+        use crate::MultiStorage;
         let _g = ARCHIVE_DB_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1644,15 +1644,9 @@ mod tests {
         }
         let mut answers = Vec::new();
         for dir in [&v2_dir, &v3_dir] {
-            let rewound = MultiStorage::rewind_archive_offline(
-                dir,
-                64,
-                StorageKind::Rocksdb,
-                target,
-                None,
-                &base.join("offset"),
-            )
-            .unwrap();
+            let rewound =
+                MultiStorage::rewind_archive_offline(dir, 64, target, None, &base.join("offset"))
+                    .unwrap();
             assert_eq!(rewound.header.number, target);
             let db = Arc::new(DataBaseRef::open(dir, 64, false, false));
             assert!(db

@@ -4,8 +4,6 @@ mod archive_encoding;
 mod rewind;
 mod rocksdb_impl;
 
-mod mdbx_impl;
-
 mod error;
 
 pub use archive_encoding::{
@@ -13,10 +11,6 @@ pub use archive_encoding::{
     inverted_block_encoding, set_inverted_block_encoding, ACCOUNT_KEY_LEN, STORAGE_KEY_LEN,
 };
 pub use error::Error as StorageError;
-pub use mdbx_impl::{
-    MDBXArchiveOptions, MDBXArchiveStateDB, MDBXArchiveStorage, MDBXArchiveWriteBatch, MDBXStateDB,
-    MDBXStorage, MDBXSyncMode, MDBXWriteBatch,
-};
 pub use rocksdb;
 #[cfg(test)]
 pub(crate) use rocksdb_impl::ARCHIVE_DB_TEST_LOCK;
@@ -33,69 +27,33 @@ pub(crate) use rocksdb_impl::{
 use crate::db::{BlockIterator, LatestStateDBIterator, StateDBProvider, StateDBRead, StateDBWrite};
 use leafage_evm_types::{BlockId, BlockInfo, Bytes, NewAccount, H256, U256};
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum MultiStorage {
     RocksDBState(Arc<RocksDBStorage>),
     RocksDBArchive(Arc<ArchiveRocksDBStorage>),
-    MDBXState(Arc<MDBXStorage>),
-    MDBXArchive(Arc<MDBXArchiveStorage>),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum StorageKind {
-    Rocksdb,
-    MDBX,
-}
-
-impl FromStr for StorageKind {
-    type Err = StorageError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "rocksdb" => Ok(StorageKind::Rocksdb),
-            "mdbx" => Ok(StorageKind::MDBX),
-            _ => Err(StorageError::UnSupported(format!(
-                "unsupported storage kind: {}",
-                s
-            ))),
-        }
-    }
 }
 
 impl MultiStorage {
     pub fn open<P: AsRef<Path>>(
         path: P,
         cache_size: usize,
-        kind: StorageKind,
         is_archive: bool,
         disable_auto_compactions: bool,
         archive_zstd_compression: bool,
     ) -> Result<Self, StorageError> {
-        match (kind, is_archive) {
-            (StorageKind::Rocksdb, false) => {
-                let db = RocksDBStorage::open(path, cache_size, disable_auto_compactions);
-                Ok(MultiStorage::RocksDBState(Arc::new(db)))
-            }
-            (StorageKind::Rocksdb, true) => {
-                let db = ArchiveRocksDBStorage::open(
-                    path,
-                    cache_size,
-                    disable_auto_compactions,
-                    archive_zstd_compression,
-                );
-                Ok(MultiStorage::RocksDBArchive(Arc::new(db)))
-            }
-            (StorageKind::MDBX, false) => {
-                let db = MDBXStorage::open(path);
-                Ok(MultiStorage::MDBXState(Arc::new(db)))
-            }
-            (StorageKind::MDBX, true) => {
-                let db = MDBXArchiveStorage::open(path);
-                Ok(MultiStorage::MDBXArchive(Arc::new(db)))
-            }
+        if is_archive {
+            let db = ArchiveRocksDBStorage::open(
+                path,
+                cache_size,
+                disable_auto_compactions,
+                archive_zstd_compression,
+            );
+            Ok(MultiStorage::RocksDBArchive(Arc::new(db)))
+        } else {
+            let db = RocksDBStorage::open(path, cache_size, disable_auto_compactions);
+            Ok(MultiStorage::RocksDBState(Arc::new(db)))
         }
     }
 }
@@ -104,8 +62,6 @@ impl MultiStorage {
 pub enum MultiStateDB {
     RocksDBState(Arc<RocksDBStorage>),
     RocksDBArchive(ArchiveStateDB),
-    MDBXState(MDBXStateDB),
-    MDBXArchive(MDBXArchiveStateDB),
 }
 
 impl LatestStateDBIterator for MultiStorage {
@@ -115,12 +71,6 @@ impl LatestStateDBIterator for MultiStorage {
                 Box::new(db.account_iter()) as Box<dyn Iterator<Item = _>>
             }
             MultiStorage::RocksDBArchive(db) => {
-                Box::new(db.account_iter()) as Box<dyn Iterator<Item = _>>
-            }
-            MultiStorage::MDBXState(db) => {
-                Box::new(db.account_iter()) as Box<dyn Iterator<Item = _>>
-            }
-            MultiStorage::MDBXArchive(db) => {
                 Box::new(db.account_iter()) as Box<dyn Iterator<Item = _>>
             }
         }
@@ -134,10 +84,6 @@ impl LatestStateDBIterator for MultiStorage {
             MultiStorage::RocksDBArchive(db) => {
                 Box::new(db.code_iter()) as Box<dyn Iterator<Item = _>>
             }
-            MultiStorage::MDBXState(db) => Box::new(db.code_iter()) as Box<dyn Iterator<Item = _>>,
-            MultiStorage::MDBXArchive(db) => {
-                Box::new(db.code_iter()) as Box<dyn Iterator<Item = _>>
-            }
         }
     }
 
@@ -147,12 +93,6 @@ impl LatestStateDBIterator for MultiStorage {
                 Box::new(db.storage_iter()) as Box<dyn Iterator<Item = _>>
             }
             MultiStorage::RocksDBArchive(db) => {
-                Box::new(db.storage_iter()) as Box<dyn Iterator<Item = _>>
-            }
-            MultiStorage::MDBXState(db) => {
-                Box::new(db.storage_iter()) as Box<dyn Iterator<Item = _>>
-            }
-            MultiStorage::MDBXArchive(db) => {
                 Box::new(db.storage_iter()) as Box<dyn Iterator<Item = _>>
             }
         }
@@ -168,12 +108,6 @@ impl BlockIterator for MultiStorage {
             MultiStorage::RocksDBArchive(db) => {
                 Box::new(db.block_info_iter()) as Box<dyn Iterator<Item = _>>
             }
-            MultiStorage::MDBXState(db) => {
-                Box::new(db.block_info_iter()) as Box<dyn Iterator<Item = _>>
-            }
-            MultiStorage::MDBXArchive(db) => {
-                Box::new(db.block_info_iter()) as Box<dyn Iterator<Item = _>>
-            }
         }
     }
 
@@ -183,12 +117,6 @@ impl BlockIterator for MultiStorage {
                 Box::new(db.block_hash_iter()) as Box<dyn Iterator<Item = _>>
             }
             MultiStorage::RocksDBArchive(db) => {
-                Box::new(db.block_hash_iter()) as Box<dyn Iterator<Item = _>>
-            }
-            MultiStorage::MDBXState(db) => {
-                Box::new(db.block_hash_iter()) as Box<dyn Iterator<Item = _>>
-            }
-            MultiStorage::MDBXArchive(db) => {
                 Box::new(db.block_hash_iter()) as Box<dyn Iterator<Item = _>>
             }
         }
@@ -206,12 +134,6 @@ impl StateDBProvider for MultiStorage {
             MultiStorage::RocksDBArchive(db) => db
                 .db_at(block_arg)
                 .map(|opt| opt.map(MultiStateDB::RocksDBArchive)),
-            MultiStorage::MDBXState(db) => db
-                .db_at(block_arg)
-                .map(|opt| opt.map(MultiStateDB::MDBXState)),
-            MultiStorage::MDBXArchive(db) => db
-                .db_at(block_arg)
-                .map(|opt| opt.map(MultiStateDB::MDBXArchive)),
         }
     }
 
@@ -227,8 +149,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_account(address),
             MultiStateDB::RocksDBArchive(db) => db.read_account(address),
-            MultiStateDB::MDBXState(db) => db.read_account(address),
-            MultiStateDB::MDBXArchive(db) => db.read_account(address),
         }
     }
 
@@ -236,8 +156,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_code(code_hash),
             MultiStateDB::RocksDBArchive(db) => db.read_code(code_hash),
-            MultiStateDB::MDBXState(db) => db.read_code(code_hash),
-            MultiStateDB::MDBXArchive(db) => db.read_code(code_hash),
         }
     }
 
@@ -245,8 +163,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_storage(address, key),
             MultiStateDB::RocksDBArchive(db) => db.read_storage(address, key),
-            MultiStateDB::MDBXState(db) => db.read_storage(address, key),
-            MultiStateDB::MDBXArchive(db) => db.read_storage(address, key),
         }
     }
 
@@ -254,8 +170,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_latest_block_hash(),
             MultiStateDB::RocksDBArchive(db) => db.read_latest_block_hash(),
-            MultiStateDB::MDBXState(db) => db.read_latest_block_hash(),
-            MultiStateDB::MDBXArchive(db) => db.read_latest_block_hash(),
         }
     }
 
@@ -263,8 +177,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_block_info(block_hash),
             MultiStateDB::RocksDBArchive(db) => db.read_block_info(block_hash),
-            MultiStateDB::MDBXState(db) => db.read_block_info(block_hash),
-            MultiStateDB::MDBXArchive(db) => db.read_block_info(block_hash),
         }
     }
 
@@ -275,8 +187,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_block_info_arc(block_hash),
             MultiStateDB::RocksDBArchive(db) => db.read_block_info_arc(block_hash),
-            MultiStateDB::MDBXState(db) => db.read_block_info_arc(block_hash),
-            MultiStateDB::MDBXArchive(db) => db.read_block_info_arc(block_hash),
         }
     }
 
@@ -284,8 +194,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_block_hash(block_num),
             MultiStateDB::RocksDBArchive(db) => db.read_block_hash(block_num),
-            MultiStateDB::MDBXState(db) => db.read_block_hash(block_num),
-            MultiStateDB::MDBXArchive(db) => db.read_block_hash(block_num),
         }
     }
 
@@ -299,8 +207,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_account_many(addresses),
             MultiStateDB::RocksDBArchive(db) => db.read_account_many(addresses),
-            MultiStateDB::MDBXState(db) => db.read_account_many(addresses),
-            MultiStateDB::MDBXArchive(db) => db.read_account_many(addresses),
         }
     }
 
@@ -308,8 +214,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_code_many(code_hashes),
             MultiStateDB::RocksDBArchive(db) => db.read_code_many(code_hashes),
-            MultiStateDB::MDBXState(db) => db.read_code_many(code_hashes),
-            MultiStateDB::MDBXArchive(db) => db.read_code_many(code_hashes),
         }
     }
 
@@ -317,8 +221,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_storage_many(keys),
             MultiStateDB::RocksDBArchive(db) => db.read_storage_many(keys),
-            MultiStateDB::MDBXState(db) => db.read_storage_many(keys),
-            MultiStateDB::MDBXArchive(db) => db.read_storage_many(keys),
         }
     }
 
@@ -326,8 +228,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.supports_batched_reads(),
             MultiStateDB::RocksDBArchive(db) => db.supports_batched_reads(),
-            MultiStateDB::MDBXState(db) => db.supports_batched_reads(),
-            MultiStateDB::MDBXArchive(db) => db.supports_batched_reads(),
         }
     }
 
@@ -335,8 +235,6 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_storage_slots(address),
             MultiStateDB::RocksDBArchive(db) => db.read_storage_slots(address),
-            MultiStateDB::MDBXState(db) => db.read_storage_slots(address),
-            MultiStateDB::MDBXArchive(db) => db.read_storage_slots(address),
         }
     }
 }
@@ -344,8 +242,6 @@ impl StateDBRead for MultiStateDB {
 pub enum MultiWriteBatch {
     RocksDBStateBatch(rocksdb::WriteBatch),
     RocksDBArchiveBatch(<ArchiveStateDB as StateDBWrite>::DBWriteBatch),
-    MDBXBatch(MDBXWriteBatch),
-    MDBXArchiveBatch(MDBXArchiveWriteBatch),
 }
 
 impl StateDBWrite for MultiStateDB {
@@ -359,12 +255,6 @@ impl StateDBWrite for MultiStateDB {
             MultiStateDB::RocksDBArchive(db) => Ok(MultiWriteBatch::RocksDBArchiveBatch(
                 db.prepare_write_batch()?,
             )),
-            MultiStateDB::MDBXState(db) => {
-                Ok(MultiWriteBatch::MDBXBatch(db.prepare_write_batch()?))
-            }
-            MultiStateDB::MDBXArchive(db) => {
-                Ok(MultiWriteBatch::MDBXArchiveBatch(db.prepare_write_batch()?))
-            }
         }
     }
 
@@ -378,12 +268,6 @@ impl StateDBWrite for MultiStateDB {
                 db.write_latest_block_hash(b, block_hash)
             }
             (MultiStateDB::RocksDBArchive(db), MultiWriteBatch::RocksDBArchiveBatch(b)) => {
-                db.write_latest_block_hash(b, block_hash)
-            }
-            (MultiStateDB::MDBXState(db), MultiWriteBatch::MDBXBatch(b)) => {
-                db.write_latest_block_hash(b, block_hash)
-            }
-            (MultiStateDB::MDBXArchive(db), MultiWriteBatch::MDBXArchiveBatch(b)) => {
                 db.write_latest_block_hash(b, block_hash)
             }
             _ => Err(StorageError::UnSupported("Batch type mismatch".to_string())),
@@ -402,12 +286,6 @@ impl StateDBWrite for MultiStateDB {
             (MultiStateDB::RocksDBArchive(db), MultiWriteBatch::RocksDBArchiveBatch(b)) => {
                 db.write_block_info(b, block_info)
             }
-            (MultiStateDB::MDBXState(db), MultiWriteBatch::MDBXBatch(b)) => {
-                db.write_block_info(b, block_info)
-            }
-            (MultiStateDB::MDBXArchive(db), MultiWriteBatch::MDBXArchiveBatch(b)) => {
-                db.write_block_info(b, block_info)
-            }
             _ => Err(StorageError::UnSupported("Batch type mismatch".to_string())),
         }
     }
@@ -423,12 +301,6 @@ impl StateDBWrite for MultiStateDB {
                 db.write_block_hash(b, block_num, block_hash)
             }
             (MultiStateDB::RocksDBArchive(db), MultiWriteBatch::RocksDBArchiveBatch(b)) => {
-                db.write_block_hash(b, block_num, block_hash)
-            }
-            (MultiStateDB::MDBXState(db), MultiWriteBatch::MDBXBatch(b)) => {
-                db.write_block_hash(b, block_num, block_hash)
-            }
-            (MultiStateDB::MDBXArchive(db), MultiWriteBatch::MDBXArchiveBatch(b)) => {
                 db.write_block_hash(b, block_num, block_hash)
             }
             _ => Err(StorageError::UnSupported("Batch type mismatch".to_string())),
@@ -449,12 +321,6 @@ impl StateDBWrite for MultiStateDB {
             (MultiStateDB::RocksDBArchive(db), MultiWriteBatch::RocksDBArchiveBatch(b)) => {
                 db.write_account(b, address, block_num, raw_account)
             }
-            (MultiStateDB::MDBXState(db), MultiWriteBatch::MDBXBatch(b)) => {
-                db.write_account(b, address, block_num, raw_account)
-            }
-            (MultiStateDB::MDBXArchive(db), MultiWriteBatch::MDBXArchiveBatch(b)) => {
-                db.write_account(b, address, block_num, raw_account)
-            }
             _ => Err(StorageError::UnSupported("Batch type mismatch".to_string())),
         }
     }
@@ -470,12 +336,6 @@ impl StateDBWrite for MultiStateDB {
                 db.write_code(b, code_hash, code)
             }
             (MultiStateDB::RocksDBArchive(db), MultiWriteBatch::RocksDBArchiveBatch(b)) => {
-                db.write_code(b, code_hash, code)
-            }
-            (MultiStateDB::MDBXState(db), MultiWriteBatch::MDBXBatch(b)) => {
-                db.write_code(b, code_hash, code)
-            }
-            (MultiStateDB::MDBXArchive(db), MultiWriteBatch::MDBXArchiveBatch(b)) => {
                 db.write_code(b, code_hash, code)
             }
             _ => Err(StorageError::UnSupported("Batch type mismatch".to_string())),
@@ -497,12 +357,6 @@ impl StateDBWrite for MultiStateDB {
             (MultiStateDB::RocksDBArchive(db), MultiWriteBatch::RocksDBArchiveBatch(b)) => {
                 db.write_storage(b, address, key, block_num, value)
             }
-            (MultiStateDB::MDBXState(db), MultiWriteBatch::MDBXBatch(b)) => {
-                db.write_storage(b, address, key, block_num, value)
-            }
-            (MultiStateDB::MDBXArchive(db), MultiWriteBatch::MDBXArchiveBatch(b)) => {
-                db.write_storage(b, address, key, block_num, value)
-            }
             _ => Err(StorageError::UnSupported("Batch type mismatch".to_string())),
         }
     }
@@ -520,12 +374,6 @@ impl StateDBWrite for MultiStateDB {
             (MultiStateDB::RocksDBArchive(db), MultiWriteBatch::RocksDBArchiveBatch(b)) => {
                 db.clear_storage(b, address, block_num)
             }
-            (MultiStateDB::MDBXState(db), MultiWriteBatch::MDBXBatch(b)) => {
-                db.clear_storage(b, address, block_num)
-            }
-            (MultiStateDB::MDBXArchive(db), MultiWriteBatch::MDBXArchiveBatch(b)) => {
-                db.clear_storage(b, address, block_num)
-            }
             _ => Err(StorageError::UnSupported("Batch type mismatch".to_string())),
         }
     }
@@ -536,8 +384,6 @@ impl StateDBWrite for MultiStateDB {
             (MultiStateDB::RocksDBArchive(db), MultiWriteBatch::RocksDBArchiveBatch(b)) => {
                 db.commit(b)
             }
-            (MultiStateDB::MDBXState(db), MultiWriteBatch::MDBXBatch(b)) => db.commit(b),
-            (MultiStateDB::MDBXArchive(db), MultiWriteBatch::MDBXArchiveBatch(b)) => db.commit(b),
             _ => Err(StorageError::UnSupported("Batch type mismatch".to_string())),
         }
     }
@@ -564,8 +410,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         {
-            let db =
-                MultiStorage::open(&dir, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+            let db = MultiStorage::open(&dir, 64, false, false, false).unwrap();
             let state = db
                 .db_at(BlockId::Number(BlockNumberOrTag::Latest))
                 .unwrap()
@@ -622,8 +467,7 @@ mod tests {
             crate::init_archive_schema(&arch_dir, schema).unwrap();
             crate::set_inverted_block_encoding(true);
             {
-                let db = MultiStorage::open(&arch_dir, 32, StorageKind::Rocksdb, true, true, false)
-                    .unwrap();
+                let db = MultiStorage::open(&arch_dir, 32, true, true, false).unwrap();
                 let state = db
                     .db_at(BlockId::Number(BlockNumberOrTag::Latest))
                     .unwrap()

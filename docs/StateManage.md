@@ -44,7 +44,7 @@ This design ensures:
 │                  │                                          │
 │                  ▼                                          │
 │         ┌─────────────────┐                                 │
-│         │ RocksDB / MDBX  │  ◄── Finalized state only       │
+│         │     RocksDB     │  ◄── Finalized state only       │
 │         └─────────────────┘                                 │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘
@@ -72,7 +72,7 @@ pub struct StateTree<DB> {
 | `hash_diff_map` | Maps block hash to its diff layer (supports fork blocks) |
 | `num_diff_map` | Maps block number to diff layer on main chain |
 | `config` | Configuration (depth limit, cache sizes) |
-| `db` | Underlying database (RocksDB/MDBX) |
+| `db` | Underlying database (RocksDB) |
 
 ### LinkedDiffLayer
 

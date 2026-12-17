@@ -12,7 +12,7 @@ use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use leafage_evm_rpc::{ApiBuilder, BlockxApiClient, DebankApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     Evm2State, EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree,
-    StateTreeConfig, StateTypes, StorageKind,
+    StateTreeConfig, StateTypes,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -95,7 +95,7 @@ fn storage_diff_block1() -> BlockStorageDiff {
 /// diff as in-memory layers, so batch reads cross diff layers, the
 /// shared cache and RocksDB.
 fn build_full_tree<T: StateTypes>(db_path: &std::path::Path) -> Arc<StateTree<MultiStorage, T>> {
-    let db = MultiStorage::open(db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(db_path, 64, false, false, false).unwrap();
     StateDBWrapper(
         db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
             .unwrap()
@@ -522,8 +522,7 @@ async fn batch_falls_back_to_historical_per_item() {
         .unwrap();
 
     // Primary node: genesis only, historical fallback configured.
-    let primary_db =
-        MultiStorage::open(&primary_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let primary_db = MultiStorage::open(&primary_path, 64, false, false, false).unwrap();
     StateDBWrapper(
         primary_db
             .db_at(BlockId::Number(BlockNumberOrTag::Latest))

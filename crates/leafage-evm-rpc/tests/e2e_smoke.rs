@@ -11,7 +11,6 @@ use jsonrpsee::http_client::HttpClientBuilder;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -52,7 +51,7 @@ async fn rpc_smoke_over_layered_state() {
     let bob = Address::repeat_byte(0x22);
 
     // Genesis holds alice with 1 ETH; committed straight to the DB.
-    let db = MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
     let mut genesis_diff = BlockStorageDiff::default();
     genesis_diff.new_accounts.push(NewAccount {
         address: keccak256(alice.as_slice()),
@@ -278,7 +277,7 @@ async fn multicall_prefetch_matches_scalar_semantics() {
     // decode path rewrites a zero code hash to KECCAK_EMPTY, but diff
     // layers serve the raw `NewAccount` value, which is where the
     // prefetch/lazy divergence is observable.
-    let db = MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
     let mut genesis_diff = BlockStorageDiff::default();
     for n in 0..6u8 {
         let code = sload0_code(n);
@@ -564,7 +563,7 @@ async fn proxy_and_erc20_mapping_prefetch_matches_scalar_eth_call_over_archive_v
         diffs: proxy_slots,
     });
 
-    let db = MultiStorage::open(&db_path, 32, StorageKind::Rocksdb, true, true, false).unwrap();
+    let db = MultiStorage::open(&db_path, 32, true, true, false).unwrap();
     StateDBWrapper(
         db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
             .unwrap()

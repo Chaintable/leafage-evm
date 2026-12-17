@@ -14,7 +14,6 @@ use leafage_evm_chains::arbitrum::ArbitrumHardfork;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -189,7 +188,7 @@ fn setup_server(tag: &str, multi_cfg: MultiChainCfgEnv, enable_cache: bool, addr
         });
     }
 
-    let db = MultiStorage::open(&dir, 32, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(&dir, 32, false, false, false).unwrap();
     StateDBWrapper(
         db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
             .unwrap()

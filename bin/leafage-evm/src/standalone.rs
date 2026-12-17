@@ -23,7 +23,7 @@ use leafage_evm_rpc::InterceptorConfig;
 use leafage_evm_rpc::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
 use leafage_evm_storage::{
     ArchiveSchema, Evm2State, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
-    StateTreeConfig, StorageKind,
+    StateTreeConfig,
 };
 use leafage_evm_types::{
     Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId,
@@ -110,10 +110,10 @@ pub struct Command {
     #[arg(long, value_name = "PATH")]
     db_path: PathBuf,
 
-    /// The type of database to use for this node.
-    /// Default: rocksdb
-    #[arg(long, default_value = "rocksdb")]
-    db_type: StorageKind,
+    /// Accepted so existing deployment args keep parsing; RocksDB is the
+    /// only database backend, and `rocksdb` the only value.
+    #[arg(long = "db-type", hide = true, value_parser = ["rocksdb"])]
+    _db_type: Option<String>,
 
     /// The size of the database cache in MB.
     /// Default: 2048
@@ -432,7 +432,6 @@ pub struct Command {
 
     /// Disables db automatic compactions.
     /// Default: false
-    /// This value is used when `db_type` is Rocksdb.
     #[arg(long, default_value = "false")]
     disable_auto_compactions: bool,
 
@@ -1113,7 +1112,6 @@ impl Command {
         }
 
         let new_archive = self.archive
-            && matches!(self.db_type, StorageKind::Rocksdb)
             && crate::archive_udt::prepare_archive_schema(
                 &self.db_path,
                 self.archive_schema,
@@ -1122,7 +1120,6 @@ impl Command {
         let db = MultiStorage::open(
             self.db_path.as_path(),
             self.db_cache,
-            self.db_type,
             self.archive,
             self.disable_auto_compactions,
             self.archive_zstd_compression,
@@ -1167,9 +1164,6 @@ impl Command {
         )
         .await?;
 
-        // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
-        // would blur those boundaries, so disable it for MDBX backends.
-        let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
         let shutdown_db = db.clone();
         // A chain's migration to evm2 moves it from the revm entry to the
         // evm2 entry; the two read the same database.
@@ -1182,7 +1176,7 @@ impl Command {
                 self.account_cache_size,
                 self.storage_cache_size,
                 self.code_cache_size,
-                enable_cache,
+                true,
             ),
         )?);
 
@@ -1742,6 +1736,19 @@ mod statediff_key_tests {
                 Command::try_parse_from(base.into_iter().chain(["--statediff-key", invalid]))
                     .is_err()
             );
+        }
+    }
+
+    /// Deployments still pass `--db-type=rocksdb`; anything else must fail to
+    /// parse rather than be silently ignored.
+    #[test]
+    fn db_type_accepts_only_rocksdb() {
+        let base = ["standalone", "--db-path", "/tmp/test"];
+        for args in [&["--db-type=rocksdb"][..], &["--db-type", "rocksdb"]] {
+            assert!(Command::try_parse_from(base.iter().chain(args)).is_ok());
+        }
+        for invalid in ["mdbx", ""] {
+            assert!(Command::try_parse_from(base.iter().chain(&["--db-type", invalid])).is_err());
         }
     }
 }

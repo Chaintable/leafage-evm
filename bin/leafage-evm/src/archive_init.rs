@@ -11,8 +11,7 @@ use futures::{stream, StreamExt, TryStreamExt};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use leafage_evm_storage::{
     encode_account_key, encode_slim_account, encode_storage_key, ArchiveRocksDBStorage,
-    ArchiveSchema, MDBXArchiveOptions, MDBXArchiveStorage, MDBXArchiveWriteBatch, MDBXSyncMode,
-    StateDBWrite, StorageKind,
+    ArchiveSchema, StateDBWrite,
 };
 use leafage_evm_types::{BlockInfo, BlockStorageDiff, NewCode, H256};
 use std::collections::BTreeMap;
@@ -31,34 +30,6 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Delay for RocksDB to settle after closing (background threads to terminate)
 const ROCKSDB_SETTLE_DELAY: Duration = Duration::from_secs(10);
-
-/// MDBX sync mode for durability vs performance trade-off (MDBX only)
-#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
-pub enum MdbxSyncMode {
-    /// Default robust and durable sync mode. Safest but slowest.
-    Durable,
-    /// Don't sync the meta-page after commit. ~2x write performance.
-    /// Database integrity preserved, but system crash may undo last committed transaction.
-    NoMetaSync,
-    /// Asynchronous mmap-flushes. ~10x write performance.
-    /// Keeps previous steady commits, safer than UtterlyNoSync.
-    SafeNoSync,
-    /// No sync at all. Maximum write performance but least safe.
-    /// Use only when data can be re-fetched (e.g., archive init from S3).
-    #[default]
-    UtterlyNoSync,
-}
-
-impl From<MdbxSyncMode> for MDBXSyncMode {
-    fn from(mode: MdbxSyncMode) -> Self {
-        match mode {
-            MdbxSyncMode::Durable => MDBXSyncMode::Durable,
-            MdbxSyncMode::NoMetaSync => MDBXSyncMode::NoMetaSync,
-            MdbxSyncMode::SafeNoSync => MDBXSyncMode::SafeNoSync,
-            MdbxSyncMode::UtterlyNoSync => MDBXSyncMode::UtterlyNoSync,
-        }
-    }
-}
 
 /// `leafage-evm archive-init` command
 #[derive(Debug, Parser)]
@@ -123,29 +94,14 @@ pub struct Command {
     #[arg(long, default_value = "false")]
     allow_ahead: bool,
 
-    /// Storage type (rocksdb or mdbx)
-    #[arg(long, default_value = "rocksdb")]
-    db_type: StorageKind,
+    /// Accepted so existing deployment args keep parsing; RocksDB is the
+    /// only database backend, and `rocksdb` the only value.
+    #[arg(long = "db-type", hide = true, value_parser = ["rocksdb"])]
+    _db_type: Option<String>,
 
-    /// Database cache size in MB (RocksDB only)
+    /// Database cache size in MB
     #[arg(long, default_value = "2048")]
     db_cache: usize,
-
-    /// MDBX initial database size in GB (MDBX only)
-    #[arg(long, default_value = "1")]
-    mdbx_initial_size_gb: usize,
-
-    /// MDBX maximum database size in GB (MDBX only)
-    #[arg(long, default_value = "1024")]
-    mdbx_max_size_gb: usize,
-
-    /// MDBX sync mode for durability vs performance trade-off (MDBX only).
-    /// - durable: Safest, slowest
-    /// - no-meta-sync: ~2x faster, system crash may lose last txn
-    /// - safe-no-sync: ~10x faster, async flush
-    /// - utterly-no-sync: Fastest, no sync (default for archive-init)
-    #[arg(long, value_enum, default_value = "utterly-no-sync")]
-    mdbx_sync_mode: MdbxSyncMode,
 
     /// Max concurrent fetch tasks. Also used as the bounded channel capacity
     /// between fetchers and the database writer.
@@ -181,10 +137,10 @@ pub struct Command {
 }
 
 /// Data fetched and pre-encoded for a single block, to be written by the
-/// checkpoint worker.
+/// SST ingest pipeline.
 ///
 /// All key/value byte encoding (account/storage) happens inside the fetcher
-/// task so the writer thread only does sort + cursor put + commit.
+/// task, off the ingest pipeline.
 struct EncodedBlockData {
     block_num: u64,
     block_hash: H256,
@@ -198,171 +154,16 @@ struct EncodedBlockData {
     codes: Vec<NewCode>,
 }
 
-/// Unified archive storage abstraction
-#[derive(Debug)]
-enum ArchiveStorage {
-    RocksDB(Arc<ArchiveRocksDBStorage>),
-    MDBX(Arc<MDBXArchiveStorage>),
-}
-
-/// Unified write batch abstraction
 type RocksDBArchiveWriteBatch = <Arc<ArchiveRocksDBStorage> as StateDBWrite>::DBWriteBatch;
 
-enum ArchiveWriteBatch {
-    RocksDB(RocksDBArchiveWriteBatch),
-    MDBX(MDBXArchiveWriteBatch),
-}
-
-impl ArchiveStorage {
-    fn read_latest_block_hash(&self) -> Result<H256, anyhow::Error> {
-        match self {
-            ArchiveStorage::RocksDB(db) => Ok(db.read_latest_block_hash()?),
-            ArchiveStorage::MDBX(db) => Ok(db.read_latest_block_hash()?),
-        }
-    }
-
-    fn read_block_info(&self, block_hash: H256) -> Result<Option<BlockInfo>, anyhow::Error> {
-        match self {
-            ArchiveStorage::RocksDB(db) => Ok(db.read_block_info(block_hash)?),
-            ArchiveStorage::MDBX(db) => Ok(db.read_block_info(block_hash)?),
-        }
-    }
-
-    fn prepare_write_batch(&self) -> Result<ArchiveWriteBatch, anyhow::Error> {
-        match self {
-            ArchiveStorage::RocksDB(db) => {
-                Ok(ArchiveWriteBatch::RocksDB(db.prepare_write_batch()?))
-            }
-            ArchiveStorage::MDBX(db) => Ok(ArchiveWriteBatch::MDBX(db.prepare_write_batch()?)),
-        }
-    }
-
-    fn write_latest_block_hash(
-        &self,
-        batch: &mut ArchiveWriteBatch,
-        block_hash: H256,
-    ) -> Result<(), anyhow::Error> {
-        match (self, batch) {
-            (ArchiveStorage::RocksDB(db), ArchiveWriteBatch::RocksDB(b)) => {
-                Ok(db.write_latest_block_hash(b, block_hash)?)
-            }
-            (ArchiveStorage::MDBX(db), ArchiveWriteBatch::MDBX(b)) => {
-                Ok(db.write_latest_block_hash(b, block_hash)?)
-            }
-            _ => Err(anyhow::anyhow!("Batch type mismatch")),
-        }
-    }
-
-    fn write_block_hash(
-        &self,
-        batch: &mut ArchiveWriteBatch,
-        block_num: u64,
-        block_hash: H256,
-    ) -> Result<(), anyhow::Error> {
-        match (self, batch) {
-            (ArchiveStorage::RocksDB(db), ArchiveWriteBatch::RocksDB(b)) => {
-                Ok(db.write_block_hash(b, block_num, block_hash)?)
-            }
-            (ArchiveStorage::MDBX(db), ArchiveWriteBatch::MDBX(b)) => {
-                Ok(db.write_block_hash(b, block_num, block_hash)?)
-            }
-            _ => Err(anyhow::anyhow!("Batch type mismatch")),
-        }
-    }
-
-    fn write_block_info(
-        &self,
-        batch: &mut ArchiveWriteBatch,
-        block_info: BlockInfo,
-    ) -> Result<(), anyhow::Error> {
-        match (self, batch) {
-            (ArchiveStorage::RocksDB(db), ArchiveWriteBatch::RocksDB(b)) => {
-                Ok(db.write_block_info(b, block_info)?)
-            }
-            (ArchiveStorage::MDBX(db), ArchiveWriteBatch::MDBX(b)) => {
-                Ok(db.write_block_info(b, block_info)?)
-            }
-            _ => Err(anyhow::anyhow!("Batch type mismatch")),
-        }
-    }
-
-    /// Append pre-encoded account entries to the deferred cache (no encoding,
-    /// no per-entry trait dispatch on the writer thread).
-    fn extend_account_writes(
-        &self,
-        batch: &mut ArchiveWriteBatch,
-        items: Vec<([u8; 64], Option<Vec<u8>>)>,
-    ) -> Result<(), anyhow::Error> {
-        match batch {
-            ArchiveWriteBatch::RocksDB(b) => b.extend_account_writes(items),
-            ArchiveWriteBatch::MDBX(b) => b.extend_account_writes(items),
-        }
-        Ok(())
-    }
-
-    /// Append pre-encoded storage entries to the deferred cache.
-    fn extend_storage_writes(
-        &self,
-        batch: &mut ArchiveWriteBatch,
-        items: Vec<([u8; 96], [u8; 32])>,
-    ) -> Result<(), anyhow::Error> {
-        match batch {
-            ArchiveWriteBatch::RocksDB(b) => b.extend_storage_writes(items),
-            ArchiveWriteBatch::MDBX(b) => b.extend_storage_writes(items),
-        }
-        Ok(())
-    }
-
-    fn write_code(
-        &self,
-        batch: &mut ArchiveWriteBatch,
-        code_hash: H256,
-        code: leafage_evm_types::Bytes,
-    ) -> Result<(), anyhow::Error> {
-        match (self, batch) {
-            (ArchiveStorage::RocksDB(db), ArchiveWriteBatch::RocksDB(b)) => {
-                Ok(db.write_code(b, code_hash, code)?)
-            }
-            (ArchiveStorage::MDBX(db), ArchiveWriteBatch::MDBX(b)) => {
-                Ok(db.write_code(b, code_hash, code)?)
-            }
-            _ => Err(anyhow::anyhow!("Batch type mismatch")),
-        }
-    }
-
-    /// Commit the batch and ensure durability before returning. For RocksDB
-    /// this fsyncs the WAL segment for this batch (so a crash resumes from
-    /// here, not earlier). For MDBX this commits, then explicitly syncs the
-    /// environment (covers UtterlyNoSync mode where commit alone doesn't
-    /// flush to disk).
-    fn commit_sync(&self, batch: ArchiveWriteBatch) -> Result<(), anyhow::Error> {
-        match (self, batch) {
-            (ArchiveStorage::RocksDB(db), ArchiveWriteBatch::RocksDB(mut b)) => {
-                b.set_sync(true);
-                Ok(db.commit(b)?)
-            }
-            (ArchiveStorage::MDBX(db), ArchiveWriteBatch::MDBX(b)) => {
-                db.commit(b)?;
-                db.sync(true)?;
-                Ok(())
-            }
-            _ => Err(anyhow::anyhow!("Batch type mismatch")),
-        }
-    }
-
-    /// Flush database to disk.
-    /// For RocksDB: uses WAL flush.
-    /// For MDBX: uses env.sync(force=true) to ensure durability, especially important
-    /// when using UtterlyNoSync mode.
-    fn flush(&self) -> Result<(), anyhow::Error> {
-        match self {
-            ArchiveStorage::RocksDB(db) => Ok(db.flush()?),
-            ArchiveStorage::MDBX(db) => {
-                db.sync(true)?;
-                Ok(())
-            }
-        }
-    }
+/// Commit the batch with its WAL segment fsynced, so a crash resumes from
+/// here, not earlier.
+fn commit_sync(
+    db: &Arc<ArchiveRocksDBStorage>,
+    mut batch: RocksDBArchiveWriteBatch,
+) -> Result<(), anyhow::Error> {
+    batch.set_sync(true);
+    Ok(db.commit(batch)?)
 }
 
 // ===== RocksDB SST ingest pipeline =====
@@ -904,8 +705,8 @@ impl Command {
     pub async fn run(&mut self) -> Result<()> {
         let state_diff_key = StateDiffKey::resolve(self.state_diff_key, &self.s3_chain_id);
         info!(target: "archive_init", %state_diff_key, "Starting archive initialization");
-        info!(target: "archive_init", "db_path: {:?}, rpc_addr: {:?}, end_block: {}, max_tasks: {}, db_type: {:?}, inverted_block_encoding: {}, headers_only: {}",
-              self.db_path, self.rpc_addr, self.end_block, self.max_tasks, self.db_type, self.inverted_block_encoding, self.headers_only);
+        info!(target: "archive_init", "db_path: {:?}, rpc_addr: {:?}, end_block: {}, max_tasks: {}, inverted_block_encoding: {}, headers_only: {}",
+              self.db_path, self.rpc_addr, self.end_block, self.max_tasks, self.inverted_block_encoding, self.headers_only);
 
         // Fix the versioned-key encoding before any key is encoded (fetchers
         // call encode_account_key / encode_storage_key off the writer thread).
@@ -937,64 +738,32 @@ impl Command {
             None => None,
         };
 
-        if matches!(self.db_type, StorageKind::Rocksdb) {
-            crate::archive_udt::prepare_archive_schema(
-                &self.db_path,
-                self.archive_schema,
-                self.inverted_block_encoding,
-            )?;
-        }
+        crate::archive_udt::prepare_archive_schema(
+            &self.db_path,
+            self.archive_schema,
+            self.inverted_block_encoding,
+        )?;
 
-        // Open archive database based on db type
-        let db = Arc::new(match self.db_type {
-            StorageKind::Rocksdb => {
-                info!(target: "archive_init",
-                    "Opening RocksDB archive database (bulk-load mode) with cache_size: {}MB",
-                    self.db_cache);
-                // Bulk-load mode: WAL off, L0/pending-compaction throttles off.
-                // Auto-compactions stay ON so RocksDB drains L0 → L1 in the
-                // background; the throttles are off so a slow compaction never
-                // back-pressures the writer. Safe because archive data is
-                // replayable from S3 on crash, and we still run a final
-                // manual compact() at the end to consolidate into deep levels.
-                ArchiveStorage::RocksDB(Arc::new(ArchiveRocksDBStorage::open_for_bulk_load(
-                    &self.db_path,
-                    self.db_cache,
-                    self.archive_zstd_compression,
-                )))
-            }
-            StorageKind::MDBX => {
-                // Validate MDBX configuration
-                if self.mdbx_initial_size_gb > self.mdbx_max_size_gb {
-                    anyhow::bail!(
-                        "MDBX initial size ({}GB) cannot be greater than max size ({}GB)",
-                        self.mdbx_initial_size_gb,
-                        self.mdbx_max_size_gb
-                    );
-                }
-                const GB: usize = 1024 * 1024 * 1024;
-                let options = MDBXArchiveOptions {
-                    initial_size: self.mdbx_initial_size_gb * GB,
-                    max_size: self.mdbx_max_size_gb * GB,
-                    sync_mode: self.mdbx_sync_mode.into(),
-                    ..Default::default()
-                };
-                info!(target: "archive_init", "Opening MDBX archive database with initial_size: {}GB, max_size: {}GB, sync_mode: {:?}",
-                      self.mdbx_initial_size_gb, self.mdbx_max_size_gb, self.mdbx_sync_mode);
-                ArchiveStorage::MDBX(Arc::new(MDBXArchiveStorage::open_with_options(
-                    &self.db_path,
-                    options,
-                )))
-            }
-        });
+        info!(target: "archive_init",
+            "Opening RocksDB archive database (bulk-load mode) with cache_size: {}MB",
+            self.db_cache);
+        // Bulk-load mode: L0/pending-compaction throttles off, WAL on.
+        // Auto-compactions stay ON so RocksDB drains L0 → L1 in the
+        // background; the throttles are off so a slow compaction never
+        // back-pressures the writer. Safe because archive data is
+        // replayable from S3 on crash, and we still run a final
+        // manual compact() at the end to consolidate into deep levels.
+        let db = Arc::new(ArchiveRocksDBStorage::open_for_bulk_load(
+            &self.db_path,
+            self.db_cache,
+            self.archive_zstd_compression,
+        ));
 
         // Record the block-height key encoding in the DB so the node
         // auto-detects it at startup (the flag is already marker-aligned by the
-        // open above for a resumed DB). RocksDB only; MDBX is unaffected.
-        if let ArchiveStorage::RocksDB(rdb) = db.as_ref() {
-            rdb.write_encoding_marker(leafage_evm_storage::inverted_block_encoding())
-                .map_err(|e| anyhow::anyhow!("failed to write encoding marker: {e}"))?;
-        }
+        // open above for a resumed DB).
+        db.write_encoding_marker(leafage_evm_storage::inverted_block_encoding())
+            .map_err(|e| anyhow::anyhow!("failed to write encoding marker: {e}"))?;
 
         if self.headers_only {
             return self.refresh_headers(&db, s3_client, rpc_client).await;
@@ -1024,117 +793,81 @@ impl Command {
         let version = self.s3_version.clone();
         let max_tasks = self.max_tasks;
 
-        // Branch on backend: RocksDB uses the SST ingest pipeline, MDBX keeps
-        // the existing single-threaded checkpoint worker (MDBX has neither
-        // SstFileWriter nor a comparable bulk-load path).
-        let (final_success, final_contiguous) = match &*db {
-            ArchiveStorage::RocksDB(rocks) => {
-                let rocks = rocks.clone();
+        // SST ingest pipeline: fetchers → batch accumulator → ingest workers
+        // → watermark advancer.
+        let (final_success, final_contiguous) = {
+            let rocks = db.clone();
 
-                // Prepare temp dir for SST files. Same filesystem as the DB so
-                // `IngestExternalFileOptions::set_move_files(true)` can rename
-                // instead of copy. Wipe any leftover from a previous failed
-                // run before starting (only ingest temp files live here).
-                let tmp_dir = self.db_path.join(INGEST_TMP_SUBDIR);
-                if tmp_dir.exists() {
-                    std::fs::remove_dir_all(&tmp_dir)?;
-                }
-                std::fs::create_dir_all(&tmp_dir)?;
-
-                let (block_tx, block_rx) = mpsc::channel::<EncodedBlockData>(self.max_tasks);
-                let (batch_tx, batch_rx) = mpsc::channel::<BatchPayload>(INGEST_WORKER_COUNT + 1);
-                let (completion_tx, completion_rx) =
-                    mpsc::channel::<BatchCompletion>(INGEST_WORKER_COUNT + 1);
-
-                let accumulator_handle = spawn_rocksdb_batch_accumulator(
-                    block_rx,
-                    batch_tx,
-                    rocks.clone(),
-                    start_block,
-                    self.checkpoint_interval,
-                );
-                let dispatcher_handle = spawn_rocksdb_ingest_dispatcher(
-                    batch_rx,
-                    completion_tx,
-                    rocks.clone(),
-                    tmp_dir.clone(),
-                    INGEST_WORKER_COUNT,
-                );
-                let advancer_handle = spawn_rocksdb_watermark_advancer(
-                    completion_rx,
-                    rocks.clone(),
-                    start_block,
-                    overall_start,
-                    total_blocks,
-                );
-
-                let fetch_result = Self::fetch_blocks(
-                    block_tx,
-                    rpc_client.clone(),
-                    s3_client.clone(),
-                    bucket.clone(),
-                    bundle_bucket.clone(),
-                    bundle_range_size_mib,
-                    outer_bucket.clone(),
-                    chain_id.clone(),
-                    version.clone(),
-                    state_diff_key,
-                    start_block,
-                    parent_state_root,
-                    self.end_block,
-                    max_tasks,
-                )
-                .await;
-
-                // `fetch_blocks` owns the last sender, so even its error path
-                // closes the pipeline. Always drain/join the workers before
-                // propagating that error; otherwise their JoinHandles detach
-                // while they still own the database.
-                let accumulator_result = accumulator_handle.await;
-                let dispatcher_result = dispatcher_handle.await;
-                let advancer_result = advancer_handle.await;
-
-                // Best-effort cleanup; orphan files will be wiped at next
-                // archive-init startup anyway.
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                fetch_result?;
-                let _accumulator_high_water = accumulator_result?;
-                dispatcher_result??;
-                advancer_result?
+            // Prepare temp dir for SST files. Same filesystem as the DB so
+            // `IngestExternalFileOptions::set_move_files(true)` can rename
+            // instead of copy. Wipe any leftover from a previous failed
+            // run before starting (only ingest temp files live here).
+            let tmp_dir = self.db_path.join(INGEST_TMP_SUBDIR);
+            if tmp_dir.exists() {
+                std::fs::remove_dir_all(&tmp_dir)?;
             }
-            ArchiveStorage::MDBX(_) => {
-                let (tx, rx) = mpsc::channel::<EncodedBlockData>(self.max_tasks);
-                let checkpoint_worker = Self::spawn_checkpoint_worker(
-                    rx,
-                    db.clone(),
-                    start_block,
-                    total_blocks,
-                    overall_start,
-                    self.checkpoint_interval,
-                );
+            std::fs::create_dir_all(&tmp_dir)?;
 
-                let fetch_result = Self::fetch_blocks(
-                    tx,
-                    rpc_client.clone(),
-                    s3_client.clone(),
-                    bucket.clone(),
-                    bundle_bucket.clone(),
-                    bundle_range_size_mib,
-                    outer_bucket.clone(),
-                    chain_id.clone(),
-                    version.clone(),
-                    state_diff_key,
-                    start_block,
-                    parent_state_root,
-                    self.end_block,
-                    max_tasks,
-                )
-                .await;
+            let (block_tx, block_rx) = mpsc::channel::<EncodedBlockData>(self.max_tasks);
+            let (batch_tx, batch_rx) = mpsc::channel::<BatchPayload>(INGEST_WORKER_COUNT + 1);
+            let (completion_tx, completion_rx) =
+                mpsc::channel::<BatchCompletion>(INGEST_WORKER_COUNT + 1);
 
-                let stats = checkpoint_worker.await?;
-                fetch_result?;
-                stats
-            }
+            let accumulator_handle = spawn_rocksdb_batch_accumulator(
+                block_rx,
+                batch_tx,
+                rocks.clone(),
+                start_block,
+                self.checkpoint_interval,
+            );
+            let dispatcher_handle = spawn_rocksdb_ingest_dispatcher(
+                batch_rx,
+                completion_tx,
+                rocks.clone(),
+                tmp_dir.clone(),
+                INGEST_WORKER_COUNT,
+            );
+            let advancer_handle = spawn_rocksdb_watermark_advancer(
+                completion_rx,
+                rocks.clone(),
+                start_block,
+                overall_start,
+                total_blocks,
+            );
+
+            let fetch_result = Self::fetch_blocks(
+                block_tx,
+                rpc_client.clone(),
+                s3_client.clone(),
+                bucket.clone(),
+                bundle_bucket.clone(),
+                bundle_range_size_mib,
+                outer_bucket.clone(),
+                chain_id.clone(),
+                version.clone(),
+                state_diff_key,
+                start_block,
+                parent_state_root,
+                self.end_block,
+                max_tasks,
+            )
+            .await;
+
+            // `fetch_blocks` owns the last sender, so even its error path
+            // closes the pipeline. Always drain/join the workers before
+            // propagating that error; otherwise their JoinHandles detach
+            // while they still own the database.
+            let accumulator_result = accumulator_handle.await;
+            let dispatcher_result = dispatcher_handle.await;
+            let advancer_result = advancer_handle.await;
+
+            // Best-effort cleanup; orphan files will be wiped at next
+            // archive-init startup anyway.
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            fetch_result?;
+            let _accumulator_high_water = accumulator_result?;
+            dispatcher_result??;
+            advancer_result?
         };
 
         let total_time = overall_start.elapsed().as_secs_f64();
@@ -1152,214 +885,34 @@ impl Command {
             "Archive initialization completed. Total: {} blocks in {:.1}s ({:.1} blocks/s)",
             final_success, total_time, avg_speed);
 
-        // RocksDB-specific: compaction phase
-        if matches!(self.db_type, StorageKind::Rocksdb) {
-            // Schema v4 has no RocksDB to compact, and nothing of its last
-            // blocks is in a file yet: a store that closes drops its
-            // memtable. Flush it and fold the segments into the base files
-            // through the handle that loaded them, which is not throttled.
-            let v4 = match &*db {
-                ArchiveStorage::RocksDB(db) if db.is_schema_v4() => {
-                    info!(target: "archive_init", "Flushing and folding the delta into the base files...");
-                    db.v4_compact()?;
-                    true
-                }
-                _ => false,
-            };
-            // Close database to ensure all writes are persisted before compaction
-            info!(target: "archive_init", "Closing database...");
-            Arc::try_unwrap(db).expect("Database Arc has other references, cannot close safely");
-
-            if !v4 {
-                // Wait for RocksDB background threads to fully terminate
-                sleep(ROCKSDB_SETTLE_DELAY).await;
-
-                // Reopen database with auto compaction enabled for the compaction phase
-                let compact_db = ArchiveRocksDBStorage::open(
-                    &self.db_path,
-                    self.db_cache,
-                    false,
-                    self.archive_zstd_compression,
-                );
-                info!(target: "archive_init", "Starting database compaction...");
-                compact_db.compact()?;
-            }
-            info!(target: "archive_init", "Database compaction completed.");
+        // Compaction phase. Schema v4 has no RocksDB to compact, and nothing
+        // of its last blocks is in a file yet: a store that closes drops its
+        // memtable. Flush it and fold the segments into the base files
+        // through the handle that loaded them, which is not throttled.
+        let v4 = db.is_schema_v4();
+        if v4 {
+            info!(target: "archive_init", "Flushing and folding the delta into the base files...");
+            db.v4_compact()?;
         }
+        // Close database to ensure all writes are persisted before compaction
+        info!(target: "archive_init", "Closing database...");
+        Arc::try_unwrap(db).expect("Database Arc has other references, cannot close safely");
 
-        Ok(())
-    }
+        if !v4 {
+            // Wait for RocksDB background threads to fully terminate
+            sleep(ROCKSDB_SETTLE_DELAY).await;
 
-    /// Spawn checkpoint worker that handles block writing, max_contiguous tracking, checkpoint commits, and progress logging.
-    ///
-    /// Performance optimizations:
-    /// 1. Keeps fetchers bounded by writer throughput
-    /// 2. Runs blocking database writes off the async runtime
-    /// 3. Sorts account/storage writes inside archive batches before commit
-    /// 4. Prefers APPEND where keys are strictly increasing, falling back to UPSERT
-    fn spawn_checkpoint_worker(
-        mut rx: mpsc::Receiver<EncodedBlockData>,
-        db: Arc<ArchiveStorage>,
-        start_block: u64,
-        total_blocks: u64,
-        overall_start: Instant,
-        checkpoint_interval: u64,
-    ) -> tokio::task::JoinHandle<(u64, u64)> {
-        tokio::task::spawn_blocking(move || {
-            // Pending blocks waiting to be written (out-of-order arrivals)
-            let mut pending_blocks: BTreeMap<u64, EncodedBlockData> = BTreeMap::new();
-            // Use Option to correctly handle start_block = 0 case
-            let mut max_contiguous: Option<u64> = if start_block == 0 {
-                None
-            } else {
-                Some(start_block - 1)
-            };
-            let mut last_checkpoint_num = start_block.saturating_sub(1) / checkpoint_interval;
-            let mut count: u64 = 0;
-            let mut written_count: u64 = 0;
-            let mut batch_dirty = false;
-            let mut last_written_hash: Option<H256> = None;
-
-            // Current batch for accumulating writes
-            let mut current_batch = db
-                .prepare_write_batch()
-                .expect("Failed to prepare initial batch");
-
-            while let Some(block_data) = rx.blocking_recv() {
-                count += 1;
-                let block_num = block_data.block_num;
-
-                // Store the block data
-                if max_contiguous.is_some_and(|mc| block_num <= mc) {
-                    warn!(target: "archive_init",
-                        "Duplicate block {} received after it was already written; ignoring",
-                        block_num);
-                    continue;
-                }
-                if pending_blocks.insert(block_num, block_data).is_some() {
-                    warn!(target: "archive_init",
-                        "Duplicate pending block {} received; replacing previous data",
-                        block_num);
-                }
-
-                // Write blocks in order starting from max_contiguous + 1 (or start_block)
-                let write_start = match max_contiguous {
-                    Some(mc) => mc + 1,
-                    None => start_block,
-                };
-
-                // Write all consecutive blocks we have
-                let mut next_to_write = write_start;
-                while let Some(block) = pending_blocks.remove(&next_to_write) {
-                    let block_hash = block.block_hash;
-
-                    // Write block data to batch (archive batches sort at commit time)
-                    Self::write_block_to_batch(&db, &mut current_batch, block)
-                        .expect("Failed to write block to batch");
-
-                    max_contiguous = Some(next_to_write);
-                    written_count += 1;
-                    batch_dirty = true;
-                    last_written_hash = Some(block_hash);
-
-                    let current_checkpoint_num = next_to_write / checkpoint_interval;
-                    if current_checkpoint_num > last_checkpoint_num {
-                        db.write_latest_block_hash(&mut current_batch, block_hash)
-                            .expect("Failed to write latest block hash");
-                        // commit_sync fsyncs the WAL (RocksDB) or env (MDBX)
-                        // before returning, so a mid-ingest crash resumes from
-                        // here. Replaces the previous explicit flush() which
-                        // forced a synchronous memtable→SST conversion across
-                        // every CF (~18s per checkpoint). WAL fsync is ms-level
-                        // and replay on reopen restores the memtables.
-                        db.commit_sync(current_batch)
-                            .expect("Failed to commit batch (sync)");
-
-                        last_checkpoint_num = current_checkpoint_num;
-                        batch_dirty = false;
-                        info!(target: "archive_init",
-                            "Checkpoint committed at block {} (written: {})",
-                            next_to_write, written_count);
-
-                        current_batch = db
-                            .prepare_write_batch()
-                            .expect("Failed to prepare new batch");
-                    }
-
-                    next_to_write += 1;
-                }
-
-                // Log progress every 100 blocks received
-                if count % 100 == 0 {
-                    let elapsed = overall_start.elapsed().as_secs_f64();
-                    let blocks_per_sec = count as f64 / elapsed;
-                    let remaining = total_blocks.saturating_sub(count);
-                    let eta_secs = if blocks_per_sec > 0.0 {
-                        (remaining as f64 / blocks_per_sec) as u64
-                    } else {
-                        0
-                    };
-                    let progress_pct = (count.min(total_blocks) * 100) / total_blocks;
-                    let mc_display = max_contiguous.map(|v| v as i64).unwrap_or(-1);
-                    let pending_count = pending_blocks.len();
-
-                    info!(target: "archive_init",
-                        "Progress: {}% ({}/{}) | Written: {} | Contiguous: {} | Pending: {} | Speed: {:.1} blocks/s | ETA: {}s",
-                        progress_pct, count, total_blocks, written_count, mc_display, pending_count,
-                        blocks_per_sec, eta_secs);
-                }
-            }
-
-            // Write final checkpoint - commit any remaining blocks in batch
-            let final_contiguous = max_contiguous.unwrap_or(start_block.saturating_sub(1));
-
-            if batch_dirty {
-                if let Some(last_hash) = last_written_hash {
-                    db.write_latest_block_hash(&mut current_batch, last_hash)
-                        .expect("Failed to write final latest block hash");
-                }
-                db.commit_sync(current_batch)
-                    .expect("Failed to commit final batch (sync)");
-                info!(target: "archive_init", "Final checkpoint written at block {}", final_contiguous);
-            } else {
-                // No pending writes. Dropping the prepared batch aborts the empty
-                // MDBX transaction before the final database sync.
-                drop(current_batch);
-            }
-            db.flush().expect("Failed to flush database");
-
-            (written_count, final_contiguous)
-        })
-    }
-
-    /// Write a single block to the provided batch (without committing).
-    ///
-    /// Account/storage entries are pre-encoded by the fetcher and pushed
-    /// straight into the batch's deferred cache here. Block-info / block-hash
-    /// / code writes go through the regular trait API.
-    fn write_block_to_batch(
-        db: &Arc<ArchiveStorage>,
-        batch: &mut ArchiveWriteBatch,
-        block: EncodedBlockData,
-    ) -> Result<()> {
-        let EncodedBlockData {
-            block_num: _,
-            block_hash,
-            block_info,
-            accounts,
-            storage,
-            codes,
-        } = block;
-
-        db.write_block_hash(batch, block_info.header.number, block_hash)?;
-        db.write_block_info(batch, block_info)?;
-
-        db.extend_account_writes(batch, accounts)?;
-        db.extend_storage_writes(batch, storage)?;
-
-        for code in codes {
-            db.write_code(batch, code.code_hash, code.code)?;
+            // Reopen database with auto compaction enabled for the compaction phase
+            let compact_db = ArchiveRocksDBStorage::open(
+                &self.db_path,
+                self.db_cache,
+                false,
+                self.archive_zstd_compression,
+            );
+            info!(target: "archive_init", "Starting database compaction...");
+            compact_db.compact()?;
         }
+        info!(target: "archive_init", "Database compaction completed.");
 
         Ok(())
     }
@@ -1376,7 +929,7 @@ impl Command {
     /// the blocks past the last bundle.
     async fn refresh_headers(
         &self,
-        db: &Arc<ArchiveStorage>,
+        db: &Arc<ArchiveRocksDBStorage>,
         s3_client: Client,
         rpc_client: Option<HttpClient>,
     ) -> Result<()> {
@@ -1458,7 +1011,7 @@ impl Command {
                     last = number;
                     written += 1;
                 }
-                db.commit_sync(batch)?;
+                commit_sync(db, batch)?;
 
                 let elapsed = started.elapsed().as_secs_f64();
                 info!(target: "archive_init",
@@ -1542,7 +1095,7 @@ impl Command {
                     db.write_block_info(&mut batch, info)?;
                     written += 1;
                 }
-                db.commit_sync(batch)?;
+                commit_sync(db, batch)?;
 
                 let elapsed = started.elapsed().as_secs_f64();
                 info!(target: "archive_init",
@@ -1559,16 +1112,13 @@ impl Command {
     }
 
     /// Hash the archive already has for `block_num`, if any.
-    fn stored_hash(db: &Arc<ArchiveStorage>, block_num: u64) -> Result<Option<H256>> {
-        let hash = match db.as_ref() {
-            ArchiveStorage::RocksDB(rdb) => rdb.read_block_hash(block_num)?,
-            ArchiveStorage::MDBX(mdbx) => mdbx.read_block_hash(block_num)?,
-        };
+    fn stored_hash(db: &Arc<ArchiveRocksDBStorage>, block_num: u64) -> Result<Option<H256>> {
+        let hash = db.read_block_hash(block_num)?;
         Ok((hash != H256::ZERO).then_some(hash))
     }
 
     /// Get the start block number, checking for existing data to support resume
-    fn get_start_block(&self, db: &Arc<ArchiveStorage>) -> Result<(u64, Option<H256>)> {
+    fn get_start_block(&self, db: &Arc<ArchiveRocksDBStorage>) -> Result<(u64, Option<H256>)> {
         let latest_hash = db.read_latest_block_hash()?;
         if latest_hash == H256::ZERO {
             // Database is empty, start from 0
@@ -1727,7 +1277,7 @@ impl Command {
         Ok(())
     }
 
-    /// Fetch block data from RPC/S3 with retry logic (writing is done by checkpoint worker)
+    /// Fetch block data from RPC/S3 with retry logic (writing is done by the ingest pipeline)
     #[allow(clippy::too_many_arguments)]
     async fn fetch_block_with_retry(
         rpc_client: Option<HttpClient>,
@@ -1838,7 +1388,7 @@ impl Command {
         Self::encode_block(block_info, block_diff)
     }
 
-    /// Pre-encode a fetched block for either archive writer backend.
+    /// Pre-encode a fetched block for the ingest pipeline.
     fn encode_block(
         block_info: BlockInfo,
         block_diff: BlockStorageDiff,

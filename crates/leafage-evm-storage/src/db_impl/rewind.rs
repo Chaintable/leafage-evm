@@ -1,6 +1,6 @@
 //! Offline archive truncation. Delete future versions in bounded batches and
 //! publish the target head only after every table has been processed.
-use super::{set_inverted_block_encoding, MultiStorage, StorageError, StorageKind};
+use super::{set_inverted_block_encoding, MultiStorage, StorageError};
 use leafage_evm_types::{BlockInfo, H256};
 use std::path::Path;
 
@@ -30,7 +30,6 @@ pub(crate) fn remove_record(
     value: &[u8],
     target: u64,
     inverted: bool,
-    json_headers: bool,
 ) -> Result<bool, StorageError> {
     let key_len = match table {
         RewindTable::Accounts => 64,
@@ -44,11 +43,7 @@ pub(crate) fn remove_record(
         )));
     }
     if matches!(table, RewindTable::Headers) {
-        let number = if json_headers {
-            serde_json::from_slice::<BlockInfo>(value)?.header.number
-        } else {
-            super::rocksdb_impl::decode_archive_header(&mut &value[..])?.number
-        };
+        let number = super::rocksdb_impl::decode_archive_header(&mut &value[..])?.number;
         return Ok(number > target);
     }
     let tail = &key[key_len - 32..];
@@ -109,17 +104,16 @@ impl MultiStorage {
     pub fn rewind_archive_offline(
         path: &Path,
         cache_size: usize,
-        kind: StorageKind,
         number: u64,
         encoding: Option<bool>,
         offset_file: &Path,
     ) -> Result<BlockInfo, StorageError> {
-        if matches!(kind, StorageKind::Rocksdb) && super::rocksdb_impl::is_udt_archive(path)? {
+        if super::rocksdb_impl::is_udt_archive(path)? {
             super::rocksdb_impl::check_udt_rewind_target(path, number)?;
             reset_offset(offset_file)?;
             super::rocksdb_impl::trim_udt_history(path, number)?;
         }
-        Self::open_for_archive_rewind(path, cache_size, kind)?.rewind_archive(
+        Self::open_for_archive_rewind(path, cache_size)?.rewind_archive(
             number,
             encoding,
             offset_file,
@@ -130,40 +124,22 @@ impl MultiStorage {
     pub(crate) fn open_for_archive_rewind(
         path: &Path,
         cache_size: usize,
-        kind: StorageKind,
     ) -> Result<Self, StorageError> {
-        let data_file = match kind {
-            StorageKind::Rocksdb => "CURRENT",
-            StorageKind::MDBX => "mdbx.dat",
-        };
-        let v4 = matches!(kind, StorageKind::Rocksdb)
-            && super::rocksdb_impl::is_archive_schema_v4(path)?;
-        if !v4 && !path.join(data_file).is_file() {
+        let v4 = super::rocksdb_impl::is_archive_schema_v4(path)?;
+        if !v4 && !path.join("CURRENT").is_file() {
             return Err(StorageError::UnSupported(format!(
                 "archive database does not exist at {}",
                 path.display()
             )));
         }
-        Ok(match kind {
-            StorageKind::Rocksdb => Self::RocksDBArchive(std::sync::Arc::new(
-                super::ArchiveRocksDBStorage::open_for_rewind(path, cache_size)?,
-            )),
-            StorageKind::MDBX => Self::MDBXArchive(std::sync::Arc::new(
-                super::MDBXArchiveStorage::open_for_rewind(path)?,
-            )),
-        })
+        Ok(Self::RocksDBArchive(std::sync::Arc::new(
+            super::ArchiveRocksDBStorage::open_for_rewind(path, cache_size)?,
+        )))
     }
 
     fn rewind_block(&self, number: Option<u64>) -> Result<BlockInfo, StorageError> {
         let (hash, block) = match self {
             Self::RocksDBArchive(db) => {
-                let hash = match number {
-                    Some(n) => db.read_block_hash(n)?,
-                    None => db.read_latest_block_hash()?,
-                };
-                (hash, db.read_block_info(hash)?)
-            }
-            Self::MDBXArchive(db) => {
                 let hash = match number {
                     Some(n) => db.read_block_hash(n)?,
                     None => db.read_latest_block_hash()?,
@@ -202,7 +178,6 @@ impl MultiStorage {
     ) -> Result<BlockInfo, StorageError> {
         let (disk_encoding, populated) = match self {
             Self::RocksDBArchive(db) => db.rewind_layout()?,
-            Self::MDBXArchive(db) => db.rewind_layout()?,
             _ => {
                 return Err(StorageError::UnSupported(
                     "real rewind requires archive mode".into(),
@@ -241,10 +216,6 @@ impl MultiStorage {
         set_inverted_block_encoding(inverted);
         let landed = match self {
             Self::RocksDBArchive(db) => db.rewind_to(&target, inverted)?,
-            Self::MDBXArchive(db) => {
-                db.rewind_to(&target, inverted)?;
-                number
-            }
             _ => unreachable!(),
         };
         // A schema v4 archive whose head was below the target stays where
@@ -266,10 +237,10 @@ mod tests {
         for (table, len) in [(RewindTable::Accounts, 64), (RewindTable::Storage, 96)] {
             let mut key = vec![0; len];
             key[len - 8..].copy_from_slice(&u64::MAX.to_be_bytes());
-            assert!(!remove_record(table, &key, &[], 0, true, false).unwrap());
-            assert!(remove_record(table, &key, &[], 0, false, false).unwrap());
+            assert!(!remove_record(table, &key, &[], 0, true).unwrap());
+            assert!(remove_record(table, &key, &[], 0, false).unwrap());
             key[len - 32] = 1;
-            assert!(remove_record(table, &key, &[], 0, true, false).is_err());
+            assert!(remove_record(table, &key, &[], 0, true).is_err());
         }
     }
 
@@ -281,34 +252,31 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         set_inverted_block_encoding(false);
-        for kind in [StorageKind::Rocksdb, StorageKind::MDBX] {
-            let dir =
-                std::env::temp_dir().join(format!("empty-rewind-{kind:?}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let db = MultiStorage::open(&dir, 16, kind, true, false, false).unwrap();
-            StateDBWrapper(db.db_at(BlockId::latest()).unwrap().unwrap())
-                .update_block(
-                    BlockInfo::new(Block {
-                        header: Header {
-                            hash: H256::repeat_byte(1),
-                            inner: RawHeader {
-                                number: 1,
-                                ..Default::default()
-                            },
+        let dir = std::env::temp_dir().join(format!("empty-rewind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = MultiStorage::open(&dir, 16, true, false, false).unwrap();
+        StateDBWrapper(db.db_at(BlockId::latest()).unwrap().unwrap())
+            .update_block(
+                BlockInfo::new(Block {
+                    header: Header {
+                        hash: H256::repeat_byte(1),
+                        inner: RawHeader {
+                            number: 1,
                             ..Default::default()
                         },
                         ..Default::default()
-                    }),
-                    BlockStorageDiff::default(),
-                )
-                .unwrap();
-            assert!(db
-                .rewind_archive(1, Some(false), &dir.join("offset/offset"))
-                .unwrap_err()
-                .to_string()
-                .contains("empty unmarked"));
-            drop(db);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
+                    },
+                    ..Default::default()
+                }),
+                BlockStorageDiff::default(),
+            )
+            .unwrap();
+        assert!(db
+            .rewind_archive(1, Some(false), &dir.join("offset/offset"))
+            .unwrap_err()
+            .to_string()
+            .contains("empty unmarked"));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -29,7 +29,7 @@ use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     init_archive_schema, set_inverted_block_encoding, ArchiveSchema, EvmStorageWrite, MultiStorage,
-    StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig, StorageKind,
+    StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -131,15 +131,7 @@ fn setup(enable_cache: bool, block_cache_mb: usize, sets: usize, addr: &str) -> 
         });
     }
 
-    let db = MultiStorage::open(
-        &dir,
-        block_cache_mb,
-        StorageKind::Rocksdb,
-        false,
-        false,
-        false,
-    )
-    .unwrap();
+    let db = MultiStorage::open(&dir, block_cache_mb, false, false, false).unwrap();
     StateDBWrapper(
         db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
             .unwrap()
@@ -379,7 +371,7 @@ fn setup_proxy_erc20(archive_v4: bool, sets: usize, addr: &str) -> Fixture {
         diffs: slots,
     });
 
-    let db = MultiStorage::open(&dir, 1, StorageKind::Rocksdb, archive_v4, false, false).unwrap();
+    let db = MultiStorage::open(&dir, 1, archive_v4, false, false).unwrap();
     StateDBWrapper(
         db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
             .unwrap()
@@ -393,7 +385,6 @@ fn setup_proxy_erc20(archive_v4: bool, sets: usize, addr: &str) -> Fixture {
             arch.flush().unwrap();
             arch.compact().unwrap();
         }
-        _ => {}
     }
 
     let tree =

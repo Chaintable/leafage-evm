@@ -10,8 +10,8 @@ leafage-evm 是一个基于 [alloy](https://github.com/alloy-rs/alloy) 和 [revm
   - **State 节点**：仅保留最近区块的状态（默认 64 个区块），ETH 主网约 90GB（截至 2025.1）
   - **Archive 节点**：保留完整历史状态，ETH 主网约 360GB（截至 2025.1）
 - **多链支持**：Ethereum mainnet、Optimism、BSC、Cosmos EVM
-- **多数据库后端**：RocksDB（默认）、MDBX
-- **数据库工具**：Archive 批量初始化、RocksDB/MDBX 迁移、压缩与回退
+- **存储**：RocksDB
+- **数据库工具**：Archive 批量初始化、Archive → State 迁移、压缩与回退
 
 ## 支持的写节点仓库
 
@@ -142,7 +142,6 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--rpc-addr` | - | Geth RPC 地址（用于 HTTP 模式状态更新） |
 | `--evm-type` | mainnet | EVM 类型：mainnet/apertum/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | 链 ID |
-| `--db-type` | rocksdb | 数据库类型：rocksdb/mdbx |
 | `--db-cache` | 2048 | 数据库缓存大小（MB） |
 | `--diff-depth-limit` | 64 | 内存中保留的区块差异深度 |
 | `--catchup-safe-depth` | 0 | S3 catch-up 的 reorg 缓冲深度：靠近 Kafka 链头的这些区块改为沿精确的 parent-hash 链回补，而非按块号索引，避免 reorg 时选错分叉支。0 表示禁用（与旧逻辑完全一致）；应设为大于该链的最大 reorg 深度（如 Moonriver 设 64） |
@@ -206,7 +205,7 @@ block-hash 模式要求每个区块都有真实 diff，包括 genesis、零 root
 |--------|------|
 | `standalone` | 启动节点 |
 | `archive-init` | 从 S3 和 RPC 批量初始化 Archive 数据库 |
-| `db-migrate` | 数据库迁移（RocksDB ↔ MDBX、Archive → State） |
+| `db-migrate` | 把 State 库或 v1/v2 Archive（`--src-is-archive`）的最新状态复制到新的 State 库；`--reencode-inverted` 重编码 legacy Archive |
 | `compact` | 压缩数据库以回收空间 |
 | `force-compact` | 强制 bottommost compaction，重建批量导入 SST 缺失的 prefix bloom / 分区索引 |
 | `rewind` | 把已提交的链头回退到更早的区块，从 S3 重新同步 |
@@ -218,9 +217,9 @@ block-hash 模式要求每个区块都有真实 diff，包括 genesis、零 root
 # 初始化 Archive 数据库
 RUST_LOG=info ./target/release/leafage-evm archive-init --help
 
-# 数据库迁移（例如 Archive → State）
+# 把 v1/v2 Archive 迁移为 State 库（不支持 v3/v4 Archive）
 RUST_LOG=info ./target/release/leafage-evm db-migrate \
-  --src /path/to/source/db \
+  --src /path/to/archive/db --src-is-archive \
   --dst /path/to/leafage/db
 ```
 
@@ -322,7 +321,7 @@ leafage-evm/
 ├── bin/leafage-evm/           # CLI 入口
 ├── crates/
 │   ├── leafage-evm-types/     # 类型定义
-│   ├── leafage-evm-storage/   # 存储层（RocksDB/MDBX、StateTree）
+│   ├── leafage-evm-storage/   # 存储层（RocksDB、StateTree）
 │   ├── leafage-evm-rpc/       # JSON-RPC 实现
 │   └── leafage-evm-chains/    # 链特定逻辑（BSC/Cosmos 预编译合约）
 └── docs/                      # 文档

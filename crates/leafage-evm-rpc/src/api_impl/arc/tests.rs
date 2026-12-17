@@ -15,7 +15,7 @@ use leafage_evm_chains::arc::{
 };
 use leafage_evm_storage::{
     BlockContext, EvmStorageWrapper, EvmStorageWrite, MultiStorage, StateDBProvider,
-    StateDBWrapper, StateTree, StateTreeConfig, StorageKind,
+    StateDBWrapper, StateTree, StateTreeConfig,
 };
 use leafage_evm_types::{
     block_env_from_block, AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag,
@@ -382,7 +382,7 @@ fn build_arc_fixture_with_timestamp(
         }],
     });
 
-    let db = MultiStorage::open(&path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(&path, 64, false, false, false).unwrap();
     let genesis = test_block(
         0,
         H256::repeat_byte(0xaa),
