@@ -182,7 +182,7 @@ where
             })?;
 
         let block = block.unwrap();
-        Ok(self.inner.debank_block_response(block.into()))
+        Ok(block.into())
     }
 
     async fn debank_get_latest_block_impl(&self) -> RpcResult<DebankBlock> {
@@ -208,7 +208,7 @@ where
             })?;
         if block.is_none() {
             if let Some(block) = self.inner.block_zero_at(number) {
-                return Ok(self.inner.debank_block_response(block.clone()));
+                return Ok(block.clone());
             }
             if self.inner.evm_cfg().is_archive {
                 return Err(rpc_error_with_code(
@@ -224,7 +224,7 @@ where
         }
 
         let block = block.unwrap();
-        Ok(self.inner.debank_block_response(block.into()))
+        Ok(block.into())
     }
 
     async fn debank_get_block_by_height_impl(&self, height: U256) -> RpcResult<DebankBlock> {
@@ -258,7 +258,7 @@ where
             }
         }
         let block = block.unwrap();
-        Ok(self.inner.debank_block_response(block.into()))
+        Ok(block.into())
     }
 
     async fn debank_get_block_by_id_impl(&self, id: H256) -> RpcResult<DebankBlock> {
