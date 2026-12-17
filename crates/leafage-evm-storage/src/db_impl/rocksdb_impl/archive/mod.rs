@@ -1219,6 +1219,13 @@ impl DataBaseRef {
     }
 
     pub(crate) fn open_for_rewind(path: &Path, cache_size: usize) -> Result<Self, Error> {
+        Self::open_offline(path, cache_size)
+    }
+
+    /// Open for an offline tool: no background work (on schema v4: no
+    /// flush, merge, base rewrite or page-cache snapshot), as `rewind` and
+    /// `db-migrate` need.
+    pub(crate) fn open_offline(path: &Path, cache_size: usize) -> Result<Self, Error> {
         Self::open_inner(path, cache_size, false, false, false, true)
     }
 
@@ -2254,8 +2261,103 @@ impl DataBaseRef {
     }
 }
 
-fn v4_no_latest_scan() -> Error {
-    Error::UnSupported("latest-state scans of a schema v4 archive are not implemented".into())
+/// The accounts of a schema v4 archive at its head, by address: those
+/// deleted there are left out, as on v3.
+fn v4_accounts(store: &v4::Store) -> impl Iterator<Item = Result<(H256, NewAccount), Error>> {
+    let mut latest = store.latest(false).map_err(Some);
+    std::iter::from_fn(move || loop {
+        let scan = match &mut latest {
+            Ok(scan) => scan,
+            Err(e) => return e.take().map(Err),
+        };
+        let r = match scan.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => {
+                latest = Err(None);
+                return Some(Err(e));
+            }
+        };
+        let (nonce, balance, code_hash) = match r.val {
+            v4::Val::Deleted => continue,
+            v4::Val::Account {
+                nonce,
+                balance,
+                code_hash,
+            } => (nonce, balance, code_hash),
+            v4::Val::Storage(_) => {
+                latest = Err(None);
+                return Some(Err(Error::ArchiveV4(
+                    "a slot among the accounts of a schema v4 archive".into(),
+                )));
+            }
+        };
+        let address = H256::from_slice(&r.key[..32]);
+        // Written normalized, as the reads give it.
+        return Some(Ok((
+            address,
+            NewAccount {
+                address,
+                balance: U256::from_be_bytes(balance),
+                nonce,
+                code_hash: H256::from(code_hash),
+            },
+        )));
+    })
+}
+
+/// The slots of a schema v4 archive at its head, by address and slot:
+/// those that are zero there are left out, as on v3.
+fn v4_storage(store: &v4::Store) -> impl Iterator<Item = Result<(H256, H256, U256), Error>> {
+    let mut latest = store.latest(true).map_err(Some);
+    std::iter::from_fn(move || loop {
+        let scan = match &mut latest {
+            Ok(scan) => scan,
+            Err(e) => return e.take().map(Err),
+        };
+        let r = match scan.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => {
+                latest = Err(None);
+                return Some(Err(e));
+            }
+        };
+        let v4::Val::Storage(value) = r.val else {
+            latest = Err(None);
+            return Some(Err(Error::ArchiveV4(
+                "an account among the slots of a schema v4 archive".into(),
+            )));
+        };
+        let value = U256::from_be_bytes(value);
+        if value.is_zero() {
+            continue;
+        }
+        return Some(Ok((
+            H256::from_slice(&r.key[..32]),
+            H256::from_slice(&r.key[32..64]),
+            value,
+        )));
+    })
+}
+
+/// The code of a schema v4 archive, by hash.
+fn v4_codes(store: &v4::Store) -> impl Iterator<Item = Result<(H256, Bytes), Error>> {
+    let mut codes = store.codes().map_err(Some);
+    std::iter::from_fn(move || {
+        let scan = match &mut codes {
+            Ok(scan) => scan,
+            Err(e) => return e.take().map(Err),
+        };
+        match scan.next() {
+            Ok(Some((hash, code))) => Some(Ok((H256::from(hash), Bytes::from(code)))),
+            Ok(None) => None,
+            Err(e) => {
+                codes = Err(None);
+                Some(Err(e))
+            }
+        }
+    })
 }
 
 /// The span a schema v4 read proves: from the version read (0 if none) up
@@ -2727,8 +2829,8 @@ impl LatestStateDBIterator for DataBaseRef {
     /// Returns the latest state for each address (the record with highest block_num)
     fn account_iter(&self) -> impl Iterator<Item = Result<(H256, NewAccount), Error>> {
         let iter: Box<dyn Iterator<Item = Result<(H256, NewAccount), Error>> + '_> =
-            if self.v4.is_some() {
-                Box::new(std::iter::once(Err(v4_no_latest_scan())))
+            if let Some(store) = &self.v4 {
+                Box::new(v4_accounts(store))
             } else if skip_version_tails() {
                 Box::new(self.account_iter_skipping_tails())
             } else {
@@ -2739,10 +2841,10 @@ impl LatestStateDBIterator for DataBaseRef {
 
     /// code hash -> code
     fn code_iter(&self) -> impl Iterator<Item = Result<(H256, Bytes), Error>> {
-        if self.v4.is_some() {
-            let none: Box<dyn Iterator<Item = Result<(H256, Bytes), Error>> + '_> =
-                Box::new(std::iter::once(Err(v4_no_latest_scan())));
-            return none;
+        if let Some(store) = &self.v4 {
+            let codes: Box<dyn Iterator<Item = Result<(H256, Bytes), Error>> + '_> =
+                Box::new(v4_codes(store));
+            return codes;
         }
         Box::new(
             self.db
@@ -2768,8 +2870,8 @@ impl LatestStateDBIterator for DataBaseRef {
     /// Returns the latest state for each (address, index) pair (the record with highest block_num)
     fn storage_iter(&self) -> impl Iterator<Item = Result<(H256, H256, U256), Error>> {
         let iter: Box<dyn Iterator<Item = Result<(H256, H256, U256), Error>> + '_> =
-            if self.v4.is_some() {
-                Box::new(std::iter::once(Err(v4_no_latest_scan())))
+            if let Some(store) = &self.v4 {
+                Box::new(v4_storage(store))
             } else if skip_version_tails() {
                 Box::new(self.storage_iter_skipping_tails())
             } else {

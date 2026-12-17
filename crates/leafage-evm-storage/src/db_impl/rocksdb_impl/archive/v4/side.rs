@@ -816,6 +816,53 @@ fn read_code_candidates_with_ctx(
     Ok(None)
 }
 
+/// A record of `code.dat`: the hash, then the code.
+fn read_code_record(dat: &File, packed: u64, dict: &Dict) -> Result<Code, Error> {
+    let (offset, len) = unpack(packed);
+    if len < 32 {
+        return Err(corrupt("short archive v4 code record"));
+    }
+    let mut record = vec![0u8; len];
+    dat.read_exact_at(&mut record, offset)?;
+    let code = decompress_frame(&record[32..], dict, MAX_RAW, "archive v4 code")?;
+    Ok((record[..32].try_into().unwrap(), code))
+}
+
+/// A code and its hash.
+pub(crate) type Code = ([u8; 32], Vec<u8>);
+
+/// Every code of the files once, in hash order, from the table on disk
+/// (`code.idx`), which has the whole hash of each. A code written twice is
+/// given once.
+pub(crate) struct CodeScan {
+    dat: Arc<File>,
+    dict: Arc<Dict>,
+    /// The hash and where the code is, sorted by hash.
+    entries: std::vec::IntoIter<([u8; 32], u64)>,
+    /// The hash given last.
+    last: Option<[u8; 32]>,
+}
+
+impl CodeScan {
+    pub(crate) fn next(&mut self) -> Result<Option<Code>, Error> {
+        for (hash, packed) in self.entries.by_ref() {
+            // Every entry is read, a repeat too: one that points at another
+            // code is found, not dropped as a repeat.
+            let code = read_code_record(&self.dat, packed, &self.dict)?;
+            // The hash in `code.dat` is outside the checksummed frame: it
+            // must be the one of the table.
+            if code.0 != hash {
+                return Err(corrupt("archive v4 code index points at another code"));
+            }
+            if self.last != Some(hash) {
+                self.last = Some(hash);
+                return Ok(Some(code));
+            }
+        }
+        Ok(None)
+    }
+}
+
 fn read_code_candidates(
     dat: &File,
     dict: &Dict,
@@ -951,21 +998,39 @@ impl Codes {
         (out, st.dict.clone())
     }
 
-    /// A record as stored: the hash, then the frame of the code.
-    fn read_stored(&self, packed: u64) -> Result<Vec<u8>, Error> {
-        let (offset, len) = unpack(packed);
-        let mut record = vec![0u8; len];
-        self.dat.read_exact_at(&mut record, offset)?;
-        if record.len() < 32 {
-            return Err(corrupt("short archive v4 code record"));
-        }
-        Ok(record)
+    fn read_record(&self, packed: u64, dict: &Dict) -> Result<Code, Error> {
+        read_code_record(&self.dat, packed, dict)
     }
 
-    fn read_record(&self, packed: u64, dict: &Dict) -> Result<([u8; 32], Vec<u8>), Error> {
-        let record = self.read_stored(packed)?;
-        let code = decompress_frame(&record[32..], dict, MAX_RAW, "archive v4 code")?;
-        Ok((record[..32].try_into().unwrap(), code))
+    /// Every code of the files, in hash order: see [`CodeScan`].
+    pub(crate) fn scan(&self) -> Result<CodeScan, Error> {
+        let st = self.state.read().unwrap();
+        // The table on disk has the whole hash of every code; the one in
+        // memory only the first 8 bytes.
+        let len = st.meta.count * CODE_ENTRY;
+        let mut entries = Vec::with_capacity(st.meta.count as usize);
+        let mut buf = vec![0u8; (CODE_ENTRY as usize) << 14];
+        let mut at = 0u64;
+        while at < len {
+            let n = (len - at).min(buf.len() as u64) as usize;
+            self.idx.read_exact_at(&mut buf[..n], at)?;
+            for e in buf[..n].as_chunks::<{ CODE_ENTRY as usize }>().0 {
+                let offset = u64::from_le_bytes(e[32..40].try_into().unwrap());
+                let len = u32::from_le_bytes(e[40..44].try_into().unwrap());
+                entries.push((
+                    <[u8; 32]>::try_from(&e[..32]).unwrap(),
+                    pack(offset, len as u64)?,
+                ));
+            }
+            at += n as u64;
+        }
+        entries.sort_unstable();
+        Ok(CodeScan {
+            dat: self.dat.clone(),
+            dict: st.dict.clone(),
+            entries: entries.into_iter(),
+            last: None,
+        })
     }
 
     /// The code with hash `hash`.

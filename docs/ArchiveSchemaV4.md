@@ -592,10 +592,33 @@ block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the
 count v4 reads too. There are no `leafage_rocksdb_*` metrics on a v4
 archive.
 
+## Latest-state scans (`db-migrate`)
+
+`db-migrate --src-is-archive` makes a state database of a v4 archive's head.
+It opens the archive offline (maintenance options: no flush, merge, base
+rewrite or page-cache snapshot), so the files it scans do not change under
+it. The accounts and the storage come from the base files and segments of
+their kind: one base file at a time, merged with the part of every segment
+in its key range, the newest version of each key kept, in key order as the
+SST writer needs. Deleted accounts and zero slots are left out, as on
+v1/v2. The code comes from `code.dat` in hash order, through `code.idx`, which
+has the whole hash of each code: a record whose hash is not that of its
+entry is corruption, and a code written twice comes once. The block
+hashes come from `blocks.dat`; as everywhere on v4, a block hash whose
+first 8 bytes are zero is taken for no block (a chance of 2^-64 per
+block).
+
+The scans read only the files, and an open loses the memtable, so the
+state is that of the last flushed block (`durable_block`): the node
+stopped, `db-migrate` gives the state there, and the state node catches up
+from it. A scan of an archive that holds blocks or code only in memory
+(not possible through the CLI) returns an error, and so does a scan after
+a rewind that was cut short (run the rewind again first). `db-migrate`
+refuses an archive with no flushed block before it creates the
+destination. `--inverted-block-encoding` does not matter for a v4 source.
+
 ## Not supported on v4
 
-- `db-migrate` latest-state scans from an archive (as on v3), and its scan
-  of the code: they return an error.
 - `archive-clear-deleted`, `archive-scan`, `force-compact`, `put-code`,
   `pipeline-export`: they work on a RocksDB, which a v4 archive does not
   have. Convert an archive after repairing it.

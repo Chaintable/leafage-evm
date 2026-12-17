@@ -350,6 +350,11 @@ impl Mem {
         self.first.load(Ordering::Acquire) == u64::MAX
     }
 
+    /// Whether code was written (code can come without a block).
+    pub(crate) fn has_code(&self) -> bool {
+        !self.codes.read().unwrap().is_empty()
+    }
+
     /// A block was applied (one writer at a time).
     pub(crate) fn note_block(&self, block: u64) {
         self.first.fetch_min(block, Ordering::AcqRel);

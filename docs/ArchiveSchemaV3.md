@@ -248,9 +248,9 @@ list and a change to the commit path; it is left for later.
 
 ## Not supported on v3 yet
 
-`db-migrate` latest-state scans from an archive, and `archive-scan` on the
-versioned CFs. RocksDB rejects an untimestamped read of a v3 CF, so these
-fail instead of reading wrong data. `force-compact` is untested on v3.
+`db-migrate` latest-state scans from an archive (a v4 archive has them), and
+`archive-scan` on the versioned CFs. RocksDB rejects an untimestamped read of
+a v3 CF, so these fail instead of reading wrong data. `force-compact` is untested on v3.
 
 ## Prototype results (bsc)
 

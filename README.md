@@ -213,7 +213,7 @@ Both `standalone` and `archive-init` accept `--bundle-range-size <MIB>` to tune 
 |------------|---------|
 | `standalone` | Start the node |
 | `archive-init` | Initialize an archive database in bulk from S3 and RPC |
-| `db-migrate` | Copy the latest state of a state DB or a v1/v2 archive (`--src-is-archive`) into a new state DB; `--reencode-inverted` re-encodes a legacy archive |
+| `db-migrate` | Copy the latest state of a state DB or a v1/v2/v4 archive (`--src-is-archive`) into a new state DB; `--reencode-inverted` re-encodes a legacy archive |
 | `compact` | Compact the database to reclaim space |
 | `force-compact` | Force bottommost compaction so bulk-loaded SSTs regenerate the prefix bloom / partitioned index |
 | `rewind` | Reset the committed head to an earlier block and resync from S3 |
@@ -225,7 +225,7 @@ Run `leafage-evm <subcommand> --help` for the full parameter list.
 # Initialize an archive database
 RUST_LOG=info ./target/release/leafage-evm archive-init --help
 
-# Migrate a v1/v2 archive to a state database (v3/v4 archives are not supported)
+# Migrate a v1/v2/v4 archive to a state database (v3 archives are not supported)
 RUST_LOG=info ./target/release/leafage-evm db-migrate \
   --src /path/to/archive/db --src-is-archive \
   --dst /path/to/leafage/db

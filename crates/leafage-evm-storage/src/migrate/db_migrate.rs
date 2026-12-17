@@ -1,8 +1,8 @@
 use crate::db::{BlockIterator, LatestStateDBIterator, StateDBProvider, StateDBWrite};
 use crate::db_impl::BulkColumn;
 use crate::db_impl::{
-    state_account_value, state_block_num_key, state_sst_writer_options, state_storage_key,
-    MultiStorage, RocksDBStorage, SstSink, StorageError,
+    is_archive_schema_v4, state_account_value, state_block_num_key, state_sst_writer_options,
+    state_storage_key, ArchiveRocksDBStorage, MultiStorage, RocksDBStorage, SstSink, StorageError,
 };
 use crate::BlockContext;
 use leafage_evm_types::{BlockId, BlockNumberOrTag};
@@ -22,7 +22,22 @@ impl DBSource {
         dst_path: P,
         cache_size: usize,
     ) -> Result<Self, StorageError> {
-        let src = MultiStorage::open(src_path, cache_size, src_is_archive, false, false)?;
+        let src = if src_is_archive && is_archive_schema_v4(src_path.as_ref())? {
+            // Offline: the scan reads the store's files, which a background
+            // flush, merge or rewrite would otherwise change under it.
+            let db = ArchiveRocksDBStorage::open_offline(src_path.as_ref(), cache_size)?;
+            // An open keeps the flushed blocks only: there may be none.
+            let head = db.read_latest_block_hash()?;
+            if head.is_zero() || db.read_block_info(head)?.is_none() {
+                return Err(StorageError::UnSupported(format!(
+                    "the schema v4 archive at {} has no flushed block to migrate",
+                    src_path.as_ref().display()
+                )));
+            }
+            MultiStorage::RocksDBArchive(Arc::new(db))
+        } else {
+            MultiStorage::open(src_path, cache_size, src_is_archive, false, false)?
+        };
         let dst = Arc::new(RocksDBStorage::open(dst_path, cache_size, false));
         Ok(Self { src, dst })
     }
@@ -169,6 +184,7 @@ impl DBSource {
 mod tests {
     use super::*;
     use crate::db::{StateDBRead, StateDBWrapper};
+    use crate::db_impl::{init_archive_schema, ArchiveSchema};
     use crate::EvmStorageWrite;
     use leafage_evm_types::{
         AccountStorageDiff, Block, BlockInfo, BlockStorageDiff, Bytes, Header, IndexValuePair,
@@ -180,7 +196,12 @@ mod tests {
         raw.number = number;
         BlockInfo::new(Block {
             header: Header {
-                hash: H256::with_last_byte(number as u8),
+                // Not zero in its first bytes, as a schema v4 archive needs.
+                hash: {
+                    let mut hash = H256::with_last_byte(number as u8);
+                    hash.0[0] = 0xb1;
+                    hash
+                },
                 inner: raw,
                 ..Default::default()
             },
@@ -203,11 +224,50 @@ mod tests {
     /// block hashes — plus the head pointer the batch path still writes.
     #[test]
     fn migration_writes_the_tip_state_of_every_column_family() {
+        migrates_the_tip_state(None);
+    }
+
+    /// The same from a schema v4 archive, whose history is in files of its
+    /// own.
+    #[test]
+    fn migration_from_a_schema_v4_archive_writes_the_tip_state() {
+        migrates_the_tip_state(Some(ArchiveSchema::V4));
+    }
+
+    /// A schema v4 archive keeps only flushed blocks over a restart: one
+    /// stopped before its first flush has nothing to migrate.
+    #[test]
+    fn migration_from_a_schema_v4_archive_without_a_flushed_block_fails() {
+        let _guard = crate::db_impl::ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "leafage-db-migrate-unflushed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_path = base.join("archive");
+        let dst_path = base.join("state");
+        init_archive_schema(&src_path, ArchiveSchema::V4).unwrap();
+        drop(MultiStorage::open(&src_path, 64, true, false, false).unwrap());
+        let err = DBSource::new(&src_path, true, &dst_path, 64)
+            .err()
+            .expect("a migration of an archive without blocks");
+        assert!(err.to_string().contains("no flushed block"), "{err}");
+        assert!(!dst_path.exists(), "the destination is not created");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn migrates_the_tip_state(schema: Option<ArchiveSchema>) {
         let _guard = crate::db_impl::ARCHIVE_DB_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let base = std::env::temp_dir().join(format!("leafage-db-migrate-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "leafage-db-migrate-{}-{}",
+            schema.map_or("default".to_string(), |s| format!("{s:?}")),
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&base);
         let src_path = base.join("archive");
         let dst_path = base.join("state");
@@ -220,6 +280,9 @@ mod tests {
         let code_hash = H256::repeat_byte(0xcd);
 
         {
+            if let Some(schema) = schema {
+                init_archive_schema(&src_path, schema).unwrap();
+            }
             let src = MultiStorage::open(&src_path, 64, true, false, false).unwrap();
             let write = |number: u64, diff: BlockStorageDiff| {
                 let state = StateDBWrapper(
@@ -280,6 +343,13 @@ mod tests {
                     ..Default::default()
                 },
             );
+            // A schema v4 archive keeps the last blocks in memory until a
+            // flush, and opens at the last flushed one.
+            if let MultiStorage::RocksDBArchive(db) = &src {
+                if db.is_schema_v4() {
+                    db.v4_compact().unwrap();
+                }
+            }
         }
 
         DBSource::new(&src_path, true, &dst_path, 64)
