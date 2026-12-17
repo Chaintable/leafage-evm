@@ -1624,6 +1624,7 @@ impl Command {
                 &chain_id,
                 &version,
                 state_diff_key,
+                parent_state_root,
                 next_block,
                 current_bundle_end,
                 bundle_range_size_mib,

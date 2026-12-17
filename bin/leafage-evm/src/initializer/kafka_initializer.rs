@@ -62,6 +62,7 @@ where
                 &self.kafka_s3_cfg.s3_chain_id,
                 &self.kafka_s3_cfg.version,
                 self.state_diff_key,
+                None,
                 self.genesis_number,
                 self.genesis_number,
                 32,

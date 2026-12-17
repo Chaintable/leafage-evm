@@ -102,7 +102,7 @@ fn parse_block_info(mut block: Value) -> Result<BlockInfo> {
 /// Historical default used only when no explicit addressing strategy is supplied.
 pub const HYPEREVM_S3_CHAIN_ID: &str = "999";
 
-/// Object addressing only; the roots inside a StateDiff remain state roots.
+/// Selects source object keys. Block-hash bundles can also carry block-hash pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum StateDiffKey {
     StateRoot,
