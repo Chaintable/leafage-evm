@@ -68,7 +68,7 @@ off). `--archive-schema v1` with `--inverted-block-encoding` is refused.
 
 An existing archive is opened as before, whatever the flag says: the schema
 file selects v3, otherwise the encoding marker (or, for an unmarked one,
-`--inverted-block-encoding`) selects v1 or v2. MDBX archives ignore the flag.
+`--inverted-block-encoding`) selects v1 or v2.
 
 `archive-init` bulk-loads v1 / v2 versions as SST files that parallel
 workers ingest batch by batch. A v3 archive cannot take them: RocksDB only

@@ -20,7 +20,6 @@ use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -152,15 +151,7 @@ fn setup(
         });
     }
 
-    let db = MultiStorage::open(
-        &dir,
-        block_cache_mb,
-        StorageKind::Rocksdb,
-        false,
-        false,
-        false,
-    )
-    .unwrap();
+    let db = MultiStorage::open(&dir, block_cache_mb, false, false, false).unwrap();
     StateDBWrapper(
         db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
             .unwrap()

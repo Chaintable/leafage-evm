@@ -2,129 +2,33 @@ use crate::db::{BlockIterator, LatestStateDBIterator, StateDBProvider, StateDBWr
 use crate::db_impl::BulkColumn;
 use crate::db_impl::{
     state_account_value, state_block_num_key, state_sst_writer_options, state_storage_key,
-    MultiStorage, RocksDBStorage, SstSink, StorageError, StorageKind,
+    MultiStorage, RocksDBStorage, SstSink, StorageError,
 };
 use crate::BlockContext;
 use leafage_evm_types::{BlockId, BlockNumberOrTag};
 use std::path::Path;
+use std::sync::Arc;
 use tracing::info;
 
 pub struct DBSource {
     src: MultiStorage,
-    dst: MultiStorage,
+    dst: Arc<RocksDBStorage>,
 }
 
 impl DBSource {
     pub fn new<P: AsRef<Path>>(
         src_path: P,
-        src_kind: StorageKind,
         src_is_archive: bool,
         dst_path: P,
-        dst_kind: StorageKind,
         cache_size: usize,
     ) -> Result<Self, StorageError> {
-        let src = MultiStorage::open(src_path, cache_size, src_kind, src_is_archive, false, false)?;
-        let dst = MultiStorage::open(dst_path, cache_size, dst_kind, false, false, false)?;
-
-        // 验证 dst 不是 archive 类型
-        if matches!(
-            dst,
-            MultiStorage::RocksDBArchive(_) | MultiStorage::MDBXArchive(_)
-        ) {
-            return Err(StorageError::UnSupported(
-                "Destination storage cannot be archive type".to_string(),
-            ));
-        }
-
+        let src = MultiStorage::open(src_path, cache_size, src_is_archive, false, false)?;
+        let dst = Arc::new(RocksDBStorage::open(dst_path, cache_size, false));
         Ok(Self { src, dst })
     }
 
-    fn migrate_code(&self) -> anyhow::Result<()> {
-        let dst_db = self
-            .dst
-            .db_at(BlockId::Number(BlockNumberOrTag::Latest))?
-            .ok_or(anyhow::anyhow!("failed to get destination state db"))?;
-        let mut batch = dst_db.prepare_write_batch()?;
-        let mut iter = self.src.code_iter();
-        let mut code_count = 0;
-        while let Some(res) = iter.next() {
-            let (code_hash, code) = res?;
-            dst_db.write_code(&mut batch, code_hash, code)?;
-            code_count += 1;
-            if code_count % 10000 == 0 {
-                dst_db.commit(batch)?;
-                batch = dst_db.prepare_write_batch()?;
-                info!(target = "migrate", "migrated code count: {}", code_count);
-            }
-        }
-        dst_db.commit(batch)?;
-        info!(
-            target = "migrate",
-            "migrated code done, count: {}", code_count
-        );
-        Ok(())
-    }
-
-    fn migrate_account(&self) -> anyhow::Result<()> {
-        let dst_db = self
-            .dst
-            .db_at(BlockId::Number(BlockNumberOrTag::Latest))?
-            .ok_or(anyhow::anyhow!("failed to get destination state db"))?;
-        let mut batch = dst_db.prepare_write_batch()?;
-        let mut iter = self.src.account_iter();
-        let mut account_count = 0;
-        while let Some(res) = iter.next() {
-            let (address, account) = res?;
-            dst_db.write_account(&mut batch, address, 0, Some(account))?;
-            account_count += 1;
-            if account_count % 200000 == 0 {
-                dst_db.commit(batch)?;
-                batch = dst_db.prepare_write_batch()?;
-                info!(
-                    target = "migrate",
-                    "migrated account count: {}", account_count
-                );
-            }
-        }
-        dst_db.commit(batch)?;
-        info!(
-            target = "migrate",
-            "migrated account done, count: {}", account_count
-        );
-        Ok(())
-    }
-
-    fn migrate_storage(&self) -> anyhow::Result<()> {
-        let dst_db = self
-            .dst
-            .db_at(BlockId::Number(BlockNumberOrTag::Latest))?
-            .ok_or(anyhow::anyhow!("failed to get destination state db"))?;
-        let mut batch = dst_db.prepare_write_batch()?;
-        let mut iter = self.src.storage_iter();
-        let mut storage_count = 0;
-        while let Some(res) = iter.next() {
-            let (address, key, value) = res?;
-            dst_db.write_storage(&mut batch, address, key, 0, value)?;
-            storage_count += 1;
-            if storage_count % 500000 == 0 {
-                dst_db.commit(batch)?;
-                batch = dst_db.prepare_write_batch()?;
-                info!(
-                    target = "migrate",
-                    "migrated storage count: {}", storage_count
-                )
-            }
-        }
-        dst_db.commit(batch)?;
-        info!(
-            target = "migrate",
-            "migrated storage done, count: {}", storage_count
-        );
-        Ok(())
-    }
-
     /// The head pointer and the block info behind it: two records, written
-    /// through the batch path by both migration paths.
+    /// through a write batch after the bulk ingest.
     fn migrate_latest_block(&self) -> anyhow::Result<()> {
         let dst_db = self
             .dst
@@ -142,38 +46,8 @@ impl DBSource {
         Ok(())
     }
 
-    fn migrate_block_info(&self) -> anyhow::Result<()> {
-        self.migrate_latest_block()?;
-        let dst_db = self
-            .dst
-            .db_at(BlockId::Number(BlockNumberOrTag::Latest))?
-            .ok_or(anyhow::anyhow!("failed to get destination state db"))?;
-        let mut batch = dst_db.prepare_write_batch()?;
-        let mut hash_iter = self.src.block_hash_iter();
-        let mut hash_count = 0;
-        while let Some(res) = hash_iter.next() {
-            let (number, hash) = res?;
-            dst_db.write_block_hash(&mut batch, number, hash)?;
-            hash_count += 1;
-            if hash_count % 1000000 == 0 {
-                dst_db.commit(batch)?;
-                batch = dst_db.prepare_write_batch()?;
-                info!(
-                    target = "migrate",
-                    "migrated block hash count: {}", hash_count
-                )
-            }
-        }
-        dst_db.commit(batch)?;
-        info!(
-            target = "migrate",
-            "migrated block hash done, count: {}", hash_count
-        );
-        Ok(())
-    }
-
-    /// Records between progress lines. The batch path logs per commit; the
-    /// bulk path has no commits to hang them on, so it counts.
+    /// Records between progress lines: the bulk path has no commits to hang
+    /// them on, so it counts.
     const PROGRESS_EVERY: u64 = 1_000_000;
 
     /// SST staging files are rolled at this size. Any split of an ascending
@@ -192,8 +66,8 @@ impl DBSource {
     /// write I/O.
     ///
     /// The scans drop accounts deleted at the tip and slots that are zero
-    /// there. The batch path turns those into `delete_cf` calls, which is the
-    /// same thing on a destination that never held the key.
+    /// there; the destination never held those keys, so there is nothing to
+    /// delete.
     fn migrate_bulk(&self, dst: &RocksDBStorage) -> anyhow::Result<()> {
         // Staged inside the destination so ingest moves the files in rather
         // than copying them across filesystems.
@@ -285,16 +159,7 @@ impl DBSource {
 
     pub fn migrate(&self) -> anyhow::Result<()> {
         info!(target = "migrate", "migrating all data...");
-        match &self.dst {
-            MultiStorage::RocksDBState(dst) => self.migrate_bulk(dst)?,
-            // MDBX has no SstFileWriter; it keeps the batch path.
-            _ => {
-                self.migrate_account()?;
-                self.migrate_code()?;
-                self.migrate_storage()?;
-                self.migrate_block_info()?;
-            }
-        }
+        self.migrate_bulk(&self.dst)?;
         info!(target = "migrate", "migrated all data done");
         Ok(())
     }
@@ -355,8 +220,7 @@ mod tests {
         let code_hash = H256::repeat_byte(0xcd);
 
         {
-            let src = MultiStorage::open(&src_path, 64, StorageKind::Rocksdb, true, false, false)
-                .unwrap();
+            let src = MultiStorage::open(&src_path, 64, true, false, false).unwrap();
             let write = |number: u64, diff: BlockStorageDiff| {
                 let state = StateDBWrapper(
                     src.db_at(BlockId::Number(BlockNumberOrTag::Latest))
@@ -418,20 +282,12 @@ mod tests {
             );
         }
 
-        DBSource::new(
-            &src_path,
-            StorageKind::Rocksdb,
-            true,
-            &dst_path,
-            StorageKind::Rocksdb,
-            64,
-        )
-        .unwrap()
-        .migrate()
-        .unwrap();
+        DBSource::new(&src_path, true, &dst_path, 64)
+            .unwrap()
+            .migrate()
+            .unwrap();
 
-        let dst =
-            MultiStorage::open(&dst_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let dst = MultiStorage::open(&dst_path, 64, false, false, false).unwrap();
         let state = dst
             .db_at(BlockId::Number(BlockNumberOrTag::Latest))
             .unwrap()

@@ -26,7 +26,6 @@ leafage-evm is a lightweight EVM executor built with [alloy](https://github.com/
 │                            │                                │
 │                    ┌───────▼───────┐                        │
 │                    │    RocksDB    │  ← Persisted state     │
-│                    │    / MDBX     │                        │
 │                    └───────────────┘                        │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘
@@ -65,8 +64,7 @@ leafage-evm/
 │   │   │   ├── tree.rs        # StateTree (linked-list structure)
 │   │   │   └── layer.rs       # Individual block diff layer
 │   │   └── db_impl/           # Database backends
-│   │       ├── rocksdb_impl/  # RocksDB implementation
-│   │       └── mdbx_impl/     # MDBX implementation
+│   │       └── rocksdb_impl/  # RocksDB implementation
 │   │
 │   ├── leafage-evm-rpc/       # JSON-RPC implementation
 │   │   ├── api/               # RPC trait definitions
@@ -311,7 +309,7 @@ External Data Sources          leafage-evm                    Clients
        │   │              └────────┬────────┘              │     │
        │   │                       │                       │     │
        │   │              ┌────────▼────────┐              │     │
-       │   │              │ RocksDB / MDBX  │              │     │
+       │   │              │     RocksDB     │              │     │
        │   │              │  (persisted)    │              │     │
        │   │              └────────┬────────┘              │     │
        │   │                       │                       │     │

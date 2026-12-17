@@ -477,7 +477,7 @@ mod tests {
     use jsonrpsee::rpc_params;
     use leafage_evm_storage::{
         EvmStorageWrite, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
-        StateTreeConfig, StateTypes, StorageKind,
+        StateTreeConfig, StateTypes,
     };
     use leafage_evm_types::{
         Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, BsrbContext, BsrbRead,
@@ -528,7 +528,7 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&path);
-        let db = MultiStorage::open(&path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let db = MultiStorage::open(&path, 64, false, false, false).unwrap();
 
         // slot0 += 1; return slot0
         let counter = Bytes::from_static(&[

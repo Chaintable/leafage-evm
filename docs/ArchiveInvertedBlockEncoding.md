@@ -206,7 +206,7 @@ MAX-20  <  MAX-15 (target)  <=  MAX-10  <  MAX-5
 A query at the tip (`H = latest`) lands on the very first entry of the prefix
 (the newest version) — the cheapest possible seek position.
 
-### Edge cases (handled identically by both backends)
+### Edge cases
 
 - **No version `<= H`** (slot first written after `H`): all of this slot's tails
   are `< (MAX - H)`, so the forward seek steps past them into the next prefix (or
@@ -225,9 +225,7 @@ lookup touches only the runs that actually hold the queried slot.
 
 ## Implementation
 
-All changes are in `crates/leafage-evm-storage/src/db_impl/` and affect **both**
-archive backends (RocksDB and MDBX), kept consistent because the key encoding is
-shared. The mode is a process-global selected once at startup, so reads, writes,
+All changes are in `crates/leafage-evm-storage/src/db_impl/`. The mode is a process-global selected once at startup, so reads, writes,
 and iterators all agree for the lifetime of the (single-per-process) archive DB.
 
 ### Mode selection (`archive_encoding.rs`)
@@ -247,8 +245,8 @@ The module doc carries the full rationale (this document is the expanded form).
 
 `read_account` / `read_storage` branch on `inverted_block_encoding()`:
 
-- **inverted** → forward seek (RocksDB `iter.seek`, MDBX `set_range` / `seek_ge`).
-- **legacy** → backward seek (RocksDB `iter.seek_for_prev`, MDBX `seek_le`).
+- **inverted** → forward seek (`iter.seek`).
+- **legacy** → backward seek (`iter.seek_for_prev`).
 
 Both keep the existing post-seek prefix check, which handles the "no version
 `<= H`" case in either mode.
@@ -257,8 +255,8 @@ Both keep the existing post-seek prefix check, which handles the "no version
 
 The `LatestStateDBIterator` (`account_iter` / `storage_iter`) reconstructs the
 latest state by scanning. The newest version is the **last** record of each
-prefix under ascending keys and the **first** under descending keys, so both
-backends branch on the mode (peeking the next record for legacy last-per-prefix,
+prefix under ascending keys and the **first** under descending keys, so the
+iterators branch on the mode (peeking the next record for legacy last-per-prefix,
 tracking the consumed prefix for inverted first-per-prefix), skipping the whole
 prefix when the newest version is a deletion / zero.
 
@@ -338,6 +336,6 @@ point lookups. Two complementary follow-ups:
 ## References
 
 - Code: `crates/leafage-evm-storage/src/db_impl/archive_encoding.rs`,
-  `.../rocksdb_impl/archive/mod.rs`, `.../mdbx_impl/archive/mod.rs`
+  `.../rocksdb_impl/archive/mod.rs`
 - Column-family layout: [Database.md](./Database.md)
 - State management / diff tree: [StateManage.md](./StateManage.md)

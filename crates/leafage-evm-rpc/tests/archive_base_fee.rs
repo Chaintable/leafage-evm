@@ -5,7 +5,6 @@ use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_param
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::{
     Address, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, Bytes, CallRequest, CfgEnv,
@@ -37,12 +36,12 @@ async fn archive_base_fee_reaches_http_and_evm() {
         diff.new_codes.push(NewCode { code_hash: keccak256(&code), code });
         diff.new_accounts.push(NewAccount { address: keccak256(contract), balance: U256::ZERO, nonce: 1, code_hash: diff.new_codes[0].code_hash });
         {
-            let db = MultiStorage::open(&path, 64, StorageKind::Rocksdb, true, false, false).unwrap();
+            let db = MultiStorage::open(&path, 64, true, false, false).unwrap();
             StateDBWrapper(db.db_at(BlockId::Number(BlockNumberOrTag::Latest)).unwrap().unwrap()).update_block(block.clone(), diff).unwrap();
             if let MultiStorage::RocksDBArchive(archive) = &db { archive.flush().unwrap(); }
         }
         // Reopen to force reads through the persisted archive decoder.
-        let db = MultiStorage::open(&path, 64, StorageKind::Rocksdb, true, false, false).unwrap();
+        let db = MultiStorage::open(&path, 64, true, false, false).unwrap();
         let tree = Arc::new(StateTree::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, true)).unwrap());
         let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::CANCUN);
         cfg.chain_id = 2786;

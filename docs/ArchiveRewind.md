@@ -32,11 +32,9 @@ Default truncation removes that old version before replay.
 Snapshot/state rewind retains its existing pointer-only behavior. It cannot remove
 stale fork state; regenerate a polluted state database from a repaired archive.
 
-Both RocksDB (default) and MDBX (`--db-type mdbx`) are supported. Stop every database
-user, including initialization, migration, compaction and read-only export, and
-prevent automatic restart during truncation. RocksDB holds its writer lock;
-MDBX maintenance opens exclusively. A RocksDB writer lock does not exclude
-read-only opens. Deleted history requires a backup or resync to recover.
+Stop every database user, including initialization, migration, compaction and
+read-only export, and prevent automatic restart during truncation. RocksDB holds
+its writer lock, which does not exclude read-only opens. Deleted history requires a backup or resync to recover.
 
 ## Inputs and prechecks
 
@@ -44,7 +42,7 @@ read-only opens. Deleted history requires a backup or resync to recover.
   `--keep-offset` before opening the database; snapshot rewind still accepts it.
 - `--inverted-block-encoding` uses the same flag name and default as `standalone`
   and `archive-init`: unmarked archives use legacy keys unless the flag is passed.
-  Pass it for unmarked inverted archives, including inverted MDBX. A valid RocksDB
+  Pass it for unmarked inverted archives. A valid
   encoding marker determines the encoding when the flag is absent; truncation
   rejects an explicit inverted flag conflicting with a legacy marker. Malformed
   markers and read errors stop truncation. Key bytes cannot reliably identify the
@@ -84,12 +82,14 @@ future values cannot reappear. Keeping code referenced by retained accounts and
 removing future block indexes completes the state and block-query guarantee.
 This is semantic equivalence, not a byte-for-byte copy of an earlier database.
 
-Both backends perform a full scan. RocksDB uses total-order iterators with checksum
-verification and synchronous WAL writes. MDBX releases each bounded read transaction
-before its deletion transaction and resumes strictly after the last inspected key.
-Batches flush at 10,000 entries or 1 MiB: RocksDB counts serialized deletion bytes;
-MDBX counts scanned key/value bytes. A single record may cross the byte threshold.
-RocksDB iterators can retain old SST files until a table scan finishes.
+On a v1/v2 archive, truncation scans the account, storage, block-number and header
+tables with total-order iterators, checksum verification and synchronous WAL writes.
+A v3 archive first drops its account/storage versions above H with a full
+compaction of those CFs, then scans only the block tables. A v4 archive rewrites
+the files that reach above H instead (`docs/ArchiveSchemaV4.md`, "Rewind").
+Batches flush at 10,000 entries or 1 MiB of serialized deletion bytes. A single
+record may cross the byte threshold. RocksDB iterators can retain old SST files
+until a table scan finishes.
 
 ## Execution order and failure behavior
 
@@ -115,6 +115,8 @@ After completion, restart using the intended branch and the existing no-offset
 catch-up path. The upstream must retain the blocks needed to continue from H.
 
 ## Verification and cost
+
+MDBX support was removed on 2026-12-17; the records below are kept as they ran.
 
 Local validation on 2026-09-14: all 40 storage tests passed (3.12 s), and all four
 rewind CLI tests passed (0.72 s). The CLI database test covers six combinations:

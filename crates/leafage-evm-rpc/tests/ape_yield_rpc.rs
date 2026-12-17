@@ -11,7 +11,6 @@ use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::ape_yield::{
     ape_arbos_root_slot, ape_yield_slot, ApeYieldFields, APE_SHARE_COUNT_OFFSET,
@@ -141,7 +140,7 @@ async fn ape_balances_and_precompiles_follow_yield_fields() {
         },
     ));
 
-    let db = MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
     let genesis = block_info(0, H256::repeat_byte(0xaa), H256::ZERO);
     let genesis_diff = BlockStorageDiff {
         new_accounts: vec![

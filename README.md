@@ -10,8 +10,8 @@ leafage-evm is a lightweight EVM executor built with [alloy](https://github.com/
   - **State Node**: Only retains recent block states (default 64 blocks), ~90GB for ETH mainnet (as of 2025.1)
   - **Archive Node**: Retains complete historical state, ~360GB for ETH mainnet (as of 2025.1)
 - **Multi-chain Support**: Ethereum mainnet, Optimism, BSC, Cosmos EVM
-- **Multiple Database Backends**: RocksDB (default), MDBX
-- **Database Tooling**: Bulk archive initialization, RocksDB/MDBX migration, compaction and rewind
+- **Storage**: RocksDB
+- **Database Tooling**: Bulk archive initialization, archive → state migration, compaction and rewind
 
 ## Supported Write Node Repositories
 
@@ -143,7 +143,6 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--rpc-addr` | - | Geth RPC address (for HTTP mode state updates) |
 | `--evm-type` | mainnet | EVM type: mainnet/apertum/hyper/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | Chain ID |
-| `--db-type` | rocksdb | Database type: rocksdb/mdbx |
 | `--db-cache` | 2048 | Database cache size (MB) |
 | `--diff-depth-limit` | 64 | Block diff depth retained in memory |
 | `--catchup-safe-depth` | 0 | S3 catch-up reorg buffer: blocks below the Kafka head backfilled via the exact parent-hash chain instead of the by-number index. 0 disables it (legacy behavior); set above the chain's max reorg depth (e.g. 64 for Moonriver) |
@@ -214,7 +213,7 @@ Both `standalone` and `archive-init` accept `--bundle-range-size <MIB>` to tune 
 |------------|---------|
 | `standalone` | Start the node |
 | `archive-init` | Initialize an archive database in bulk from S3 and RPC |
-| `db-migrate` | Migrate between databases (RocksDB ↔ MDBX, archive → state) |
+| `db-migrate` | Copy the latest state of a state DB or a v1/v2 archive (`--src-is-archive`) into a new state DB; `--reencode-inverted` re-encodes a legacy archive |
 | `compact` | Compact the database to reclaim space |
 | `force-compact` | Force bottommost compaction so bulk-loaded SSTs regenerate the prefix bloom / partitioned index |
 | `rewind` | Reset the committed head to an earlier block and resync from S3 |
@@ -226,9 +225,9 @@ Run `leafage-evm <subcommand> --help` for the full parameter list.
 # Initialize an archive database
 RUST_LOG=info ./target/release/leafage-evm archive-init --help
 
-# Migrate a database (e.g. archive → state)
+# Migrate a v1/v2 archive to a state database (v3/v4 archives are not supported)
 RUST_LOG=info ./target/release/leafage-evm db-migrate \
-  --src /path/to/source/db \
+  --src /path/to/archive/db --src-is-archive \
   --dst /path/to/leafage/db
 ```
 
@@ -330,7 +329,7 @@ leafage-evm/
 ├── bin/leafage-evm/           # CLI entry point
 ├── crates/
 │   ├── leafage-evm-types/     # Type definitions
-│   ├── leafage-evm-storage/   # Storage layer (RocksDB/MDBX, StateTree)
+│   ├── leafage-evm-storage/   # Storage layer (RocksDB, StateTree)
 │   ├── leafage-evm-rpc/       # JSON-RPC implementation
 │   └── leafage-evm-chains/    # Chain-specific logic (BSC/Cosmos precompiles)
 └── docs/                      # Documentation

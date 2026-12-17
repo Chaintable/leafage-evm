@@ -674,7 +674,7 @@ where
         }
         // Prefetch only on backends that opt in: archive supports explicit
         // batches but keeps eager prefetch off pending workload measurements;
-        // MDBX and OVM account reads are scalar. Under fast_fail an early
+        // OVM account reads are scalar. Under fast_fail an early
         // failure can waste eager reads, so the prefetch window is capped.
         if utils::supports_batched_reads(&cache_db) {
             Self::prefetch_multi_call_accounts(&requests, &mut cache_db, &cancel_token);

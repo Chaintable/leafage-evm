@@ -180,9 +180,8 @@ pub struct CacheDiskLayer<T: StateTypes = RevmState> {
     /// Latest committed block height. Published after write-through so
     /// handles snapshotting it find the diff's keys already tagged.
     committed_height: AtomicU64,
-    /// When false the caches are never read or written. Backends
-    /// with per-handle snapshot isolation (MDBX) set this to skip the
-    /// shared cache entirely.
+    /// When false the caches are never read or written and every read
+    /// goes to the disk DB.
     enabled: bool,
 }
 

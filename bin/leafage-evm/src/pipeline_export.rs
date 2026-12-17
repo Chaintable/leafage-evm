@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Result};
 use leafage_evm_rpc::{
     bundle_range, export_bundles, Chain, ExportConfig, Resource, S3Target, BUNDLE_SIZE,
 };
-use leafage_evm_storage::{MultiStorage, StateTree, StateTreeConfig, StorageKind};
+use leafage_evm_storage::{MultiStorage, StateTree, StateTreeConfig};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -257,7 +257,6 @@ impl Command {
         let db = MultiStorage::open(
             self.db_path.as_path(),
             self.db_cache,
-            StorageKind::Rocksdb,
             true,
             false,
             self.archive_zstd_compression,

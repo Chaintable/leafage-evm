@@ -604,7 +604,6 @@ archive.
 - An exact restart: see "Writes".
 - Archives of development builds that kept block infos and code in a
   RocksDB next to the store: convert the source again.
-- Converting an MDBX archive: `archive-v4 convert` reads RocksDB archives.
 
 ## Results (bsc)
 

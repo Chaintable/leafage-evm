@@ -825,7 +825,7 @@ mod tests {
     struct UnusedTree;
     impl EvmStorageRead for UnusedTree {
         type Error = std::io::Error;
-        type StateDB = leafage_evm_storage::StateDBWrapper<leafage_evm_storage::MDBXStateDB>;
+        type StateDB = leafage_evm_storage::StateDBWrapper<leafage_evm_storage::MultiStateDB>;
         fn state_at(&self, _: BlockId) -> std::result::Result<Option<Self::StateDB>, Self::Error> {
             panic!("prepare_update must not read the database");
         }
@@ -962,7 +962,7 @@ mod tests {
     }
     impl EvmStorageRead for ChainTree {
         type Error = std::io::Error;
-        type StateDB = leafage_evm_storage::StateDBWrapper<leafage_evm_storage::MDBXStateDB>;
+        type StateDB = leafage_evm_storage::StateDBWrapper<leafage_evm_storage::MultiStateDB>;
         fn state_at(&self, _: BlockId) -> std::result::Result<Option<Self::StateDB>, Self::Error> {
             panic!("applying a block must not read the database");
         }

@@ -22,10 +22,8 @@ pub struct StateTreeConfig {
     pub account_cache_size: usize,
     pub storage_cache_size: usize,
     pub code_cache_size: usize,
-    /// Whether the bottom CacheDiskLayer's caches are active. Set
-    /// false for backends with per-handle snapshot semantics (MDBX) so
-    /// each handle reads directly from its own ro_txn — the shared
-    /// cache would otherwise blur snapshot boundaries.
+    /// Whether the bottom CacheDiskLayer's caches are active. When false
+    /// every read below the diff layers goes to the disk DB.
     pub enable_cache: bool,
 }
 
@@ -448,7 +446,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db_impl::{MultiStorage, StorageKind};
+    use crate::db_impl::MultiStorage;
     use crate::interface::StateDB;
     use leafage_evm_types::{AccountStorageDiff, IndexValuePair, U256};
     use std::path::PathBuf;
@@ -491,8 +489,7 @@ mod tests {
             std::env::temp_dir().join(format!("leafage-{label}-{}-{unique}", std::process::id()));
         let _ = std::fs::remove_dir_all(&db_path);
 
-        let db =
-            MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
         StateDBWrapper(
             db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
                 .unwrap()
@@ -598,8 +595,7 @@ mod tests {
 
         // A new tree on the same db reads block 1 from the db itself.
         drop(tree);
-        let db =
-            MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
         let tree: StateTree<_, Evm2State> =
             StateTree::new(db, StateTreeConfig::new(1, 100, 100, 100, true)).unwrap();
         check(&tree);
@@ -738,8 +734,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&db_path);
 
-        let db =
-            MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
         let genesis = block_info(0, hash(0xa0), H256::ZERO);
         StateDBWrapper(
             db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
@@ -817,8 +812,7 @@ mod tests {
             std::env::temp_dir().join(format!("leafage-branch-{}-{unique}", std::process::id()));
         let _ = std::fs::remove_dir_all(&db_path);
 
-        let db =
-            MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
         StateDBWrapper(
             db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
                 .unwrap()

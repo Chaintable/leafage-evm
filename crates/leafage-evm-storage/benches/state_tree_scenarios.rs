@@ -8,7 +8,7 @@
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use leafage_evm_storage::{
     BlockIndex, EvmStorageRead, EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper,
-    StateTree, StateTreeConfig, StorageKind,
+    StateTree, StateTreeConfig,
 };
 use leafage_evm_types::{BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, H256};
 use std::path::PathBuf;
@@ -60,7 +60,7 @@ struct Fixture {
 impl Fixture {
     fn new(label: &str) -> Self {
         let path = temp_path(label);
-        let db = MultiStorage::open(&path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let db = MultiStorage::open(&path, 64, false, false, false).unwrap();
         StateDBWrapper(
             db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
                 .unwrap()
