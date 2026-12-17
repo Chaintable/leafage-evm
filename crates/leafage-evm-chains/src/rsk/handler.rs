@@ -9,12 +9,21 @@ use revm::primitives::hardfork::SpecId;
 use revm::Inspector;
 
 pub struct RskHandler<DB: revm::database::Database, INSP> {
+    skip_beneficiary_reward: bool,
     _phantom: core::marker::PhantomData<(RskEvm<DB, INSP>, EVMError<DB::Error>, EthFrame)>,
 }
 
 impl<DB: revm::database::Database, INSP> RskHandler<DB, INSP> {
     pub fn new() -> Self {
         Self {
+            skip_beneficiary_reward: false,
+            _phantom: core::marker::PhantomData,
+        }
+    }
+
+    pub fn new_without_beneficiary_reward() -> Self {
+        Self {
+            skip_beneficiary_reward: true,
             _phantom: core::marker::PhantomData,
         }
     }
@@ -55,6 +64,18 @@ impl<DB: Database, INSP> Handler for RskHandler<DB, INSP> {
         gas.record_refund(eip7702_refund);
         gas.set_final_refund(2);
         Ok(())
+    }
+
+    fn reward_beneficiary(
+        &self,
+        evm: &mut Self::Evm,
+        exec_result: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        if self.skip_beneficiary_reward {
+            return Ok(());
+        }
+        revm::handler::post_execution::reward_beneficiary(evm.ctx(), exec_result.gas())
+            .map_err(Into::into)
     }
 }
 

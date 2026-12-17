@@ -15,20 +15,47 @@ use tracing::{debug, error, trace, warn};
 /// Shared timeout flag that can be checked by StateDB instances
 pub(crate) type TimeoutFlag = Arc<AtomicBool>;
 
-/// Shared iterators that can be released by the tracker
+/// Shared iterators that can be released by the tracker.
+///
+/// Field declaration order is load-bearing: `account_iterator` and
+/// `storage_iterator` drop BEFORE `_db`, ensuring the raw RocksDB iterators
+/// never outlive the `DataBaseInner` they borrow from.
 pub(crate) struct SharedIterators {
     pub account_iterator: Mutex<Option<DBRawIteratorWithThreadMode<'static, DB>>>,
     pub storage_iterator: Mutex<Option<DBRawIteratorWithThreadMode<'static, DB>>>,
+    _db: Option<Arc<super::DataBaseInner>>,
 }
 
 impl SharedIterators {
-    pub fn new(
-        account_iterator: DBRawIteratorWithThreadMode<'static, DB>,
-        storage_iterator: DBRawIteratorWithThreadMode<'static, DB>,
+    /// Wrap `account_iterator` and `storage_iterator` alongside the `Arc`
+    /// owning the `DB` they borrow from.
+    ///
+    /// # Safety
+    /// Both iterators must have been created from `db.db`. Field declaration
+    /// order drops both iterators strictly before `_db`.
+    pub(super) unsafe fn new<'a>(
+        account_iterator: DBRawIteratorWithThreadMode<'a, DB>,
+        storage_iterator: DBRawIteratorWithThreadMode<'a, DB>,
+        db: Arc<super::DataBaseInner>,
     ) -> Arc<Self> {
+        // SAFETY: `db.db` lives at a stable heap address inside `Arc<DataBaseInner>`
+        // and outlives both iterators because `_db` is declared last in `SharedIterators`.
+        let (account_iterator, storage_iterator) = unsafe {
+            (
+                std::mem::transmute::<
+                    DBRawIteratorWithThreadMode<'a, DB>,
+                    DBRawIteratorWithThreadMode<'static, DB>,
+                >(account_iterator),
+                std::mem::transmute::<
+                    DBRawIteratorWithThreadMode<'a, DB>,
+                    DBRawIteratorWithThreadMode<'static, DB>,
+                >(storage_iterator),
+            )
+        };
         Arc::new(Self {
             account_iterator: Mutex::new(Some(account_iterator)),
             storage_iterator: Mutex::new(Some(storage_iterator)),
+            _db: Some(db),
         })
     }
 
@@ -38,6 +65,7 @@ impl SharedIterators {
         Arc::new(Self {
             account_iterator: Mutex::new(None),
             storage_iterator: Mutex::new(None),
+            _db: None,
         })
     }
 
@@ -288,10 +316,7 @@ mod tests {
 
     /// Create empty SharedIterators for testing (no real RocksDB iterators)
     fn create_test_iterators() -> Arc<SharedIterators> {
-        Arc::new(SharedIterators {
-            account_iterator: Mutex::new(None),
-            storage_iterator: Mutex::new(None),
-        })
+        SharedIterators::empty()
     }
 
     #[test]

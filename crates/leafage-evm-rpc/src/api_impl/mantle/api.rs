@@ -1,5 +1,5 @@
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
-use crate::api_impl::core::{ApiCore, EvmExecutor, GasFeeHandler, TxSetter};
+use crate::api_impl::core::{ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, TxSetter};
 use crate::api_impl::mantle::evm::{create_mantle_evm_from_state, create_mantle_txn_env};
 use crate::api_impl::ApiImpl;
 use jsonrpsee::core::RpcResult;
@@ -10,7 +10,6 @@ use op_revm::{OpHaltReason, OpTransaction, OpTransactionError};
 use revm::context::result::{EVMError, ResultGas};
 use revm::context::{result::ExecutionResult, BlockEnv, TxEnv};
 use revm::inspector::NoOpInspector;
-use revm::ExecuteEvm;
 use revm::InspectCommitEvm;
 use revm::{DatabaseCommit, DatabaseRef};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
@@ -29,6 +28,35 @@ fn scale_result_gas(gas: ResultGas, ratio: u64) -> ResultGas {
         gas.floor_gas() * ratio,
         gas.state_gas_spent_final() * ratio,
     )
+}
+
+fn scale_execution_result(
+    result: ExecutionResult<OpHaltReason>,
+    token_ratio: u64,
+) -> ExecutionResult<OpHaltReason> {
+    match result {
+        ExecutionResult::Success {
+            gas,
+            output,
+            logs,
+            reason,
+        } => ExecutionResult::Success {
+            gas: scale_result_gas(gas, token_ratio),
+            output,
+            logs,
+            reason,
+        },
+        ExecutionResult::Revert { gas, output, logs } => ExecutionResult::Revert {
+            gas: scale_result_gas(gas, token_ratio),
+            output,
+            logs,
+        },
+        ExecutionResult::Halt { reason, gas, logs } => ExecutionResult::Halt {
+            reason,
+            gas: scale_result_gas(gas, token_ratio),
+            logs,
+        },
+    }
 }
 
 fn get_token_ratio<DB: DatabaseRef>(db: &DB) -> u64 {
@@ -84,37 +112,48 @@ where
             NoOpInspector {},
         );
 
-        let result = evm.transact(tx)?;
+        let result = evm.transact_read_only(tx)?;
 
         let final_result = if should_apply_ratio {
-            match result.result {
-                ExecutionResult::Success {
-                    gas,
-                    output,
-                    logs,
-                    reason,
-                } => ExecutionResult::Success {
-                    gas: scale_result_gas(gas, token_ratio),
-                    output,
-                    logs,
-                    reason,
-                },
-                ExecutionResult::Revert { gas, output, logs } => ExecutionResult::Revert {
-                    gas: scale_result_gas(gas, token_ratio),
-                    output,
-                    logs,
-                },
-                ExecutionResult::Halt { reason, gas, logs } => ExecutionResult::Halt {
-                    reason,
-                    gas: scale_result_gas(gas, token_ratio),
-                    logs,
-                },
-            }
+            scale_execution_result(result, token_ratio)
         } else {
-            result.result
+            result
         };
 
-        Ok(final_result.into())
+        Ok(final_result)
+    }
+
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + std::fmt::Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let token_ratio = get_token_ratio(&state);
+        let mut evm = create_mantle_evm_from_state(
+            block_env.clone(),
+            self.evm_cfg.cfg.clone(),
+            state,
+            NoOpInspector {},
+        );
+        f(&mut |mut tx| {
+            let should_apply_ratio =
+                token_ratio > 1 && !tx.is_deposit() && !tx.is_system_transaction();
+            if should_apply_ratio {
+                let original_gas_limit = tx.base.gas_limit;
+                tx.set_gas_limit(original_gas_limit / token_ratio);
+            }
+            let result = evm.transact_read_only(tx)?;
+            Ok(if should_apply_ratio {
+                scale_execution_result(result, token_ratio)
+            } else {
+                result
+            })
+        })
     }
 
     fn inspect_tx_commit<

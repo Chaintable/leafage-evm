@@ -535,8 +535,13 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         &mut self,
         logs: &[Log],
     ) -> Result<Vec<ArbitrumRetryTx>, EVMError<DB::Error>> {
-        let event_id =
-            keccak256("RedeemScheduled(bytes32,bytes32,uint64,uint64,address,uint256,uint256)");
+        if logs.is_empty() {
+            return Ok(Vec::new());
+        }
+        static EVENT_ID: std::sync::LazyLock<B256> = std::sync::LazyLock::new(|| {
+            keccak256("RedeemScheduled(bytes32,bytes32,uint64,uint64,address,uint256,uint256)")
+        });
+        let event_id = *EVENT_ID;
         let mut scheduled = Vec::new();
         for log in logs {
             let topics = log.data.topics();

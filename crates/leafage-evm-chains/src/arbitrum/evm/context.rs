@@ -64,6 +64,11 @@ struct RecentWasms {
 }
 
 impl RecentWasms {
+    fn clear(&mut self) {
+        self.capacity = None;
+        self.most_recent_first.clear();
+    }
+
     fn insert(&mut self, code_hash: B256, retain: u16) -> bool {
         if let Some(index) = self
             .most_recent_first
@@ -369,6 +374,24 @@ impl ArbitrumExecutionContext {
     }
 
     pub(crate) fn clear_scheduled_retryables(&mut self) {
+        self.scheduled_retryables.clear();
+    }
+
+    /// Resets all transaction-scoped state while preserving block-level settings
+    /// (`current_l2_block_number`, `current_l2_basefee`, `current_arbos_version`,
+    /// `ape_yield`) so a single [`super::ArbitrumEvm`] can execute independent
+    /// read-only calls in a multicall without cross-call leakage.
+    pub fn reset_for_next_tx(&mut self) {
+        self.current_call = ArbitrumCallContext::default();
+        self.classic_frames.clear();
+        self.tx_fee_context = None;
+        self.current_poster_charge = None;
+        self.clear_multi_gas();
+        self.activated_wasm_modules.clear();
+        self.recent_wasms.clear();
+        self.stylus_pages_open = 0;
+        self.stylus_pages_ever = 0;
+        self.open_contract_frames.clear();
         self.scheduled_retryables.clear();
     }
 }

@@ -29,12 +29,21 @@ const SYSTEM_ADDRESS: Address = address!("ffffffffffffffffffffffffffffffffffffff
 
 pub struct BscHandler<DB: revm::database::Database, INSP> {
     pub mainnet: MainnetHandler<BscEvm<DB, INSP>, EVMError<DB::Error>, EthFrame>,
+    skip_beneficiary_reward: bool,
 }
 
 impl<DB: revm::database::Database, INSP> BscHandler<DB, INSP> {
     pub fn new() -> Self {
         Self {
             mainnet: MainnetHandler::default(),
+            skip_beneficiary_reward: false,
+        }
+    }
+
+    pub fn new_without_beneficiary_reward() -> Self {
+        Self {
+            mainnet: MainnetHandler::default(),
+            skip_beneficiary_reward: true,
         }
     }
 }
@@ -181,6 +190,9 @@ impl<DB: Database, INSP> Handler for BscHandler<DB, INSP> {
         evm: &mut Self::Evm,
         exec_result: &mut FrameResult,
     ) -> Result<(), Self::Error> {
+        if self.skip_beneficiary_reward {
+            return Ok(());
+        }
         let ctx = evm.ctx();
         let tx = ctx.tx();
 

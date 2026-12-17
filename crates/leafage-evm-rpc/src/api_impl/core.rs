@@ -598,21 +598,71 @@ pub(crate) mod call_executor_test {
             tx(counter, 0, 0),
         ];
 
+        let mut block_env = block_env.clone();
+        let beneficiary = Address::repeat_byte(0xbe);
+        if block_env.beneficiary.is_zero() {
+            block_env.beneficiary = beneficiary;
+        }
+
+        #[derive(Clone, Debug)]
+        struct TrackingDb {
+            inner: InMemoryDB,
+            basic_reads: std::sync::Arc<std::sync::Mutex<Vec<Address>>>,
+        }
+
+        impl revm::DatabaseRef for TrackingDb {
+            type Error = <InMemoryDB as revm::DatabaseRef>::Error;
+
+            fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                self.basic_reads.lock().unwrap().push(address);
+                self.inner.basic_ref(address)
+            }
+
+            fn code_by_hash_ref(
+                &self,
+                code_hash: alloy::primitives::B256,
+            ) -> Result<Bytecode, Self::Error> {
+                self.inner.code_by_hash_ref(code_hash)
+            }
+
+            fn storage_ref(
+                &self,
+                address: Address,
+                index: U256,
+            ) -> Result<U256, Self::Error> {
+                self.inner.storage_ref(address, index)
+            }
+
+            fn block_hash_ref(&self, number: u64) -> Result<alloy::primitives::B256, Self::Error> {
+                self.inner.block_hash_ref(number)
+            }
+        }
+
+        let tracking = TrackingDb {
+            inner: state,
+            basic_reads: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
         let per_call: Vec<Result<ExecutionResult<E::EvmHaltReason>, String>> = txs
             .iter()
             .map(|tx| {
-                api.transact(block_env, &state, tx.clone())
+                api.transact(&block_env, &tracking, tx.clone())
                     .map_err(|e| e.to_string())
             })
             .collect();
         let reused: Vec<Result<ExecutionResult<E::EvmHaltReason>, String>> = api
-            .with_call_executor(block_env, &state, |exec| {
+            .with_call_executor(&block_env, &tracking, |exec| {
                 txs.iter()
                     .map(|tx| exec(tx.clone()).map_err(|e| e.to_string()))
                     .collect()
             });
 
         assert_eq!(reused, per_call);
+        let reads = tracking.basic_reads.lock().unwrap();
+        assert!(
+            !reads.contains(&block_env.beneficiary),
+            "read-only call paths must not load block.beneficiary from DB, got reads: {reads:?}"
+        );
         let one = Bytes::from(U256::from(1).to_be_bytes::<32>().to_vec());
         for i in [0, 1, 5] {
             assert_eq!(reused[i].as_ref().unwrap().output(), Some(&one), "call {i}");
@@ -865,5 +915,165 @@ mod tests {
                 .unwrap();
             assert_eq!(allowance, expected);
         }
+    }
+
+    #[test]
+    fn custom_chains_skip_beneficiary_on_calls_but_commit_on_inspect() {
+        use crate::api_impl::{api_impl::NoneEvmCustomConfig, ApiImpl};
+        use alloy::primitives::{Address, U256};
+        use leafage_evm_chains::{
+            arc::{ArcChainConfig, ARC_MAINNET_CHAIN_ID},
+            cosmos::{CosmosEvmConfig, CosmosHardfork},
+            monad::MonadHardfork,
+            rsk::RskHardfork,
+        };
+        use revm::{database::InMemoryDB, state::AccountInfo};
+        use revm_inspectors::tracing::TracingInspectorConfig;
+
+        let mk_api = |chain_id| {
+            let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+            cfg.chain_id = chain_id;
+            cfg
+        };
+
+        let monad = ApiImpl::<(), MonadHardfork, NoneEvmCustomConfig>::new(
+            (),
+            CfgEnv::<MonadHardfork>::default(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        call_executor_test::assert_matches_transact(&monad, &BlockEnv::default(), |tx| tx);
+
+        let rsk = ApiImpl::<(), RskHardfork, NoneEvmCustomConfig>::new(
+            (),
+            CfgEnv::<RskHardfork>::default(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        call_executor_test::assert_matches_transact(&rsk, &BlockEnv::default(), |tx| tx);
+
+        let cosmos = ApiImpl::<(), CosmosHardfork, CosmosEvmConfig>::new(
+            (),
+            CfgEnv::<CosmosHardfork>::default(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        call_executor_test::assert_matches_transact(&cosmos, &BlockEnv::default(), |tx| tx);
+
+        let arc = ApiImpl::<(), MainnetSpecId, ArcChainConfig>::new(
+            (),
+            mk_api(ARC_MAINNET_CHAIN_ID),
+            Some(ArcChainConfig::mainnet()),
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        call_executor_test::assert_matches_transact(
+            &arc,
+            &BlockEnv {
+                number: U256::ONE,
+                timestamp: U256::ONE,
+                gas_limit: 30_000_000,
+                basefee: 1,
+                ..Default::default()
+            },
+            |mut tx| {
+                tx.chain_id = Some(ARC_MAINNET_CHAIN_ID);
+                tx
+            },
+        );
+
+        // Meanwhile `inspect_tx_commit` (used by simulateTransactions / pre_traceCall)
+        // still credits `block.beneficiary`.
+        let mainnet = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
+            (),
+            mk_api(1),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        let caller = Address::repeat_byte(0x11);
+        let beneficiary = Address::repeat_byte(0xbe);
+        let mut state = InMemoryDB::default();
+        state.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(1_000_000),
+                ..Default::default()
+            },
+        );
+        let block_env = BlockEnv {
+            beneficiary,
+            basefee: 2,
+            gas_limit: 30_000_000,
+            ..Default::default()
+        };
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .to(Address::repeat_byte(0x22))
+            .gas_limit(21_000)
+            .gas_price(5)
+            .build()
+            .unwrap();
+        let (res, ()) = mainnet
+            .inspect_tx_commit(
+                &block_env,
+                &mut state,
+                TracingInspectorConfig::default_parity(),
+                |_| (),
+                tx,
+            )
+            .unwrap();
+        assert!(res.is_success());
+        let credited = state
+            .cache
+            .accounts
+            .get(&beneficiary)
+            .expect("inspect_tx_commit must still credit beneficiary")
+            .info
+            .balance;
+        assert_eq!(credited, U256::from((5 - 2) * 21_000));
     }
 }

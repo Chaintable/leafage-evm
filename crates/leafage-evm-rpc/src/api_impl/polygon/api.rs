@@ -10,7 +10,7 @@ use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransa
 use revm::context::TxEnv;
 use revm::database::WrapDatabaseRef;
 use revm::inspector::NoOpInspector;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
+use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
@@ -71,7 +71,7 @@ where
         let evm_env = self.evm_env(block_env);
         let wrap_database_ref = WrapDatabaseRef(state);
         let mut evm = PolygonEvm::new(evm_env, wrap_database_ref, NoOpInspector {});
-        evm.transact(tx).map(|res| res.result.into())
+        leafage_evm_chains::transact_main_read_only(&mut evm, tx)
     }
 
     /// Keeps one EVM for the whole run, so its precompile map, instruction
@@ -88,11 +88,7 @@ where
     {
         let evm_env = self.evm_env(block_env);
         let mut evm = PolygonEvm::new(evm_env, WrapDatabaseRef(state), NoOpInspector {});
-        f(&mut |tx| {
-            // `transact` finalizes the journal on success and on error, so the
-            // next call starts from the unchanged state.
-            evm.transact(tx).map(|res| res.result)
-        })
+        f(&mut |tx| leafage_evm_chains::transact_main_read_only(&mut evm, tx))
     }
 
     fn inspect_tx_commit<StateDB, R, F>(

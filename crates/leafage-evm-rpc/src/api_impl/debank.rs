@@ -1836,24 +1836,21 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<U256> {
+        let Some(historical_client) = self.should_try_historical(&block_ctx) else {
+            return self.debank_get_address_nonce_impl(address, block_ctx).await;
+        };
         match self
             .debank_get_address_nonce_impl(address, block_ctx.clone())
             .await
         {
             Ok(result) => Ok(result),
-            Err(err) => {
-                if let Some(historical_client) = self.should_try_historical(&block_ctx) {
-                    match historical_client
-                        .get_address_nonce(address, block_ctx)
-                        .await
-                    {
-                        Ok(result) => Ok(result),
-                        Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
-                    }
-                } else {
-                    Err(err)
-                }
-            }
+            Err(err) => match historical_client
+                .get_address_nonce(address, block_ctx)
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
+            },
         }
     }
 
@@ -1862,24 +1859,23 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<U256> {
+        let Some(historical_client) = self.should_try_historical(&block_ctx) else {
+            return self
+                .debank_get_address_balance_impl(address, block_ctx)
+                .await;
+        };
         match self
             .debank_get_address_balance_impl(address, block_ctx.clone())
             .await
         {
             Ok(result) => Ok(result),
-            Err(err) => {
-                if let Some(historical_client) = self.should_try_historical(&block_ctx) {
-                    match historical_client
-                        .get_address_balance(address, block_ctx)
-                        .await
-                    {
-                        Ok(result) => Ok(result),
-                        Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
-                    }
-                } else {
-                    Err(err)
-                }
-            }
+            Err(err) => match historical_client
+                .get_address_balance(address, block_ctx)
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
+            },
         }
     }
 
@@ -1888,18 +1884,15 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<Bytes> {
+        let Some(historical_client) = self.should_try_historical(&block_ctx) else {
+            return self.debank_get_code_impl(address, block_ctx).await;
+        };
         match self.debank_get_code_impl(address, block_ctx.clone()).await {
             Ok(result) => Ok(result),
-            Err(err) => {
-                if let Some(historical_client) = self.should_try_historical(&block_ctx) {
-                    match historical_client.get_address_code(address, block_ctx).await {
-                        Ok(result) => Ok(result),
-                        Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
-                    }
-                } else {
-                    Err(err)
-                }
-            }
+            Err(err) => match historical_client.get_address_code(address, block_ctx).await {
+                Ok(result) => Ok(result),
+                Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
+            },
         }
     }
 
@@ -1909,24 +1902,23 @@ where
         position: JsonStorageKey,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<H256> {
+        let Some(historical_client) = self.should_try_historical(&block_ctx) else {
+            return self
+                .debank_get_storage_at_impl(address, position.as_b256(), block_ctx)
+                .await;
+        };
         match self
             .debank_get_storage_at_impl(address, position.as_b256(), block_ctx.clone())
             .await
         {
             Ok(result) => Ok(result),
-            Err(err) => {
-                if let Some(historical_client) = self.should_try_historical(&block_ctx) {
-                    match historical_client
-                        .get_storage_at(address, position, block_ctx)
-                        .await
-                    {
-                        Ok(result) => Ok(result),
-                        Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
-                    }
-                } else {
-                    Err(err)
-                }
-            }
+            Err(err) => match historical_client
+                .get_storage_at(address, position, block_ctx)
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
+            },
         }
     }
 
@@ -1940,6 +1932,19 @@ where
         use_parallel: Option<bool>,
         disable_cache: Option<bool>,
     ) -> RpcResult<DebankMultiCallResp> {
+        let Some(historical_client) = self.should_try_historical(&block_ctx) else {
+            return self
+                .contract_multi_call_impl(
+                    requests,
+                    block_ctx,
+                    block_overrides,
+                    state_override,
+                    fast_fail,
+                    use_parallel,
+                    disable_cache,
+                )
+                .await;
+        };
         match self
             .contract_multi_call_impl(
                 requests.clone(),
@@ -1953,27 +1958,21 @@ where
             .await
         {
             Ok(result) => Ok(result),
-            Err(err) => {
-                if let Some(historical_client) = self.should_try_historical(&block_ctx) {
-                    match historical_client
-                        .contract_multi_call(
-                            requests,
-                            block_ctx,
-                            block_overrides,
-                            state_override,
-                            fast_fail,
-                            use_parallel,
-                            disable_cache,
-                        )
-                        .await
-                    {
-                        Ok(result) => Ok(result),
-                        Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
-                    }
-                } else {
-                    Err(err)
-                }
-            }
+            Err(err) => match historical_client
+                .contract_multi_call(
+                    requests,
+                    block_ctx,
+                    block_overrides,
+                    state_override,
+                    fast_fail,
+                    use_parallel,
+                    disable_cache,
+                )
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
+            },
         }
     }
 
@@ -1991,6 +1990,11 @@ where
                     .map_err(map_upstream_error);
             }
         }
+        let Some(historical_client) = self.should_try_historical(&block_ctx) else {
+            return self
+                .debank_simulate_transactions_impl(requests, block_ctx, block_overrides)
+                .await;
+        };
         match self
             .debank_simulate_transactions_impl(
                 requests.clone(),
@@ -2000,19 +2004,13 @@ where
             .await
         {
             Ok(result) => Ok(result),
-            Err(err) => {
-                if let Some(historical_client) = self.should_try_historical(&block_ctx) {
-                    match historical_client
-                        .simulate_transactions(requests, block_ctx, block_overrides)
-                        .await
-                    {
-                        Ok(result) => Ok(result),
-                        Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
-                    }
-                } else {
-                    Err(err)
-                }
-            }
+            Err(err) => match historical_client
+                .simulate_transactions(requests, block_ctx, block_overrides)
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
+            },
         }
     }
 
@@ -2102,24 +2100,23 @@ where
                     .map_err(map_upstream_error);
             }
         }
+        let Some(historical_client) = self.should_try_historical(&block_ctx) else {
+            return self
+                .debank_estimate_gas_impl(request, block_ctx, block_overrides)
+                .await;
+        };
         match self
             .debank_estimate_gas_impl(request.clone(), block_ctx.clone(), block_overrides.clone())
             .await
         {
             Ok(result) => Ok(result),
-            Err(err) => {
-                if let Some(historical_client) = self.should_try_historical(&block_ctx) {
-                    match historical_client
-                        .estimate_gas(request, block_ctx, block_overrides)
-                        .await
-                    {
-                        Ok(result) => Ok(result),
-                        Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
-                    }
-                } else {
-                    Err(err)
-                }
-            }
+            Err(err) => match historical_client
+                .estimate_gas(request, block_ctx, block_overrides)
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(historical_err) => Err(map_historical_error(Some(err), historical_err)),
+            },
         }
     }
 }
