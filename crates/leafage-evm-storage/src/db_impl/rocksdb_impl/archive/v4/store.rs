@@ -3893,11 +3893,18 @@ impl Store {
     /// The view, if the files hold every block applied: the latest-state
     /// scans read the files only.
     fn files_only(&self) -> Result<Arc<View>, Error> {
+        if let Some(block) = self.inner.state.lock().unwrap().rewinding {
+            // Some files hold the history up to that block, others beyond.
+            return Err(Error::UnSupported(format!(
+                "a rewind of this archive to block {block} was cut short: run it again before \
+                 a latest-state scan"
+            )));
+        }
         let v = self.inner.view.load_full();
-        if !v.active.is_empty() || v.frozen.is_some() {
+        if !v.active.is_empty() || v.active.has_code() || v.frozen.is_some() {
             return Err(Error::UnSupported(
                 "a latest-state scan of a schema v4 archive reads its files, and some blocks \
-                 are only in memory: flush them first"
+                 or code are only in memory: flush them first"
                     .into(),
             ));
         }
@@ -4854,6 +4861,11 @@ pub(crate) mod tests {
                 );
             }
         }
+        // A rewind cut short leaves files at different heights.
+        store.inner.set_rewinding(Some(head - 10)).unwrap();
+        assert!(store.latest(false).is_err() && store.codes().is_err());
+        store.inner.set_rewinding(None).unwrap();
+        assert!(store.latest(true).is_ok());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4902,6 +4914,26 @@ pub(crate) mod tests {
         drop(store);
         store = Store::open(&dir, small_options()).unwrap();
         assert_eq!(scan(&store), want.into_iter().collect::<Vec<_>>());
+        // Code without a block is only in memory too.
+        store.commit(&[], &[], &[code(3, 1)]).unwrap();
+        assert!(store.codes().is_err());
+        drop(store);
+        // A record whose hash is not the one its index entry has.
+        let path = dir.join("code.dat");
+        let mut dat = std::fs::read(&path).unwrap();
+        let at = dat.windows(32).position(|w| w == code(9, 3).0).unwrap();
+        dat[at] ^= 0x40;
+        std::fs::write(&path, dat).unwrap();
+        let store = Store::open(&dir, small_options()).unwrap();
+        let mut scan = store.codes().unwrap();
+        let err = loop {
+            match scan.next() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the damaged record was read as a code"),
+                Err(e) => break e,
+            }
+        };
+        assert!(err.to_string().contains("points at another code"), "{err}");
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

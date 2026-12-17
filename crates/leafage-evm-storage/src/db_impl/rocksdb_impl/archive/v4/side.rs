@@ -857,7 +857,13 @@ impl CodeScan {
             let end = self.at + self.entries[self.at..].partition_point(|e| e.0 == p);
             let mut group = Vec::with_capacity(end - self.at);
             for &(_, packed) in &self.entries[self.at..end] {
-                group.push(read_code_record(&self.dat, packed, &self.dict)?);
+                let code = read_code_record(&self.dat, packed, &self.dict)?;
+                // The hash is outside the checksummed frame: it must match the
+                // index that placed it.
+                if code.0[..8] != p.to_be_bytes() {
+                    return Err(corrupt("archive v4 code index points at another code"));
+                }
+                group.push(code);
             }
             self.at = end;
             group.sort_unstable_by_key(|code| code.0);

@@ -609,8 +609,12 @@ The block hashes come from `blocks.dat`.
 The scans read only the files, and an open loses the memtable, so the
 state is that of the last flushed block (`durable_block`): the node
 stopped, `db-migrate` gives the state there, and the state node catches up
-from it. A scan of an archive that holds blocks only in memory (not
-possible through the CLI) returns an error. `--inverted-block-encoding`
+from it. A scan of an archive that holds blocks or code only in memory
+(not possible through the CLI) returns an error, and so does a scan after
+a rewind that was cut short (run the rewind again first). `db-migrate`
+refuses an archive with no flushed block before it creates the
+destination. A code record whose hash does not match its index entry is
+reported as corruption. `--inverted-block-encoding`
 does not matter for a v4 source.
 
 ## Not supported on v4

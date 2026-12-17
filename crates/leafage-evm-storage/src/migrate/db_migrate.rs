@@ -25,10 +25,16 @@ impl DBSource {
         let src = if src_is_archive && is_archive_schema_v4(src_path.as_ref())? {
             // Offline: the scan reads the store's files, which a background
             // flush, merge or rewrite would otherwise change under it.
-            MultiStorage::RocksDBArchive(Arc::new(ArchiveRocksDBStorage::open_offline(
-                src_path.as_ref(),
-                cache_size,
-            )?))
+            let db = ArchiveRocksDBStorage::open_offline(src_path.as_ref(), cache_size)?;
+            // An open keeps the flushed blocks only: there may be none.
+            let head = db.read_latest_block_hash()?;
+            if head.is_zero() || db.read_block_info(head)?.is_none() {
+                return Err(StorageError::UnSupported(format!(
+                    "the schema v4 archive at {} has no flushed block to migrate",
+                    src_path.as_ref().display()
+                )));
+            }
+            MultiStorage::RocksDBArchive(Arc::new(db))
         } else {
             MultiStorage::open(src_path, cache_size, src_is_archive, false, false)?
         };
@@ -226,6 +232,30 @@ mod tests {
     #[test]
     fn migration_from_a_schema_v4_archive_writes_the_tip_state() {
         migrates_the_tip_state(Some(ArchiveSchema::V4));
+    }
+
+    /// A schema v4 archive keeps only flushed blocks over a restart: one
+    /// stopped before its first flush has nothing to migrate.
+    #[test]
+    fn migration_from_a_schema_v4_archive_without_a_flushed_block_fails() {
+        let _guard = crate::db_impl::ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "leafage-db-migrate-unflushed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_path = base.join("archive");
+        let dst_path = base.join("state");
+        init_archive_schema(&src_path, ArchiveSchema::V4).unwrap();
+        drop(MultiStorage::open(&src_path, 64, true, false, false).unwrap());
+        let err = DBSource::new(&src_path, true, &dst_path, 64)
+            .err()
+            .expect("a migration of an archive without blocks");
+        assert!(err.to_string().contains("no flushed block"), "{err}");
+        assert!(!dst_path.exists(), "the destination is not created");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn migrates_the_tip_state(schema: Option<ArchiveSchema>) {
