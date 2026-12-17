@@ -180,6 +180,12 @@ pub struct Command {
     archive_schema: ArchiveSchema,
 }
 
+#[derive(Clone, Copy)]
+struct ArchiveParent {
+    hash: H256,
+    state_root: H256,
+}
+
 /// Data fetched and pre-encoded for a single block, to be written by the
 /// checkpoint worker.
 ///
@@ -1001,7 +1007,7 @@ impl Command {
         }
 
         // Determine start block (support resume)
-        let (start_block, parent_state_root) = self.get_start_block(&db)?;
+        let (start_block, parent) = self.get_start_block(&db)?;
 
         if start_block > self.end_block {
             info!(target: "archive_init", "Database already contains blocks up to {}, nothing to do", start_block - 1);
@@ -1080,7 +1086,7 @@ impl Command {
                     version.clone(),
                     state_diff_key,
                     start_block,
-                    parent_state_root,
+                    parent,
                     self.end_block,
                     max_tasks,
                 )
@@ -1125,7 +1131,7 @@ impl Command {
                     version.clone(),
                     state_diff_key,
                     start_block,
-                    parent_state_root,
+                    parent,
                     self.end_block,
                     max_tasks,
                 )
@@ -1568,7 +1574,7 @@ impl Command {
     }
 
     /// Get the start block number, checking for existing data to support resume
-    fn get_start_block(&self, db: &Arc<ArchiveStorage>) -> Result<(u64, Option<H256>)> {
+    fn get_start_block(&self, db: &Arc<ArchiveStorage>) -> Result<(u64, Option<ArchiveParent>)> {
         let latest_hash = db.read_latest_block_hash()?;
         if latest_hash == H256::ZERO {
             // Database is empty, start from 0
@@ -1581,7 +1587,13 @@ impl Command {
                     let next_block = block.header.number + 1;
                     info!(target: "archive_init", "Resuming from block {} (last committed: {})",
                           next_block, block.header.number);
-                    Ok((next_block, Some(block.header.state_root)))
+                    Ok((
+                        next_block,
+                        Some(ArchiveParent {
+                            hash: latest_hash,
+                            state_root: block.header.state_root,
+                        }),
+                    ))
                 }
                 None => {
                     // Latest hash exists but block info not found - database is corrupted
@@ -1609,7 +1621,7 @@ impl Command {
         version: String,
         state_diff_key: StateDiffKey,
         start_block: u64,
-        mut parent_state_root: Option<H256>,
+        mut parent: Option<ArchiveParent>,
         end_block: u64,
         max_tasks: usize,
     ) -> Result<()> {
@@ -1618,19 +1630,31 @@ impl Command {
 
         while read_bundle && next_block <= end_block {
             let current_bundle_end = bundle_end(next_block).min(end_block);
+            // The bundle reader checks internal links. Connect the first requested
+            // header to the archive tip as well, including mid-bundle resumes.
+            let expected_parent = parent.map(|p| p.hash);
             let last_bundle_block = s3_read_bundle(
                 &s3_client,
                 &bundle_bucket,
                 &chain_id,
                 &version,
                 state_diff_key,
-                parent_state_root,
+                parent.map(|p| p.state_root),
                 next_block,
                 current_bundle_end,
                 bundle_range_size_mib,
                 |block_info, block_diff| {
                     let tx = tx.clone();
                     async move {
+                        if block_info.header.number == next_block {
+                            if let Some(expected) = expected_parent {
+                                anyhow::ensure!(
+                                    block_info.header.parent_hash == expected,
+                                    "archive bundle block {next_block} has parent {}, expected {expected}",
+                                    block_info.header.parent_hash
+                                );
+                            }
+                        }
                         let block_data = Self::encode_block(block_info, block_diff)?;
                         tx.send(block_data)
                             .await
@@ -1646,7 +1670,10 @@ impl Command {
                     next_block);
                 break;
             };
-            parent_state_root = Some(last_bundle_block.header.state_root);
+            parent = Some(ArchiveParent {
+                hash: last_bundle_block.header.hash,
+                state_root: last_bundle_block.header.state_root,
+            });
 
             info!(target: "archive_init",
                 "Fetched blocks {}..={} from bundle storage",
@@ -1662,7 +1689,7 @@ impl Command {
         // block with the state root retained from the DB/bundle, then the
         // remaining source blocks can use the original concurrent path.
         if next_block > 0 && next_block <= end_block {
-            let parent_state_root = parent_state_root.ok_or_else(|| {
+            let parent_state_root = parent.map(|p| p.state_root).ok_or_else(|| {
                 anyhow::anyhow!(
                     "missing parent state root for first per-block read at block {next_block}"
                 )
@@ -1918,6 +1945,62 @@ mod statediff_key_tests {
                 Command::try_parse_from(base.into_iter().chain(["--statediff-key", invalid]))
                     .is_err()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::tests::{full_bundle_with, genesis_bundle_objects, mock_client, MockS3};
+
+    #[tokio::test]
+    async fn archive_rejects_disconnected_bundle_before_sending_its_first_block() {
+        // Resume at block 2 or read across the genesis -> block 1 boundary.
+        for resume in [false, true] {
+            let wrong_hash = H256::repeat_byte(0xab);
+            let mut objects = genesis_bundle_objects();
+            objects.extend(full_bundle_with(|info, diff| {
+                if !resume && info.header.number == 1 {
+                    info.header.parent_hash = wrong_hash;
+                }
+                info.header.state_root = H256::ZERO;
+                diff.hash = info.header.hash;
+                diff.parent_hash = info.header.parent_hash;
+            }));
+            let (client, server) = mock_client(MockS3::with_objects(objects)).await;
+            let (tx, mut rx) = mpsc::channel(4);
+            let parent = resume.then_some(ArchiveParent {
+                hash: wrong_hash,
+                state_root: H256::ZERO,
+            });
+            let err = Command::fetch_blocks(
+                tx,
+                None,
+                client,
+                "source".into(),
+                "bundle".into(),
+                32,
+                "outer".into(),
+                "1".into(),
+                String::new(),
+                StateDiffKey::BlockHash,
+                if resume { 2 } else { 0 },
+                parent,
+                2,
+                1,
+            )
+            .await
+            .unwrap_err();
+            server.abort();
+            let first = if resume { 2 } else { 1 };
+            assert!(
+                format!("{err:#}").contains(&format!("archive bundle block {first} has parent"))
+            );
+            if !resume {
+                assert_eq!(rx.recv().await.unwrap().block_num, 0);
+            }
+            assert!(rx.recv().await.is_none());
         }
     }
 }

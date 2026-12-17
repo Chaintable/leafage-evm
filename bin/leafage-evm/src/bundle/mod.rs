@@ -645,7 +645,7 @@ pub(crate) mod tests {
         (Client::from_conf(config), server)
     }
 
-    fn genesis_bundle_objects() -> HashMap<String, Vec<u8>> {
+    pub(crate) fn genesis_bundle_objects() -> HashMap<String, Vec<u8>> {
         let block = BlockInfo::default();
         let state_root = block.header.state_root;
         let mut header_encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -683,7 +683,7 @@ pub(crate) mod tests {
         full_bundle_with(|_, _| {})
     }
 
-    fn full_bundle_with(
+    pub(crate) fn full_bundle_with(
         customize: impl Fn(&mut BlockInfo, &mut BlockStorageDiff),
     ) -> HashMap<String, Vec<u8>> {
         let mut headers = Vec::with_capacity(STATE_DIFF_ENTRY_CAPACITY);
