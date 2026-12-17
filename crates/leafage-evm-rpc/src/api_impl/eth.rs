@@ -1,5 +1,6 @@
 use crate::api::EthApiServer;
 use crate::api_impl::core::{Api, ApiCore, GetHaltReason, GetTransactionError, ToJsonRpcError};
+use crate::api_impl::mainnet::apertum_genesis_base_fee;
 use crate::api_impl::utils;
 use crate::error::{block_lookup_err, database_rpc_err, internal_rpc_err, rpc_error_with_code};
 use alloy::rpc::types::state::StateOverride;
@@ -406,7 +407,17 @@ where
             .map_err(|e| block_lookup_err(block_id, e))?
             .or_else(|| self.block_zero_fallback(block_id))
             .ok_or_else(|| self.block_unavailable_err(block_id))?;
-        let value = serde_json::to_value(block).map_err(|e| internal_rpc_err(e.to_string()))?;
+        let block_number = block.header.number;
+        let chain_id = self.inner.evm_cfg().cfg.chain_id;
+        let mut value = serde_json::to_value(block).map_err(|e| internal_rpc_err(e.to_string()))?;
+        if let Some(base_fee) = apertum_genesis_base_fee(chain_id, block_number) {
+            if let Some(block) = value.as_object_mut() {
+                block.insert(
+                    "baseFeePerGas".to_string(),
+                    format!("0x{base_fee:x}").into(),
+                );
+            }
+        }
         Ok(Some(value))
     }
 
