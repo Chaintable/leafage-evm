@@ -18,7 +18,7 @@ use super::file::{
 };
 use super::mem::Mem;
 use super::side::{
-    self, BlockRec, Blocks, BlocksAppend, BlocksMeta, Codes, CodesAppend, CodesMeta,
+    self, BlockRec, Blocks, BlocksAppend, BlocksMeta, CodeScan, Codes, CodesAppend, CodesMeta,
 };
 use crate::db_impl::error::Error;
 use crate::metrics::ARCHIVE_V4_METRICS as M;
@@ -3270,6 +3270,67 @@ fn decode_hot_pages(bytes: &[u8]) -> Result<Vec<HotFilePages>, &'static str> {
     Ok(sections)
 }
 
+/// A range of a latest-state scan: a base file (none while the kind has no
+/// base) and the bounds of its keys.
+type LatestRange = (Option<Arc<PageFile>>, Option<[u8; 64]>, Option<[u8; 64]>);
+
+/// The newest version of every key of one kind in the store's files, in
+/// key order: see [`Store::latest`]. Base files hold disjoint key ranges;
+/// each is merged with the part of the delta segments in its range, so a
+/// scan reads one base file and the segments at a time.
+pub(crate) struct Latest {
+    ranges: std::vec::IntoIter<LatestRange>,
+    segs: Vec<Arc<PageFile>>,
+    merge: Option<MergeIter>,
+    /// The newest version of the current key so far.
+    held: Option<Rec>,
+    k: usize,
+}
+
+impl Latest {
+    /// The next key's newest version, deletions and zero slots included.
+    pub(crate) fn next(&mut self) -> Result<Option<Rec>, Error> {
+        loop {
+            let r = match self.merge.as_mut() {
+                Some(merge) => merge.next()?,
+                None => None,
+            };
+            let Some(r) = r else {
+                match self.ranges.next() {
+                    Some((base, lo, hi)) => {
+                        // The base file first: a segment that repeats one
+                        // of its versions repeats it as it is.
+                        let inputs = base
+                            .map(|b| Cursor::new(b, None, None, 0, u64::MAX))
+                            .into_iter()
+                            .chain(
+                                self.segs
+                                    .iter()
+                                    .map(|s| Cursor::new(s.clone(), lo, hi, 0, u64::MAX)),
+                            )
+                            .collect();
+                        self.merge = Some(MergeIter::new(inputs)?);
+                        continue;
+                    }
+                    None => {
+                        self.merge = None;
+                        return Ok(self.held.take());
+                    }
+                }
+            };
+            // Versions of a key come in block order: the last one is the newest.
+            match &self.held {
+                Some(h) if h.key[..self.k] == r.key[..self.k] => self.held = Some(r),
+                _ => {
+                    if let Some(prev) = self.held.replace(r) {
+                        return Ok(Some(prev));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Store {
     /// Whether `dir` holds a store.
     pub(crate) fn exists(dir: &Path) -> bool {
@@ -3827,6 +3888,61 @@ impl Store {
             f(number, u64::from_be_bytes(rec.0[..8].try_into().unwrap()))?;
         }
         Ok(())
+    }
+
+    /// The view, if the files hold every block applied: the latest-state
+    /// scans read the files only.
+    fn files_only(&self) -> Result<Arc<View>, Error> {
+        let v = self.inner.view.load_full();
+        if !v.active.is_empty() || v.frozen.is_some() {
+            return Err(Error::UnSupported(
+                "a latest-state scan of a schema v4 archive reads its files, and some blocks \
+                 are only in memory: flush them first"
+                    .into(),
+            ));
+        }
+        Ok(v)
+    }
+
+    /// The newest version of every key of one kind at the head, in key
+    /// order (an account key is the address hash, a storage key address
+    /// hash ‖ slot hash): what a state database made from the archive
+    /// holds, before deleted accounts and zero slots are left out. Every
+    /// block must be in the files, as after an open. The scan reads the
+    /// files front to back and keeps no lock; files a rewrite replaces
+    /// meanwhile stay readable while it has them open.
+    pub(crate) fn latest(&self, storage: bool) -> Result<Latest, Error> {
+        let v = self.files_only()?;
+        let kind = storage as usize;
+        let base = &v.base[kind];
+        let ranges: Vec<_> = if base.is_empty() {
+            vec![(None, None, None)]
+        } else {
+            base.iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    (
+                        Some(b.file.clone()),
+                        (i > 0).then_some(b.first_key),
+                        base.get(i + 1).map(|next| next.first_key),
+                    )
+                })
+                .collect()
+        };
+        Ok(Latest {
+            ranges: ranges.into_iter(),
+            segs: v.segs[kind].iter().map(|s| s.file.clone()).collect(),
+            merge: None,
+            held: None,
+            k: key_len(storage),
+        })
+    }
+
+    /// Every code once, in hash order. Every block must be in the files, as
+    /// for [`Self::latest`].
+    pub(crate) fn codes(&self) -> Result<CodeScan, Error> {
+        self.files_only()?;
+        Ok(self.inner.codes.scan())
     }
 
     /// The code with hash `hash`.
@@ -4664,6 +4780,128 @@ pub(crate) mod tests {
             store.get(true, &key, head + 1).unwrap().found,
             Some((head + 1, Val::Storage([2; 32])))
         );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The newest version of every key of a kind in the model, in key order.
+    fn newest(model: &Model, storage: bool) -> Vec<([u8; 64], u64, Val)> {
+        let mut out: Vec<([u8; 64], u64, Val)> = Vec::new();
+        for ((_, key, block), val) in
+            model.range((storage, [0u8; 64], 0)..=(storage, [0xffu8; 64], u64::MAX))
+        {
+            match out.last_mut() {
+                Some(last) if last.0 == *key => *last = (*key, *block, *val),
+                _ => out.push((*key, *block, *val)),
+            }
+        }
+        out
+    }
+
+    fn scan_latest(store: &Store, storage: bool) -> Vec<([u8; 64], u64, Val)> {
+        let mut scan = store.latest(storage).unwrap();
+        let mut out = Vec::new();
+        while let Some(r) = scan.next().unwrap() {
+            out.push((r.key, r.block, r.val));
+        }
+        out
+    }
+
+    #[test]
+    fn latest_gives_the_newest_version_of_every_key_from_every_layer() {
+        let dir = test_dir("latest");
+        Store::create(&dir).unwrap();
+        let mut store = Store::open(&dir, small_options()).unwrap();
+        let mut model = Model::new();
+        let mut r = Rng(0x0dd5_eed5_1a7e_5c4e);
+        let mut head = 1;
+        apply_block(&store, &mut model, &mut r, head);
+        // The scans read the files: blocks only in memory are refused.
+        assert!(store.latest(false).is_err() && store.codes().is_err());
+        for round in 0..5 {
+            for _ in 0..70 {
+                head += 1;
+                apply_block(&store, &mut model, &mut r, head);
+            }
+            store.flush().unwrap();
+            match round {
+                // Segments only.
+                0 => {}
+                // A base of several files, and nothing else.
+                1 => {
+                    store.rewrite_base().unwrap();
+                    let (files, _, segments, ..) = store.sizes();
+                    assert!(
+                        files >= 3 && segments == 0,
+                        "{files} files, {segments} segments"
+                    );
+                }
+                // The base and merged segments.
+                2 => store.merge().unwrap(),
+                // A reopen in between.
+                3 => {
+                    drop(store);
+                    store = Store::open(&dir, small_options()).unwrap();
+                }
+                _ => {}
+            }
+            let (files, _, segments, ..) = store.sizes();
+            for storage in [false, true] {
+                assert_eq!(
+                    scan_latest(&store, storage),
+                    newest(&model, storage),
+                    "round {round}, storage {storage}: {files} base files, {segments} segments"
+                );
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codes_come_once_in_hash_order() {
+        let dir = test_dir("codes");
+        Store::create(&dir).unwrap();
+        let mut store = Store::open(&dir, small_options()).unwrap();
+        // Codes 1 and 2 of each group share the first 8 bytes of their hash.
+        let code = |group: u8, i: u8| -> ([u8; 32], Arc<[u8]>) {
+            let mut hash = [0u8; 32];
+            hash[0] = group;
+            hash[31] = i;
+            (hash, Arc::from(vec![group ^ i; i as usize * 7 + 1]))
+        };
+        let batches = [
+            vec![code(9, 3), code(1, 7)],
+            vec![code(9, 1), code(5, 2)],
+            // Code 9/3 again.
+            vec![code(1, 2), code(9, 2), code(9, 3)],
+        ];
+        let scan = |store: &Store| {
+            let mut scan = store.codes().unwrap();
+            let mut out = Vec::new();
+            while let Some((hash, code)) = scan.next().unwrap() {
+                out.push((hash, Arc::<[u8]>::from(code)));
+            }
+            out
+        };
+        let mut want = BTreeMap::new();
+        for (n, codes) in batches.iter().enumerate() {
+            store
+                .commit(&[(n as u64 + 1, &[], &[])], &[], codes)
+                .unwrap();
+            assert!(
+                store.codes().is_err(),
+                "the codes of block {} are in memory",
+                n + 1
+            );
+            store.flush().unwrap();
+            want.extend(codes.iter().cloned());
+            assert_eq!(scan(&store), want.clone().into_iter().collect::<Vec<_>>());
+        }
+        // After a reopen they come from the sorted table.
+        drop(store);
+        store = Store::open(&dir, small_options()).unwrap();
+        assert_eq!(scan(&store), want.into_iter().collect::<Vec<_>>());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -816,6 +816,57 @@ fn read_code_candidates_with_ctx(
     Ok(None)
 }
 
+/// A record of `code.dat`: the hash, then the code.
+fn read_code_record(dat: &File, packed: u64, dict: &Dict) -> Result<Code, Error> {
+    let (offset, len) = unpack(packed);
+    if len < 32 {
+        return Err(corrupt("short archive v4 code record"));
+    }
+    let mut record = vec![0u8; len];
+    dat.read_exact_at(&mut record, offset)?;
+    let code = decompress_frame(&record[32..], dict, MAX_RAW, "archive v4 code")?;
+    Ok((record[..32].try_into().unwrap(), code))
+}
+
+/// A code and its hash.
+pub(crate) type Code = ([u8; 32], Vec<u8>);
+
+/// Every code of the files once, in hash order. The table orders the codes
+/// by the first 8 bytes of their hash; the few that share them are read
+/// together and ordered by the whole hash. A code written twice is given
+/// once.
+pub(crate) struct CodeScan {
+    dat: Arc<File>,
+    dict: Arc<Dict>,
+    /// First 8 bytes of the hash and where the code is, sorted.
+    entries: Vec<(u64, u64)>,
+    at: usize,
+    /// The codes read for the current 8 bytes, in hash order.
+    group: std::vec::IntoIter<Code>,
+}
+
+impl CodeScan {
+    pub(crate) fn next(&mut self) -> Result<Option<Code>, Error> {
+        loop {
+            if let Some(code) = self.group.next() {
+                return Ok(Some(code));
+            }
+            let Some(&(p, _)) = self.entries.get(self.at) else {
+                return Ok(None);
+            };
+            let end = self.at + self.entries[self.at..].partition_point(|e| e.0 == p);
+            let mut group = Vec::with_capacity(end - self.at);
+            for &(_, packed) in &self.entries[self.at..end] {
+                group.push(read_code_record(&self.dat, packed, &self.dict)?);
+            }
+            self.at = end;
+            group.sort_unstable_by_key(|code| code.0);
+            group.dedup_by(|a, b| a.0 == b.0);
+            self.group = group.into_iter();
+        }
+    }
+}
+
 fn read_code_candidates(
     dat: &File,
     dict: &Dict,
@@ -951,21 +1002,31 @@ impl Codes {
         (out, st.dict.clone())
     }
 
-    /// A record as stored: the hash, then the frame of the code.
-    fn read_stored(&self, packed: u64) -> Result<Vec<u8>, Error> {
-        let (offset, len) = unpack(packed);
-        let mut record = vec![0u8; len];
-        self.dat.read_exact_at(&mut record, offset)?;
-        if record.len() < 32 {
-            return Err(corrupt("short archive v4 code record"));
-        }
-        Ok(record)
+    fn read_record(&self, packed: u64, dict: &Dict) -> Result<Code, Error> {
+        read_code_record(&self.dat, packed, dict)
     }
 
-    fn read_record(&self, packed: u64, dict: &Dict) -> Result<([u8; 32], Vec<u8>), Error> {
-        let record = self.read_stored(packed)?;
-        let code = decompress_frame(&record[32..], dict, MAX_RAW, "archive v4 code")?;
-        Ok((record[..32].try_into().unwrap(), code))
+    /// Every code of the files, in hash order: see [`CodeScan`].
+    pub(crate) fn scan(&self) -> CodeScan {
+        let st = self.state.read().unwrap();
+        let mut entries: Vec<(u64, u64)> = st
+            .sorted
+            .iter()
+            .copied()
+            .chain(
+                st.recent
+                    .iter()
+                    .flat_map(|(p, packed)| packed.iter().map(move |packed| (*p, *packed))),
+            )
+            .collect();
+        entries.sort_unstable();
+        CodeScan {
+            dat: self.dat.clone(),
+            dict: st.dict.clone(),
+            entries,
+            at: 0,
+            group: Vec::new().into_iter(),
+        }
     }
 
     /// The code with hash `hash`.
