@@ -2293,18 +2293,14 @@ fn v4_accounts(store: &v4::Store) -> impl Iterator<Item = Result<(H256, NewAccou
             }
         };
         let address = H256::from_slice(&r.key[..32]);
-        let code_hash = H256::from(code_hash);
+        // Written normalized, as the reads give it.
         return Some(Ok((
             address,
             NewAccount {
                 address,
                 balance: U256::from_be_bytes(balance),
                 nonce,
-                code_hash: if code_hash.is_zero() {
-                    KECCAK256_EMPTY.0.into()
-                } else {
-                    code_hash
-                },
+                code_hash: H256::from(code_hash),
             },
         )));
     })

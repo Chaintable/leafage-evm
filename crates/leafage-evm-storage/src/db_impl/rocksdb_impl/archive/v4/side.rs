@@ -831,45 +831,28 @@ fn read_code_record(dat: &File, packed: u64, dict: &Dict) -> Result<Code, Error>
 /// A code and its hash.
 pub(crate) type Code = ([u8; 32], Vec<u8>);
 
-/// Every code of the files once, in hash order. The table orders the codes
-/// by the first 8 bytes of their hash; the few that share them are read
-/// together and ordered by the whole hash. A code written twice is given
-/// once.
+/// Every code of the files once, in hash order, from the table on disk
+/// (`code.idx`), which has the whole hash of each. A code written twice is
+/// given once.
 pub(crate) struct CodeScan {
     dat: Arc<File>,
     dict: Arc<Dict>,
-    /// First 8 bytes of the hash and where the code is, sorted.
-    entries: Vec<(u64, u64)>,
-    at: usize,
-    /// The codes read for the current 8 bytes, in hash order.
-    group: std::vec::IntoIter<Code>,
+    /// The hash and where the code is, sorted by hash.
+    entries: std::vec::IntoIter<([u8; 32], u64)>,
 }
 
 impl CodeScan {
     pub(crate) fn next(&mut self) -> Result<Option<Code>, Error> {
-        loop {
-            if let Some(code) = self.group.next() {
-                return Ok(Some(code));
-            }
-            let Some(&(p, _)) = self.entries.get(self.at) else {
-                return Ok(None);
-            };
-            let end = self.at + self.entries[self.at..].partition_point(|e| e.0 == p);
-            let mut group = Vec::with_capacity(end - self.at);
-            for &(_, packed) in &self.entries[self.at..end] {
-                let code = read_code_record(&self.dat, packed, &self.dict)?;
-                // The hash is outside the checksummed frame: it must match the
-                // index that placed it.
-                if code.0[..8] != p.to_be_bytes() {
-                    return Err(corrupt("archive v4 code index points at another code"));
-                }
-                group.push(code);
-            }
-            self.at = end;
-            group.sort_unstable_by_key(|code| code.0);
-            group.dedup_by(|a, b| a.0 == b.0);
-            self.group = group.into_iter();
+        let Some((hash, packed)) = self.entries.next() else {
+            return Ok(None);
+        };
+        let code = read_code_record(&self.dat, packed, &self.dict)?;
+        // The hash in `code.dat` is outside the checksummed frame: it must
+        // be the one of the table.
+        if code.0 != hash {
+            return Err(corrupt("archive v4 code index points at another code"));
         }
+        Ok(Some(code))
     }
 }
 
@@ -1013,26 +996,35 @@ impl Codes {
     }
 
     /// Every code of the files, in hash order: see [`CodeScan`].
-    pub(crate) fn scan(&self) -> CodeScan {
+    pub(crate) fn scan(&self) -> Result<CodeScan, Error> {
         let st = self.state.read().unwrap();
-        let mut entries: Vec<(u64, u64)> = st
-            .sorted
-            .iter()
-            .copied()
-            .chain(
-                st.recent
-                    .iter()
-                    .flat_map(|(p, packed)| packed.iter().map(move |packed| (*p, *packed))),
-            )
-            .collect();
+        // The table on disk has the whole hash of every code; the one in
+        // memory only the first 8 bytes.
+        let len = st.meta.count * CODE_ENTRY;
+        let mut entries = Vec::with_capacity(st.meta.count as usize);
+        let mut buf = vec![0u8; (CODE_ENTRY as usize) << 14];
+        let mut at = 0u64;
+        while at < len {
+            let n = (len - at).min(buf.len() as u64) as usize;
+            self.idx.read_exact_at(&mut buf[..n], at)?;
+            for e in buf[..n].as_chunks::<{ CODE_ENTRY as usize }>().0 {
+                let offset = u64::from_le_bytes(e[32..40].try_into().unwrap());
+                let len = u32::from_le_bytes(e[40..44].try_into().unwrap());
+                entries.push((
+                    <[u8; 32]>::try_from(&e[..32]).unwrap(),
+                    pack(offset, len as u64)?,
+                ));
+            }
+            at += n as u64;
+        }
         entries.sort_unstable();
-        CodeScan {
+        // A code written twice is read once.
+        entries.dedup_by_key(|e| e.0);
+        Ok(CodeScan {
             dat: self.dat.clone(),
             dict: st.dict.clone(),
-            entries,
-            at: 0,
-            group: Vec::new().into_iter(),
-        }
+            entries: entries.into_iter(),
+        })
     }
 
     /// The code with hash `hash`.

@@ -601,10 +601,12 @@ it. The accounts and the storage come from the base files and segments of
 their kind: one base file at a time, merged with the part of every segment
 in its key range, the newest version of each key kept, in key order as the
 SST writer needs. Deleted accounts and zero slots are left out, as on
-v1/v2. The code comes from `code.dat` in hash order: the table orders it by
-the first 8 bytes of the hash, and the few codes that share them are read
-together and ordered by the whole hash; a code written twice comes once.
-The block hashes come from `blocks.dat`.
+v1/v2. The code comes from `code.dat` in hash order, through `code.idx`, which
+has the whole hash of each code: a record whose hash is not that of its
+entry is corruption, and a code written twice comes once. The block
+hashes come from `blocks.dat`; as everywhere on v4, a block hash whose
+first 8 bytes are zero is taken for no block (a chance of 2^-64 per
+block).
 
 The scans read only the files, and an open loses the memtable, so the
 state is that of the last flushed block (`durable_block`): the node
@@ -613,9 +615,7 @@ from it. A scan of an archive that holds blocks or code only in memory
 (not possible through the CLI) returns an error, and so does a scan after
 a rewind that was cut short (run the rewind again first). `db-migrate`
 refuses an archive with no flushed block before it creates the
-destination. A code record whose hash does not match its index entry is
-reported as corruption. `--inverted-block-encoding`
-does not matter for a v4 source.
+destination. `--inverted-block-encoding` does not matter for a v4 source.
 
 ## Not supported on v4
 

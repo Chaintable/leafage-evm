@@ -3949,7 +3949,7 @@ impl Store {
     /// for [`Self::latest`].
     pub(crate) fn codes(&self) -> Result<CodeScan, Error> {
         self.files_only()?;
-        Ok(self.inner.codes.scan())
+        self.inner.codes.scan()
     }
 
     /// The code with hash `hash`.
@@ -4921,8 +4921,9 @@ pub(crate) mod tests {
         // A record whose hash is not the one its index entry has.
         let path = dir.join("code.dat");
         let mut dat = std::fs::read(&path).unwrap();
+        // The last byte: the table in memory has only the first 8.
         let at = dat.windows(32).position(|w| w == code(9, 3).0).unwrap();
-        dat[at] ^= 0x40;
+        dat[at + 31] ^= 0x40;
         std::fs::write(&path, dat).unwrap();
         let store = Store::open(&dir, small_options()).unwrap();
         let mut scan = store.codes().unwrap();
