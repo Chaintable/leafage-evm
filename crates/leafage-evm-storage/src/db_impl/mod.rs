@@ -73,7 +73,7 @@ impl MultiStorage {
         disable_auto_compactions: bool,
         archive_zstd_compression: bool,
     ) -> Result<Self, StorageError> {
-        let db = ArchiveRocksDBStorage::open_with_apertum_header_compatibility(
+        let db = ArchiveRocksDBStorage::open_apertum_archive(
             path,
             cache_size,
             disable_auto_compactions,

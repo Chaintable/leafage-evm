@@ -63,19 +63,6 @@ pub(super) fn block_env_for_execution(
     block_env
 }
 
-fn eth_call_revert_error(
-    chain_id: u64,
-    message: String,
-    output: &[u8],
-) -> jsonrpsee::types::ErrorObjectOwned {
-    let code = DebankErrorCode::EvmRevert as i32;
-    if chain_id == APERTUM_CHAIN_ID {
-        crate::error::rpc_err(code, message, Some(output))
-    } else {
-        rpc_error_with_code(code, message)
-    }
-}
-
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
 ///
 /// Shared with the HyperEVM executor, whose execution rules match mainnet's.
@@ -291,21 +278,6 @@ mod apertum_tests {
     use super::*;
 
     #[test]
-    fn eth_call_revert_includes_raw_data_only_for_apertum() {
-        let output = [0x96, 0x9b, 0xf7, 0x28];
-        let apertum = eth_call_revert_error(APERTUM_CHAIN_ID, "execution revert".into(), &output);
-        assert_eq!(apertum.code(), DebankErrorCode::EvmRevert as i32);
-        assert_eq!(
-            apertum.data().map(|data| data.get()),
-            Some(r#""0x969bf728""#)
-        );
-
-        let ethereum = eth_call_revert_error(1, "execution revert".into(), &output);
-        assert_eq!(ethereum.code(), DebankErrorCode::EvmRevert as i32);
-        assert!(ethereum.data().is_none());
-    }
-
-    #[test]
     fn uses_apertum_fork_schedule_for_historical_blocks() {
         let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
         cfg.chain_id = APERTUM_CHAIN_ID;
@@ -357,18 +329,7 @@ impl GetHaltReason for HaltReason {
     }
 }
 
-impl<DB> ApiCore for MainnetApiImpl<DB>
-where
-    DB: Sync + Send + 'static,
-{
-    fn eth_call_revert_error(
-        &self,
-        message: String,
-        output: &[u8],
-    ) -> jsonrpsee::types::ErrorObjectOwned {
-        eth_call_revert_error(self.evm_cfg.cfg.chain_id, message, output)
-    }
-}
+impl<DB> ApiCore for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
 
 #[cfg(test)]
 mod tests {

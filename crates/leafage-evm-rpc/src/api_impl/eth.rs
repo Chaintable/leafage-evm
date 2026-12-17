@@ -102,12 +102,12 @@ where
             .into();
         match res {
             ExecutionResult::Success { output, .. } => Ok(output.into_data().0.into()),
-            ExecutionResult::Revert { output, .. } => Err(self.inner.eth_call_revert_error(
+            ExecutionResult::Revert { output, .. } => Err(rpc_error_with_code(
+                DebankErrorCode::EvmRevert as i32,
                 format!(
                     "Reverted: {:?}",
                     decode_revert_reason(&output).unwrap_or("execution revert".to_string())
                 ),
-                &output,
             )),
             ExecutionResult::Halt { reason, gas, .. } => Err(rpc_error_with_code(
                 DebankErrorCode::from(reason.clone()) as i32,

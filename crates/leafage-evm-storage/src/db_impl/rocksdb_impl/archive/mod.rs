@@ -335,16 +335,15 @@ impl std::ops::Deref for Rocks {
     }
 }
 
-/// Selects the fallback decoder for persisted archive block headers.
+/// Selects the decoder for persisted archive block headers.
 ///
 /// `Standard` preserves Leafage's existing behavior for other chains.
-/// `ApertumExtended` is selected only by the Apertum (chain ID 2786) RocksDB
-/// archive path; it decodes known optional fields and skips unknown RLP
-/// extensions so historical block fields remain available as headers evolve.
+/// `Apertum` is selected only by the Apertum (chain ID 2786) archive path; it
+/// reads the common fields used by DebankBlock and skips Subnet-EVM extensions.
 #[derive(Debug, Clone, Copy)]
 enum ArchiveHeaderMode {
     Standard,
-    ApertumExtended,
+    Apertum,
 }
 
 #[derive(Debug)]
@@ -1095,7 +1094,7 @@ fn decode_block_info(
 ) -> Result<BlockInfo, Error> {
     let header = match archive_header_mode {
         ArchiveHeaderMode::Standard => decode_archive_header(&mut buf)?,
-        ArchiveHeaderMode::ApertumExtended => decode_apertum_archive_header(&mut buf)?,
+        ArchiveHeaderMode::Apertum => decode_apertum_archive_header(&mut buf)?,
     };
     let other = if buf.is_empty() {
         Default::default()
@@ -1149,45 +1148,14 @@ fn decode_apertum_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error> {
         ..Default::default()
     };
 
-    // Subnet-EVM's HeaderSerializable inserts blockGasCost after baseFeePerGas
-    // and does not encode Ethereum's withdrawalsRoot. Its optional field order
-    // is baseFee, blockGasCost, blobGasUsed, excessBlobGas, parentBeaconRoot,
-    // then Granite's timestampMilliseconds and minDelayExcess (see
-    // customtypes/header_ext.go).
-    // Decode that layout directly: Alloy's Ethereum Header decoder either
-    // rejects this RLP or interprets blockGasCost as withdrawalsRoot.
-    let mut decode_optionals = true;
-    macro_rules! decode_optional {
-        ($field:ident, $ty:ty) => {
-            if decode_optionals && !header_buf.is_empty() {
-                match <$ty>::decode(&mut header_buf) {
-                    Ok(value) => header.$field = Some(value),
-                    Err(_) => decode_optionals = false,
-                }
-            }
-        };
-    }
-    decode_optional!(base_fee_per_gas, u64);
-    if decode_optionals && !header_buf.is_empty() && U256::decode(&mut header_buf).is_err() {
-        decode_optionals = false;
-    } // Subnet-EVM blockGasCost
-    decode_optional!(blob_gas_used, u64);
-    decode_optional!(excess_blob_gas, u64);
-    if decode_optionals && !header_buf.is_empty() {
-        if let Ok(value) = H256::decode(&mut header_buf) {
-            header.parent_beacon_block_root = Some(value);
-        }
+    // DebankBlock needs baseFeePerGas. The remaining RLP payload contains
+    // Subnet-EVM and Ethereum extensions that this API does not expose; skip
+    // them without interpreting or normalizing their values.
+    if !header_buf.is_empty() {
+        header.base_fee_per_gas = Some(u64::decode(&mut header_buf)?);
     }
 
-    // Apertum's RPC normalizes omitted historical EIP-4844 fields to zero,
-    // while those fields may be absent from older Subnet-EVM RLP headers.
-    // Keep this normalization scoped to Apertum's archive decoder.
-    header.blob_gas_used.get_or_insert(0);
-    header.excess_blob_gas.get_or_insert(0);
-    header.parent_beacon_block_root.get_or_insert(H256::ZERO);
-
-    // Preserve the JSON suffix and skip Granite's fields and any future
-    // Subnet-EVM header extensions that are not part of Ethereum's RPC header.
+    // Preserve the JSON suffix after the complete RLP header.
     *buf = &data[rlp_head.payload_length..];
     Ok(header)
 }
@@ -1251,8 +1219,8 @@ impl DataBaseRef {
         .expect("Failed to open archive RocksDB")
     }
 
-    /// Open an Apertum archive, enabling the Apertum-only extended-header fallback.
-    pub fn open_with_apertum_header_compatibility<P: AsRef<Path>>(
+    /// Open an Apertum archive and decode only the common fields used by DebankBlock.
+    pub fn open_apertum_archive<P: AsRef<Path>>(
         path: P,
         cache_size: usize,
         disable_auto_compactions: bool,
@@ -1265,7 +1233,7 @@ impl DataBaseRef {
             false,
             archive_zstd_compression,
             false,
-            ArchiveHeaderMode::ApertumExtended,
+            ArchiveHeaderMode::Apertum,
         )
         .expect("Failed to open Apertum archive RocksDB")
     }
@@ -4500,6 +4468,7 @@ pub(crate) static ARCHIVE_DB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex:
 mod tests {
     use super::*;
     use alloy::serde::OtherFields;
+    use leafage_evm_types::DebankBlock;
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -4727,7 +4696,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_decoder_preserves_optional_fields_with_unknown_header_extension() {
+    fn apertum_archive_decoder_extracts_debank_fields_and_skips_extensions() {
         let original = make_block_info_with_other();
         let encoded = encode_apertum_subnet_header(&original, true);
         let mut raw = &encoded[..];
@@ -4736,26 +4705,23 @@ mod tests {
         let decoded = decode_block_info(
             original.header.hash,
             &encoded,
-            ArchiveHeaderMode::ApertumExtended,
+            ArchiveHeaderMode::Apertum,
         )
         .expect("production archive decoder should decode block info");
 
-        assert_eq!(
-            decoded.header.inner.base_fee_per_gas,
-            original.header.inner.base_fee_per_gas
-        );
-        assert_eq!(
-            decoded.header.inner.blob_gas_used,
-            original.header.inner.blob_gas_used
-        );
-        assert_eq!(
-            decoded.header.inner.excess_blob_gas,
-            original.header.inner.excess_blob_gas
-        );
-        assert_eq!(
-            decoded.header.inner.parent_beacon_block_root,
-            original.header.inner.parent_beacon_block_root
-        );
+        let expected = DebankBlock::from(Arc::new(original.clone()));
+        let actual = DebankBlock::from(Arc::new(decoded.clone()));
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.height, expected.height);
+        assert_eq!(actual.timestamp, expected.timestamp);
+        assert_eq!(actual.parent_id, expected.parent_id);
+        assert_eq!(actual.base_fee_per_gas, expected.base_fee_per_gas);
+        assert_eq!(actual.miner, expected.miner);
+        assert_eq!(actual.gas_limit, expected.gas_limit);
+        assert_eq!(actual.gas_used, expected.gas_used);
+        assert_eq!(decoded.header.inner.blob_gas_used, None);
+        assert_eq!(decoded.header.inner.excess_blob_gas, None);
+        assert_eq!(decoded.header.inner.parent_beacon_block_root, None);
         assert_eq!(decoded.header.inner.withdrawals_root, None);
         assert_eq!(decoded.header.inner.requests_hash, None);
         assert_eq!(
@@ -4765,52 +4731,26 @@ mod tests {
     }
 
     #[test]
-    fn apertum_decoder_handles_pre_granite_subnet_header_layout() {
+    fn apertum_archive_decoder_skips_optional_header_extensions() {
         let original = make_block_info_with_other();
-        let encoded = encode_apertum_subnet_header(&original, false);
-        let decoded = decode_block_info(
-            original.header.hash,
-            &encoded,
-            ArchiveHeaderMode::ApertumExtended,
-        )
-        .expect("Subnet-EVM header should decode without Granite fields");
-
-        assert_eq!(decoded.header.inner.base_fee_per_gas, Some(0x342770c0));
-        assert_eq!(decoded.header.inner.blob_gas_used, Some(0));
-        assert_eq!(decoded.header.inner.excess_blob_gas, Some(0));
-        assert_eq!(
-            decoded.header.inner.parent_beacon_block_root,
-            Some(H256::ZERO)
-        );
-        assert_eq!(
-            decoded.other.get("l1FeeRate"),
-            original.other.get("l1FeeRate")
-        );
-    }
-
-    #[test]
-    fn apertum_decoder_defaults_omitted_eip4844_header_fields_to_zero() {
-        let original = make_block_info_with_other();
-
-        for encoded_eip4844_fields in [0, 1] {
+        for (granite_fields, eip4844_field_count) in [(false, 0), (false, 1), (true, 3)] {
             let encoded = encode_apertum_subnet_header_with_eip_fields(
                 &original,
-                false,
-                encoded_eip4844_fields,
+                granite_fields,
+                eip4844_field_count,
             );
             let decoded = decode_block_info(
                 original.header.hash,
                 &encoded,
-                ArchiveHeaderMode::ApertumExtended,
+                ArchiveHeaderMode::Apertum,
             )
-            .expect("Subnet-EVM header should decode with omitted optional fields");
+            .expect("Apertum archive decoder should skip optional header extensions");
 
-            assert_eq!(decoded.header.inner.blob_gas_used, Some(0));
-            assert_eq!(decoded.header.inner.excess_blob_gas, Some(0));
-            assert_eq!(
-                decoded.header.inner.parent_beacon_block_root,
-                Some(H256::ZERO)
-            );
+            assert_eq!(decoded.header.inner.base_fee_per_gas, Some(0x342770c0));
+            assert_eq!(decoded.header.inner.blob_gas_used, None);
+            assert_eq!(decoded.header.inner.excess_blob_gas, None);
+            assert_eq!(decoded.header.inner.parent_beacon_block_root, None);
+            assert_eq!(decoded.other.get("l1FeeRate"), original.other.get("l1FeeRate"));
         }
     }
 
@@ -4827,7 +4767,7 @@ mod tests {
         assert!(decoded.other.is_empty());
     }
 
-    fn assert_apertum_archive_index_decodes_extended_headers(schema: udt::ArchiveSchema) {
+    fn assert_apertum_archive_index_returns_debank_block(schema: udt::ArchiveSchema) {
         let _g = ARCHIVE_DB_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -4864,9 +4804,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         udt::init_archive_schema(&dir, schema).unwrap();
         set_inverted_block_encoding(true);
-        let db = Arc::new(DataBaseRef::open_with_apertum_header_compatibility(
-            &dir, 64, false, false,
-        ));
+        let db = Arc::new(DataBaseRef::open_apertum_archive(&dir, 64, false, false));
         assert_eq!(db.v4.is_some(), schema == udt::ArchiveSchema::V4);
         assert!(db.block_index.is_some(), "must read through its index");
 
@@ -4896,24 +4834,16 @@ mod tests {
         db.commit(batch).unwrap();
 
         let decoded = db.read_block_info(hash).unwrap().unwrap();
-        assert_eq!(
-            decoded.header.inner.base_fee_per_gas,
-            original.header.inner.base_fee_per_gas
-        );
-        assert_eq!(
-            decoded.header.inner.blob_gas_used,
-            original.header.inner.blob_gas_used
-        );
-        assert_eq!(
-            decoded.header.inner.excess_blob_gas,
-            original.header.inner.excess_blob_gas
-        );
-        assert_eq!(
-            decoded.header.inner.parent_beacon_block_root,
-            original.header.inner.parent_beacon_block_root
-        );
-        assert_eq!(decoded.header.inner.withdrawals_root, None);
-        assert_eq!(decoded.header.inner.requests_hash, None);
+        let expected = DebankBlock::from(Arc::new(original.clone()));
+        let actual = DebankBlock::from(Arc::new(decoded.clone()));
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.height, expected.height);
+        assert_eq!(actual.timestamp, expected.timestamp);
+        assert_eq!(actual.parent_id, expected.parent_id);
+        assert_eq!(actual.base_fee_per_gas, expected.base_fee_per_gas);
+        assert_eq!(actual.miner, expected.miner);
+        assert_eq!(actual.gas_limit, expected.gas_limit);
+        assert_eq!(actual.gas_used, expected.gas_used);
         assert_eq!(
             decoded.other.get("l1FeeRate"),
             original.other.get("l1FeeRate")
@@ -4924,13 +4854,13 @@ mod tests {
     }
 
     #[test]
-    fn v3_apertum_archive_index_decodes_extended_headers() {
-        assert_apertum_archive_index_decodes_extended_headers(udt::ArchiveSchema::V3);
+    fn v3_apertum_archive_index_returns_debank_block() {
+        assert_apertum_archive_index_returns_debank_block(udt::ArchiveSchema::V3);
     }
 
     #[test]
-    fn v4_apertum_archive_index_decodes_extended_headers() {
-        assert_apertum_archive_index_decodes_extended_headers(udt::ArchiveSchema::V4);
+    fn v4_apertum_archive_index_returns_debank_block() {
+        assert_apertum_archive_index_returns_debank_block(udt::ArchiveSchema::V4);
     }
 
     #[test]
