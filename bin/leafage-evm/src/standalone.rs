@@ -17,6 +17,7 @@ use leafage_evm_chains::celo::{
     CeloCfgEnv, CeloEvmConfig, CeloExecutionMode, CELO_CHAIN_ID, MAX_CODE_SIZE,
 };
 use leafage_evm_chains::citrea::CitreaHardfork;
+use leafage_evm_chains::conflux::ConfluxHardfork;
 use leafage_evm_chains::hemi::HemiHardfork;
 #[cfg(target_os = "linux")]
 use leafage_evm_rpc::InterceptorConfig;
@@ -72,6 +73,7 @@ pub struct Command {
             "rsk",
             "hemi",
             "monad",
+            "conflux",
         ],
         default_value = "mainnet"
     )]
@@ -959,6 +961,21 @@ impl Command {
                 chain_cfg.chain_id = chain_id;
                 chain_cfg.tx_gas_limit_cap = Some(gas_cap);
                 Ok(MultiChainCfgEnv::Hemi(chain_cfg))
+            }
+            "conflux" => {
+                // Conflux eSpace: on mainnet (1030) the version follows the
+                // epoch, other chain ids run the latest one, see `ConfluxHardfork`.
+                if self.spec_id != u8::MAX {
+                    bail!("conflux follows its hardfork schedule; --spec-id is not supported");
+                }
+                let mut chain_cfg = CfgEnv::new_with_spec(ConfluxHardfork::default());
+                chain_cfg.disable_balance_check = true;
+                chain_cfg.disable_eip3607 = true;
+                chain_cfg.disable_block_gas_limit = true;
+                chain_cfg.disable_base_fee = true;
+                chain_cfg.chain_id = chain_id;
+                chain_cfg.tx_gas_limit_cap = Some(gas_cap);
+                Ok(MultiChainCfgEnv::Conflux(chain_cfg))
             }
             _ => bail!("Unsupported evm type"),
         }

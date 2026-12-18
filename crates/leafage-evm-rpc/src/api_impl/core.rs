@@ -9,6 +9,7 @@ use leafage_evm_chains::arc::ArcChainConfig;
 use leafage_evm_chains::base::BaseHardfork;
 use leafage_evm_chains::bsc::BscHardfork;
 use leafage_evm_chains::citrea::CitreaHardfork;
+use leafage_evm_chains::conflux::ConfluxHardfork;
 use leafage_evm_chains::cosmos::{CosmosEvmConfig, CosmosHardfork};
 use leafage_evm_chains::hemi::HemiHardfork;
 use leafage_evm_chains::iotex::IotexHardfork;
@@ -374,6 +375,7 @@ pub enum MultiChainCfgEnv {
     Hemi(CfgEnv<HemiHardfork>),
     Tempo(CfgEnv<TempoHardfork>),
     Citrea(CfgEnv<CitreaHardfork>),
+    Conflux(CfgEnv<ConfluxHardfork>),
 }
 
 impl MultiChainCfgEnv {
@@ -398,6 +400,7 @@ impl MultiChainCfgEnv {
             MultiChainCfgEnv::Hemi(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Tempo(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Citrea(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Conflux(cfg) => cfg.chain_id,
         }
     }
 
@@ -503,6 +506,12 @@ impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
             Revm::Hemi(cfg) => Self::Hemi(cfg.into()),
             Revm::Tempo(cfg) => Self::Tempo(cfg.into()),
             Revm::Citrea(cfg) => Self::Citrea(cfg.into()),
+            Revm::Conflux(cfg) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("chain {} is not served by the evm2 entry", cfg.chain_id),
+                ))
+            }
         })
     }
 }
