@@ -4,6 +4,7 @@ pub mod base;
 pub mod bsc;
 pub mod celo;
 pub mod citrea;
+pub mod conflux;
 pub mod cosmos;
 pub mod eth;
 pub mod hemi;

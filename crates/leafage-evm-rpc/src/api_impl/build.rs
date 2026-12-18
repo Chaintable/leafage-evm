@@ -493,6 +493,9 @@ where
             MultiChainCfgEnv::Citrea(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
+            MultiChainCfgEnv::Conflux(env) => {
+                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+            }
         };
 
         let handle = server.start(rpc_module);
