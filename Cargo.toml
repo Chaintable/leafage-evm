@@ -179,6 +179,6 @@ prost-amino-derive = { path = "vendor/prost-amino-derive" }
 
 [profile.release]
 opt-level = 3
-debug = true
+debug = "line-tables-only"
 lto = "thin"
 codegen-units = 16

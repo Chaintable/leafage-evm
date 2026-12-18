@@ -18,9 +18,80 @@ env:
   IMAGE_NAME: leafage-evm-x
 
 jobs:
+  promote:
+    # Fast same-SHA release promotion: if main already built and pushed both per-arch SHA
+    # images for this tag's commit, create :${REVISION} and :latest directly by digest.
+    if: github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')
+    name: promote-existing
+    runs-on: ubuntu2404-linux-x86-64-16c
+
+    permissions:
+      contents: read
+      id-token: write
+
+    outputs:
+      promoted: ${{ steps.promote.outputs.promoted }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set revision and short SHA
+        run: |
+          echo "REVISION=${GITHUB_REF#refs/tags/}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: arn:aws:iam::294354037686:role/chaintable-leafage-evm-ecr-public-publish
+          aws-region: us-east-1
+
+      - name: Login to Public ECR
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        with:
+          registry-type: public
+
+      - name: Check existing SHA images and promote by digest
+        id: promote
+        run: |
+          set -euo pipefail
+          if [ -z "${REVISION}" ]; then
+            echo "REVISION is empty; cannot promote release tag." >&2
+            exit 1
+          fi
+
+          amd64_ref="${REGISTRY}/${IMAGE_NAME}:${SHORT_SHA}-amd64"
+          arm64_ref="${REGISTRY}/${IMAGE_NAME}:${SHORT_SHA}-arm64"
+
+          amd64_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${amd64_ref}" || true)"
+          arm64_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${arm64_ref}" || true)"
+
+          if [[ "${amd64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] && [[ "${arm64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Found existing per-arch images for ${SHORT_SHA}:"
+            echo "  amd64: ${amd64_digest}"
+            echo "  arm64: ${arm64_digest}"
+            docker buildx imagetools create \
+              -t "${REGISTRY}/${IMAGE_NAME}:${REVISION}" \
+              -t "${REGISTRY}/${IMAGE_NAME}:latest" \
+              "${REGISTRY}/${IMAGE_NAME}@${amd64_digest}" \
+              "${REGISTRY}/${IMAGE_NAME}@${arm64_digest}"
+            echo "promoted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Missing per-arch SHA images for ${SHORT_SHA} (amd64='${amd64_digest}', arm64='${arm64_digest}'); falling back to full build."
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     # The publish role trusts only main and v* tags.
-    if: (github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')) || github.ref == 'refs/heads/main'
+    needs: promote
+    if: >-
+      !cancelled()
+      && (needs.promote.result == 'skipped' || (needs.promote.result == 'success' && needs.promote.outputs.promoted != 'true'))
+      && ((github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')) || github.ref == 'refs/heads/main')
     name: build-${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -65,6 +136,20 @@ jobs:
         with:
           registry-type: public
 
+      - name: Warm server-deps cache
+        if: github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          target: server-deps
+          push: false
+          cache-from: type=gha,scope=server-deps-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=server-deps-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+
       - name: Build & Push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
@@ -73,14 +158,14 @@ jobs:
           platforms: ${{ matrix.platform }}
           push: true
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.REVISION }}-${{ matrix.arch }}
-          cache-from: type=gha,scope=build-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
+          cache-from: type=gha,scope=server-deps-${{ matrix.arch }}
           provenance: false
           sbom: false
 
   manifest:
     name: merge-manifest
-    needs: build
+    needs: [promote, build]
+    if: "!cancelled() && needs.build.result == 'success'"
     runs-on: ubuntu2404-linux-x86-64-16c
 
     permissions:
