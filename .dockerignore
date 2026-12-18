@@ -1,1 +1,16 @@
 target
+.git
+.github
+.idea
+.sisyphus
+.vscode
+.claude
+.DS_Store
+bench-result
+/docs
+/scripts
+/README*.md
+/CONTRIBUTING.md
+/SECURITY.md
+/LICENSE
+*.log
