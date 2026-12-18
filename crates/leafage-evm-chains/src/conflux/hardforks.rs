@@ -6,6 +6,10 @@ use revm::primitives::hardfork::SpecId;
 /// Conflux eSpace mainnet.
 pub const CONFLUX_ESPACE_MAINNET_CHAIN_ID: u64 = 1030;
 
+/// First epoch of v2.4 (`base_fee_burn_transition_height`), from which eSpace
+/// enforces the CIP-130 minimum gas limit, see [`crate::conflux::min_gas_limit`].
+pub const V2_4_EPOCH: u64 = 101_900_000;
+
 /// First epoch of v3.0 (`eoa_code_transition_height`).
 pub const V3_0_EPOCH: u64 = 129_680_000;
 
@@ -23,7 +27,8 @@ pub enum ConfluxHardfork {
     V3_0,
     /// v3.1: CLZ (CIP-166), P256VERIFY (CIP-167) and the ModExp bounds and
     /// repricing (CIP-174), the EVM side of Osaka. eSpace has no EIP-7825
-    /// transaction gas cap.
+    /// transaction gas cap; conflux-rust's pool takes a transaction up to half
+    /// the block gas limit.
     #[default]
     V3_1,
 }

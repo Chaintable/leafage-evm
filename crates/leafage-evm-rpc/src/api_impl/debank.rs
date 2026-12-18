@@ -1537,17 +1537,35 @@ where
 
         if optimistic_gas_limit < highest_gas_limit {
             tx.set_gas_limit(optimistic_gas_limit);
-            let res = self
+            match self
                 .inner
                 .transact_for_estimation(&block_env, &memory_db, tx.clone())
-                .map_err(|e| e.to_rpc_error())?;
-            gas_used = res.tx_gas_used();
-            update_estimated_gas_range(
-                &res,
-                optimistic_gas_limit,
-                &mut highest_gas_limit,
-                &mut lowest_gas_limit,
-            )?;
+            {
+                Ok(res) => {
+                    gas_used = res.tx_gas_used();
+                    update_estimated_gas_range(
+                        &res,
+                        optimistic_gas_limit,
+                        &mut highest_gas_limit,
+                        &mut lowest_gas_limit,
+                    )?;
+                }
+                // A chain can take no limit this low even though the
+                // transaction uses less (Conflux's CIP-130 minimum): search
+                // above it.
+                Err(e)
+                    if matches!(
+                        e.get_transaction_error(),
+                        Some(
+                            InvalidTransaction::CallGasCostMoreThanGasLimit { .. }
+                                | InvalidTransaction::GasFloorMoreThanGasLimit { .. }
+                        )
+                    ) =>
+                {
+                    lowest_gas_limit = optimistic_gas_limit;
+                }
+                Err(e) => return Err(e.to_rpc_error()),
+            }
         };
 
         // Pick a point that's close to the estimated gas

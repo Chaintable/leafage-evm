@@ -23,6 +23,16 @@ pub const MAX_CODE_SIZE: usize = 49_152;
 /// limit rather than twice it.
 pub const MAX_INITCODE_SIZE: usize = 49_152;
 
+/// CIP-130: the gas limit a transaction needs per byte of its data.
+pub const MIN_GAS_LIMIT_PER_DATA_BYTE: u64 = 100;
+
+/// The least gas limit eSpace takes for a transaction with `data_len` bytes
+/// of data, since v2.4 (CIP-130, `check_gas_limit_with_calldata` in
+/// conflux-rust). It bounds the limit only: the gas charged is unchanged.
+pub fn min_gas_limit(data_len: usize) -> u64 {
+    (data_len as u64).saturating_mul(MIN_GAS_LIMIT_PER_DATA_BYTE)
+}
+
 /// `cfg` running `fork` with the eSpace gas schedule.
 pub fn conflux_cfg_env<S>(cfg: CfgEnv<S>, fork: ConfluxHardfork) -> CfgEnv<MainnetSpecId> {
     // A new slot costs twice `SSTORE_SET`; the warm read is the static part.
@@ -49,6 +59,8 @@ pub fn conflux_cfg_env<S>(cfg: CfgEnv<S>, fork: ConfluxHardfork) -> CfgEnv<Mainn
     ]);
     cfg.limit_contract_code_size = Some(MAX_CODE_SIZE);
     cfg.limit_contract_initcode_size = Some(MAX_INITCODE_SIZE);
+    // No EIP-7825: revm reads an unset cap as Osaka's.
+    cfg.tx_gas_limit_cap.get_or_insert(u64::MAX);
     cfg
 }
 
@@ -56,6 +68,7 @@ pub fn conflux_cfg_env<S>(cfg: CfgEnv<S>, fork: ConfluxHardfork) -> CfgEnv<Mainn
 mod tests {
     use super::*;
     use revm::context_interface::context::SStoreResult;
+    use revm::context_interface::Cfg;
     use revm::primitives::U256;
 
     fn sstore(original: u64, present: u64, new: u64) -> SStoreResult {
@@ -104,6 +117,17 @@ mod tests {
 
             assert_eq!(cfg.limit_contract_code_size, Some(49_152));
             assert_eq!(cfg.limit_contract_initcode_size, Some(49_152));
+            assert_eq!(cfg.tx_gas_limit_cap(), u64::MAX);
         }
+        let mut configured = CfgEnv::<MainnetSpecId>::default();
+        configured.tx_gas_limit_cap = Some(50_000_000);
+        let cfg = conflux_cfg_env(configured, ConfluxHardfork::V3_1);
+        assert_eq!(cfg.tx_gas_limit_cap(), 50_000_000);
+    }
+
+    #[test]
+    fn min_gas_limit_is_100_per_data_byte() {
+        assert_eq!(min_gas_limit(0), 0);
+        assert_eq!(min_gas_limit(1_000), 100_000);
     }
 }

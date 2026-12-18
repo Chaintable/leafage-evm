@@ -12,13 +12,15 @@ use crate::api_impl::ApiImpl;
 use alloy::consensus::BlockHeader;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::conflux::{
-    conflux_cfg_env, install_conflux_instructions, ConfluxHardfork, CONFLUX_ESPACE_MAINNET_CHAIN_ID,
+    conflux_cfg_env, install_conflux_instructions, min_gas_limit, ConfluxHardfork,
+    CONFLUX_ESPACE_MAINNET_CHAIN_ID, V2_4_EPOCH,
 };
 use leafage_evm_types::{BlockEnv, BlockInfo, CallRequest, CfgEnv, MainnetSpecId};
 use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
 use revm::context::TxEnv;
 use revm::inspector::NoOpInspector;
 use revm::primitives::hardfork::SpecId;
+use revm::primitives::U256;
 use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
@@ -34,6 +36,29 @@ fn block_cfg(cfg: &CfgEnv<ConfluxHardfork>, block_env: &BlockEnv) -> CfgEnv<Main
         cfg.spec
     };
     conflux_cfg_env(cfg.clone(), fork)
+}
+
+/// CIP-130: since v2.4 eSpace takes no transaction whose gas limit is below
+/// 100 per byte of its data. On other chain ids it always applies.
+fn check_min_gas_limit<E>(
+    cfg: &CfgEnv<ConfluxHardfork>,
+    block_env: &BlockEnv,
+    tx: &TxEnv,
+) -> Result<(), EVMError<E, InvalidTransaction>> {
+    if cfg.chain_id == CONFLUX_ESPACE_MAINNET_CHAIN_ID && block_env.number < U256::from(V2_4_EPOCH)
+    {
+        return Ok(());
+    }
+    let gas_floor = min_gas_limit(tx.data.len());
+    if tx.gas_limit < gas_floor {
+        return Err(EVMError::Transaction(
+            InvalidTransaction::GasFloorMoreThanGasLimit {
+                gas_floor,
+                gas_limit: tx.gas_limit,
+            },
+        ));
+    }
+    Ok(())
 }
 
 fn conflux_evm<StateDB: DatabaseRef, INSP>(
@@ -58,10 +83,11 @@ where
 {
     type Tx = TxEnv;
 
-    /// eSpace has no EIP-7825 cap: conflux-rust's pool admits a transaction up
-    /// to half the block gas limit, and the block gas limit is applied anyway.
-    fn consensus_tx_gas_limit_cap(&self, _spec: SpecId, _block_env: &BlockEnv) -> u64 {
-        u64::MAX
+    /// eSpace has no EIP-7825 cap, but conflux-rust's pool by default takes no
+    /// transaction above half the block gas limit
+    /// (`tx_pool_allow_gas_over_half_block`), so no estimate goes above it.
+    fn consensus_tx_gas_limit_cap(&self, _spec: SpecId, block_env: &BlockEnv) -> u64 {
+        block_env.gas_limit / 2
     }
 }
 
@@ -94,6 +120,7 @@ where
         ExecutionResult<Self::EvmHaltReason>,
         EVMError<StateDB::Error, Self::TransactionError>,
     > {
+        check_min_gas_limit(&self.evm_cfg.cfg, block_env, &tx)?;
         let mut evm = conflux_evm(&self.evm_cfg.cfg, block_env, state, NoOpInspector {});
         leafage_evm_chains::transact_main_read_only(&mut evm, tx)
     }
@@ -110,8 +137,12 @@ where
         StateDB: DatabaseRef + Debug + Clone,
         StateDB::Error: Sync + Send + 'static,
     {
-        let mut evm = conflux_evm(&self.evm_cfg.cfg, block_env, state, NoOpInspector {});
-        f(&mut |tx| leafage_evm_chains::transact_main_read_only(&mut evm, tx))
+        let cfg = &self.evm_cfg.cfg;
+        let mut evm = conflux_evm(cfg, block_env, state, NoOpInspector {});
+        f(&mut |tx| {
+            check_min_gas_limit(cfg, block_env, &tx)?;
+            leafage_evm_chains::transact_main_read_only(&mut evm, tx)
+        })
     }
 
     fn apply_pre_execution_changes<StateDB>(
@@ -143,6 +174,7 @@ where
         (ExecutionResult<Self::EvmHaltReason>, R),
         EVMError<StateDB::Error, Self::TransactionError>,
     > {
+        check_min_gas_limit(&self.evm_cfg.cfg, block_env, &tx)?;
         let mut inspector = TracingInspector::new(inspector_cfg);
         let mut evm = conflux_evm(&self.evm_cfg.cfg, block_env, state, &mut inspector);
         evm.inspect_tx_commit(tx)
@@ -155,8 +187,9 @@ impl<DB> ApiCore for ConfluxApiImpl<DB> where DB: Sync + Send + 'static {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use leafage_evm_chains::conflux::{EPOCH_HASH_HISTORY, V3_0_EPOCH, V3_1_EPOCH};
+    use leafage_evm_chains::conflux::{V3_0_EPOCH, V3_1_EPOCH};
     use revm::bytecode::Bytecode;
+    use revm::context_interface::Block as _;
     use revm::database::InMemoryDB;
     use revm::primitives::{Address, Bytes, TxKind, U256};
     use revm::state::AccountInfo;
@@ -257,12 +290,9 @@ mod tests {
             code
         };
         for (number, hash, gas) in [
-            // The executing epoch's slot still holds the hash 65536 epochs back.
-            (
-                U256::from(current),
-                hash_of(current - EPOCH_HASH_HISTORY),
-                100,
-            ),
+            // conflux-rust writes the executing epoch's hash before its
+            // transactions run.
+            (U256::from(current), hash_of(current), 100),
             (U256::from(current - 1), hash_of(current - 1), 100),
             (U256::from(current - 256), hash_of(current - 256), 100),
             (U256::from(current - 257), hash_of(current - 257), 2_100),
@@ -293,6 +323,77 @@ mod tests {
                 "gas of {number}"
             );
         }
+    }
+
+    #[test]
+    fn blobbasefee_is_zero() {
+        let api = api(CONFLUX_ESPACE_MAINNET_CHAIN_ID);
+        // Ethereum's would be 1, the minimum.
+        let block_env = block(V3_1_EPOCH);
+        assert_eq!(block_env.blob_gasprice(), Some(1));
+        // mstore(0, blobbasefee()); return(0, 32)
+        let code = vec![0x4a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+        let (gas, value) = run(&api, &block_env, code);
+        assert_eq!(value, U256::ZERO);
+        // Intrinsic, BLOBBASEFEE 2, PUSH0 2, MSTORE 3 + 3 memory, PUSH1 3,
+        // PUSH0 2.
+        assert_eq!(gas, 21_000 + 2 + 2 + 6 + 3 + 2);
+    }
+
+    /// CIP-130 on mainnet from v2.4, and on other chain ids always.
+    #[test]
+    fn gas_limit_below_100_per_data_byte_is_rejected_from_v2_4() {
+        let call = |api: &ConfluxApiImpl<()>, number: u64, gas_limit: u64| {
+            let tx = TxEnv {
+                caller: Address::repeat_byte(0x11),
+                kind: TxKind::Call(Address::repeat_byte(0x22)),
+                data: Bytes::from(vec![0; 1_000]),
+                gas_limit,
+                chain_id: Some(api.evm_cfg.cfg.chain_id),
+                ..Default::default()
+            };
+            api.transact(&block(number), &InMemoryDB::default(), tx)
+        };
+        let rejected = |result: Result<_, EVMError<_, InvalidTransaction>>| {
+            matches!(
+                result,
+                Err(EVMError::Transaction(
+                    InvalidTransaction::GasFloorMoreThanGasLimit {
+                        gas_floor: 100_000,
+                        gas_limit: 99_999,
+                    }
+                ))
+            )
+        };
+
+        let mainnet = api(CONFLUX_ESPACE_MAINNET_CHAIN_ID);
+        assert!(call(&mainnet, V2_4_EPOCH - 1, 99_999).unwrap().is_success());
+        assert!(rejected(call(&mainnet, V2_4_EPOCH, 99_999)));
+        assert!(call(&mainnet, V2_4_EPOCH, 100_000).unwrap().is_success());
+        assert!(rejected(call(&api(71), 1, 99_999)));
+
+        let cip130 = call(&mainnet, V3_1_EPOCH, 99_999).unwrap_err();
+        let multicall =
+            mainnet.with_call_executor(&block(V3_1_EPOCH), &InMemoryDB::default(), |call| {
+                call(TxEnv {
+                    caller: Address::repeat_byte(0x11),
+                    kind: TxKind::Call(Address::repeat_byte(0x22)),
+                    data: Bytes::from(vec![0; 1_000]),
+                    gas_limit: 99_999,
+                    chain_id: Some(CONFLUX_ESPACE_MAINNET_CHAIN_ID),
+                    ..Default::default()
+                })
+            });
+        assert_eq!(multicall.unwrap_err().to_string(), cip130.to_string());
+    }
+
+    #[test]
+    fn estimates_stop_at_half_the_block_gas_limit() {
+        let api = api(CONFLUX_ESPACE_MAINNET_CHAIN_ID);
+        assert_eq!(
+            api.consensus_tx_gas_limit_cap(SpecId::OSAKA, &block(V3_1_EPOCH)),
+            15_000_000
+        );
     }
 
     /// A multicall's calls run on one EVM give the same results as a fresh
