@@ -74,6 +74,7 @@ Differences in representation only:
 <db>/v4/dict-<id>.dict               zstd dictionaries
 <db>/v4/blocks.dat  .off  .pfx  .dict    block infos by number
 <db>/v4/code.dat    .idx  .dict          contract code by hash
+<db>/v4/code.map                     saved table from code hash to its place in `code.dat` (derived from `code.idx`)
 <db>/v4/LOCK                         held (flock) by the process that has the store open
 <db>/LEAFAGE_BLOCK_INDEX             saved index from block hash to number (as on v3)
 <db>/LEAFAGE_V4_HOT_PAGES            saved hot `(fid, page_idx)` coordinates of the page cache (serving nodes)
@@ -86,7 +87,9 @@ much of the block and code files is valid; it is written aside, synced and
 renamed over the old one. **It is the only commit point of the archive.** A
 file not in the manifest is a leftover of an interrupted write and is
 removed at open; bytes of the block and code files past their valid length
-are cut off.
+are cut off. `code.map` is not in the manifest either, but it is derived:
+an open checks it against `code.idx` and builds it again when it does not
+fit (see "Block infos and code").
 
 ### Page
 
@@ -284,9 +287,45 @@ page cache while cold pages remain reclaimable instead of occupying permanent
 process RSS.
 
 `code.dat` holds `hash ‖ zstd frame` per code in the order written;
-`code.idx` has hash, offset and length of each. An open reads the index
-into a table sorted by the first 8 bytes of the hash (16 bytes per code:
-90 MB for the 5.6 M codes of bsc). Code is never removed.
+`code.idx` has hash, offset and length of each. Code is never removed.
+
+Lookups go by hash, through a table sorted by the first 8 bytes of the
+hash: 16 bytes per code. Earlier builds read all of `code.idx` into that
+table at every open and kept it on the heap, sorting it again as codes
+were added. That is 90 MB for the 5.6 M codes of bsc, but gigabytes on a
+chain that makes contracts by the hundred million (3.4 GiB for the 231 M
+codes of opbnb in December 2026), twice as much whenever the array had to
+grow, and none of it memory the kernel can take back. The table is now
+saved in `code.map` and mapped read-only, as `LEAFAGE_BLOCK_INDEX` is:
+
+- `code.map` is written once, front to back, and never changed: a header,
+  the first entry of each bucket (a bucket is the entries that share their
+  first bits, about 128 of them), a filter of 10 bits per code in 64-byte
+  blocks, and the entries. A lookup reads one block of the filter and,
+  when the filter does not rule the hash out, one bucket slot and the page
+  of entries it names. A flush asks for every code it is about to write
+  whether the files hold it; nearly all are new, and the filter answers
+  those without touching the entries, which stay cold and reclaimable.
+- The codes written since the file was saved are in memory, in sorted runs
+  (16 bytes per code), and are looked up beside the file. Once they are
+  1/32 of the table, and 2^20 at least, a background thread writes the
+  next file from the old one and the runs in one pass, at 32 MB/s, renames
+  it over the old one and swaps the mapping. A table that grows is so
+  written about 32 times over while it doubles. A merge that fails leaves
+  its codes in memory and is tried again after as many more.
+- The file is derived from `code.idx`. It records how many records of
+  `code.idx` it has and the last of them. An open checks its CRCs and that
+  this record is still there, at or before the count of the manifest,
+  and reads only the records after it from `code.idx`. A file that is
+  missing (an archive written by an earlier build), damaged, ahead of the
+  manifest or of other codes is built again from `code.idx`, in bounded
+  memory: the entries are split into files by their first bits, and each
+  is sorted.
+
+In memory that leaves the filter and the buckets (1.3 bytes per code) and
+the runs (about 1/32 of the codes at most, plus those added while a merge
+runs). On disk the file takes 17.3 bytes per code, and as much again while
+a merge or a build writes the next one.
 
 Both are append-only, and their valid lengths are in the manifest: a flush
 appends, syncs, and the manifest that lists its segments records the new
@@ -472,14 +511,24 @@ The index from block hash to number is loaded from its file and completed
 from `blocks.pfx`; it is rebuilt from `blocks.pfx` (1 GiB on bsc) when the
 file is missing or ends at a block the archive no longer has.
 
+The table of the code is taken from `code.map` and completed from
+`code.idx`: the records after the one the file ends at, which are those of
+the flushes since the last merge. It is built again from all of `code.idx`
+when the file is missing, fails its CRCs, has more codes than the manifest
+or ends at a record `code.idx` does not have there. A merge that was
+running when the node stopped left a `.tmp` file, removed at open, and the
+old `code.map`.
+
 A page or a block chunk that fails its checksum, an index or filter that
 fails its CRC, and a file shorter than the manifest or its index says are
 errors, not wrong answers: the read fails, or the open does. The tables of
 the block and code files (`blocks.off`, `blocks.pfx`, `code.idx`) have no
-checksum of their own. What they point at tells: a chunk is a zstd frame
-with a checksum, a code is not taken from a place that holds another hash
-(an error), and a lookup by hash compares the whole hash of the block it
-finds (a damaged prefix makes a block not found, never another returned).
+checksum of their own (`code.map`, made from `code.idx`, has CRCs, and one
+that fails them is not an error: it is built again). What they point at
+tells: a chunk is a zstd frame with a checksum, a code is not taken from a
+place that holds another hash (an error), and a lookup by hash compares
+the whole hash of the block it finds (a damaged prefix makes a block not
+found, never another returned).
 
 ## Rewind
 
@@ -560,7 +609,7 @@ replicas from the snapshot, as for v2 → v3. `--db-cache` stays as it is.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `--db-cache` | | memory of the store: page index, filters, the code index table (`blocks.off` is `mmap`ped), block chunk cache, and its cache of decompressed pages with the rest. As for v3 (8192 on bsc). The memtable and the one being flushed (up to `ARCHIVE_V4_FLUSH_MB` each), the state and code caches and the `mmap`ped `LEAFAGE_BLOCK_INDEX` (in the kernel's reclaimable page cache, plus at most `2^20` recent blocks in RAM) are beside it |
+| `--db-cache` | | memory of the store: page index, filters, of the code table the filter and buckets of `code.map` and the codes not saved in it yet (its entries are `mmap`ped, as `blocks.off` is), block chunk cache, and its cache of decompressed pages with the rest. As for v3 (8192 on bsc). The memtable and the one being flushed (up to `ARCHIVE_V4_FLUSH_MB` each), the state and code caches and the `mmap`ped `LEAFAGE_BLOCK_INDEX` (in the kernel's reclaimable page cache, plus at most `2^20` recent blocks in RAM) are beside it |
 | `ARCHIVE_V4_FLUSH_MB` / `ARCHIVE_V4_FLUSH_BLOCKS` | 512 / 4800 | memtable size and age at which it becomes a segment |
 | `ARCHIVE_V4_TIERS` | 8 | segments of a level merged into one |
 | `ARCHIVE_V4_DELTA_PERCENT` / `ARCHIVE_V4_DELTA_MIN_MB` | 4 / 4096 | delta size, relative to the base and absolute, that starts a base rewrite |

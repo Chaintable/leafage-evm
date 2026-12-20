@@ -18,6 +18,7 @@
 //! node fetches the later ones again.
 
 mod codec;
+mod codemap;
 mod file;
 mod index;
 mod mem;

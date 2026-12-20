@@ -4364,6 +4364,8 @@ impl Drop for Store {
         for t in self.threads.lock().unwrap().drain(..) {
             let _ = t.join();
         }
+        // No flush is left to publish codes: the table's merge ends too.
+        self.inner.codes.close();
         self.inner.save_page_cache_snapshot("shutdown");
     }
 }
