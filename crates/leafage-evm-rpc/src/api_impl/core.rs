@@ -519,7 +519,7 @@ impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
 /// revm and evm2 name the same Ethereum forks.
 ///
 /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
-fn evm2_spec(spec: MainnetSpecId) -> evm2::SpecId {
+pub(super) fn evm2_spec(spec: MainnetSpecId) -> evm2::SpecId {
     use evm2::SpecId as Evm2;
     use MainnetSpecId as Revm;
     match spec {
@@ -691,6 +691,7 @@ pub(crate) mod call_executor_test {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_impl::mainnet::api::MainnetApiImpl;
     use revm::context::TxEnv;
 
     struct DefaultGasFeeHandler;
@@ -829,7 +830,6 @@ mod tests {
 
     #[test]
     fn default_estimation_execution_keeps_mainnet_fee_charging() {
-        use crate::api_impl::mainnet::api::MainnetApiImpl;
         use alloy::primitives::{Address, Bytes, U256};
         use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
 
@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn custom_chains_skip_beneficiary_on_calls_but_commit_on_inspect() {
-        use crate::api_impl::{api_impl::NoneEvmCustomConfig, mainnet::api::MainnetApiImpl, ApiImpl};
+        use crate::api_impl::{api_impl::NoneEvmCustomConfig, ApiImpl};
         use alloy::primitives::{Address, U256};
         use leafage_evm_chains::{
             arc::{ArcChainConfig, ARC_MAINNET_CHAIN_ID},
@@ -924,12 +924,6 @@ mod tests {
         };
         use revm::{database::InMemoryDB, state::AccountInfo};
         use revm_inspectors::tracing::TracingInspectorConfig;
-
-        let mk_api = |chain_id| {
-            let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
-            cfg.chain_id = chain_id;
-            cfg
-        };
 
         let monad = ApiImpl::<(), MonadHardfork, NoneEvmCustomConfig>::new(
             (),
@@ -984,7 +978,7 @@ mod tests {
 
         let arc = ApiImpl::<(), MainnetSpecId, ArcChainConfig>::new(
             (),
-            mk_api(ARC_MAINNET_CHAIN_ID),
+            CfgEnv::new_with_spec(MainnetSpecId::OSAKA).with_chain_id(ARC_MAINNET_CHAIN_ID),
             Some(ArcChainConfig::mainnet()),
             None,
             None,

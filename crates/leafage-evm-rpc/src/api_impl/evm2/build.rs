@@ -1,7 +1,8 @@
-use super::api_impl::{ApiImpl, NoneEvmCustomConfig};
+use super::api_impl::ApiImpl;
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
+use crate::api_impl::mainnet::EthereumSpec;
 use crate::api_impl::tempo::api::TempoEvmCustomConfig;
 use crate::api_impl::token_collector::TokenCollector;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ use tracing::{error, warn};
 pub struct ApiBuilder<DB> {
     db: DB,
     cfg: MultiChainCfgEnv,
+    fixed_mainnet_spec: bool,
     ovm_address: Option<Address>,
     #[cfg(target_os = "linux")]
     interceptor_cfg: Option<InterceptorConfig>,
@@ -51,6 +53,7 @@ where
         Self {
             db,
             cfg,
+            fixed_mainnet_spec: false,
             ovm_address: None,
             #[cfg(target_os = "linux")]
             interceptor_cfg: None,
@@ -71,6 +74,11 @@ where
             state_read_concurrency: 0,
             multicall_parallelism: 0,
         }
+    }
+
+    pub fn with_fixed_mainnet_spec(mut self, fixed: bool) -> Self {
+        self.fixed_mainnet_spec = fixed;
+        self
     }
 
     pub fn with_ovm_address(mut self, ovm_address: Option<Address>) -> Self {
@@ -331,8 +339,15 @@ where
         }
 
         match self.cfg.clone() {
-            MultiChainCfgEnv::Mainnet(env) => {
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+            MultiChainCfgEnv::Mainnet(mut env) => {
+                let forks = EthereumSpec::for_chain(env.chain_id, self.fixed_mainnet_spec);
+                if forks.is_some() {
+                    // Leave these switches to the block's version, not the startup spec.
+                    let flags = evm2::EvmFeatures::EIP2780 | evm2::EvmFeatures::EIP8037;
+                    env.enabled_features.remove(flags);
+                    env.disabled_features.remove(flags);
+                }
+                run_chain_setup!(env, forks)
             }
             MultiChainCfgEnv::Tempo(env) => {
                 // Tempo: set virtual balance placeholder (no native token).
@@ -494,6 +509,7 @@ mod tests {
         };
         info.inner.header.hash = hash;
         info.inner.header.inner.number = number;
+        info.inner.header.inner.timestamp = alloy_hardforks::mainnet::MAINNET_OSAKA_TIMESTAMP;
         info.inner.header.inner.parent_hash = parent_hash;
         info.inner.header.inner.gas_limit = 30_000_000;
         info.inner.header.inner.excess_blob_gas = Some(0);
@@ -1050,6 +1066,19 @@ mod tests {
         ];
         for (method, params) in requests {
             pair.expect_ok(method, params).await;
+        }
+        // Cross the fork on the same state: self-transfer, new account and large code deposit.
+        let amsterdam = leafage_evm_types::BlockOverrides {
+            time: Some(crate::api_impl::mainnet::MAINNET_AMSTERDAM_TIMESTAMP + 1),
+            ..Default::default()
+        };
+        for tx in [
+            with(&transfer, &json!({"to": ALICE})),
+            transfer.clone(),
+            json!({"from": ALICE, "data": "0x612af85ff3"}),
+        ] {
+            pair.expect_ok("estimateGas", rpc_params![tx, Value::Null, &amsterdam])
+                .await;
         }
         // Batches with a reverting item: each item's code, the others succeeding.
         let mixed = [

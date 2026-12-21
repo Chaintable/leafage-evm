@@ -7,7 +7,6 @@
 use alloy::primitives::keccak256;
 use alloy::rpc::types::state::{AccountOverride, StateOverride};
 use alloy::rpc::types::{TransactionInput, TransactionRequest};
-use alloy_hardforks::ethereum::sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP;
 use jsonrpsee::http_client::HttpClientBuilder;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
@@ -100,8 +99,9 @@ async fn rpc_smoke_over_layered_state() {
         Arc::new(StateTree::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, true)).unwrap());
     tree.update_block(block_info(1, h(0xbb), h(0xaa)), BlockStorageDiff::default())
         .unwrap();
+    const AMSTERDAM: u64 = 1_800_974_423;
     let mut head = block_info(2, h(0xcc), h(0xbb));
-    head.inner.header.inner.timestamp = SEPOLIA_AMSTERDAM_TIMESTAMP - 1;
+    head.inner.header.inner.timestamp = AMSTERDAM - 1;
     tree.update_block(head, BlockStorageDiff::default())
         .unwrap();
 
@@ -110,7 +110,7 @@ async fn rpc_smoke_over_layered_state() {
     cfg.disable_eip3607 = true;
     cfg.disable_block_gas_limit = true;
     cfg.disable_base_fee = true;
-    cfg.chain_id = 11_155_111;
+    cfg.chain_id = 1;
     cfg.tx_gas_limit_cap = Some(100_000_000);
 
     let addr = "127.0.0.1:18549";
@@ -136,7 +136,7 @@ async fn rpc_smoke_over_layered_state() {
 
     assert_eq!(
         EthApiClient::chain_id(&client).await.unwrap(),
-        U256::from(11_155_111u64)
+        U256::from(1u64)
     );
 
     let latest = DebankApiClient::get_latest_block(&client).await.unwrap();
@@ -207,7 +207,7 @@ async fn rpc_smoke_over_layered_state() {
 
     // Reuse the same post-state across the fork. Only the first transfer creates Bob.
     let amsterdam = Some(leafage_evm_types::BlockOverrides {
-        time: Some(SEPOLIA_AMSTERDAM_TIMESTAMP),
+        time: Some(AMSTERDAM),
         ..Default::default()
     });
     let estimate = |tx| DebankApiClient::estimate_gas(&client, tx, None, amsterdam.clone());
@@ -633,6 +633,7 @@ async fn proxy_and_erc20_mapping_prefetch_matches_scalar_eth_call_over_archive_v
 
     let addr = "127.0.0.1:18559";
     let handle = ApiBuilder::new(tree, MultiChainCfgEnv::Mainnet(cfg))
+        .with_fixed_mainnet_spec(true)
         .build_and_run(
             addr,
             100,

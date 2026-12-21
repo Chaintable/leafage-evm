@@ -58,8 +58,6 @@ fn buffered_gas_estimate(estimate: u64, buffer: u64, cap: u64) -> u64 {
         .max(estimate)
 }
 
-pub const MIN_TRANSACTION_GAS: u64 = 21_000u64;
-
 pub const CALL_STIPEND_GAS: u64 = 2_300;
 
 pub const ESTIMATE_GAS_ERROR_RATIO: f64 = 0.015;
@@ -1419,31 +1417,31 @@ where
             .inner
             .create_txn_env(&block, request.clone(), &mut evm)?;
         tx.inner_mut().set_gas_estimation();
-        // Skip no_code_callee early return for Tempo — TIP-1000 nonce==0 surcharge
-        // adds 250k gas that this optimization doesn't account for. The early return
-        // would incorrectly return MIN_TRANSACTION_GAS (21000) when the actual
-        // required gas is 271000+.
+        // Tempo's nonce surcharge needs the full estimate. Probe the plain
+        // transfer cost and let the EVM account for any extra state gas.
         if self.inner.virtual_balance().is_none() && tx.input().is_empty() {
             if let TxKind::Call(to) = tx.kind() {
-                if let Ok(account) = evm.read_account_info(&to) {
-                    let no_code_callee = account
-                        .map(|account| {
-                            account.code_hash == KECCAK256_EMPTY || account.code_hash.is_zero()
-                        })
-                        .unwrap_or(true);
-                    if no_code_callee {
-                        let mut tx = tx.clone();
-                        tx.inner_mut().set_gas_limit(MIN_TRANSACTION_GAS);
-                        if let Ok(exec_res) =
-                            self.inner.transact_for_estimation(&mut evm, tx.clone())
-                        {
-                            if exec_res.is_success() {
-                                let l1_overhead =
-                                    self.inner.estimate_l1_overhead(&block, tx, &mut evm);
-                                return Ok(U256::from(
-                                    MIN_TRANSACTION_GAS.saturating_add(l1_overhead),
-                                ));
-                            }
+                let no_code = evm.read_account_info(&to).is_ok_and(|account| {
+                    account.is_none_or(|a| a.code_hash == KECCAK256_EMPTY || a.code_hash.is_zero())
+                });
+                if no_code {
+                    let (base, _) = evm2::ethereum::intrinsic_and_floor_gas(
+                        evm.version(),
+                        tx.signer(),
+                        tx.kind(),
+                        tx.input(),
+                        0,
+                        0,
+                        tx.value(),
+                    );
+                    let mut probe = tx.clone();
+                    probe.inner_mut().set_gas_limit(base.min(max_gas_limit));
+                    if let Ok(res) = self.inner.transact_for_estimation(&mut evm, probe.clone()) {
+                        if res.is_success() {
+                            let used = res.tx_gas_used();
+                            probe.inner_mut().set_gas_limit(used);
+                            let overhead = self.inner.estimate_l1_overhead(&block, probe, &mut evm);
+                            return Ok(U256::from(used.saturating_add(overhead)));
                         }
                     }
                 }

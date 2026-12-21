@@ -1,9 +1,10 @@
-use crate::api_impl::evm2::api_impl::{ApiImpl, NoneEvmCustomConfig};
+use crate::api_impl::core::evm2_spec;
+use crate::api_impl::evm2::api_impl::ApiImpl;
 use crate::api_impl::evm2::core::{
-    ApiCore, CallExecutor, ChainCfg, Evm, EvmExecutor, GasFeeHandler, Spec, ToJsonRpcError, Tx,
-    TxSetter,
+    ApiCore, CallExecutor, Evm, EvmExecutor, GasFeeHandler, Spec, ToJsonRpcError, Tx, TxSetter,
 };
 use crate::api_impl::evm2::mainnet::evm::create_mainnet_txn_env;
+use crate::api_impl::mainnet::EthereumSpec;
 use crate::error::rpc_error_with_code;
 use alloy::consensus::transaction::Recovered;
 use alloy::consensus::{BlockHeader, Transaction as _};
@@ -14,23 +15,22 @@ use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
 use evm2::evm::{DynDatabase, SystemTx};
 use evm2::precompile::PrecompileProvider;
 use evm2::registry::{HandlerError, HandlerResult, TxRegistry};
-use evm2::{BaseEvmTypes, EvmTypes, Precompiles, SpecId, TxResult, Version};
+use evm2::{BaseEvmTypes, EvmFeatures, EvmTypes, Precompiles, SpecId, TxResult, Version};
 use evm2_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, H256};
 use std::convert::Infallible;
 
-type MainnetApiImpl<DB> = ApiImpl<DB, SpecId, NoneEvmCustomConfig>;
+type MainnetApiImpl<DB> = ApiImpl<DB, SpecId, EthereumSpec>;
 
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
 ///
 /// Shared with the HyperEVM executor, whose execution rules match mainnet's.
 pub(crate) fn apply_blockhashes_contract_call<T: EvmTypes>(
-    cfg: &ChainCfg<SpecId>,
     parent_block_hash: H256,
     evm: &mut evm2::Evm<'_, T>,
 ) -> RpcResult<()> {
-    if !cfg.spec.enables(SpecId::PRAGUE) {
+    if !evm.config_spec_id().into().enables(SpecId::PRAGUE) {
         return Ok(());
     }
 
@@ -58,7 +58,11 @@ pub(crate) fn apply_blockhashes_contract_call<T: EvmTypes>(
     Ok(())
 }
 
-impl<DB> GasFeeHandler for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
+impl<DB: Sync + Send + 'static> GasFeeHandler for MainnetApiImpl<DB> {
+    fn consensus_tx_gas_limit_cap(&self, spec: SpecId, _block_env: &BlockEnvExt) -> u64 {
+        Version::base(spec).tx_gas_caps().0
+    }
+}
 
 impl<DB> EvmExecutor for MainnetApiImpl<DB>
 where
@@ -67,14 +71,18 @@ where
     type Types = BaseEvmTypes;
     type TransactionError = Infallible;
 
-    fn evm_config(&self, _block_env: &BlockEnvExt) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
+    fn evm_config(&self, block: &BlockEnvExt) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
         let cfg = &self.evm_cfg.cfg;
-        let mut version = Version::new(cfg.spec);
+        let spec = self.evm_cfg.custom_cfg.as_ref().map_or(cfg.spec, |forks| {
+            evm2_spec(forks.spec_at(block.timestamp, block.number))
+        });
+        let mut version = Version::new(spec);
         cfg.apply(&mut version);
-        (
-            cfg.spec,
-            ExecutionConfig::for_spec_and_version(cfg.spec, version),
-        )
+        if version.feature(EvmFeatures::EIP8037) {
+            // The RPC cap limits total gas. Keep the fork's execution budget.
+            version.tx_gas_limit_cap = Version::base(spec).tx_gas_limit_cap;
+        }
+        (spec, ExecutionConfig::for_spec_and_version(spec, version))
     }
 
     fn tx_registry(&self, spec: Spec<Self>) -> TxRegistry<Self::Types, TxResult<Self::Types>> {
@@ -91,7 +99,13 @@ where
         request: CallRequest,
         evm: &mut Evm<Self>,
     ) -> RpcResult<Recovered<Tx<Self>>> {
-        create_mainnet_txn_env(&self.evm_cfg.cfg, request, evm, self.evm_cfg.cfg.chain_id)
+        let cfg = &self.evm_cfg.cfg;
+        let mut tx = create_mainnet_txn_env(cfg, request, evm, cfg.chain_id)?;
+        if evm.version().feature(EvmFeatures::EIP8037) {
+            let limit = tx.gas_limit().min(evm.version().tx_total_gas_cap);
+            tx.inner_mut().set_gas_limit(limit);
+        }
+        Ok(tx)
     }
 
     fn transact(
@@ -136,7 +150,7 @@ where
         header: impl BlockHeader,
         evm: &mut Evm<Self>,
     ) -> RpcResult<()> {
-        apply_blockhashes_contract_call(&self.evm_cfg.cfg, header.parent_hash(), evm)
+        apply_blockhashes_contract_call(header.parent_hash(), evm)
     }
 
     fn inspect_tx_commit<R, F>(
@@ -181,15 +195,14 @@ impl<DB> ApiCore for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_impl::evm2::core::call_executor_test::assert_matches_transact;
+    use crate::api_impl::evm2::core::{call_executor_test::assert_matches_transact, ChainCfg};
     use alloy::primitives::{Address, U256};
-    use evm2::EvmFeatures;
 
     /// A multicall's calls run on one EVM give the same results as a fresh
     /// EVM per call.
     #[test]
     fn call_executor_matches_per_call_transact() {
-        let api = ApiImpl::<(), SpecId, NoneEvmCustomConfig>::new(
+        let api = MainnetApiImpl::new(
             (),
             ChainCfg {
                 spec: SpecId::OSAKA,

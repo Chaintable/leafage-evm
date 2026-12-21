@@ -1,4 +1,4 @@
-use super::APERTUM_CHAIN_ID;
+use super::{EthereumSpec, APERTUM_CHAIN_ID};
 use crate::api_impl::core::{
     ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, GetHaltReason, GetTransactionError,
     ToJsonRpcError, TxSetter,
@@ -9,7 +9,6 @@ use crate::error::rpc_error_with_code;
 use alloy::consensus::BlockHeader;
 use alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS;
 use alloy::primitives::U256;
-use alloy_hardforks::EthereumChainHardforks;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, MainnetSpecId, H256};
 use revm::context::result::{EVMError, HaltReason, InvalidTransaction};
@@ -22,7 +21,7 @@ use revm::{DatabaseCommit, DatabaseRef};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
-pub(crate) type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, EthereumChainHardforks>;
+pub(crate) type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, EthereumSpec>;
 
 // EIP-8037 caps total gas separately from the EIP-7825 execution budget.
 const TX_MAX_TOTAL_GAS_LIMIT: u64 = u32::MAX as u64;
@@ -33,14 +32,10 @@ const APERTUM_CANCUN_TIMESTAMP: u64 = 1_734_368_400;
 pub(super) fn cfg_for_block(
     cfg: &CfgEnv<MainnetSpecId>,
     block_env: &BlockEnv,
-    forks: Option<&EthereumChainHardforks>,
+    forks: Option<&EthereumSpec>,
 ) -> CfgEnv<MainnetSpecId> {
     let spec = if let Some(forks) = forks {
-        alloy_evm::spec_by_timestamp_and_block_number(
-            forks,
-            block_env.timestamp.saturating_to(),
-            block_env.number.saturating_to(),
-        )
+        forks.spec_at(block_env.timestamp, block_env.number)
     } else if cfg.chain_id != APERTUM_CHAIN_ID {
         return cfg.clone();
     } else if block_env.timestamp >= U256::from(APERTUM_CANCUN_TIMESTAMP) {
@@ -368,7 +363,7 @@ impl<DB> ApiCore for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
 
 #[cfg(test)]
 impl MainnetApiImpl<()> {
-    pub(crate) fn for_test(spec: SpecId, forks: Option<EthereumChainHardforks>) -> Self {
+    pub(crate) fn for_test(spec: SpecId, forks: Option<EthereumSpec>) -> Self {
         Self::new(
             (),
             CfgEnv::new_with_spec(spec),
@@ -396,8 +391,7 @@ mod tests {
     fn mainnet_follows_height_and_time_unless_pinned() {
         use alloy_hardforks::ethereum::mainnet::{MAINNET_LONDON_BLOCK, MAINNET_OSAKA_TIMESTAMP};
 
-        let scheduled =
-            MainnetApiImpl::for_test(SpecId::AMSTERDAM, Some(EthereumChainHardforks::mainnet()));
+        let scheduled = MainnetApiImpl::for_test(SpecId::AMSTERDAM, Some(EthereumSpec::mainnet()));
         let mut block = BlockEnv {
             number: U256::from(MAINNET_LONDON_BLOCK - 1),
             timestamp: U256::ZERO,
@@ -414,6 +408,10 @@ mod tests {
         assert_eq!(scheduled.block_cfg(&block).spec, SpecId::OSAKA);
         let pinned = MainnetApiImpl::for_test(SpecId::AMSTERDAM, None);
         assert_eq!(pinned.block_cfg(&block).spec, SpecId::AMSTERDAM);
+        block.timestamp = U256::from(alloy_hardforks::sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP);
+        let sepolia = MainnetApiImpl::for_test(SpecId::OSAKA, Some(EthereumSpec::sepolia()));
+        assert_eq!(sepolia.block_cfg(&block).spec, SpecId::AMSTERDAM);
+        assert_eq!(scheduled.block_cfg(&block).spec, SpecId::OSAKA);
     }
 
     /// A multicall's calls run on one EVM give the same results as a fresh

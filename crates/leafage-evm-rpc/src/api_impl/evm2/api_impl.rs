@@ -180,10 +180,6 @@ pub(crate) fn invalid_transaction_error(err: &HandlerError) -> jsonrpsee::types:
     }
 }
 
-/// NoneEvmCustomConfig represents an EVM configuration without any additional customization.
-#[derive(Debug, Clone)]
-pub struct NoneEvmCustomConfig;
-
 #[cfg(test)]
 mod tests {
     use super::rpc_error;
