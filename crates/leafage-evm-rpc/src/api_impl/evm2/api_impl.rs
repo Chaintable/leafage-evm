@@ -1,7 +1,7 @@
 use crate::api_impl::evm2::core::{
     is_invalid_transaction, ApiBase, ChainCfg, EvmCfg, ToJsonRpcError,
 };
-use crate::api_impl::token_collector::TokenCollector;
+use crate::api_impl::hotspot_collector::HotspotCollector;
 use crate::error::rpc_error_with_code;
 use alloy::primitives::keccak256;
 use evm2::registry::HandlerError;
@@ -19,7 +19,7 @@ pub struct ApiImpl<DB, SpecId, CustomCfg> {
     pub upstream_client: Option<HttpClient>,
     pub forward_simulate: bool,
     pub forward_estimategas: bool,
-    pub token_collector: Option<TokenCollector>,
+    pub hotspot_collector: Option<HotspotCollector>,
 }
 
 impl<DB, SpecId, CustomCfg> ApiImpl<DB, SpecId, CustomCfg> {
@@ -34,7 +34,7 @@ impl<DB, SpecId, CustomCfg> ApiImpl<DB, SpecId, CustomCfg> {
         normalize_state_key: bool,
         version: String,
         estimate_gas_buffer: u64,
-        token_collector: Option<TokenCollector>,
+        hotspot_collector: Option<HotspotCollector>,
         exec_limiter: Option<std::sync::Arc<tokio::sync::Semaphore>>,
         state_read_limiter: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     ) -> Self {
@@ -59,7 +59,7 @@ impl<DB, SpecId, CustomCfg> ApiImpl<DB, SpecId, CustomCfg> {
             upstream_client: None,
             forward_simulate: false,
             forward_estimategas: false,
-            token_collector,
+            hotspot_collector,
         }
     }
 }
@@ -106,8 +106,8 @@ where
         self.forward_estimategas
     }
 
-    fn token_collector(&self) -> Option<&TokenCollector> {
-        self.token_collector.as_ref()
+    fn hotspot_collector(&self) -> Option<&HotspotCollector> {
+        self.hotspot_collector.as_ref()
     }
 }
 

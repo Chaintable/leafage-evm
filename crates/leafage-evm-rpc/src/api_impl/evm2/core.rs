@@ -1,4 +1,4 @@
-use crate::api_impl::token_collector::TokenCollector;
+use crate::api_impl::hotspot_collector::HotspotCollector;
 use alloy::consensus::transaction::Recovered;
 use alloy::consensus::BlockHeader;
 use alloy::eips::eip2718::Typed2718;
@@ -157,7 +157,7 @@ pub(crate) trait ApiBase: Sync + Send + 'static {
 
     fn forward_estimategas(&self) -> bool;
 
-    fn token_collector(&self) -> Option<&TokenCollector>;
+    fn hotspot_collector(&self) -> Option<&HotspotCollector>;
 }
 
 pub(crate) trait GasFeeHandler: EvmExecutor {

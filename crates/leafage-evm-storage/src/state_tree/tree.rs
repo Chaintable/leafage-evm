@@ -6,7 +6,8 @@ use crate::interface::{
 use crate::metrics::BLOCK_METRICS;
 use crate::state_tree::error::Error;
 use crate::state_tree::layer::{
-    CacheDiskLayer, DiffLayer, EmptyLayerView, FlattenedLayerView, HybridStateDB, LinkedDiffLayer,
+    CacheDiskLayer, CommitDiffObserver, DiffLayer, EmptyLayerView, FlattenedLayerView,
+    HybridStateDB, LinkedDiffLayer,
 };
 use arc_swap::ArcSwap;
 use leafage_evm_types::{BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, H256};
@@ -104,6 +105,58 @@ pub struct StateTree<DB, T: StateTypes = RevmState> {
 impl<DB, T: StateTypes> StateTree<DB, T> {
     pub fn get_config(&self) -> StateTreeConfig {
         self.config.clone()
+    }
+
+    /// Install a non-blocking observer notified whenever a canonical diff layer
+    /// is committed to the underlying disk database.
+    pub fn set_commit_observer(&self, observer: CommitDiffObserver) {
+        if let Some(cache) = self.cache_layer.cache_layer() {
+            cache.set_commit_observer(observer);
+        }
+    }
+
+    /// Detach any commit observer so shutdown and drop release captured handles.
+    pub fn clear_commit_observer(&self) {
+        if let Some(cache) = self.cache_layer.cache_layer() {
+            cache.clear_commit_observer();
+        }
+    }
+}
+
+impl<DB, T: StateTypes> Drop for StateTree<DB, T> {
+    fn drop(&mut self) {
+        self.clear_commit_observer();
+    }
+}
+
+impl<DB, T: StateTypes> StateTree<DB, T> {
+
+    /// Return up to `limit` newest uncommitted canonical `(block_number, diff)`
+    /// pairs from the current head view, skipping empty bootstrap placeholders.
+    pub fn recent_canonical_diffs(&self, limit: usize) -> Vec<(u64, Arc<BlockStorageDiff>)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let latest = self.index.load_full().latest.clone();
+        let mut out = Vec::new();
+        for layer in latest.layers() {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(diff_layer) = layer.diff_layer() else {
+                continue;
+            };
+            let diff = &diff_layer.block_diff;
+            if diff.new_accounts.is_empty()
+                && diff.storage_diffs.is_empty()
+                && diff.new_codes.is_empty()
+                && diff.deleted_accounts.is_empty()
+            {
+                continue;
+            }
+            out.push((diff_layer.block_info.header.number, diff.clone()));
+        }
+        out
     }
 }
 
@@ -1148,6 +1201,62 @@ mod tests {
         assert_eq!(slot_at_number(&tree, 2, addr, slot), U256::from(2));
         assert_eq!(slot_at_number(&tree, 3, addr, slot), U256::from(3));
         assert_eq!(slot_at_number(&tree, 4, addr, slot), U256::from(4));
+
+        drop(tree);
+        let _ = std::fs::remove_dir_all(&db_path);
+    }
+
+    #[test]
+    fn commit_observer_and_recent_canonical_diffs_track_only_canonical_blocks() {
+        let (tree, db_path) = open_test_tree::<RevmState>("commit-observer-tail", 2);
+        let committed: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let committed = committed.clone();
+            tree.set_commit_observer(Arc::new(move |block_num, _diff| {
+                committed.lock().unwrap().push(block_num);
+            }));
+        }
+
+        // Initial bootstrap diff layer is empty, so recent_canonical_diffs returns empty.
+        assert!(tree.recent_canonical_diffs(8).is_empty());
+
+        let (addr, slot) = (hash(0x51), hash(0x61));
+        // Push canonical blocks 1 and 2 (depth_limit = 2 -> nothing committed yet).
+        tree.update_block(
+            block_info(1, hash(0xa1), hash(0xa0)),
+            single_slot_diff(addr, slot, 11),
+        )
+        .unwrap();
+        tree.update_block(
+            block_info(2, hash(0xa2), hash(0xa1)),
+            single_slot_diff(addr, slot, 22),
+        )
+        .unwrap();
+        assert!(committed.lock().unwrap().is_empty());
+
+        // Side-branch reorg block at height 2 (not published as latest if lower, or fork at 1):
+        tree.update_block(
+            block_info(1, hash(0xb1), hash(0xa0)),
+            single_slot_diff(addr, slot, 99),
+        )
+        .unwrap();
+        let tail = tree.recent_canonical_diffs(8);
+        let tail_nums: Vec<u64> = tail.iter().map(|(n, _)| *n).collect();
+        assert_eq!(tail_nums, vec![2, 1]);
+
+        // Advancing to height 3 pushes canonical block 1 into CacheDiskLayer::commit.
+        tree.update_block(
+            block_info(3, hash(0xa3), hash(0xa2)),
+            single_slot_diff(addr, slot, 33),
+        )
+        .unwrap();
+        assert_eq!(*committed.lock().unwrap(), vec![1]);
+        let tail_after: Vec<u64> = tree
+            .recent_canonical_diffs(8)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(tail_after, vec![3, 2]);
 
         drop(tree);
         let _ = std::fs::remove_dir_all(&db_path);

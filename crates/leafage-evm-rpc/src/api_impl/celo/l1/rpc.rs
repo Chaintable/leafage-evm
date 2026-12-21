@@ -107,14 +107,8 @@ where
         let api = self.0.clone();
         let limiter = api.inner.evm_cfg.exec_limiter.clone();
         utils::spawn_blocking_limited_with_cancel(limiter, move |_| {
-            if let Some(collector) = api.inner.token_collector() {
-                let to = request.to.and_then(|kind| kind.to().copied());
-                let data = request
-                    .input
-                    .input()
-                    .map(|data| data.as_ref())
-                    .unwrap_or(&[]);
-                collector.maybe_collect_call(to, data);
+            if let Some(collector) = api.inner.hotspot_collector() {
+                collector.maybe_collect_call(request.to.and_then(|kind| kind.to().copied()));
             }
             let state = api.resolve_state(block_id)?;
             let block = state

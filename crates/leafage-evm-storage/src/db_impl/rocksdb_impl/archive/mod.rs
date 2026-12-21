@@ -1961,6 +1961,35 @@ impl DataBaseRef {
         }
     }
 
+    /// Persist advisory runtime caches with an explicit reason (`"warmup"`,
+    /// `"shutdown"`, etc.).
+    pub fn save_page_cache_snapshot(&self, reason: &str) {
+        if let Some(v4) = &self.v4 {
+            v4.save_page_cache_snapshot_with_reason(reason);
+        }
+    }
+
+    /// Report from the startup schema v4 `LEAFAGE_V4_HOT_PAGES` warmup pass,
+    /// or `None` when not running on a schema v4 archive.
+    pub fn page_cache_restore_report(&self) -> Option<v4::PageCacheRestoreReport> {
+        self.v4.as_ref().map(|v4| v4.page_cache_restore_report())
+    }
+
+    /// Bounded sequential scan of recent schema v4 delta segments on local
+    /// disk for Day-1 cold-start hot-key discovery.
+    pub fn scan_recent_hot_keys(
+        &self,
+        max_blocks: u64,
+        max_io_bytes: u64,
+        max_accounts: usize,
+        max_slots: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<v4::RecentHotKeys> {
+        self.v4.as_ref().map(|v4| {
+            v4.scan_recent_hot_keys(max_blocks, max_io_bytes, max_accounts, max_slots, cancel)
+        })
+    }
+
     /// Whether account and storage versions can be bulk-loaded as SST files
     /// ([`Self::write_account_sst`]): only schemas v1 and v2. The others
     /// take them through write batches committed in block order.
