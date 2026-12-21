@@ -1,18 +1,19 @@
-use crate::interface::{BlockContext, EvmStorageWrite, StateDB};
+use crate::interface::{BlockContext, Evm2State, EvmStorageWrite, RevmState, StateDB, StateTypes};
 use crate::state_tree::error::Error;
-use leafage_evm_types::{AccountInfo, BlockInfo, BlockStorageDiff, Bytecode, H256, U256};
+use leafage_evm_types::{BlockInfo, BlockStorageDiff, Bytes, H256, U256};
 use quick_cache::sync::{Cache, DefaultLifecycle, EntryAction, EntryResult};
 use quick_cache::UnitWeighter;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 use tracing::info;
 
 /// Keys are already uniformly distributed (keccak-derived), and these
 /// maps sit on the per-read hot path — use ahash instead of SipHash.
 type FastMap<K, V> = HashMap<K, V, ahash::RandomState>;
+type FastSet<K> = HashSet<K, ahash::RandomState>;
 type FastCache<K, V> = Cache<K, V, UnitWeighter, ahash::RandomState, DefaultLifecycle<K, V>>;
 
 fn new_fast_cache<K: Eq + Hash, V: Clone>(capacity: u64) -> FastCache<K, V> {
@@ -55,13 +56,13 @@ fn refill<K: Eq + Hash + Clone, V: Clone>(
 /// 1. bottom [`CacheDiskLayer`] (when init).
 /// 2. top [`DiffLayer`] -> (top-1) [`DiffLayer`] -> ... -> bottom [`CacheDiskLayer`].
 #[derive(Debug)]
-pub enum LinkedDiffLayer {
-    CacheDiskLayer(CacheDiskLayer),
-    DiffLayer(DiffLayer),
+pub enum LinkedDiffLayer<T: StateTypes = RevmState> {
+    CacheDiskLayer(CacheDiskLayer<T>),
+    DiffLayer(DiffLayer<T>),
     Empty,
 }
 
-impl LinkedDiffLayer {
+impl<T: StateTypes> LinkedDiffLayer<T> {
     /// commit the diff layer to the db and return the bottom block number.
     pub fn cap_diff_to_db<DB, E>(
         self: Arc<Self>,
@@ -108,7 +109,7 @@ impl LinkedDiffLayer {
     }
 }
 
-impl LinkedDiffLayer {
+impl<T: StateTypes> LinkedDiffLayer<T> {
     #[inline]
     pub fn is_diff_layer(&self) -> bool {
         match self {
@@ -126,7 +127,7 @@ impl LinkedDiffLayer {
     }
 
     #[inline]
-    pub fn diff_layer(&self) -> Option<&DiffLayer> {
+    pub fn diff_layer(&self) -> Option<&DiffLayer<T>> {
         match self {
             LinkedDiffLayer::DiffLayer(diff) => Some(diff),
             _ => None,
@@ -134,7 +135,7 @@ impl LinkedDiffLayer {
     }
 
     #[inline]
-    pub fn unwrap_diff_layer(&self) -> &DiffLayer {
+    pub fn unwrap_diff_layer(&self) -> &DiffLayer<T> {
         match self {
             LinkedDiffLayer::DiffLayer(diff) => diff,
             _ => panic!("unwrap_diff_layer"),
@@ -142,7 +143,7 @@ impl LinkedDiffLayer {
     }
 
     #[inline]
-    pub fn cache_layer(&self) -> Option<&CacheDiskLayer> {
+    pub fn cache_layer(&self) -> Option<&CacheDiskLayer<T>> {
         match self {
             LinkedDiffLayer::CacheDiskLayer(cache) => Some(cache),
             _ => None,
@@ -150,7 +151,7 @@ impl LinkedDiffLayer {
     }
 
     #[inline]
-    pub fn unwrap_cache_layer(&self) -> &CacheDiskLayer {
+    pub fn unwrap_cache_layer(&self) -> &CacheDiskLayer<T> {
         match self {
             LinkedDiffLayer::CacheDiskLayer(cache) => cache,
             _ => panic!("unwrap_cache_layer"),
@@ -166,50 +167,68 @@ impl LinkedDiffLayer {
 /// [`refill`], so the "only overwrite if new tag is strictly higher" rule
 /// holds atomically — no TOCTOU window between the tag check and the write.
 #[derive(Debug)]
-pub struct CacheDiskLayer {
-    accounts: FastCache<H256, (u64, Option<AccountInfo>)>,
+pub struct CacheDiskLayer<T: StateTypes = RevmState> {
+    accounts: FastCache<H256, (u64, Option<T::Account>)>,
     storages: FastCache<(H256, H256), (u64, U256)>,
-    contracts: FastCache<H256, (u64, Bytecode)>,
     block_hashes: FastCache<u64, (u64, H256)>,
-    old_diff_layer: Mutex<Option<Arc<LinkedDiffLayer>>>,
+    /// Highest committed block at which an account was deleted. Guarded by
+    /// `has_deleted_accounts` so the common path (no deletions since startup)
+    /// takes no lock on storage cache hits.
+    deleted_accounts: RwLock<FastMap<H256, u64>>,
+    has_deleted_accounts: AtomicBool,
+    old_diff_layer: Mutex<Option<Arc<LinkedDiffLayer<T>>>>,
     /// Latest committed block height. Published after write-through so
     /// handles snapshotting it find the diff's keys already tagged.
     committed_height: AtomicU64,
-    /// When false the caches are never read or written. Backends
-    /// with per-handle snapshot isolation (MDBX) set this to skip the
-    /// shared cache entirely.
+    /// When false the caches are never read or written and every read
+    /// goes to the disk DB.
     enabled: bool,
 }
 
-impl CacheDiskLayer {
+impl<T: StateTypes> CacheDiskLayer<T> {
     pub fn new(
         accounts_cache_size: usize,
         storage_cache_size: usize,
-        contract_cache_size: usize,
+        _contract_cache_size: usize,
         initial_committed_height: u64,
         enabled: bool,
     ) -> Self {
+        // Analyzed contract bytecode is content-addressed by keccak256 and
+        // immutable across blocks, so it is cached once in the process-wide
+        // byte-weighted `ANALYZED_CODE_CACHE` rather than duplicated here.
         // When disabled, build with capacity 0; the caches are never
         // consulted but the fields still need valid values.
-        let (a, s, c, b) = if enabled {
-            (
-                accounts_cache_size as u64,
-                storage_cache_size as u64,
-                contract_cache_size as u64,
-                1_000,
-            )
+        let (a, s, b) = if enabled {
+            (accounts_cache_size as u64, storage_cache_size as u64, 1_000)
         } else {
-            (0, 0, 0, 0)
+            (0, 0, 0)
         };
         Self {
             accounts: new_fast_cache(a),
             storages: new_fast_cache(s),
-            contracts: new_fast_cache(c),
             block_hashes: new_fast_cache(b),
+            deleted_accounts: RwLock::new(FastMap::default()),
+            has_deleted_accounts: AtomicBool::new(false),
             old_diff_layer: Mutex::new(None),
             committed_height: AtomicU64::new(initial_committed_height),
             enabled,
         }
+    }
+
+    #[inline]
+    fn get_storage(&self, key: &(H256, H256)) -> Option<U256> {
+        let (tag, value) = self.storages.get(key)?;
+        if self.has_deleted_accounts.load(Ordering::Acquire)
+            && self
+                .deleted_accounts
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&key.0)
+                .is_some_and(|&del_block| tag < del_block)
+        {
+            return None;
+        }
+        Some(value)
     }
 
     /// Refill tag for handles built on top of this layer. `None` when
@@ -224,28 +243,27 @@ impl CacheDiskLayer {
     }
 
     #[inline]
-    fn old_diff_layer_lock(&self) -> MutexGuard<'_, Option<Arc<LinkedDiffLayer>>> {
+    fn old_diff_layer_lock(&self) -> MutexGuard<'_, Option<Arc<LinkedDiffLayer<T>>>> {
         self.old_diff_layer
             .lock()
             .unwrap_or_else(|err| err.into_inner())
     }
 
     #[inline]
-    pub(crate) fn last_committed_diff_layer(&self) -> Option<Arc<LinkedDiffLayer>> {
+    pub(crate) fn last_committed_diff_layer(&self) -> Option<Arc<LinkedDiffLayer<T>>> {
         self.old_diff_layer_lock().clone()
     }
 
-    pub fn commit<DB, E>(&self, diff_layer: Arc<LinkedDiffLayer>, db: &DB) -> Result<(), E>
+    pub fn commit<DB, E>(&self, diff_layer: Arc<LinkedDiffLayer<T>>, db: &DB) -> Result<(), E>
     where
         DB: EvmStorageWrite<Error = E> + BlockContext<Error = E>,
     {
         let diff = diff_layer.unwrap_diff_layer();
         let block_num = diff.block_info.header.number;
-        let (block_info, block_diff) = diff.storage_diff();
         info!(target: "storage",
             "commit diff layer to db, block number: {}, block hash: {}, account cache size: {}, storage cache size: {}, contract cache size: {}",
-            block_info.header.number, block_info.header.hash,
-            self.accounts.len(), self.storages.len(), self.contracts.len()
+            diff.block_info.header.number, diff.block_info.header.hash,
+            self.accounts.len(), self.storages.len(), T::code_cache_len()
         );
 
         let old_head = self.old_diff_layer_lock().clone();
@@ -263,8 +281,12 @@ impl CacheDiskLayer {
         }
 
         // DB write is expected atomic; on Err nothing below runs.
-        db.update_block(block_info, block_diff)?;
+        db.update_block_arc(diff.block_info.as_ref().clone(), diff.block_diff.clone())?;
         *self.old_diff_layer_lock() = Some(diff_layer.clone());
+
+        for (key, value) in diff.contracts.iter() {
+            T::cache_code(*key, value.clone());
+        }
 
         if self.enabled {
             // Unconditional write-through. Safe because (a) commits are
@@ -272,14 +294,21 @@ impl CacheDiskLayer {
             // (b) any existing tag at this point is < block_num (refills
             // tag with committed_height which has not yet advanced to
             // block_num) — so a CAS would always pass.
+            if !diff.deleted_accounts.is_empty() {
+                let mut deleted = self
+                    .deleted_accounts
+                    .write()
+                    .unwrap_or_else(|err| err.into_inner());
+                for &addr in diff.deleted_accounts.iter() {
+                    deleted.insert(addr, block_num);
+                }
+                self.has_deleted_accounts.store(true, Ordering::Release);
+            }
             for (key, value) in diff.accounts.iter() {
                 self.accounts.insert(*key, (block_num, value.clone()));
             }
             for (key, value) in diff.storage.iter() {
                 self.storages.insert(*key, (block_num, *value));
-            }
-            for (key, value) in diff.contracts.iter() {
-                self.contracts.insert(*key, (block_num, value.clone()));
             }
             self.block_hashes
                 .insert(block_num, (block_num, diff.block_info.header.hash));
@@ -293,47 +322,222 @@ impl CacheDiskLayer {
     }
 }
 
+/// Immutable merged overlay over a contiguous run of 4, 16, or 64 [`DiffLayer`]s.
+///
+/// Merging preserves exact block ordering and account-deletion storage barriers:
+/// for two consecutive segments `newer` over `older`,
+/// - `accounts` / `contracts` take `newer` over `older`,
+/// - `deleted_accounts = older.deleted_accounts ∪ newer.deleted_accounts`,
+/// - `storage` retains `older.storage` entries whose address is NOT in
+///   `newer.deleted_accounts`, overridden by `newer.storage`.
+#[derive(Debug)]
+pub(crate) struct MergedDiffSegment<T: StateTypes = RevmState> {
+    accounts: FastMap<H256, Option<T::Account>>,
+    storage: FastMap<(H256, H256), U256>,
+    contracts: FastMap<H256, T::Code>,
+    deleted_accounts: FastSet<H256>,
+}
+
+impl<T: StateTypes> MergedDiffSegment<T> {
+    fn empty() -> Arc<Self> {
+        Arc::new(Self {
+            accounts: FastMap::default(),
+            storage: FastMap::default(),
+            contracts: FastMap::default(),
+            deleted_accounts: FastSet::default(),
+        })
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.accounts.is_empty()
+            && self.storage.is_empty()
+            && self.contracts.is_empty()
+            && self.deleted_accounts.is_empty()
+    }
+
+    /// Merge `layers` ordered newest (`0`) to oldest (`len - 1`).
+    fn from_layers(layers: &[Arc<LinkedDiffLayer<T>>]) -> Arc<Self> {
+        if layers.iter().all(|l| l.unwrap_diff_layer().is_empty()) {
+            return Self::empty();
+        }
+        let mut acct_cap = 0usize;
+        let mut stor_cap = 0usize;
+        let mut code_cap = 0usize;
+        let mut del_cap = 0usize;
+        for layer in layers {
+            let d = layer.unwrap_diff_layer();
+            acct_cap += d.accounts.len();
+            stor_cap += d.storage.len();
+            code_cap += d.contracts.len();
+            del_cap += d.deleted_accounts.len();
+        }
+        let mut merged = Self {
+            accounts: FastMap::with_capacity_and_hasher(acct_cap, ahash::RandomState::default()),
+            storage: FastMap::with_capacity_and_hasher(stor_cap, ahash::RandomState::default()),
+            contracts: FastMap::with_capacity_and_hasher(code_cap, ahash::RandomState::default()),
+            deleted_accounts: FastSet::with_capacity_and_hasher(
+                del_cap,
+                ahash::RandomState::default(),
+            ),
+        };
+        // Fold oldest to newest so newer writes override older ones and
+        // deletions clear older storage before the same block's own writes.
+        for layer in layers.iter().rev() {
+            let d = layer.unwrap_diff_layer();
+            if !d.deleted_accounts.is_empty() {
+                if !merged.storage.is_empty() {
+                    merged
+                        .storage
+                        .retain(|(addr, _), _| !d.deleted_accounts.contains(addr));
+                }
+                merged
+                    .deleted_accounts
+                    .extend(d.deleted_accounts.iter().copied());
+            }
+            for (k, v) in &d.accounts {
+                merged.accounts.insert(*k, v.clone());
+            }
+            for (k, v) in &d.storage {
+                merged.storage.insert(*k, *v);
+            }
+            for (k, v) in &d.contracts {
+                merged.contracts.insert(*k, v.clone());
+            }
+        }
+        if merged.is_empty() {
+            Self::empty()
+        } else {
+            Arc::new(merged)
+        }
+    }
+
+    /// Merge sub-segments ordered newest (`0`) to oldest (`len - 1`).
+    fn from_segments(segments: &[Arc<Self>]) -> Arc<Self> {
+        if segments.iter().all(|s| s.is_empty()) {
+            return Self::empty();
+        }
+        let mut acct_cap = 0usize;
+        let mut stor_cap = 0usize;
+        let mut code_cap = 0usize;
+        let mut del_cap = 0usize;
+        for seg in segments {
+            acct_cap += seg.accounts.len();
+            stor_cap += seg.storage.len();
+            code_cap += seg.contracts.len();
+            del_cap += seg.deleted_accounts.len();
+        }
+        let mut merged = Self {
+            accounts: FastMap::with_capacity_and_hasher(acct_cap, ahash::RandomState::default()),
+            storage: FastMap::with_capacity_and_hasher(stor_cap, ahash::RandomState::default()),
+            contracts: FastMap::with_capacity_and_hasher(code_cap, ahash::RandomState::default()),
+            deleted_accounts: FastSet::with_capacity_and_hasher(
+                del_cap,
+                ahash::RandomState::default(),
+            ),
+        };
+        for seg in segments.iter().rev() {
+            if seg.is_empty() {
+                continue;
+            }
+            if !seg.deleted_accounts.is_empty() {
+                if !merged.storage.is_empty() {
+                    merged
+                        .storage
+                        .retain(|(addr, _), _| !seg.deleted_accounts.contains(addr));
+                }
+                merged
+                    .deleted_accounts
+                    .extend(seg.deleted_accounts.iter().copied());
+            }
+            for (k, v) in &seg.accounts {
+                merged.accounts.insert(*k, v.clone());
+            }
+            for (k, v) in &seg.storage {
+                merged.storage.insert(*k, *v);
+            }
+            for (k, v) in &seg.contracts {
+                merged.contracts.insert(*k, v.clone());
+            }
+        }
+        if merged.is_empty() {
+            Self::empty()
+        } else {
+            Arc::new(merged)
+        }
+    }
+}
+
 /// [`DiffLayer`] is the top layer of the linked list.
 /// It stores the diff of the EVM.
 #[derive(Debug)]
-pub struct DiffLayer {
+pub struct DiffLayer<T: StateTypes = RevmState> {
     pub block_info: Arc<BlockInfo>,
     pub block_diff: Arc<BlockStorageDiff>,
-    pub accounts: FastMap<H256, Option<AccountInfo>>,
+    pub accounts: FastMap<H256, Option<T::Account>>,
     pub storage: FastMap<(H256, H256), U256>,
-    pub contracts: FastMap<H256, Bytecode>,
-    pub next: RwLock<Arc<LinkedDiffLayer>>,
+    pub contracts: FastMap<H256, T::Code>,
+    pub next: RwLock<Arc<LinkedDiffLayer<T>>>,
+    pub(crate) deleted_accounts: FastSet<H256>,
+    /// Monotonic 1-based depth from the chain's initial anchor, immutable for
+    /// the lifetime of this layer and used to align cached 4/16/64-block
+    /// segments across sliding `cap_diff_to_db` windows.
+    chain_depth: usize,
+    seg4: OnceLock<Arc<MergedDiffSegment<T>>>,
+    seg16: OnceLock<Arc<MergedDiffSegment<T>>>,
+    seg64: OnceLock<Arc<MergedDiffSegment<T>>>,
 }
 
-impl From<(BlockInfo, BlockStorageDiff, Arc<LinkedDiffLayer>)> for DiffLayer {
+impl<T: StateTypes> From<(BlockInfo, BlockStorageDiff, Arc<LinkedDiffLayer<T>>)> for DiffLayer<T> {
     fn from(
-        (block_info, block_diff, db): (BlockInfo, BlockStorageDiff, Arc<LinkedDiffLayer>),
+        (block_info, block_diff, db): (BlockInfo, BlockStorageDiff, Arc<LinkedDiffLayer<T>>),
     ) -> Self {
         Self::new(block_info, block_diff, db)
     }
 }
 
-impl Into<(BlockInfo, BlockStorageDiff)> for &DiffLayer {
+impl<T: StateTypes> Into<(BlockInfo, BlockStorageDiff)> for &DiffLayer<T> {
     fn into(self) -> (BlockInfo, BlockStorageDiff) {
         self.storage_diff()
     }
 }
 
-impl DiffLayer {
+impl<T: StateTypes> DiffLayer<T> {
     pub fn new(
         block_info: BlockInfo,
         block_diff: BlockStorageDiff,
-        next: Arc<LinkedDiffLayer>,
+        next: Arc<LinkedDiffLayer<T>>,
     ) -> Self {
-        let mut accounts = FastMap::default();
-        let mut storage = FastMap::default();
-        let mut contracts = FastMap::default();
-        for del_account in block_diff.deleted_accounts.iter() {
-            accounts.insert(del_account.clone(), None);
+        Self::new_arc(block_info, Arc::new(block_diff), next)
+    }
+
+    pub(crate) fn new_arc(
+        block_info: BlockInfo,
+        block_diff: Arc<BlockStorageDiff>,
+        next: Arc<LinkedDiffLayer<T>>,
+    ) -> Self {
+        let mut accounts = FastMap::with_capacity_and_hasher(
+            block_diff.deleted_accounts.len() + block_diff.new_accounts.len(),
+            ahash::RandomState::default(),
+        );
+        let slot_count: usize = block_diff.storage_diffs.iter().map(|d| d.diffs.len()).sum();
+        let mut storage =
+            FastMap::with_capacity_and_hasher(slot_count, ahash::RandomState::default());
+        let mut contracts = FastMap::with_capacity_and_hasher(
+            block_diff.new_codes.len(),
+            ahash::RandomState::default(),
+        );
+        let mut deleted_accounts = FastSet::with_capacity_and_hasher(
+            block_diff.deleted_accounts.len(),
+            ahash::RandomState::default(),
+        );
+        for &del_account in block_diff.deleted_accounts.iter() {
+            accounts.insert(del_account, None);
+            deleted_accounts.insert(del_account);
         }
         for new_account in block_diff.new_accounts.iter() {
             let address = new_account.address;
-            let account_info: AccountInfo = new_account.clone().into();
+            let account_info = T::account(new_account.clone());
             accounts.insert(address, Some(account_info));
         }
         for account_diff in block_diff.storage_diffs.iter() {
@@ -344,17 +548,34 @@ impl DiffLayer {
         }
         for new_code in block_diff.new_codes.iter() {
             let code_hash = new_code.code_hash;
-            let code = Bytecode::new_raw(new_code.code.0.clone().into());
+            let code = T::code(new_code.code.clone());
             contracts.insert(code_hash, code);
         }
+        let chain_depth = match next.as_ref() {
+            LinkedDiffLayer::DiffLayer(parent) => parent.chain_depth + 1,
+            _ => 1,
+        };
         Self {
             block_info: Arc::new(block_info),
-            block_diff: Arc::new(block_diff),
+            block_diff,
             accounts,
             storage,
             contracts,
             next: RwLock::new(next),
+            deleted_accounts,
+            chain_depth,
+            seg4: OnceLock::new(),
+            seg16: OnceLock::new(),
+            seg64: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.accounts.is_empty()
+            && self.storage.is_empty()
+            && self.contracts.is_empty()
+            && self.deleted_accounts.is_empty()
     }
 
     fn storage_diff(&self) -> (BlockInfo, BlockStorageDiff) {
@@ -365,22 +586,164 @@ impl DiffLayer {
     }
 }
 
+/// One lookup unit in a [`FlattenedLayerView`]: either an unmerged tip/tail
+/// [`DiffLayer`] or an epoch-aligned [`MergedDiffSegment`] (4, 16, or 64 blocks).
+#[derive(Clone, Debug)]
+pub(crate) enum ReadStep<T: StateTypes = RevmState> {
+    Layer(Arc<LinkedDiffLayer<T>>),
+    Segment(Arc<MergedDiffSegment<T>>),
+}
+
+impl<T: StateTypes> ReadStep<T> {
+    #[inline]
+    fn get_account(&self, address: &H256) -> Option<&Option<T::Account>> {
+        match self {
+            ReadStep::Layer(layer) => layer.unwrap_diff_layer().accounts.get(address),
+            ReadStep::Segment(seg) => seg.accounts.get(address),
+        }
+    }
+
+    #[inline]
+    fn get_storage(&self, key: &(H256, H256)) -> Option<U256> {
+        match self {
+            ReadStep::Layer(layer) => {
+                let d = layer.unwrap_diff_layer();
+                if let Some(&value) = d.storage.get(key) {
+                    Some(value)
+                } else if !d.deleted_accounts.is_empty() && d.deleted_accounts.contains(&key.0) {
+                    Some(U256::ZERO)
+                } else {
+                    None
+                }
+            }
+            ReadStep::Segment(seg) => {
+                if let Some(&value) = seg.storage.get(key) {
+                    Some(value)
+                } else if !seg.deleted_accounts.is_empty() && seg.deleted_accounts.contains(&key.0)
+                {
+                    Some(U256::ZERO)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get_contract(&self, code_hash: &H256) -> Option<&T::Code> {
+        match self {
+            ReadStep::Layer(layer) => layer.unwrap_diff_layer().contracts.get(code_hash),
+            ReadStep::Segment(seg) => seg.contracts.get(code_hash),
+        }
+    }
+}
+
+fn get_or_build_seg4<T: StateTypes>(
+    layers: &[Arc<LinkedDiffLayer<T>>],
+    start: usize,
+) -> Arc<MergedDiffSegment<T>> {
+    let head = layers[start].unwrap_diff_layer();
+    debug_assert!(head.chain_depth.is_multiple_of(4));
+    head.seg4
+        .get_or_init(|| MergedDiffSegment::from_layers(&layers[start..start + 4]))
+        .clone()
+}
+
+fn get_or_build_seg16<T: StateTypes>(
+    layers: &[Arc<LinkedDiffLayer<T>>],
+    start: usize,
+) -> Arc<MergedDiffSegment<T>> {
+    let head = layers[start].unwrap_diff_layer();
+    debug_assert!(head.chain_depth.is_multiple_of(16));
+    head.seg16
+        .get_or_init(|| {
+            let subs = [
+                get_or_build_seg4(layers, start),
+                get_or_build_seg4(layers, start + 4),
+                get_or_build_seg4(layers, start + 8),
+                get_or_build_seg4(layers, start + 12),
+            ];
+            MergedDiffSegment::from_segments(&subs)
+        })
+        .clone()
+}
+
+fn get_or_build_seg64<T: StateTypes>(
+    layers: &[Arc<LinkedDiffLayer<T>>],
+    start: usize,
+) -> Arc<MergedDiffSegment<T>> {
+    let head = layers[start].unwrap_diff_layer();
+    debug_assert!(head.chain_depth.is_multiple_of(64));
+    head.seg64
+        .get_or_init(|| {
+            let subs = [
+                get_or_build_seg16(layers, start),
+                get_or_build_seg16(layers, start + 16),
+                get_or_build_seg16(layers, start + 32),
+                get_or_build_seg16(layers, start + 48),
+            ];
+            MergedDiffSegment::from_segments(&subs)
+        })
+        .clone()
+}
+
+fn build_read_steps<T: StateTypes>(layers: &[Arc<LinkedDiffLayer<T>>]) -> Box<[ReadStep<T>]> {
+    let len = layers.len();
+    if len == 0 {
+        return Box::new([]);
+    }
+    let mut steps = Vec::with_capacity(len.min(16));
+    let mut i = 0usize;
+    while i < len {
+        let diff = layers[i].unwrap_diff_layer();
+        let d = diff.chain_depth;
+        if d.is_multiple_of(64) && i + 64 <= len {
+            let seg = get_or_build_seg64(layers, i);
+            if !seg.is_empty() {
+                steps.push(ReadStep::Segment(seg));
+            }
+            i += 64;
+        } else if d.is_multiple_of(16) && i + 16 <= len {
+            let seg = get_or_build_seg16(layers, i);
+            if !seg.is_empty() {
+                steps.push(ReadStep::Segment(seg));
+            }
+            i += 16;
+        } else if d.is_multiple_of(4) && i + 4 <= len {
+            let seg = get_or_build_seg4(layers, i);
+            if !seg.is_empty() {
+                steps.push(ReadStep::Segment(seg));
+            }
+            i += 4;
+        } else {
+            if !diff.is_empty() {
+                steps.push(ReadStep::Layer(layers[i].clone()));
+            }
+            i += 1;
+        }
+    }
+    steps.into_boxed_slice()
+}
+
 /// Immutable read index over a linked diff-layer head.
 ///
 /// The linked representation remains the source of truth for parent/fork/cap
 /// topology. StateTree builds one of these views when it imports a block, and
 /// every state handle for that block shares it through an Arc.
 #[derive(Debug)]
-pub(crate) struct FlattenedLayerView {
+pub(crate) struct FlattenedLayerView<T: StateTypes = RevmState> {
     /// Diff layers from the head (inclusive) down to the terminal layer
     /// (exclusive), ordered newest to oldest.
-    layers: Box<[Arc<LinkedDiffLayer>]>,
+    layers: Box<[Arc<LinkedDiffLayer<T>>]>,
+    /// Epoch-aligned merged read steps over `layers`, compressing 64..256
+    /// single-block maps down to a handful of merged segments + tip layers.
+    steps: Box<[ReadStep<T>]>,
     /// The layer the chain bottoms out in: CacheDiskLayer or Empty.
-    terminal: Arc<LinkedDiffLayer>,
+    terminal: Arc<LinkedDiffLayer<T>>,
 }
 
-impl FlattenedLayerView {
-    pub(crate) fn build(memory_layer: Arc<LinkedDiffLayer>) -> Arc<Self> {
+impl<T: StateTypes> FlattenedLayerView<T> {
+    pub(crate) fn build(memory_layer: Arc<LinkedDiffLayer<T>>) -> Arc<Self> {
         let mut layers = Vec::new();
         let mut cur = memory_layer;
         while let LinkedDiffLayer::DiffLayer(diff) = cur.as_ref() {
@@ -392,35 +755,47 @@ impl FlattenedLayerView {
             layers.push(cur);
             cur = next;
         }
+        let layers = layers.into_boxed_slice();
+        let steps = build_read_steps(&layers);
         Arc::new(Self {
-            layers: layers.into_boxed_slice(),
+            layers,
+            steps,
             terminal: cur,
         })
     }
 
     #[inline]
-    pub(crate) fn head(&self) -> &Arc<LinkedDiffLayer> {
+    pub(crate) fn head(&self) -> &Arc<LinkedDiffLayer<T>> {
         self.layers.first().unwrap_or(&self.terminal)
     }
 
     #[inline]
-    pub(crate) fn layers(&self) -> &[Arc<LinkedDiffLayer>] {
+    pub(crate) fn layers(&self) -> &[Arc<LinkedDiffLayer<T>>] {
         &self.layers
+    }
+
+    #[inline]
+    pub(crate) fn read_steps(&self) -> &[ReadStep<T>] {
+        &self.steps
     }
 
     /// Pre-built view for the ancestor at `start` (`0` is `self.head()`),
     /// sharing the post-cap tail without walking `next` locks again.
     pub(crate) fn suffix(&self, start: usize) -> Arc<Self> {
+        let layers: Box<[Arc<LinkedDiffLayer<T>>]> = self.layers[start..].into();
+        let steps = build_read_steps(&layers);
         Arc::new(Self {
-            layers: self.layers[start..].into(),
+            layers,
+            steps,
             terminal: self.terminal.clone(),
         })
     }
 
-    pub(crate) fn empty() -> Arc<Self> {
-        static EMPTY: LazyLock<Arc<FlattenedLayerView>> =
-            LazyLock::new(|| FlattenedLayerView::build(Arc::new(LinkedDiffLayer::Empty)));
-        EMPTY.clone()
+    pub(crate) fn empty() -> Arc<Self>
+    where
+        T: EmptyLayerView,
+    {
+        T::empty_layer_view()
     }
 
     #[cfg(test)]
@@ -429,9 +804,30 @@ impl FlattenedLayerView {
     }
 }
 
+/// One shared empty view per state type; statics cannot be generic.
+pub(crate) trait EmptyLayerView: StateTypes {
+    fn empty_layer_view() -> Arc<FlattenedLayerView<Self>>;
+}
+
+impl EmptyLayerView for RevmState {
+    fn empty_layer_view() -> Arc<FlattenedLayerView<Self>> {
+        static EMPTY: LazyLock<Arc<FlattenedLayerView>> =
+            LazyLock::new(|| FlattenedLayerView::build(Arc::new(LinkedDiffLayer::Empty)));
+        EMPTY.clone()
+    }
+}
+
+impl EmptyLayerView for Evm2State {
+    fn empty_layer_view() -> Arc<FlattenedLayerView<Self>> {
+        static EMPTY: LazyLock<Arc<FlattenedLayerView<Evm2State>>> =
+            LazyLock::new(|| FlattenedLayerView::build(Arc::new(LinkedDiffLayer::Empty)));
+        EMPTY.clone()
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct HybridStateDB<DB> {
-    pub(crate) flattened: Arc<FlattenedLayerView>,
+pub struct HybridStateDB<DB, T: StateTypes = RevmState> {
+    pub(crate) flattened: Arc<FlattenedLayerView<T>>,
     pub statedb: DB,
     /// `Some(h)` enables cache refill on miss, tagging the insert with
     /// `h` and only overwriting strictly-lower-tagged entries. `None`
@@ -439,9 +835,9 @@ pub struct HybridStateDB<DB> {
     pub cache_view_height: Option<u64>,
 }
 
-impl<DB> HybridStateDB<DB> {
+impl<DB, T: StateTypes> HybridStateDB<DB, T> {
     pub fn new(
-        memory_layer: Arc<LinkedDiffLayer>,
+        memory_layer: Arc<LinkedDiffLayer<T>>,
         statedb: DB,
         cache_view_height: Option<u64>,
     ) -> Self {
@@ -450,7 +846,7 @@ impl<DB> HybridStateDB<DB> {
     }
 
     pub(crate) fn from_flattened(
-        flattened: Arc<FlattenedLayerView>,
+        flattened: Arc<FlattenedLayerView<T>>,
         statedb: DB,
         cache_view_height: Option<u64>,
     ) -> Self {
@@ -462,69 +858,106 @@ impl<DB> HybridStateDB<DB> {
     }
 }
 
-impl<DB: StateDB> HybridStateDB<DB> {
+enum Positions {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Positions {
+    #[inline]
+    fn push(&mut self, pos: usize) {
+        match self {
+            Positions::One(first) => *self = Positions::Many(vec![*first, pos]),
+            Positions::Many(list) => list.push(pos),
+        }
+    }
+}
+
+impl<DB: StateDB<T>, T: StateTypes> HybridStateDB<DB, T> {
     /// Shared walk for the batched reads: resolve each key through the
-    /// diff layers and the shared cache first, fetch the remaining
+    /// segmented diff view and the shared cache first, fetch the remaining
     /// unique keys from the bottom DB in one batched call, refill the
     /// cache under the same strictly-higher-tag rule as the scalar
     /// paths, and restore input order (duplicates share one fetch).
     fn read_many_layered<K, V>(
         &self,
         keys: &[K],
-        diff_lookup: impl Fn(&DiffLayer, &K) -> Option<V>,
-        cache_lookup: impl Fn(&CacheDiskLayer, &K) -> Option<V>,
-        cache_fill: impl Fn(&CacheDiskLayer, &K, u64, &V),
+        step_lookup: impl Fn(&ReadStep<T>, &K) -> Option<V>,
+        cache_lookup: impl Fn(&CacheDiskLayer<T>, &K) -> Option<V>,
+        cache_fill: impl Fn(&CacheDiskLayer<T>, &K, u64, &V),
         fetch_many: impl Fn(&[K]) -> Result<Vec<V>, DB::Error>,
     ) -> Result<Vec<V>, Error<DB::Error>>
     where
         K: Copy + Eq + std::hash::Hash,
-        V: Clone,
+        V: Clone + Default,
     {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let cache = match self.flattened.terminal.as_ref() {
             LinkedDiffLayer::CacheDiskLayer(cache) if cache.enabled => Some(cache),
             _ => None,
         };
-        let mut out: Vec<Option<V>> = vec![None; keys.len()];
+        let steps = self.flattened.read_steps();
+        let mut out: Vec<V> = vec![V::default(); keys.len()];
         let mut unresolved: Vec<K> = Vec::new();
-        let mut unresolved_slots: FastMap<K, Vec<usize>> = FastMap::default();
+        let mut unresolved_positions: Vec<Positions> = Vec::new();
+        let mut key_to_idx: Option<FastMap<K, usize>> = None;
         'keys: for (pos, key) in keys.iter().enumerate() {
-            for layer in self.flattened.layers.iter() {
-                if let Some(value) = diff_lookup(layer.unwrap_diff_layer(), key) {
-                    out[pos] = Some(value);
+            for step in steps {
+                if let Some(value) = step_lookup(step, key) {
+                    out[pos] = value;
                     continue 'keys;
                 }
             }
             if let Some(cache) = cache {
                 if let Some(value) = cache_lookup(cache, key) {
-                    out[pos] = Some(value);
+                    out[pos] = value;
                     continue 'keys;
                 }
             }
-            unresolved_slots
-                .entry(*key)
-                .or_insert_with(|| {
+            let map = key_to_idx.get_or_insert_with(|| {
+                FastMap::with_capacity_and_hasher(keys.len() - pos, ahash::RandomState::default())
+            });
+            match map.entry(*key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    unresolved_positions[*entry.get()].push(pos);
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let idx = unresolved.len();
+                    entry.insert(idx);
                     unresolved.push(*key);
-                    Vec::new()
-                })
-                .push(pos);
+                    unresolved_positions.push(Positions::One(pos));
+                }
+            }
         }
         if !unresolved.is_empty() {
             let fetched = fetch_many(&unresolved)?;
             debug_assert_eq!(fetched.len(), unresolved.len());
-            for (key, value) in unresolved.iter().zip(fetched) {
+            for ((key, positions), value) in
+                unresolved.iter().zip(unresolved_positions).zip(fetched)
+            {
                 if let (Some(cache), Some(h)) = (cache, self.cache_view_height) {
                     cache_fill(cache, key, h, &value);
                 }
-                for pos in unresolved_slots.get(key).into_iter().flatten() {
-                    out[*pos] = Some(value.clone());
+                match positions {
+                    Positions::One(pos) => out[pos] = value,
+                    Positions::Many(list) => {
+                        if let Some((&last, rest)) = list.split_last() {
+                            for &pos in rest {
+                                out[pos] = value.clone();
+                            }
+                            out[last] = value;
+                        }
+                    }
                 }
             }
         }
-        Ok(out.into_iter().map(|value| value.unwrap()).collect())
+        Ok(out)
     }
 }
 
-impl<DB: StateDB> StateDB for HybridStateDB<DB> {
+impl<DB: StateDB<T>, T: StateTypes> StateDB<T> for HybridStateDB<DB, T> {
     type Error = Error<DB::Error>;
 
     /// The disk's slots and those the diff layers wrote, each read through
@@ -535,9 +968,13 @@ impl<DB: StateDB> StateDB for HybridStateDB<DB> {
         };
         let mut candidates: std::collections::BTreeSet<H256> =
             disk.into_iter().map(|(slot, _)| slot).collect();
-        for layer in self.flattened.layers.iter() {
-            let diff = &layer.unwrap_diff_layer().block_diff;
+        for layer in self.flattened.layers.iter().rev() {
+            let diff = layer.unwrap_diff_layer();
+            if diff.deleted_accounts.contains(&address) {
+                candidates.clear();
+            }
             for account in diff
+                .block_diff
                 .storage_diffs
                 .iter()
                 .filter(|diff| diff.address == address)
@@ -555,9 +992,9 @@ impl<DB: StateDB> StateDB for HybridStateDB<DB> {
         Ok(Some(slots))
     }
 
-    fn basic(&self, address: H256) -> Result<Option<AccountInfo>, Self::Error> {
-        for layer in self.flattened.layers.iter() {
-            if let Some(value) = layer.unwrap_diff_layer().accounts.get(&address) {
+    fn basic(&self, address: H256) -> Result<Option<T::Account>, Self::Error> {
+        for step in self.flattened.read_steps() {
+            if let Some(value) = step.get_account(&address) {
                 return Ok(value.clone());
             }
         }
@@ -579,19 +1016,20 @@ impl<DB: StateDB> StateDB for HybridStateDB<DB> {
     }
 
     fn storage(&self, address: H256, index: H256) -> Result<U256, Self::Error> {
-        for layer in self.flattened.layers.iter() {
-            if let Some(value) = layer.unwrap_diff_layer().storage.get(&(address, index)) {
-                return Ok(*value);
+        let key = (address, index);
+        for step in self.flattened.read_steps() {
+            if let Some(value) = step.get_storage(&key) {
+                return Ok(value);
             }
         }
         match self.flattened.terminal.as_ref() {
             LinkedDiffLayer::CacheDiskLayer(cache) if cache.enabled => {
-                match cache.storages.get(&(address, index)) {
-                    Some((_, value)) => Ok(value),
+                match cache.get_storage(&key) {
+                    Some(value) => Ok(value),
                     None => {
                         let res = self.statedb.storage(address, index)?;
                         if let Some(h) = self.cache_view_height {
-                            refill(&cache.storages, (address, index), h, res);
+                            refill(&cache.storages, key, h, res);
                         }
                         Ok(res)
                     }
@@ -601,33 +1039,28 @@ impl<DB: StateDB> StateDB for HybridStateDB<DB> {
         }
     }
 
-    fn code_by_hash(&self, code_hash: H256) -> Result<Bytecode, Self::Error> {
-        for layer in self.flattened.layers.iter() {
-            if let Some(value) = layer.unwrap_diff_layer().contracts.get(&code_hash) {
+    fn code_by_hash(&self, code_hash: H256) -> Result<T::Code, Self::Error> {
+        for step in self.flattened.read_steps() {
+            if let Some(value) = step.get_contract(&code_hash) {
                 return Ok(value.clone());
             }
         }
-        match self.flattened.terminal.as_ref() {
-            LinkedDiffLayer::CacheDiskLayer(cache) if cache.enabled => {
-                match cache.contracts.get(&code_hash) {
-                    Some((_, value)) => Ok(value),
-                    None => {
-                        let res = self.statedb.code_by_hash(code_hash)?;
-                        if let Some(h) = self.cache_view_height {
-                            refill(&cache.contracts, code_hash, h, res.clone());
-                        }
-                        Ok(res)
-                    }
-                }
-            }
-            _ => Ok(self.statedb.code_by_hash(code_hash)?),
-        }
+        Ok(self.statedb.code_by_hash(code_hash)?)
     }
 
-    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<AccountInfo>>, Self::Error> {
+    fn raw_code_by_hash(&self, code_hash: H256) -> Result<Bytes, Self::Error> {
+        for step in self.flattened.read_steps() {
+            if let Some(value) = step.get_contract(&code_hash) {
+                return Ok(T::raw_code(value));
+            }
+        }
+        Ok(self.statedb.raw_code_by_hash(code_hash)?)
+    }
+
+    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<T::Account>>, Self::Error> {
         self.read_many_layered(
             addresses,
-            |diff, key| diff.accounts.get(key).cloned(),
+            |step, key| step.get_account(key).cloned(),
             |cache, key| cache.accounts.get(key).map(|(_, value)| value),
             |cache, key, h, value| refill(&cache.accounts, *key, h, value.clone()),
             |keys| self.statedb.basic_many(keys),
@@ -637,20 +1070,30 @@ impl<DB: StateDB> StateDB for HybridStateDB<DB> {
     fn storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Self::Error> {
         self.read_many_layered(
             keys,
-            |diff, key| diff.storage.get(key).copied(),
-            |cache, key| cache.storages.get(key).map(|(_, value)| value),
+            |step, key| step.get_storage(key),
+            |cache, key| cache.get_storage(key),
             |cache, key, h, value| refill(&cache.storages, *key, h, *value),
             |keys| self.statedb.storage_many(keys),
         )
     }
 
-    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytecode>, Self::Error> {
+    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<T::Code>, Self::Error> {
         self.read_many_layered(
             code_hashes,
-            |diff, key| diff.contracts.get(key).cloned(),
-            |cache, key| cache.contracts.get(key).map(|(_, value)| value),
-            |cache, key, h, value| refill(&cache.contracts, *key, h, value.clone()),
+            |step, key| step.get_contract(key).cloned(),
+            |_, _| None,
+            |_, _, _, _| {},
             |keys| self.statedb.code_by_hash_many(keys),
+        )
+    }
+
+    fn raw_code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytes>, Self::Error> {
+        self.read_many_layered(
+            code_hashes,
+            |step, key| step.get_contract(key).map(T::raw_code),
+            |_, _| None,
+            |_, _, _, _| {},
+            |keys| self.statedb.raw_code_by_hash_many(keys),
         )
     }
 
@@ -659,6 +1102,17 @@ impl<DB: StateDB> StateDB for HybridStateDB<DB> {
     }
 
     fn block_hash(&self, number: u64) -> Result<H256, Self::Error> {
+        if let Some(first) = self.flattened.layers.first() {
+            let head_num = first.unwrap_diff_layer().block_info.header.number;
+            if head_num >= number {
+                if let Some(candidate) = self.flattened.layers.get((head_num - number) as usize) {
+                    let diff = candidate.unwrap_diff_layer();
+                    if diff.block_info.header.number == number {
+                        return Ok(diff.block_info.header.hash);
+                    }
+                }
+            }
+        }
         for layer in self.flattened.layers.iter() {
             let diff = layer.unwrap_diff_layer();
             if diff.block_info.header.number == number {
@@ -687,7 +1141,9 @@ impl<DB: StateDB> StateDB for HybridStateDB<DB> {
 mod tests {
     use super::*;
     use crate::interface::BlockIndex;
-    use leafage_evm_types::{AccountStorageDiff, BlockId, IndexValuePair, NewAccount};
+    use leafage_evm_types::{
+        AccountInfo, AccountStorageDiff, BlockId, Bytecode, IndexValuePair, NewAccount,
+    };
     use std::sync::Mutex as StdMutex;
 
     #[derive(Debug, thiserror::Error)]
@@ -775,6 +1231,10 @@ mod tests {
             block_diff: BlockStorageDiff,
         ) -> Result<(), MockErr> {
             let mut inner = self.inner.lock().unwrap();
+            for &del in block_diff.deleted_accounts.iter() {
+                inner.accounts.insert(del, None);
+                inner.storage.retain(|(owner, _), _| *owner != del);
+            }
             for account_diff in block_diff.storage_diffs.iter() {
                 for iv in account_diff.diffs.iter() {
                     inner
@@ -997,15 +1457,15 @@ mod tests {
         assert_eq!(first.storage(addr, key(1000)).unwrap(), U256::from(1));
         assert_eq!(second.storage(addr, key(1003)).unwrap(), U256::from(4));
 
-        let empty_a = FlattenedLayerView::empty();
-        let empty_b = FlattenedLayerView::empty();
+        let empty_a = FlattenedLayerView::<RevmState>::empty();
+        let empty_b = FlattenedLayerView::<RevmState>::empty();
         assert!(Arc::ptr_eq(&empty_a, &empty_b));
         assert_eq!(empty_a.diff_layer_count(), 0);
         assert!(matches!(empty_a.head().as_ref(), LinkedDiffLayer::Empty));
 
-        let cache = Arc::new(LinkedDiffLayer::CacheDiskLayer(CacheDiskLayer::new(
-            1, 1, 1, 0, true,
-        )));
+        let cache = Arc::new(LinkedDiffLayer::CacheDiskLayer(
+            CacheDiskLayer::<RevmState>::new(1, 1, 1, 0, true),
+        ));
         let cache_view = FlattenedLayerView::build(cache.clone());
         assert!(Arc::ptr_eq(cache_view.head(), &cache));
     }
@@ -1077,9 +1537,288 @@ mod tests {
         drop(guard);
         assert_eq!(cache.get(&3), None);
     }
+
+    #[test]
+    fn segmented_chain_matches_expected_state_across_depths_and_suffixes() {
+        // 135 blocks exercises seg64 * 2 + seg4 + 3 single tip layers, plus
+        // overwrites across segment tiers and suffix() views.
+        let depth = 135u64;
+        let shared_addr = key(0xbeef);
+        let hot_slot = key(0x9999);
+        let cache = Arc::new(LinkedDiffLayer::CacheDiskLayer(CacheDiskLayer::new(
+            1000, 1000, 1000, 0, true,
+        )));
+        let mut prev = cache;
+        for n in 0..depth {
+            let code_hash = key(5000 + n);
+            let raw_code = Bytes::from(vec![0x60, (n & 0xff) as u8, 0x00]);
+            let diff = BlockStorageDiff {
+                new_accounts: vec![NewAccount {
+                    address: key(2000 + (n % 50)),
+                    balance: U256::from(n + 10),
+                    nonce: n + 1,
+                    code_hash,
+                }],
+                storage_diffs: vec![AccountStorageDiff {
+                    address: shared_addr,
+                    diffs: vec![
+                        IndexValuePair {
+                            index: key(1000 + n),
+                            value: U256::from(n + 1),
+                        },
+                        IndexValuePair {
+                            index: hot_slot,
+                            value: U256::from(10_000 + n),
+                        },
+                    ],
+                }],
+                new_codes: vec![leafage_evm_types::NewCode {
+                    code_hash,
+                    code: raw_code,
+                }],
+                ..Default::default()
+            };
+            let info = BlockInfo {
+                inner: leafage_evm_types::Block {
+                    header: leafage_evm_types::Header {
+                        hash: key(8000 + n),
+                        inner: leafage_evm_types::RawHeader {
+                            number: n + 1,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            prev = Arc::new(LinkedDiffLayer::DiffLayer(DiffLayer::new(info, diff, prev)));
+        }
+
+        let flattened = FlattenedLayerView::build(prev);
+        // 135 = 3 tip singles (135,134,133) + seg4 (132..129) + 2 * seg64 (128..1) = 6 steps!
+        assert!(flattened.read_steps().len() <= 8);
+        let db = HybridStateDB::from_flattened(flattened.clone(), MockDB::default(), Some(0));
+
+        assert_eq!(
+            db.storage(shared_addr, hot_slot).unwrap(),
+            U256::from(10_000 + depth - 1)
+        );
+        for n in 0..depth {
+            assert_eq!(
+                db.storage(shared_addr, key(1000 + n)).unwrap(),
+                U256::from(n + 1)
+            );
+            assert_eq!(db.block_hash(n + 1).unwrap(), key(8000 + n));
+            let expected_raw = Bytes::from(vec![0x60, (n & 0xff) as u8, 0x00]);
+            assert_eq!(db.raw_code_by_hash(key(5000 + n)).unwrap(), expected_raw);
+            assert_eq!(
+                db.code_by_hash(key(5000 + n)).unwrap().original_bytes(),
+                expected_raw
+            );
+        }
+        let batch_slots: Vec<(H256, H256)> = [0u64, 15, 63, 64, 127, 134, 999]
+            .into_iter()
+            .map(|n| (shared_addr, key(1000 + n)))
+            .collect();
+        let got_many = db.storage_many(&batch_slots).unwrap();
+        assert_eq!(
+            got_many,
+            vec![
+                U256::from(1u64),
+                U256::from(16),
+                U256::from(64),
+                U256::from(65),
+                U256::from(128),
+                U256::from(135),
+                U256::ZERO,
+            ]
+        );
+        let code_keys = vec![key(5000), key(5064), key(5134), key(5000)];
+        let raw_many = db.raw_code_by_hash_many(&code_keys).unwrap();
+        assert_eq!(raw_many[0], Bytes::from(vec![0x60, 0, 0x00]));
+        assert_eq!(raw_many[1], Bytes::from(vec![0x60, 64, 0x00]));
+        assert_eq!(raw_many[2], Bytes::from(vec![0x60, 134, 0x00]));
+        assert_eq!(raw_many[3], raw_many[0]);
+
+        // Suffix view at offset 20 (block 115) sees hot_slot at block 115 (n = 114).
+        let suffix_db =
+            HybridStateDB::from_flattened(flattened.suffix(20), MockDB::default(), Some(0));
+        assert_eq!(
+            suffix_db.storage(shared_addr, hot_slot).unwrap(),
+            U256::from(10_000 + 114)
+        );
+        assert_eq!(
+            suffix_db.storage(shared_addr, key(1000 + 120)).unwrap(),
+            U256::ZERO
+        );
+    }
+
+    #[test]
+    fn deleted_account_clears_prior_storage_across_segments_and_commit() {
+        let (addr, other) = (key(0xaa), key(0xbb));
+        let (slot_a, slot_b, slot_c) = (key(1), key(2), key(3));
+        let mock = MockDB::default();
+        {
+            let mut inner = mock.inner.lock().unwrap();
+            inner.storage.insert((addr, slot_c), U256::from(99));
+            inner.storage.insert((other, slot_a), U256::from(77));
+        }
+
+        let cache = Arc::new(LinkedDiffLayer::CacheDiskLayer(CacheDiskLayer::new(
+            1000, 1000, 1000, 0, true,
+        )));
+
+        // Warm (addr, slot_c) = 99 into CacheDiskLayer at tag 0 before any deletions!
+        let base_handle = HybridStateDB::new(cache.clone(), mock.clone(), Some(0));
+        assert_eq!(
+            base_handle.storage(addr, slot_c).unwrap(),
+            U256::from(99u64)
+        );
+
+        let push = |prev: Arc<LinkedDiffLayer>, num: u64, diff: BlockStorageDiff| {
+            let info = BlockInfo {
+                inner: leafage_evm_types::Block {
+                    header: leafage_evm_types::Header {
+                        hash: key(9000 + num),
+                        inner: leafage_evm_types::RawHeader {
+                            number: num,
+                            parent_hash: if num == 1 {
+                                H256::ZERO
+                            } else {
+                                key(9000 + num - 1)
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            Arc::new(LinkedDiffLayer::DiffLayer(DiffLayer::new(info, diff, prev)))
+        };
+
+        // Block 1: addr sets slot_a = 7, slot_b = 9.
+        let b1 = push(
+            cache,
+            1,
+            BlockStorageDiff {
+                new_accounts: vec![NewAccount {
+                    address: addr,
+                    balance: U256::from(10),
+                    nonce: 1,
+                    code_hash: H256::ZERO,
+                }],
+                storage_diffs: vec![AccountStorageDiff {
+                    address: addr,
+                    diffs: vec![
+                        IndexValuePair {
+                            index: slot_a,
+                            value: U256::from(7),
+                        },
+                        IndexValuePair {
+                            index: slot_b,
+                            value: U256::from(9),
+                        },
+                    ],
+                }],
+                ..Default::default()
+            },
+        );
+        // Block 2: empty padding.
+        let b2 = push(b1, 2, BlockStorageDiff::default());
+        // Block 3: addr is deleted (no storage_diffs listed).
+        let b3 = push(
+            b2,
+            3,
+            BlockStorageDiff {
+                deleted_accounts: vec![addr],
+                ..Default::default()
+            },
+        );
+        // Block 4 (seg4 boundary!): addr recreated, writes slot_b = 5 only.
+        let b4 = push(
+            b3.clone(),
+            4,
+            BlockStorageDiff {
+                new_accounts: vec![NewAccount {
+                    address: addr,
+                    balance: U256::from(20),
+                    nonce: 1,
+                    code_hash: H256::ZERO,
+                }],
+                storage_diffs: vec![AccountStorageDiff {
+                    address: addr,
+                    diffs: vec![IndexValuePair {
+                        index: slot_b,
+                        value: U256::from(5),
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        // Block 5: addr deleted AND writes slot_a = 11 in the same block.
+        let b5 = push(
+            b4.clone(),
+            5,
+            BlockStorageDiff {
+                deleted_accounts: vec![addr],
+                storage_diffs: vec![AccountStorageDiff {
+                    address: addr,
+                    diffs: vec![IndexValuePair {
+                        index: slot_a,
+                        value: U256::from(11),
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+
+        // At block 3: all slots of addr are 0, other account untouched.
+        let h3 = HybridStateDB::new(b3, mock.clone(), Some(0));
+        assert!(h3.basic(addr).unwrap().is_none());
+        assert_eq!(
+            h3.storage_many(&[
+                (addr, slot_a),
+                (addr, slot_b),
+                (addr, slot_c),
+                (other, slot_a)
+            ])
+            .unwrap(),
+            vec![U256::ZERO, U256::ZERO, U256::ZERO, U256::from(77)]
+        );
+        assert!(h3.storage_slots(addr).unwrap().unwrap().is_empty());
+
+        // At block 4 (merged seg4!): slot_a and slot_c remain 0, slot_b is 5.
+        let h4 = HybridStateDB::new(b4, mock.clone(), Some(0));
+        assert_eq!(h4.basic(addr).unwrap().unwrap().balance, U256::from(20));
+        assert_eq!(h4.storage(addr, slot_a).unwrap(), U256::ZERO);
+        assert_eq!(h4.storage(addr, slot_b).unwrap(), U256::from(5));
+        assert_eq!(h4.storage(addr, slot_c).unwrap(), U256::ZERO);
+        assert_eq!(
+            h4.storage_slots(addr).unwrap().unwrap(),
+            vec![(slot_b, U256::from(5))]
+        );
+
+        // At block 5: same-block write slot_a = 11 wins over deletion, slot_b/c cleared.
+        let h5 = HybridStateDB::new(b5.clone(), mock.clone(), Some(0));
+        assert_eq!(h5.storage(addr, slot_a).unwrap(), U256::from(11));
+        assert_eq!(h5.storage(addr, slot_b).unwrap(), U256::ZERO);
+        assert_eq!(h5.storage(addr, slot_c).unwrap(), U256::ZERO);
+
+        // Commit blocks 1..=3 to CacheDiskLayer/MockDB (depth_limit = 2 retains b5, b4):
+        // the stale pre-warmed (addr, slot_c) = 99 entry in CacheDiskLayer must be invalidated!
+        let bottom = b5.clone().cap_diff_to_db(2, mock.clone()).unwrap();
+        assert_eq!(bottom, 3);
+        let post_commit = HybridStateDB::new(b5, mock, Some(3));
+        assert_eq!(post_commit.storage(addr, slot_a).unwrap(), U256::from(11));
+        assert_eq!(post_commit.storage(addr, slot_b).unwrap(), U256::ZERO);
+        assert_eq!(post_commit.storage(addr, slot_c).unwrap(), U256::ZERO);
+    }
 }
 
-impl<StateDB: BlockContext> BlockContext for HybridStateDB<StateDB> {
+impl<StateDB: BlockContext, T: StateTypes> BlockContext for HybridStateDB<StateDB, T> {
     type Error = Error<StateDB::Error>;
 
     fn block_info_arc(&self) -> Result<Arc<BlockInfo>, Self::Error> {

@@ -91,8 +91,6 @@ static ITERATOR_TRACKER: LazyLock<Arc<IteratorTracker>> = LazyLock::new(|| {
     tracker
 });
 
-static mut DATA_BASE: Option<DataBaseInner> = None;
-
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum StorageTypeColumn {
@@ -310,20 +308,28 @@ impl Display for StorageTypeColumn {
 }
 
 #[derive(Debug)]
-struct DataBaseInner {
+pub(super) struct DataBaseInner {
     _cols: Vec<(StorageTypeColumn, NonNull<ColumnFamily>)>,
     db: DB,
 }
 
 /// The archive's RocksDB. A schema v4 archive has none: every path that
 /// reaches for it there is a bug, and panics.
-#[derive(Clone, Copy, Debug)]
-struct Rocks(Option<&'static DB>);
+#[derive(Clone, Debug)]
+struct Rocks(Option<Arc<DataBaseInner>>);
 
 impl Rocks {
-    /// The database, for what outlives the borrow of its holder.
-    fn get(self) -> &'static DB {
-        self.0.expect("a schema v4 archive has no RocksDB")
+    /// Borrow the underlying RocksDB instance.
+    fn get(&self) -> &DB {
+        &self.0.as_ref().expect("a schema v4 archive has no RocksDB").db
+    }
+
+    /// Clone the `Arc<DataBaseInner>` keepalive for iterators that outlive `&self`.
+    fn arc(&self) -> Arc<DataBaseInner> {
+        self.0
+            .as_ref()
+            .expect("a schema v4 archive has no RocksDB")
+            .clone()
     }
 }
 
@@ -331,7 +337,7 @@ impl std::ops::Deref for Rocks {
     type Target = DB;
 
     fn deref(&self) -> &DB {
-        self.0.expect("a schema v4 archive has no RocksDB")
+        self.get()
     }
 }
 
@@ -451,9 +457,6 @@ impl Drop for DataBaseRef {
         // Flush every named CF. See `DataBaseRef::flush` for why `db.flush()`
         // alone is insufficient.
         self.flush().unwrap();
-        unsafe {
-            DATA_BASE = None;
-        }
     }
 }
 
@@ -1105,6 +1108,24 @@ pub(crate) fn decode_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error>
             if !rlp_head.list {
                 Err(alloy_rlp::Error::NonCanonicalSingleByte)?;
             }
+            if buf.len() < rlp_head.payload_length {
+                Err(alloy_rlp::Error::InputTooShort)?;
+            }
+            let (payload, remaining) = buf.split_at(rlp_head.payload_length);
+            *buf = remaining;
+            let buf = &mut &payload[..];
+
+            // Some chains omit withdrawalsRoot while retaining later optional
+            // fields. Distinguish 32-byte hashes from u64 RLP integers, and
+            // keep the trailing JSON outside the header payload. Unknown tail
+            // fields remain tolerated by the archive/rewind reader.
+            fn hash(buf: &mut &[u8]) -> Option<H256> {
+                (buf.first() == Some(&0xa0)).then(|| H256::decode(buf).ok())?
+            }
+            fn int(buf: &mut &[u8]) -> Option<u64> {
+                buf.first().filter(|byte| **byte <= 0x88)?;
+                u64::decode(buf).ok()
+            }
             RawHeader {
                 parent_hash: Decodable::decode(buf)?,
                 ommers_hash: Decodable::decode(buf)?,
@@ -1121,7 +1142,14 @@ pub(crate) fn decode_archive_header(buf: &mut &[u8]) -> Result<RawHeader, Error>
                 extra_data: Decodable::decode(buf)?,
                 mix_hash: Decodable::decode(buf)?,
                 nonce: B64::decode(buf)?,
-                ..Default::default()
+                base_fee_per_gas: int(buf),
+                withdrawals_root: hash(buf),
+                blob_gas_used: int(buf),
+                excess_blob_gas: int(buf),
+                parent_beacon_block_root: hash(buf),
+                requests_hash: hash(buf),
+                block_access_list_hash: hash(buf),
+                slot_number: int(buf),
             }
         }
     })
@@ -1191,6 +1219,13 @@ impl DataBaseRef {
     }
 
     pub(crate) fn open_for_rewind(path: &Path, cache_size: usize) -> Result<Self, Error> {
+        Self::open_offline(path, cache_size)
+    }
+
+    /// Open for an offline tool: no background work (on schema v4: no
+    /// flush, merge, base rewrite or page-cache snapshot), as `rewind` and
+    /// `db-migrate` need.
+    pub(crate) fn open_offline(path: &Path, cache_size: usize) -> Result<Self, Error> {
         Self::open_inner(path, cache_size, false, false, false, true)
     }
 
@@ -1213,18 +1248,21 @@ impl DataBaseRef {
                 path.display()
             )));
         }
+        let serving = !bulk_load && !maintenance;
         let budget = (cache_size as u64) << 20;
-        let options = if maintenance {
+        let mut options = if maintenance {
             v4::Options::maintenance(budget)
         } else if bulk_load {
             v4::Options::bulk_load(budget)
         } else {
             v4::Options::serving(budget)
         };
+        if serving {
+            options.page_cache_snapshot_path = Some(path.join(v4::HOT_PAGES_FILE));
+        }
         let store = v4::Store::open(&store_dir, options)?;
         // Requests name blocks by hash; the files hold them by number.
         let block_index = Arc::new(BlockIndex::open(&store, path)?);
-        let serving = !bulk_load && !maintenance;
         let db_ref = Self {
             db: Rocks(None),
             code_cache: build_code_cache(),
@@ -1355,10 +1393,9 @@ impl DataBaseRef {
                 (col, NonNull::new(cf as *const _ as *mut _).unwrap())
             })
             .collect();
-        unsafe { DATA_BASE = Some(DataBaseInner { _cols: cols, db }) }
-        let db: &'static DB = unsafe { &(*(&raw const DATA_BASE)).as_ref().unwrap().db };
+        let inner = Arc::new(DataBaseInner { _cols: cols, db });
         let db_ref = Self {
-            db: Rocks(Some(db)),
+            db: Rocks(Some(inner)),
             code_cache: build_code_cache(),
             block_info_cache: build_block_info_cache(),
             block_index,
@@ -1455,7 +1492,7 @@ impl DataBaseRef {
     /// inverted reader (forward `seek` to the real head) never uses them, and
     /// keeping them would shadow the real newest version.
     ///
-    /// Uses raw `rocksdb::DB` handles rather than the `DATA_BASE` singleton, so
+    /// Uses raw `rocksdb::DB` handles directly, so
     /// source and destination can be open at once; the source is opened
     /// read-only and is never modified. The destination is created fresh with
     /// the standard archive CF options, so it is option-compatible with a
@@ -1803,7 +1840,7 @@ impl DataBaseRef {
             .enumerate()
             .filter_map(|(i, hit)| hit.is_none().then_some(i))
             .collect();
-        if pending.len() < udt::MIN_MULTIGET_KEYS || self.v4.is_some() {
+        if pending.len() < udt::MIN_MULTIGET_KEYS {
             for i in pending {
                 out[i] = self.read_code(hashes[i])?;
             }
@@ -1813,6 +1850,21 @@ impl DataBaseRef {
             STORAGE_METRICS
                 .code_cache_misses
                 .increment(pending.len() as u64);
+        }
+        if let Some(v4) = &self.v4 {
+            let pending_hashes: Vec<&[u8; 32]> = pending.iter().map(|&i| &hashes[i].0).collect();
+            let start = std::time::Instant::now();
+            let found = v4.code_many(&pending_hashes)?;
+            STORAGE_METRICS
+                .read_code_many_latency
+                .record(start.elapsed().as_secs_f64());
+            for (i, code) in pending.into_iter().zip(found) {
+                out[i] = code.map(Bytes::from);
+                if let (Some(cache), Some(code)) = (&self.code_cache, &out[i]) {
+                    cache.insert(hashes[i], code.clone());
+                }
+            }
+            return Ok(out);
         }
         let cf = self
             .db
@@ -1899,6 +1951,14 @@ impl DataBaseRef {
     /// Whether this is a schema v4 archive (`docs/ArchiveSchemaV4.md`).
     pub fn is_schema_v4(&self) -> bool {
         self.v4.is_some()
+    }
+
+    /// Persist advisory runtime caches (such as the schema v4 page-cache
+    /// hot-page snapshot) during graceful shutdown.
+    pub fn on_shutdown(&self) {
+        if let Some(v4) = &self.v4 {
+            v4.save_page_cache_snapshot();
+        }
     }
 
     /// Whether account and storage versions can be bulk-loaded as SST files
@@ -2201,8 +2261,103 @@ impl DataBaseRef {
     }
 }
 
-fn v4_no_latest_scan() -> Error {
-    Error::UnSupported("latest-state scans of a schema v4 archive are not implemented".into())
+/// The accounts of a schema v4 archive at its head, by address: those
+/// deleted there are left out, as on v3.
+fn v4_accounts(store: &v4::Store) -> impl Iterator<Item = Result<(H256, NewAccount), Error>> {
+    let mut latest = store.latest(false).map_err(Some);
+    std::iter::from_fn(move || loop {
+        let scan = match &mut latest {
+            Ok(scan) => scan,
+            Err(e) => return e.take().map(Err),
+        };
+        let r = match scan.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => {
+                latest = Err(None);
+                return Some(Err(e));
+            }
+        };
+        let (nonce, balance, code_hash) = match r.val {
+            v4::Val::Deleted => continue,
+            v4::Val::Account {
+                nonce,
+                balance,
+                code_hash,
+            } => (nonce, balance, code_hash),
+            v4::Val::Storage(_) => {
+                latest = Err(None);
+                return Some(Err(Error::ArchiveV4(
+                    "a slot among the accounts of a schema v4 archive".into(),
+                )));
+            }
+        };
+        let address = H256::from_slice(&r.key[..32]);
+        // Written normalized, as the reads give it.
+        return Some(Ok((
+            address,
+            NewAccount {
+                address,
+                balance: U256::from_be_bytes(balance),
+                nonce,
+                code_hash: H256::from(code_hash),
+            },
+        )));
+    })
+}
+
+/// The slots of a schema v4 archive at its head, by address and slot:
+/// those that are zero there are left out, as on v3.
+fn v4_storage(store: &v4::Store) -> impl Iterator<Item = Result<(H256, H256, U256), Error>> {
+    let mut latest = store.latest(true).map_err(Some);
+    std::iter::from_fn(move || loop {
+        let scan = match &mut latest {
+            Ok(scan) => scan,
+            Err(e) => return e.take().map(Err),
+        };
+        let r = match scan.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => {
+                latest = Err(None);
+                return Some(Err(e));
+            }
+        };
+        let v4::Val::Storage(value) = r.val else {
+            latest = Err(None);
+            return Some(Err(Error::ArchiveV4(
+                "an account among the slots of a schema v4 archive".into(),
+            )));
+        };
+        let value = U256::from_be_bytes(value);
+        if value.is_zero() {
+            continue;
+        }
+        return Some(Ok((
+            H256::from_slice(&r.key[..32]),
+            H256::from_slice(&r.key[32..64]),
+            value,
+        )));
+    })
+}
+
+/// The code of a schema v4 archive, by hash.
+fn v4_codes(store: &v4::Store) -> impl Iterator<Item = Result<(H256, Bytes), Error>> {
+    let mut codes = store.codes().map_err(Some);
+    std::iter::from_fn(move || {
+        let scan = match &mut codes {
+            Ok(scan) => scan,
+            Err(e) => return e.take().map(Err),
+        };
+        match scan.next() {
+            Ok(Some((hash, code))) => Some(Ok((H256::from(hash), Bytes::from(code)))),
+            Ok(None) => None,
+            Err(e) => {
+                codes = Err(None);
+                Some(Err(e))
+            }
+        }
+    })
 }
 
 /// The span a schema v4 read proves: from the version read (0 if none) up
@@ -2292,24 +2447,62 @@ fn skip_version_tails() -> bool {
 
 /// The two latest-state scans, in the variant that reads every version
 /// ([`skip_version_tails`] explains when each is used).
+/// Owns a RocksDB column-family iterator together with an `Arc<DataBaseInner>`
+/// keepalive. Field declaration order ensures `iter` drops before `_db`.
+struct OwnedCfIter {
+    iter: rocksdb::DBIteratorWithThreadMode<'static, DB>,
+    _db: Arc<DataBaseInner>,
+}
+
+impl OwnedCfIter {
+    fn new(
+        db: Arc<DataBaseInner>,
+        column: StorageTypeColumn,
+        read_options: ReadOptions,
+        mode: IteratorMode<'_>,
+    ) -> Self {
+        let cf = db.db.cf_handle(column.to_str()).unwrap();
+        let iter = db.db.iterator_cf_opt(cf, read_options, mode);
+        // SAFETY: `db.db` lives on the heap inside `Arc<DataBaseInner>` and is
+        // never moved or dropped before `iter` because `iter` precedes `_db` in
+        // `OwnedCfIter`'s field declaration order.
+        let iter = unsafe {
+            std::mem::transmute::<
+                rocksdb::DBIteratorWithThreadMode<'_, DB>,
+                rocksdb::DBIteratorWithThreadMode<'static, DB>,
+            >(iter)
+        };
+        Self { iter, _db: db }
+    }
+
+    fn set_mode(&mut self, mode: IteratorMode<'_>) {
+        self.iter.set_mode(mode);
+    }
+}
+
+impl Iterator for OwnedCfIter {
+    type Item = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next()
+    }
+}
+
 impl DataBaseRef {
     /// account address -> raw account
     /// Returns the latest state for each address (the record with highest block_num)
     fn account_iter_walking(&self) -> impl Iterator<Item = Result<(H256, NewAccount), Error>> {
-        let rocks = self.db.get();
         // Records for the same address are consecutive. The newest version is
         // the FIRST record of the prefix under inverted (newest-first) encoding,
         // and the LAST record under legacy ascending encoding.
         let inverted = inverted_block_encoding();
-        let mut iter = rocks
-            .iterator_cf_opt(
-                rocks
-                    .cf_handle(StorageTypeColumn::AddressToAccount.to_str())
-                    .unwrap(),
-                latest_state_scan_read_options(true),
-                IteratorMode::Start,
-            )
-            .peekable();
+        let mut iter = OwnedCfIter::new(
+            self.db.arc(),
+            StorageTypeColumn::AddressToAccount,
+            latest_state_scan_read_options(true),
+            IteratorMode::Start,
+        )
+        .peekable();
 
         // Address prefix whose newest version has already been handled (inverted).
         let mut consumed_prefix: Option<[u8; 32]> = None;
@@ -2416,10 +2609,9 @@ impl DataBaseRef {
         &self,
         column: StorageTypeColumn,
     ) -> impl Iterator<Item = Result<([u8; PREFIX_LEN], Box<[u8]>), Error>> {
-        // `db` is `&'static`, so the returned iterator borrows nothing of `self`.
-        let db = self.db.get();
-        let mut iter = db.iterator_cf_opt(
-            db.cf_handle(column.to_str()).unwrap(),
+        let mut iter = OwnedCfIter::new(
+            self.db.arc(),
+            column,
             latest_state_scan_read_options(false),
             IteratorMode::Start,
         );
@@ -2515,20 +2707,17 @@ impl DataBaseRef {
     /// account address | storage index -> storage value
     /// Returns the latest state for each (address, index) pair (the record with highest block_num)
     fn storage_iter_walking(&self) -> impl Iterator<Item = Result<(H256, H256, U256), Error>> {
-        let rocks = self.db.get();
         // Records for the same (address, index) are consecutive. The newest is
         // the FIRST record of the prefix under inverted encoding, the LAST under
         // legacy ascending encoding.
         let inverted = inverted_block_encoding();
-        let mut iter = rocks
-            .iterator_cf_opt(
-                rocks
-                    .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
-                    .unwrap(),
-                latest_state_scan_read_options(true),
-                IteratorMode::Start,
-            )
-            .peekable();
+        let mut iter = OwnedCfIter::new(
+            self.db.arc(),
+            StorageTypeColumn::AddressToStorage,
+            latest_state_scan_read_options(true),
+            IteratorMode::Start,
+        )
+        .peekable();
 
         // (address || index) prefix whose newest has been handled (inverted).
         let mut consumed_prefix: Option<[u8; 64]> = None;
@@ -2640,8 +2829,8 @@ impl LatestStateDBIterator for DataBaseRef {
     /// Returns the latest state for each address (the record with highest block_num)
     fn account_iter(&self) -> impl Iterator<Item = Result<(H256, NewAccount), Error>> {
         let iter: Box<dyn Iterator<Item = Result<(H256, NewAccount), Error>> + '_> =
-            if self.v4.is_some() {
-                Box::new(std::iter::once(Err(v4_no_latest_scan())))
+            if let Some(store) = &self.v4 {
+                Box::new(v4_accounts(store))
             } else if skip_version_tails() {
                 Box::new(self.account_iter_skipping_tails())
             } else {
@@ -2652,10 +2841,10 @@ impl LatestStateDBIterator for DataBaseRef {
 
     /// code hash -> code
     fn code_iter(&self) -> impl Iterator<Item = Result<(H256, Bytes), Error>> {
-        if self.v4.is_some() {
-            let none: Box<dyn Iterator<Item = Result<(H256, Bytes), Error>> + '_> =
-                Box::new(std::iter::once(Err(v4_no_latest_scan())));
-            return none;
+        if let Some(store) = &self.v4 {
+            let codes: Box<dyn Iterator<Item = Result<(H256, Bytes), Error>> + '_> =
+                Box::new(v4_codes(store));
+            return codes;
         }
         Box::new(
             self.db
@@ -2681,8 +2870,8 @@ impl LatestStateDBIterator for DataBaseRef {
     /// Returns the latest state for each (address, index) pair (the record with highest block_num)
     fn storage_iter(&self) -> impl Iterator<Item = Result<(H256, H256, U256), Error>> {
         let iter: Box<dyn Iterator<Item = Result<(H256, H256, U256), Error>> + '_> =
-            if self.v4.is_some() {
-                Box::new(std::iter::once(Err(v4_no_latest_scan())))
+            if let Some(store) = &self.v4 {
+                Box::new(v4_storage(store))
             } else if skip_version_tails() {
                 Box::new(self.storage_iter_skipping_tails())
             } else {
@@ -2878,6 +3067,10 @@ impl StateDBProvider for Arc<DataBaseRef> {
             udt_head: std::sync::OnceLock::new(),
         }))
     }
+
+    fn on_shutdown(&self) {
+        DataBaseRef::on_shutdown(self);
+    }
 }
 
 /// Seek the greatest version `<= block_num` of `address`'s account: the
@@ -3002,15 +3195,14 @@ fn new_state_iterators(
     let address_to_account_cf = rocks
         .cf_handle(StorageTypeColumn::AddressToAccount.to_str())
         .unwrap();
-    let account_iterator = rocks
-        .raw_iterator_cf_opt(address_to_account_cf, rocksdb_read_options());
+    let account_iterator = rocks.raw_iterator_cf_opt(address_to_account_cf, rocksdb_read_options());
     let address_to_storage_cf = rocks
         .cf_handle(StorageTypeColumn::AddressToStorage.to_str())
         .unwrap();
-    let storage_iterator = rocks
-        .raw_iterator_cf_opt(address_to_storage_cf, rocksdb_read_options());
+    let storage_iterator = rocks.raw_iterator_cf_opt(address_to_storage_cf, rocksdb_read_options());
     (
-        SharedIterators::new(account_iterator, storage_iterator),
+        // SAFETY: Both raw iterators were created from `db.db` (`rocks`).
+        unsafe { SharedIterators::new(account_iterator, storage_iterator, db.db.arc()) },
         cache_view,
     )
 }
@@ -3213,6 +3405,97 @@ impl StateDB {
         }
         Ok(out)
     }
+
+    /// Schema v4: read only cache misses in a batch through [`v4::Store::get_many`],
+    /// recording the learned span of every missed key into `StateCache` without
+    /// extra head probes.
+    fn read_v4_many<const N: usize, V>(
+        &self,
+        store: &v4::Store,
+        storage: bool,
+        keys: &[[u8; N]],
+        table: Option<&Table<N, V>>,
+        default_val: V,
+        decode: impl Fn(&v4::Read) -> Result<(V, Option<u64>), Error>,
+    ) -> Result<Vec<V>, Error>
+    where
+        V: Copy + PartialEq + Debug + Send + Sync + 'static,
+    {
+        disable_perf_counters();
+        self.check_timeout()?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (hits, misses, found_cnt, missing_cnt, op_sys_cnt, latency) = if storage {
+            (
+                &STORAGE_METRICS.storage_cache_hits,
+                &STORAGE_METRICS.storage_cache_misses,
+                &STORAGE_METRICS.archive_storage_gets_found,
+                &STORAGE_METRICS.archive_storage_gets_missing,
+                &STORAGE_METRICS.archive_op_system_storage_gets,
+                &STORAGE_METRICS.read_storage_many_latency,
+            )
+        } else {
+            (
+                &STORAGE_METRICS.account_cache_hits,
+                &STORAGE_METRICS.account_cache_misses,
+                &STORAGE_METRICS.archive_account_gets_found,
+                &STORAGE_METRICS.archive_account_gets_missing,
+                &STORAGE_METRICS.archive_op_system_account_gets,
+                &STORAGE_METRICS.read_account_many_latency,
+            )
+        };
+        let cache = self.cache_view.as_ref().zip(table);
+        let mut out = vec![default_val; keys.len()];
+        let mut pending: Vec<usize> = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            if let Some((_, table)) = cache {
+                match table.lookup(key, self.block_num) {
+                    Lookup::Hit(span) => {
+                        hits.increment(1);
+                        out[i] = span.value;
+                        continue;
+                    }
+                    Lookup::Miss(entry) => {
+                        misses.increment(1);
+                        record_state_cache_miss(&entry, self.block_num);
+                    }
+                }
+            }
+            if is_op_system_address(key[..32].try_into().unwrap()) {
+                op_sys_cnt.increment(1);
+            }
+            pending.push(i);
+        }
+        if !pending.is_empty() {
+            let raw_keys: Vec<&[u8]> = pending.iter().map(|&i| keys[i].as_slice()).collect();
+            let start = std::time::Instant::now();
+            let reads = store.get_many(storage, &raw_keys, self.block_num)?;
+            latency.record(start.elapsed().as_secs_f64());
+            let mut found_n = 0u64;
+            let mut missing_n = 0u64;
+            for (i, read) in pending.into_iter().zip(reads) {
+                let (val, version) = decode(&read)?;
+                if version.is_some() {
+                    found_n += 1;
+                } else {
+                    missing_n += 1;
+                }
+                out[i] = val;
+                if let Some((view, table)) = cache {
+                    let (span, ended) = v4_span(&read, version, val, view);
+                    table.record(keys[i], span, ended);
+                }
+            }
+            if found_n > 0 {
+                found_cnt.increment(found_n);
+            }
+            if missing_n > 0 {
+                missing_cnt.increment(missing_n);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Record whether a state-cache miss was cold or warm (above/below/gap and volatile).
@@ -3226,7 +3509,9 @@ fn record_state_cache_miss<V>(entry: &Option<Arc<Entry<V>>>, block: u64) {
                 MissReason::Gap => STORAGE_METRICS.state_cache_warm_misses_gap.increment(1),
             }
             if entry.is_volatile() {
-                STORAGE_METRICS.state_cache_warm_misses_volatile.increment(1);
+                STORAGE_METRICS
+                    .state_cache_warm_misses_volatile
+                    .increment(1);
             }
         }
     }
@@ -3240,10 +3525,18 @@ fn record_state_cache_miss<V>(entry: &Option<Arc<Entry<V>>>, block: u64) {
 /// - `0x420000000000000000000000000000000000001B` (OperatorFeeVault)
 static OP_SYSTEM_ADDR_HASHES: LazyLock<[[u8; 32]; 4]> = LazyLock::new(|| {
     const ADDRS: [[u8; 20]; 4] = [
-        [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15],
-        [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x19],
-        [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1a],
-        [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1b],
+        [
+            0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x15,
+        ],
+        [
+            0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x19,
+        ],
+        [
+            0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1a,
+        ],
+        [
+            0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1b,
+        ],
     ];
     ADDRS.map(|a| keccak256(a).0)
 });
@@ -3335,7 +3628,11 @@ impl StateDB {
 
         if let Some(reader) = &self.udt {
             let start = std::time::Instant::now();
-            let found = reader.get(self.db.db.get(), StorageTypeColumn::AddressToStorage, &slot_key)?;
+            let found = reader.get(
+                self.db.db.get(),
+                StorageTypeColumn::AddressToStorage,
+                &slot_key,
+            )?;
             STORAGE_METRICS
                 .read_storage_latency
                 .record(start.elapsed().as_secs_f64());
@@ -3602,6 +3899,41 @@ impl StateDBRead for StateDB {
     }
 
     fn read_account_many(&self, addresses: &[H256]) -> Result<Vec<Option<NewAccount>>, Error> {
+        if let Some(store) = &self.db.v4 {
+            let keys: Vec<[u8; 32]> = addresses.iter().map(|address| address.0).collect();
+            let accounts = self.read_v4_many(
+                store,
+                false,
+                &keys,
+                self.db.state_cache.as_ref().map(|cache| &cache.accounts),
+                None,
+                |read| match read.found {
+                    Some((
+                        block,
+                        v4::Val::Account {
+                            nonce,
+                            balance,
+                            code_hash,
+                        },
+                    )) => Ok((
+                        Some(CachedAccount {
+                            balance: U256::from_be_bytes(balance),
+                            nonce,
+                            code_hash: H256::from(code_hash),
+                        }),
+                        Some(block),
+                    )),
+                    Some((block, v4::Val::Deleted)) => Ok((None, Some(block))),
+                    None => Ok((None, None)),
+                    Some(_) => Err(Error::ArchiveV4("slot value under an account".into())),
+                },
+            )?;
+            return Ok(addresses
+                .iter()
+                .zip(accounts)
+                .map(|(address, account)| account.map(|account| account.with_address(*address)))
+                .collect());
+        }
         let Some(reader) = &self.udt else {
             return addresses
                 .iter()
@@ -3624,6 +3956,31 @@ impl StateDBRead for StateDB {
     }
 
     fn read_storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Error> {
+        if let Some(store) = &self.db.v4 {
+            let raw_keys: Vec<[u8; 64]> = keys
+                .iter()
+                .map(|(address, slot)| {
+                    let mut key = [0; 64];
+                    key[..32].copy_from_slice(address.as_slice());
+                    key[32..].copy_from_slice(slot.as_slice());
+                    key
+                })
+                .collect();
+            return self.read_v4_many(
+                store,
+                true,
+                &raw_keys,
+                self.db.state_cache.as_ref().map(|cache| &cache.storage),
+                U256::ZERO,
+                |read| match read.found {
+                    Some((block, v4::Val::Storage(value))) => {
+                        Ok((U256::from_be_bytes(value), Some(block)))
+                    }
+                    None => Ok((U256::ZERO, None)),
+                    Some(_) => Err(Error::ArchiveV4("account value under a slot".into())),
+                },
+            );
+        }
         let Some(reader) = &self.udt else {
             return keys
                 .iter()
@@ -3648,8 +4005,13 @@ impl StateDBRead for StateDB {
         )
     }
 
-    // Leave supports_batched_reads at its conservative default: explicit
-    // batches benefit, without enabling speculative multicall prefetch.
+    // Schema v4 supports native page-grouped and parallel batched reads across
+    // accounts, storage, and code (`Store::get_many` / `Store::code_many`),
+    // enabling RPC multicall prefetch while keeping legacy RocksDB archive
+    // schemas conservative.
+    fn supports_batched_reads(&self) -> bool {
+        self.db.v4.is_some()
+    }
 
     fn read_block_hash(&self, block_num: u64) -> Result<H256, Error> {
         if let Some(info) = &self.block_info {
@@ -4152,9 +4514,8 @@ fn put_storage_version(
     }
 }
 
-/// Serializes tests that call [`DataBaseRef::open`]. The archive backend keeps
-/// the open DB in a process-global `static mut DATA_BASE` and hands out a
-/// pointer into it, so two concurrent opens invalidate each other's reference.
+/// Serializes tests that call [`DataBaseRef::open`], since archive tests share
+/// process-global block-height key encoding flags (`set_inverted_block_encoding`).
 /// Every test that opens an archive DB must hold this lock for its duration.
 #[cfg(test)]
 pub(crate) static ARCHIVE_DB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4165,6 +4526,89 @@ mod tests {
     use alloy::serde::OtherFields;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn archive_header_optional_fields_roundtrip() {
+        for value in [0, 0x7f, 0x80, u64::MAX] {
+            for withdrawals in [false, true] {
+                for fields in 0..=7 {
+                    let header = RawHeader {
+                        number: 42,
+                        base_fee_per_gas: (fields >= 1).then_some(value),
+                        withdrawals_root: withdrawals.then_some(H256::repeat_byte(1)),
+                        blob_gas_used: (fields >= 2).then_some(value),
+                        excess_blob_gas: (fields >= 3).then_some(value),
+                        parent_beacon_block_root: (fields >= 4).then_some(H256::repeat_byte(2)),
+                        requests_hash: (fields >= 5).then_some(H256::repeat_byte(3)),
+                        block_access_list_hash: (fields >= 6).then_some(H256::repeat_byte(4)),
+                        slot_number: (fields >= 7).then_some(value),
+                        ..Default::default()
+                    };
+                    let mut bytes = Vec::new();
+                    header.encode(&mut bytes);
+                    let other = br#"{"chainField":"preserved"}"#;
+                    bytes.extend_from_slice(other);
+                    let mut buf = bytes.as_slice();
+                    assert_eq!(decode_archive_header(&mut buf).unwrap(), header);
+                    assert_eq!(buf, other);
+                    let decoded = decode_block_info(H256::ZERO, &bytes).unwrap();
+                    assert_eq!(decoded.header.inner, header);
+                    assert_eq!(decoded.other.get("chainField"), Some(&json!("preserved")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn archive_header_real_blocks_roundtrip() {
+        // Real NodeX S3 genesis and official RPC headers cited in PR #371.
+        for (json, number, fee) in [
+            (
+                include_str!("testdata/apertum-genesis.json"),
+                0,
+                25_000_000_000,
+            ),
+            (
+                include_str!("testdata/apertum-13496858.json"),
+                13_496_858,
+                25_000_000_000,
+            ),
+            (
+                include_str!("testdata/avax-103327126.json"),
+                103_327_126,
+                7_500_000_000,
+            ),
+        ] {
+            let original: BlockInfo = serde_json::from_str(json).unwrap();
+            assert_eq!(original.header.inner.number, number);
+            assert_eq!(original.header.inner.base_fee_per_gas, Some(fee));
+            assert_eq!(original.header.inner.withdrawals_root, None);
+            let bytes = encode_block_info(&original);
+            let decoded = decode_block_info(original.header.hash, &bytes).unwrap();
+            assert_eq!(
+                decoded.header.inner, original.header.inner,
+                "block {number}"
+            );
+            assert_eq!(decoded.other, original.other, "block {number}");
+            eprintln!(
+                "block {number}: baseFee {fee} -> {:?}; header and OtherFields match",
+                decoded.header.inner.base_fee_per_gas
+            );
+        }
+    }
+
+    #[test]
+    fn archive_header_rejects_truncated_payload() {
+        let header = RawHeader {
+            base_fee_per_gas: Some(25_000_000_000),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        header.encode(&mut bytes);
+        bytes.pop();
+        assert!(decode_archive_header(&mut bytes.as_slice()).is_err());
+    }
 
     #[test]
     fn test_balanced_split_keys() {
@@ -5527,5 +5971,41 @@ mod scan_completeness_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         crate::db_impl::archive_encoding::set_inverted_block_encoding(false);
+    }
+
+    #[test]
+    fn multiple_archive_dbs_coexist_without_clobbering() {
+        let _lock = ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::db_impl::archive_encoding::set_inverted_block_encoding(false);
+        let dir_a = std::env::temp_dir()
+            .join(format!("leafage-archive-coexist-a-{}", std::process::id()));
+        let dir_b = std::env::temp_dir()
+            .join(format!("leafage-archive-coexist-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        {
+            let db_a = Arc::new(DataBaseRef::open(&dir_a, 16, false, false));
+            let db_b = Arc::new(DataBaseRef::open(&dir_b, 16, false, false));
+            let slot = H256::repeat_byte(0x07);
+
+            let mut batch_a = db_a.prepare_write_batch().unwrap();
+            db_a.write_storage(&mut batch_a, addr(1), slot, 1, U256::from(111u64))
+                .unwrap();
+            db_a.commit(batch_a).unwrap();
+
+            let mut batch_b = db_b.prepare_write_batch().unwrap();
+            db_b.write_storage(&mut batch_b, addr(1), slot, 1, U256::from(222u64))
+                .unwrap();
+            db_b.commit(batch_b).unwrap();
+
+            let items_a: Vec<_> = db_a.storage_iter_walking().map(Result::unwrap).collect();
+            let items_b: Vec<_> = db_b.storage_iter_walking().map(Result::unwrap).collect();
+            assert_eq!(items_a, vec![(addr(1), slot, U256::from(111u64))]);
+            assert_eq!(items_b, vec![(addr(1), slot, U256::from(222u64))]);
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

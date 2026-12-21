@@ -1,5 +1,7 @@
+use crate::api_impl::evm2::core::{ChainCfg, MultiChainCfgEnv as Evm2MultiChainCfgEnv};
 use crate::api_impl::token_collector::TokenCollector;
 use alloy::consensus::BlockHeader;
+use evm2::EvmFeatures;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::http_client::HttpClient;
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
@@ -7,6 +9,7 @@ use leafage_evm_chains::arc::ArcChainConfig;
 use leafage_evm_chains::base::BaseHardfork;
 use leafage_evm_chains::bsc::BscHardfork;
 use leafage_evm_chains::citrea::CitreaHardfork;
+use leafage_evm_chains::conflux::ConfluxHardfork;
 use leafage_evm_chains::cosmos::{CosmosEvmConfig, CosmosHardfork};
 use leafage_evm_chains::hemi::HemiHardfork;
 use leafage_evm_chains::iotex::IotexHardfork;
@@ -372,6 +375,7 @@ pub enum MultiChainCfgEnv {
     Hemi(CfgEnv<HemiHardfork>),
     Tempo(CfgEnv<TempoHardfork>),
     Citrea(CfgEnv<CitreaHardfork>),
+    Conflux(CfgEnv<ConfluxHardfork>),
 }
 
 impl MultiChainCfgEnv {
@@ -396,11 +400,144 @@ impl MultiChainCfgEnv {
             MultiChainCfgEnv::Hemi(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Tempo(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Citrea(cfg) => cfg.chain_id,
+            MultiChainCfgEnv::Conflux(cfg) => cfg.chain_id,
         }
     }
 
     pub fn is_zksync(&self) -> bool {
         matches!(self, MultiChainCfgEnv::Zksync(_))
+    }
+}
+
+/// Whether `cfg`'s chain is served by the evm2 entry. A chain's migration
+/// adds it here.
+///
+/// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+pub fn runs_on_evm2(cfg: &MultiChainCfgEnv) -> bool {
+    matches!(cfg, MultiChainCfgEnv::Tempo(_))
+}
+
+// The node builds revm settings; the evm2 entry takes them converted.
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+impl<SpecId> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
+    fn from(cfg: CfgEnv<SpecId>) -> Self {
+        let mut disabled_features = EvmFeatures::empty();
+        // With the balance check off, evm2 tops the caller up to the most the
+        // tx can cost, so the upfront charge never fails. Without fee charging
+        // there is nothing to pay, so no top-up either.
+        disabled_features.set(
+            EvmFeatures::BALANCE_CHECK,
+            cfg.disable_balance_check || cfg.disable_fee_charge,
+        );
+        disabled_features.set(EvmFeatures::BALANCE_TOP_UP, cfg.disable_fee_charge);
+        disabled_features.set(EvmFeatures::FEE_CHARGE, cfg.disable_fee_charge);
+        disabled_features.set(EvmFeatures::EIP3607, cfg.disable_eip3607);
+        disabled_features.set(
+            EvmFeatures::BLOCK_GAS_LIMIT_CHECK,
+            cfg.disable_block_gas_limit,
+        );
+        disabled_features.set(EvmFeatures::BASE_FEE_CHECK, cfg.disable_base_fee);
+        // revm is built without `optional_priority_fee_check`, so both keep
+        // the priority fee check.
+        disabled_features.set(EvmFeatures::TX_CHAIN_ID_CHECK, !cfg.tx_chain_id_check);
+        disabled_features.set(EvmFeatures::NONCE_CHECK, cfg.disable_nonce_check);
+        disabled_features.set(EvmFeatures::EIP3541, cfg.disable_eip3541);
+        disabled_features.set(EvmFeatures::EIP7623, cfg.disable_eip7623);
+        disabled_features.set(EvmFeatures::EIP7708, cfg.amsterdam_eip7708_disabled);
+        disabled_features.set(
+            EvmFeatures::EIP8246,
+            cfg.amsterdam_eip8246_delayed_clear_disabled,
+        );
+        // revm switches these two on or off by setting, not only by spec.
+        let mut enabled_features = EvmFeatures::empty();
+        for (feature, enabled) in [
+            (EvmFeatures::EIP8037, cfg.enable_amsterdam_eip8037),
+            (EvmFeatures::EIP2780, cfg.enable_amsterdam_eip2780),
+        ] {
+            enabled_features.set(feature, enabled);
+            disabled_features.set(feature, !enabled);
+        }
+        Self {
+            spec: cfg.spec,
+            chain_id: cfg.chain_id,
+            tx_gas_limit_cap: cfg.tx_gas_limit_cap,
+            enabled_features,
+            disabled_features,
+            max_code_size: cfg.limit_contract_code_size,
+            // revm doubles the code size limit when no initcode limit is set.
+            max_initcode_size: cfg.limit_contract_initcode_size.or_else(|| {
+                cfg.limit_contract_code_size
+                    .map(|size| size.saturating_mul(2))
+            }),
+            max_blobs_per_tx: cfg.max_blobs_per_tx.map(|max| max as usize),
+        }
+    }
+}
+
+// Chains with no evm2 settings yet fail to convert.
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
+    type Error = std::io::Error;
+
+    fn try_from(cfg: MultiChainCfgEnv) -> Result<Self, Self::Error> {
+        use MultiChainCfgEnv as Revm;
+        Ok(match cfg {
+            Revm::Mainnet(cfg) => Self::Mainnet(ChainCfg::from(cfg).map_spec(evm2_spec)),
+            Revm::Hyper(cfg) => Self::Hyper(cfg.into()),
+            Revm::Zksync(cfg) => Self::Zksync(cfg.into()),
+            Revm::Arc((cfg, custom)) => Self::Arc((cfg.into(), custom)),
+            Revm::Arbitrum((cfg, custom)) => Self::Arbitrum((cfg.into(), custom)),
+            Revm::Op(cfg) => Self::Op(cfg.into()),
+            Revm::Celo(cfg) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("chain {} is not served by the evm2 entry", cfg.chain_id()),
+                ))
+            }
+            Revm::Base(cfg) => Self::Base(cfg.into()),
+            Revm::Bsc(cfg) => Self::Bsc(cfg.into()),
+            Revm::Cosmos((cfg, custom)) => Self::Cosmos((cfg.into(), custom)),
+            Revm::Iotex(cfg) => Self::Iotex(cfg.into()),
+            Revm::Mantle(cfg) => Self::Mantle(cfg.into()),
+            Revm::Monad(cfg) => Self::Monad(cfg.into()),
+            Revm::Moonbeam(cfg) => Self::Moonbeam(cfg.into()),
+            Revm::Polygon(cfg) => Self::Polygon(cfg.into()),
+            Revm::Rsk(cfg) => Self::Rsk(cfg.into()),
+            Revm::Hemi(cfg) => Self::Hemi(cfg.into()),
+            Revm::Tempo(cfg) => Self::Tempo(cfg.into()),
+            Revm::Citrea(cfg) => Self::Citrea(cfg.into()),
+            Revm::Conflux(cfg) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("chain {} is not served by the evm2 entry", cfg.chain_id),
+                ))
+            }
+        })
+    }
+}
+
+/// revm and evm2 name the same Ethereum forks.
+///
+/// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+fn evm2_spec(spec: MainnetSpecId) -> evm2::SpecId {
+    use evm2::SpecId as Evm2;
+    use MainnetSpecId as Revm;
+    match spec {
+        Revm::FRONTIER => Evm2::FRONTIER,
+        Revm::HOMESTEAD => Evm2::HOMESTEAD,
+        Revm::TANGERINE => Evm2::TANGERINE,
+        Revm::SPURIOUS_DRAGON => Evm2::SPURIOUS_DRAGON,
+        Revm::BYZANTIUM => Evm2::BYZANTIUM,
+        Revm::PETERSBURG => Evm2::PETERSBURG,
+        Revm::ISTANBUL => Evm2::ISTANBUL,
+        Revm::BERLIN => Evm2::BERLIN,
+        Revm::LONDON => Evm2::LONDON,
+        Revm::MERGE => Evm2::MERGE,
+        Revm::SHANGHAI => Evm2::SHANGHAI,
+        Revm::CANCUN => Evm2::CANCUN,
+        Revm::PRAGUE => Evm2::PRAGUE,
+        Revm::OSAKA => Evm2::OSAKA,
+        Revm::AMSTERDAM => Evm2::AMSTERDAM,
     }
 }
 
@@ -470,21 +607,71 @@ pub(crate) mod call_executor_test {
             tx(counter, 0, 0),
         ];
 
+        let mut block_env = block_env.clone();
+        let beneficiary = Address::repeat_byte(0xbe);
+        if block_env.beneficiary.is_zero() {
+            block_env.beneficiary = beneficiary;
+        }
+
+        #[derive(Clone, Debug)]
+        struct TrackingDb {
+            inner: InMemoryDB,
+            basic_reads: std::sync::Arc<std::sync::Mutex<Vec<Address>>>,
+        }
+
+        impl revm::DatabaseRef for TrackingDb {
+            type Error = <InMemoryDB as revm::DatabaseRef>::Error;
+
+            fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                self.basic_reads.lock().unwrap().push(address);
+                self.inner.basic_ref(address)
+            }
+
+            fn code_by_hash_ref(
+                &self,
+                code_hash: alloy::primitives::B256,
+            ) -> Result<Bytecode, Self::Error> {
+                self.inner.code_by_hash_ref(code_hash)
+            }
+
+            fn storage_ref(
+                &self,
+                address: Address,
+                index: U256,
+            ) -> Result<U256, Self::Error> {
+                self.inner.storage_ref(address, index)
+            }
+
+            fn block_hash_ref(&self, number: u64) -> Result<alloy::primitives::B256, Self::Error> {
+                self.inner.block_hash_ref(number)
+            }
+        }
+
+        let tracking = TrackingDb {
+            inner: state,
+            basic_reads: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
         let per_call: Vec<Result<ExecutionResult<E::EvmHaltReason>, String>> = txs
             .iter()
             .map(|tx| {
-                api.transact(block_env, &state, tx.clone())
+                api.transact(&block_env, &tracking, tx.clone())
                     .map_err(|e| e.to_string())
             })
             .collect();
         let reused: Vec<Result<ExecutionResult<E::EvmHaltReason>, String>> = api
-            .with_call_executor(block_env, &state, |exec| {
+            .with_call_executor(&block_env, &tracking, |exec| {
                 txs.iter()
                     .map(|tx| exec(tx.clone()).map_err(|e| e.to_string()))
                     .collect()
             });
 
         assert_eq!(reused, per_call);
+        let reads = tracking.basic_reads.lock().unwrap();
+        assert!(
+            !reads.contains(&block_env.beneficiary),
+            "read-only call paths must not load block.beneficiary from DB, got reads: {reads:?}"
+        );
         let one = Bytes::from(U256::from(1).to_be_bytes::<32>().to_vec());
         for i in [0, 1, 5] {
             assert_eq!(reused[i].as_ref().unwrap().output(), Some(&one), "call {i}");
@@ -510,6 +697,113 @@ mod tests {
 
     impl GasFeeHandler for DefaultGasFeeHandler {
         type Tx = TxEnv;
+    }
+
+    /// The node's revm settings carry over to the evm2 version: skipped
+    /// checks, chain id, gas cap, and revm's initcode limit of twice the
+    /// code size limit.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+    #[test]
+    fn chain_cfg_applies_revm_settings() {
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+        cfg.disable_balance_check = true;
+        cfg.disable_base_fee = true;
+        cfg.chain_id = 10;
+        cfg.tx_gas_limit_cap = Some(50_000_000);
+        cfg.limit_contract_code_size = Some(0xc000);
+        let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
+        ChainCfg::from(cfg).apply(&mut version);
+
+        assert!(!version.features.contains(EvmFeatures::BALANCE_CHECK));
+        assert!(version.features.contains(EvmFeatures::BALANCE_TOP_UP));
+        assert!(version.features.contains(EvmFeatures::FEE_CHARGE));
+        assert!(!version.features.contains(EvmFeatures::BASE_FEE_CHECK));
+        assert!(version.features.contains(EvmFeatures::EIP3607));
+        assert!(version
+            .features
+            .contains(EvmFeatures::BLOCK_GAS_LIMIT_CHECK));
+        assert_eq!(version.chain_id, 10);
+        assert_eq!(version.tx_gas_limit_cap, 50_000_000);
+        assert_eq!(version.max_code_size, 0xc000);
+        assert_eq!(version.max_initcode_size, 0x18000);
+        assert_eq!(version.max_blobs_per_tx, usize::MAX);
+
+        // With fee charging off revm also skips the balance check.
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+        cfg.disable_fee_charge = true;
+        let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
+        ChainCfg::from(cfg).apply(&mut version);
+        assert!(!version.features.contains(EvmFeatures::FEE_CHARGE));
+        assert!(!version.features.contains(EvmFeatures::BALANCE_CHECK));
+        assert!(!version.features.contains(EvmFeatures::BALANCE_TOP_UP));
+
+        // The other checks and EIP switches.
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+        cfg.tx_chain_id_check = false;
+        cfg.disable_nonce_check = true;
+        cfg.disable_eip3541 = true;
+        cfg.disable_eip7623 = true;
+        cfg.enable_amsterdam_eip8037 = true;
+        cfg.enable_amsterdam_eip2780 = true;
+        let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
+        ChainCfg::from(cfg).apply(&mut version);
+        for feature in [
+            EvmFeatures::TX_CHAIN_ID_CHECK,
+            EvmFeatures::NONCE_CHECK,
+            EvmFeatures::EIP3541,
+            EvmFeatures::EIP7623,
+        ] {
+            assert!(!version.features.contains(feature), "{feature:?}");
+        }
+        assert!(version.features.contains(EvmFeatures::EIP8037));
+        assert!(version.features.contains(EvmFeatures::EIP2780));
+
+        // Amsterdam with its switchable EIPs off.
+        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::AMSTERDAM);
+        cfg.enable_amsterdam_eip8037 = false;
+        cfg.enable_amsterdam_eip2780 = false;
+        cfg.amsterdam_eip7708_disabled = true;
+        cfg.amsterdam_eip8246_delayed_clear_disabled = true;
+        let mut version = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+        ChainCfg::from(cfg).apply(&mut version);
+        for feature in [
+            EvmFeatures::EIP8037,
+            EvmFeatures::EIP2780,
+            EvmFeatures::EIP7708,
+            EvmFeatures::EIP8246,
+        ] {
+            assert!(!version.features.contains(feature), "{feature:?}");
+        }
+
+        // Default settings keep the spec's features.
+        for (revm, evm2) in [
+            (MainnetSpecId::OSAKA, evm2::SpecId::OSAKA),
+            (MainnetSpecId::AMSTERDAM, evm2::SpecId::AMSTERDAM),
+        ] {
+            let mut version = evm2::Version::new(evm2);
+            ChainCfg::from(CfgEnv::new_with_spec(revm)).apply(&mut version);
+            assert_eq!(version.features, evm2::Version::new(evm2).features);
+        }
+
+        // Without size limits the spec's own limits stay.
+        let mut version = evm2::Version::new(evm2::SpecId::OSAKA);
+        let spec_version = version;
+        ChainCfg::from(CfgEnv::new_with_spec(MainnetSpecId::OSAKA)).apply(&mut version);
+        assert_eq!(version.max_code_size, spec_version.max_code_size);
+        assert_eq!(version.max_initcode_size, spec_version.max_initcode_size);
+    }
+
+    /// Celo has no evm2 settings yet, so its settings do not convert.
+    #[test]
+    fn celo_settings_do_not_convert_to_evm2() {
+        let cfg = MultiChainCfgEnv::Celo(leafage_evm_chains::celo::CeloCfgEnv::L2(
+            CfgEnv::new_with_spec(OpSpecId::JOVIAN),
+        ));
+        let err = Evm2MultiChainCfgEnv::try_from(cfg).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        let mainnet = MultiChainCfgEnv::Mainnet(CfgEnv::new_with_spec(MainnetSpecId::OSAKA));
+        assert!(Evm2MultiChainCfgEnv::try_from(mainnet).is_ok());
     }
 
     #[test]
@@ -616,5 +910,151 @@ mod tests {
                 .unwrap();
             assert_eq!(allowance, expected);
         }
+    }
+
+    #[test]
+    fn custom_chains_skip_beneficiary_on_calls_but_commit_on_inspect() {
+        use crate::api_impl::{api_impl::NoneEvmCustomConfig, mainnet::api::MainnetApiImpl, ApiImpl};
+        use alloy::primitives::{Address, U256};
+        use leafage_evm_chains::{
+            arc::{ArcChainConfig, ARC_MAINNET_CHAIN_ID},
+            cosmos::{CosmosEvmConfig, CosmosHardfork},
+            monad::MonadHardfork,
+            rsk::RskHardfork,
+        };
+        use revm::{database::InMemoryDB, state::AccountInfo};
+        use revm_inspectors::tracing::TracingInspectorConfig;
+
+        let mk_api = |chain_id| {
+            let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
+            cfg.chain_id = chain_id;
+            cfg
+        };
+
+        let monad = ApiImpl::<(), MonadHardfork, NoneEvmCustomConfig>::new(
+            (),
+            CfgEnv::<MonadHardfork>::default(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        call_executor_test::assert_matches_transact(&monad, &BlockEnv::default(), |tx| tx);
+
+        let rsk = ApiImpl::<(), RskHardfork, NoneEvmCustomConfig>::new(
+            (),
+            CfgEnv::<RskHardfork>::default(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        call_executor_test::assert_matches_transact(&rsk, &BlockEnv::default(), |tx| tx);
+
+        let cosmos = ApiImpl::<(), CosmosHardfork, CosmosEvmConfig>::new(
+            (),
+            CfgEnv::<CosmosHardfork>::default(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        call_executor_test::assert_matches_transact(&cosmos, &BlockEnv::default(), |tx| tx);
+
+        let arc = ApiImpl::<(), MainnetSpecId, ArcChainConfig>::new(
+            (),
+            mk_api(ARC_MAINNET_CHAIN_ID),
+            Some(ArcChainConfig::mainnet()),
+            None,
+            None,
+            None,
+            false,
+            false,
+            String::new(),
+            100,
+            None,
+            None,
+            None,
+        );
+        call_executor_test::assert_matches_transact(
+            &arc,
+            &BlockEnv {
+                number: U256::ONE,
+                timestamp: U256::ONE,
+                gas_limit: 30_000_000,
+                basefee: 1,
+                ..Default::default()
+            },
+            |mut tx| {
+                tx.chain_id = Some(ARC_MAINNET_CHAIN_ID);
+                tx
+            },
+        );
+
+        // Meanwhile `inspect_tx_commit` (used by simulateTransactions / pre_traceCall)
+        // still credits `block.beneficiary`.
+        let mainnet = MainnetApiImpl::for_test(MainnetSpecId::OSAKA, None);
+        let caller = Address::repeat_byte(0x11);
+        let beneficiary = Address::repeat_byte(0xbe);
+        let mut state = InMemoryDB::default();
+        state.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(1_000_000),
+                ..Default::default()
+            },
+        );
+        let block_env = BlockEnv {
+            beneficiary,
+            basefee: 2,
+            gas_limit: 30_000_000,
+            ..Default::default()
+        };
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .to(Address::repeat_byte(0x22))
+            .gas_limit(21_000)
+            .gas_price(5)
+            .build()
+            .unwrap();
+        let (res, ()) = mainnet
+            .inspect_tx_commit(
+                &block_env,
+                &mut state,
+                TracingInspectorConfig::default_parity(),
+                |_| (),
+                tx,
+            )
+            .unwrap();
+        assert!(res.is_success());
+        let credited = state
+            .cache
+            .accounts
+            .get(&beneficiary)
+            .expect("inspect_tx_commit must still credit beneficiary")
+            .info
+            .balance;
+        assert_eq!(credited, U256::from((5 - 2) * 21_000));
     }
 }

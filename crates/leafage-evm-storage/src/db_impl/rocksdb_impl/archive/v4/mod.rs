@@ -40,6 +40,9 @@ use std::time::Duration;
 /// Directory of the v4 store inside the archive database directory.
 pub(crate) const STORE_DIR: &str = "v4";
 
+/// Default file name of the persisted page-cache hot-page snapshot in `<db>/`.
+pub(crate) const HOT_PAGES_FILE: &str = "LEAFAGE_V4_HOT_PAGES";
+
 fn corrupt(msg: impl std::fmt::Display) -> Error {
     Error::ArchiveV4(msg.to_string())
 }

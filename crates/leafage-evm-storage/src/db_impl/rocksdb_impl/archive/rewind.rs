@@ -28,7 +28,7 @@ impl DataBaseRef {
                 .next()
             {
                 let (key, value) = item?;
-                remove_record(table, &key, &value, 0, false, false)?;
+                remove_record(table, &key, &value, 0, false)?;
                 populated = true;
             }
         }
@@ -75,7 +75,7 @@ impl DataBaseRef {
                 .iterator_cf_opt(cf, read_options, IteratorMode::Start)
             {
                 let (key, value) = item?;
-                if remove_record(table, &key, &value, target.header.number, inverted, false)? {
+                if remove_record(table, &key, &value, target.header.number, inverted)? {
                     batch.delete_cf(cf, key);
                     deleted += 1;
                     if batch.len() >= REWIND_BATCH_SIZE
@@ -116,9 +116,7 @@ impl DataBaseRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        EvmStorageWrite, LatestStateDBIterator, MultiStorage, StateDBWrapper, StorageKind,
-    };
+    use crate::{EvmStorageWrite, LatestStateDBIterator, MultiStorage, StateDBWrapper};
     use leafage_evm_types::{AccountStorageDiff, BlockStorageDiff, IndexValuePair, NewCode};
 
     fn block(number: u64, hash: u8, parent: u8) -> BlockInfo {
@@ -163,17 +161,17 @@ mod tests {
             .unwrap();
     }
 
-    fn exercise(kind: StorageKind, inverted: bool) {
+    fn exercise(inverted: bool) {
         let _lock = super::super::ARCHIVE_DB_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         set_inverted_block_encoding(inverted);
         let dir = std::env::temp_dir().join(format!(
-            "archive-real-rewind-{kind:?}-{inverted}-{}",
+            "archive-real-rewind-{inverted}-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let db = MultiStorage::open(&dir, 16, kind, true, false, false).unwrap();
+        let db = MultiStorage::open(&dir, 16, true, false, false).unwrap();
         let code_hash = H256::repeat_byte(0xee);
         commit(
             &db,
@@ -239,7 +237,7 @@ mod tests {
         // Rewind is an offline command; the node reopens the archive after it
         // (a live process's read caches may still serve the rewound blocks).
         drop(db);
-        let db = MultiStorage::open(&dir, 16, kind, true, false, false).unwrap();
+        let db = MultiStorage::open(&dir, 16, true, false, false).unwrap();
         assert!(db.db_at(BlockId::number(3)).unwrap().is_none());
         for hash in [3, 4, 5] {
             assert!(db
@@ -350,19 +348,11 @@ mod tests {
 
     #[test]
     fn rocksdb_legacy_archive_rewind() {
-        exercise(StorageKind::Rocksdb, false);
+        exercise(false);
     }
     #[test]
     fn rocksdb_inverted_archive_rewind() {
-        exercise(StorageKind::Rocksdb, true);
-    }
-    #[test]
-    fn mdbx_legacy_archive_rewind() {
-        exercise(StorageKind::MDBX, false);
-    }
-    #[test]
-    fn mdbx_inverted_archive_rewind() {
-        exercise(StorageKind::MDBX, true);
+        exercise(true);
     }
 
     #[test]
@@ -422,9 +412,6 @@ mod tests {
             .is_none());
         drop(db);
         drop(raw);
-        unsafe {
-            super::super::DATA_BASE = None;
-        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -559,9 +546,6 @@ mod tests {
         assert_eq!(raw.read_latest_block_hash().unwrap(), H256::repeat_byte(1));
         drop(db);
         drop(raw);
-        unsafe {
-            super::super::DATA_BASE = None;
-        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -589,11 +573,7 @@ mod tests {
                 .number,
             42
         );
-        assert!(
-            remove_record(RewindTable::Headers, &[1; 32], &extended, 41, false, false).unwrap()
-        );
-        assert!(
-            !remove_record(RewindTable::Headers, &[1; 32], &extended, 42, false, false).unwrap()
-        );
+        assert!(remove_record(RewindTable::Headers, &[1; 32], &extended, 41, false).unwrap());
+        assert!(!remove_record(RewindTable::Headers, &[1; 32], &extended, 42, false).unwrap());
     }
 }

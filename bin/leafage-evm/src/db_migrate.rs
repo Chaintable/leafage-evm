@@ -1,8 +1,6 @@
 use anyhow::{bail, Ok, Result};
 use clap::Parser;
-use leafage_evm_storage::{
-    ArchiveRocksDBStorage, DBSource, StorageKind,
-};
+use leafage_evm_storage::{ArchiveRocksDBStorage, DBSource};
 use std::path::PathBuf;
 /// `leafage-evm migrate` command
 #[derive(Debug, Parser)]
@@ -11,11 +9,6 @@ pub struct Command {
     ///
     #[arg(long, value_name = "PATH")]
     src: PathBuf,
-
-    /// The source storage kind (rocksdb or mdbx)
-    ///
-    #[arg(long, value_name = "KIND", default_value = "rocksdb")]
-    src_kind: StorageKind,
 
     /// Whether the source database is archive mode
     ///
@@ -37,11 +30,6 @@ pub struct Command {
     #[arg(long, value_name = "PATH")]
     dst: PathBuf,
 
-    /// The destination storage kind (rocksdb or mdbx)
-    ///
-    #[arg(long, value_name = "KIND", default_value = "rocksdb")]
-    dst_kind: StorageKind,
-
     /// Cache size in MB
     ///
     #[arg(long, default_value = "1024")]
@@ -57,7 +45,7 @@ pub struct Command {
     /// dual-write `u64::MAX` latest-pointer rows. The source is opened
     /// read-only and never modified; `--dst` is created fresh.
     ///
-    /// Requires `--src-is-archive`, rocksdb for both kinds, and a legacy source
+    /// Requires `--src-is-archive` and a legacy source
     /// (`--inverted-block-encoding=false`). The resulting DB is what a node run
     /// with `--inverted-block-encoding` expects, with no S3 re-sync.
     #[arg(long, default_value = "false")]
@@ -90,11 +78,6 @@ impl Command {
             if self.inverted_block_encoding {
                 bail!("--reencode-inverted converts legacy→inverted; the source must be legacy (drop --inverted-block-encoding)");
             }
-            if !matches!(self.src_kind, StorageKind::Rocksdb)
-                || !matches!(self.dst_kind, StorageKind::Rocksdb)
-            {
-                bail!("--reencode-inverted only supports rocksdb archive DBs");
-            }
             ArchiveRocksDBStorage::reencode_legacy_to_inverted(
                 &self.src,
                 &self.dst,
@@ -109,14 +92,7 @@ impl Command {
         // the latest-state iterators (the only place db-migrate decodes
         // archive keys).
         leafage_evm_storage::set_inverted_block_encoding(self.inverted_block_encoding);
-        let db_source = DBSource::new(
-            &self.src,
-            self.src_kind,
-            self.src_is_archive,
-            &self.dst,
-            self.dst_kind,
-            self.cache_size,
-        )?;
+        let db_source = DBSource::new(&self.src, self.src_is_archive, &self.dst, self.cache_size)?;
         db_source.migrate()?;
         Ok(())
     }

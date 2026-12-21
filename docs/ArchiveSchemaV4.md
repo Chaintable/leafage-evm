@@ -76,6 +76,7 @@ Differences in representation only:
 <db>/v4/code.dat    .idx  .dict          contract code by hash
 <db>/v4/LOCK                         held (flock) by the process that has the store open
 <db>/LEAFAGE_BLOCK_INDEX             saved index from block hash to number (as on v3)
+<db>/LEAFAGE_V4_HOT_PAGES            saved hot `(fid, page_idx)` coordinates of the page cache (serving nodes)
 <db>/LEAFAGE_ARCHIVE_SCHEMA          4
 ```
 
@@ -190,7 +191,10 @@ levels, the small one without a decompression per lookup, the large one
 sized by the kernel to the memory that is free and kept over a restart of
 the process. `--db-cache` is the memory of the store itself: the page
 index, the filters, the tables of the block and code files and the cache of
-block chunks take what they need, the cache of pages the rest. It stays at
+block chunks take what they need, the cache of pages the rest. Serving nodes
+persist the hot `(fid, page_idx)` coordinates of this page cache to
+`<db>/LEAFAGE_V4_HOT_PAGES` every 10 minutes and on graceful shutdown, and
+preload those pages with coalesced reads on open. `--db-cache` stays at
 what a v3 archive is given (8192 on bsc); the memory beyond it is the
 kernel's. An earlier build read with `O_DIRECT` into a cache of its own
 that had to be given most of the memory (22000 of 30 GiB in most runs
@@ -578,7 +582,8 @@ block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the
 
 `leafage_archive_v4_*`: `page_reads`, `page_read_bytes`, `page_read_latency`,
 `absent_page_reads`, `extra_pages`, `memtable_hits`, `segment_probes`,
-`segment_hits`, `flushes`, `merges`, `rewrites`, `rewrite_bytes` (counters;
+`segment_hits`, `flushes`, `merges`, `rewrites`, `rewrite_bytes`,
+`page_cache_warmed_pages`, `page_cache_warmed_bytes`, `page_cache_snapshots` (counters;
 `page_read_latency` is a histogram);
 `memtable_versions`, `segments`, `delta_bytes`, `base_files`, `base_bytes`,
 `index_bytes`, `segment_filter_bytes`, `page_cache_capacity_bytes`, `page_cache_usage_bytes`, `durable_block`
@@ -587,10 +592,33 @@ block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the
 count v4 reads too. There are no `leafage_rocksdb_*` metrics on a v4
 archive.
 
+## Latest-state scans (`db-migrate`)
+
+`db-migrate --src-is-archive` makes a state database of a v4 archive's head.
+It opens the archive offline (maintenance options: no flush, merge, base
+rewrite or page-cache snapshot), so the files it scans do not change under
+it. The accounts and the storage come from the base files and segments of
+their kind: one base file at a time, merged with the part of every segment
+in its key range, the newest version of each key kept, in key order as the
+SST writer needs. Deleted accounts and zero slots are left out, as on
+v1/v2. The code comes from `code.dat` in hash order, through `code.idx`, which
+has the whole hash of each code: a record whose hash is not that of its
+entry is corruption, and a code written twice comes once. The block
+hashes come from `blocks.dat`; as everywhere on v4, a block hash whose
+first 8 bytes are zero is taken for no block (a chance of 2^-64 per
+block).
+
+The scans read only the files, and an open loses the memtable, so the
+state is that of the last flushed block (`durable_block`): the node
+stopped, `db-migrate` gives the state there, and the state node catches up
+from it. A scan of an archive that holds blocks or code only in memory
+(not possible through the CLI) returns an error, and so does a scan after
+a rewind that was cut short (run the rewind again first). `db-migrate`
+refuses an archive with no flushed block before it creates the
+destination. `--inverted-block-encoding` does not matter for a v4 source.
+
 ## Not supported on v4
 
-- `db-migrate` latest-state scans from an archive (as on v3), and its scan
-  of the code: they return an error.
 - `archive-clear-deleted`, `archive-scan`, `force-compact`, `put-code`,
   `pipeline-export`: they work on a RocksDB, which a v4 archive does not
   have. Convert an archive after repairing it.
@@ -599,7 +627,6 @@ archive.
 - An exact restart: see "Writes".
 - Archives of development builds that kept block infos and code in a
   RocksDB next to the store: convert the source again.
-- Converting an MDBX archive: `archive-v4 convert` reads RocksDB archives.
 
 ## Results (bsc)
 

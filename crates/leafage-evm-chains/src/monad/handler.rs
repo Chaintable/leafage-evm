@@ -29,12 +29,21 @@ use revm::primitives::U256;
 use revm::Inspector;
 
 pub struct MonadHandler<DB: revm::database::Database, INSP> {
+    skip_beneficiary_reward: bool,
     _phantom: core::marker::PhantomData<(MonadEvm<DB, INSP>, EVMError<DB::Error>, EthFrame)>,
 }
 
 impl<DB: revm::database::Database, INSP> MonadHandler<DB, INSP> {
     pub fn new() -> Self {
         Self {
+            skip_beneficiary_reward: false,
+            _phantom: core::marker::PhantomData,
+        }
+    }
+
+    pub fn new_without_beneficiary_reward() -> Self {
+        Self {
+            skip_beneficiary_reward: true,
             _phantom: core::marker::PhantomData,
         }
     }
@@ -101,6 +110,9 @@ impl<DB: Database, INSP> Handler for MonadHandler<DB, INSP> {
         evm: &mut Self::Evm,
         _exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
     ) -> Result<(), Self::Error> {
+        if self.skip_beneficiary_reward {
+            return Ok(());
+        }
         let ctx = evm.ctx_mut();
         let basefee = ctx.block().basefee() as u128;
         let beneficiary = ctx.block().beneficiary();

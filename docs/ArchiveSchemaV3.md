@@ -68,7 +68,7 @@ off). `--archive-schema v1` with `--inverted-block-encoding` is refused.
 
 An existing archive is opened as before, whatever the flag says: the schema
 file selects v3, otherwise the encoding marker (or, for an unmarked one,
-`--inverted-block-encoding`) selects v1 or v2. MDBX archives ignore the flag.
+`--inverted-block-encoding`) selects v1 or v2.
 
 `archive-init` bulk-loads v1 / v2 versions as SST files that parallel
 workers ingest batch by batch. A v3 archive cannot take them: RocksDB only
@@ -248,9 +248,9 @@ list and a change to the commit path; it is left for later.
 
 ## Not supported on v3 yet
 
-`db-migrate` latest-state scans from an archive, and `archive-scan` on the
-versioned CFs. RocksDB rejects an untimestamped read of a v3 CF, so these
-fail instead of reading wrong data. `force-compact` is untested on v3.
+`db-migrate` latest-state scans from an archive (a v4 archive has them), and
+`archive-scan` on the versioned CFs. RocksDB rejects an untimestamped read of
+a v3 CF, so these fail instead of reading wrong data. `force-compact` is untested on v3.
 
 ## Prototype results (bsc)
 

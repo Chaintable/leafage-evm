@@ -7,7 +7,6 @@ use leafage_evm_rpc::{
 };
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::{
     Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, Bytes, CallRequest,
@@ -34,7 +33,7 @@ async fn op_config_reaches_call_estimate_multicall_and_trace() {
         let path =
             std::env::temp_dir().join(format!("leafage-op-rpc-{}-{name}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
-        let db = MultiStorage::open(&path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+        let db = MultiStorage::open(&path, 64, false, false, false).unwrap();
         let mut diff = BlockStorageDiff::default();
         diff.new_accounts.push(NewAccount {
             address: keccak256(alice),

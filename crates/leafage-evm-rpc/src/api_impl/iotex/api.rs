@@ -1,4 +1,5 @@
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
+use crate::api_impl::core::CallExecutor;
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::{ApiCore, ApiImpl, EvmExecutor, GasFeeHandler};
 use alloy_evm::EvmEnv;
@@ -10,7 +11,7 @@ use revm::context::TxEnv;
 use revm::database::WrapDatabaseRef;
 use revm::inspector::NoOpInspector;
 use revm::primitives::TxKind;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
+use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
@@ -87,7 +88,27 @@ where
         let evm_env = EvmEnv::new(self.evm_cfg.cfg.clone(), block_env.clone());
         let wrap_database_ref = WrapDatabaseRef(state);
         let mut evm = IotexEvm::new(evm_env, wrap_database_ref, NoOpInspector {});
-        evm.transact(tx).map(|res| res.result.into())
+        leafage_evm_chains::transact_main_read_only(&mut evm, tx)
+    }
+
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let evm_env = EvmEnv::new(self.evm_cfg.cfg.clone(), block_env.clone());
+        let mut evm = IotexEvm::new(evm_env, WrapDatabaseRef(state), NoOpInspector {});
+        f(&mut |tx| {
+            if let Some(err) = unsupported_precompile_error::<StateDB::Error>(&tx) {
+                return Err(err);
+            }
+            leafage_evm_chains::transact_main_read_only(&mut evm, tx)
+        })
     }
 
     fn inspect_tx_commit<StateDB, R, F>(

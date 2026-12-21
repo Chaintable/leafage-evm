@@ -42,6 +42,10 @@ pub struct ArbitrumHandler<DB: Database + DatabaseRef, INSP> {
     /// validation. revm 43's `Handler::execution` no longer receives the
     /// `InitialAndFloorGas`, but nitro's start-tx / gas-charging hooks need it.
     intrinsic_gas: u64,
+    /// Skip post-execution fee recipient / L1 pricer pool / multi-gas balance
+    /// crediting (`reward_beneficiary`) on read-only calls whose post-tx state
+    /// diff is discarded.
+    skip_beneficiary_reward: bool,
     _phantom: core::marker::PhantomData<(DB, INSP)>,
 }
 
@@ -49,6 +53,15 @@ impl<DB: Database + DatabaseRef, INSP> ArbitrumHandler<DB, INSP> {
     pub fn new() -> Self {
         Self {
             intrinsic_gas: 0,
+            skip_beneficiary_reward: false,
+            _phantom: core::marker::PhantomData,
+        }
+    }
+
+    pub fn new_without_beneficiary_reward() -> Self {
+        Self {
+            intrinsic_gas: 0,
+            skip_beneficiary_reward: true,
             _phantom: core::marker::PhantomData,
         }
     }
@@ -718,7 +731,7 @@ where
         evm: &mut Self::Evm,
         exec_result: &mut FrameResult,
     ) -> Result<(), Self::Error> {
-        if evm.ctx().cfg().is_fee_charge_disabled() {
+        if self.skip_beneficiary_reward || evm.ctx().cfg().is_fee_charge_disabled() {
             return Ok(());
         }
         // SubmitRetryable prepaid the retry attempt. Nitro's retry EndTxHook
@@ -825,13 +838,12 @@ where
             )?;
         }
         let exec_result = post_execution::output(evm.ctx(), result, result_gas);
-        let logs = exec_result.logs().to_vec();
         let scheduled =
-            ArbRetryableState::new(evm.ctx_mut()).scheduled_retryables_from_logs(&logs)?;
+            ArbRetryableState::new(evm.ctx_mut()).scheduled_retryables_from_logs(exec_result.logs())?;
         for retryable in scheduled {
             evm.ctx_mut().chain_mut().schedule_retryable(retryable);
         }
-        if evm.ctx().chain().ape_yield() {
+        if !self.skip_beneficiary_reward && evm.ctx().chain().ape_yield() {
             crate::arbitrum::precompile::ape_on_tx_end(evm.ctx_mut())
                 .map_err(EVMError::Database)?;
         }

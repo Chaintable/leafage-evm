@@ -6,7 +6,7 @@ use revm::{
     context::{BlockEnv, ContextSetters},
     context_interface::{
         result::{EVMError, ExecutionResult, ResultAndState},
-        ContextTr,
+        ContextTr, LocalContextTr,
     },
     handler::Handler,
     inspector::{InspectCommitEvm, InspectEvm, Inspector, InspectorHandler},
@@ -42,6 +42,21 @@ where
             let state = self.finalize();
             ResultAndState::new(result, state)
         })
+    }
+}
+
+impl<DB, INSP> BscEvm<DB, INSP>
+where
+    DB: Database,
+{
+    pub fn transact_read_only(&mut self, tx: BscTxEnv) -> Result<ExecutionResult, EVMError<DB::Error>> {
+        self.inner.ctx.set_tx(tx);
+        let res = BscHandler::new_without_beneficiary_reward().run(self);
+        let _ = self.finalize();
+        self.inner.ctx.local.clear();
+        self.inner.frame_stack.clear();
+        self.inner.ctx.error = Ok(());
+        res
     }
 }
 

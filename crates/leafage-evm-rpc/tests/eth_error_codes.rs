@@ -11,7 +11,6 @@ use jsonrpsee::server::ServerHandle;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::{
     Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, Bytes, CallRequest,
@@ -49,7 +48,7 @@ fn contract(n: u8) -> Address {
 fn open_tree(db_path: &PathBuf, genesis_height: u64) -> Arc<StateTree<MultiStorage>> {
     let _ = std::fs::remove_dir_all(db_path);
     std::fs::create_dir_all(db_path).unwrap();
-    let db = MultiStorage::open(db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(db_path, 64, false, false, false).unwrap();
     let mut diff = BlockStorageDiff::default();
     for (n, code) in [
         (0x01, &REVERTER[..]),

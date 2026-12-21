@@ -21,3 +21,5 @@ flate2.workspace = true
 md-5.workspace = true
 revm-inspectors.workspace = true
 revm-bytecode.workspace = true
+evm2.workspace = true
+evm2-inspectors.workspace = true

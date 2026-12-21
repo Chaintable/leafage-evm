@@ -63,11 +63,11 @@ where
         if !matches!(frame.data, FrameData::Call(_)) {
             return Ok(None);
         }
-        let code = frame.interpreter.bytecode.original_byte_slice();
-        if !(is_stylus_classic(code) || is_stylus_fragment(code) || is_stylus_root(code)) {
+        let slice = frame.interpreter.bytecode.original_byte_slice();
+        if !(is_stylus_classic(slice) || is_stylus_fragment(slice) || is_stylus_root(slice)) {
             return Ok(None);
         }
-        code.to_vec()
+        frame.interpreter.bytecode.original_bytes()
     };
     let arbos_version = ArbWasm::arbos_version_for_execution(&mut evm.inner.ctx)?;
     Ok(is_stylus_deployable(&code, arbos_version).then_some(arbos_version))
@@ -234,8 +234,12 @@ where
     //    `&mut ctx`/`&mut evm` (disjoint field of the same `Evm`).
     let (code, code_hash, calldata, contract, caller, value, is_static, gas_limit) = {
         let frame = evm.inner.frame_stack.get();
-        let code = frame.interpreter.bytecode.original_byte_slice().to_vec();
-        let code_hash = keccak256(&code);
+        let code = frame.interpreter.bytecode.original_bytes();
+        let code_hash = frame
+            .interpreter
+            .bytecode
+            .hash()
+            .unwrap_or_else(|| keccak256(&code));
         let calldata = frame.interpreter.input.input.bytes(&evm.inner.ctx);
         let contract = frame.interpreter.input.target_address;
         let caller = frame.interpreter.input.caller_address;

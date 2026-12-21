@@ -2,23 +2,20 @@
 //!
 //! Provides:
 //! - [`PrecompileStorageProvider`] trait -- low-level storage operations
-//! - [`LeafageStorageProvider`] -- production implementation backed by alloy-evm 0.29.2 EvmInternals
+//! - [`LeafageStorageProvider`] -- production implementation backed by evm2's live state
 //! - [`StorageCtx`] -- thread-local accessor using `scoped-tls`
 //! - [`CheckpointGuard`] -- RAII guard for atomic state mutation batching
-//!
-//! ## API adaptation notes (alloy-evm 0.29.2)
-//!
-//! - `chain_id` passed explicitly to `LeafageStorageProvider::new` for convenience
-//! - Gas accounting uses the active [`GasParams`], including handler-specific overrides
-//! - `with_account_info` uses `load_account_code` + `JournaledAccountTr::account()` for info access
-//! - Checkpoint operations delegate to `EvmInternals` (alloy-evm 0.29.2)
 
 use alloy::primitives::{keccak256, Address, Log, LogData, B256, U256};
-use alloy_evm::EvmInternals;
-use revm::{
-    context_interface::cfg::gas_params::GasParams,
-    interpreter::gas::{KECCAK256, KECCAK256WORD, LOG},
-    state::Bytecode,
+use evm2::{
+    bytecode::Bytecode,
+    evm::{SLoad, SStore},
+    interpreter::{
+        gas::{KECCAK256, KECCAK256WORD, LOG},
+        GasTracker,
+    },
+    version::{GasId, GasParams},
+    AccountInfo, Evm, EvmFeatures, EvmTypes, LoadError,
 };
 
 use scoped_tls::scoped_thread_local;
@@ -30,12 +27,7 @@ use crate::tempo::precompile::storage_credits::{
     account_storage_write, AccountingError, StorageCreditsBackend,
 };
 
-/// Re-export of `revm::context_interface::journaled_state::JournalCheckpoint`.
-///
-/// alloy-evm 0.29.2's `EvmInternals` exposes `checkpoint()`, `checkpoint_commit()`,
-/// and `checkpoint_revert()` which delegate to the underlying journal. We use the real
-/// revm `JournalCheckpoint` type directly.
-pub use revm::context_interface::journaled_state::JournalCheckpoint;
+pub use evm2::evm::StateCheckpoint;
 
 // ---------------------------------------------------------------------------
 // PrecompileStorageProvider trait
@@ -96,7 +88,7 @@ pub trait PrecompileStorageProvider {
     fn with_account_info(
         &mut self,
         address: Address,
-        f: &mut dyn FnMut(&revm::state::AccountInfo),
+        f: &mut dyn FnMut(&AccountInfo),
     ) -> Result<()>;
 
     /// Performs an SLOAD operation (persistent storage read).
@@ -138,22 +130,22 @@ pub trait PrecompileStorageProvider {
     /// Enables or disables minting credits on clears while retaining creation accounting.
     fn set_tip1060_storage_credit_minting(&mut self, _enabled: bool) {}
 
-    /// Creates a new journal checkpoint.
-    fn checkpoint(&mut self) -> JournalCheckpoint;
+    /// Creates a new state checkpoint.
+    fn checkpoint(&mut self) -> StateCheckpoint;
 
     /// Commits all state changes since the given checkpoint.
-    fn checkpoint_commit(&mut self, checkpoint: JournalCheckpoint);
+    fn checkpoint_commit(&mut self, checkpoint: StateCheckpoint);
 
     /// Reverts all state changes back to the given checkpoint.
-    fn checkpoint_revert(&mut self, checkpoint: JournalCheckpoint);
+    fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint);
 
     /// Computes keccak256 and charges the appropriate gas.
     fn keccak256(&mut self, data: &[u8]) -> Result<B256> {
         let num_words =
             u64::try_from(data.len().div_ceil(32)).map_err(|_| TempoPrecompileError::OutOfGas)?;
-        let price = KECCAK256WORD
+        let price = u64::from(KECCAK256WORD)
             .checked_mul(num_words)
-            .and_then(|w: u64| w.checked_add(KECCAK256))
+            .and_then(|w: u64| w.checked_add(u64::from(KECCAK256)))
             .ok_or(TempoPrecompileError::OutOfGas)?;
         self.deduct_gas(price)?;
         Ok(keccak256(data))
@@ -253,18 +245,39 @@ pub trait ContractStorage {
 // LeafageStorageProvider (adapted from EvmPrecompileStorageProvider)
 // ---------------------------------------------------------------------------
 
-/// Production [`PrecompileStorageProvider`] backed by alloy-evm 0.29.2's `EvmInternals`.
+/// The gas tracker a provider charges: a precompile frame's, or its own.
+enum ProviderGas<'gas> {
+    Borrowed(&'gas mut GasTracker),
+    Owned(GasTracker),
+}
+
+impl std::ops::Deref for ProviderGas<'_> {
+    type Target = GasTracker;
+
+    fn deref(&self) -> &GasTracker {
+        match self {
+            Self::Borrowed(gas) => gas,
+            Self::Owned(gas) => gas,
+        }
+    }
+}
+
+impl std::ops::DerefMut for ProviderGas<'_> {
+    fn deref_mut(&mut self) -> &mut GasTracker {
+        match self {
+            Self::Borrowed(gas) => gas,
+            Self::Owned(gas) => gas,
+        }
+    }
+}
+
+/// Production [`PrecompileStorageProvider`] backed by evm2's live transaction state.
 ///
-/// Adapted from Tempo's `EvmPrecompileStorageProvider` with these key differences:
-/// - `chain_id` is passed explicitly for convenience
-/// - Gas accounting uses configurable [`GasParams`] matching the active handler context
-/// - `with_account_info` uses `load_account_code` + `JournaledAccountTr::account().info`
-/// - Checkpoint operations delegate to `EvmInternals` (available since alloy-evm 0.29.2)
-pub struct LeafageStorageProvider<'a> {
-    internals: EvmInternals<'a>,
-    gas_remaining: u64,
-    gas_refunded: i64,
-    gas_limit: u64,
+/// Adapted from Tempo's `EvmPrecompileStorageProvider`. Gas is charged to the
+/// precompile frame's [`GasTracker`], with the gas parameters of the EVM version.
+pub struct LeafageStorageProvider<'evm, 'gas, 'db, T: EvmTypes> {
+    evm: &'evm mut Evm<'db, T>,
+    gas: ProviderGas<'gas>,
     gas_params: GasParams,
     chain_id: u64,
     spec: TempoHardfork,
@@ -273,56 +286,44 @@ pub struct LeafageStorageProvider<'a> {
     tip1060_storage_credit_minting_enabled: bool,
 }
 
-impl<'a> LeafageStorageProvider<'a> {
-    /// Creates a new storage provider.
-    ///
-    /// # Arguments
-    /// - `internals` -- alloy-evm EvmInternals (journal + block_env)
-    /// - `gas_limit` -- maximum gas for this precompile execution
-    /// - `chain_id` -- chain ID (passed explicitly since EvmInternals 0.25.2 lacks chain_id())
-    /// - `is_static` -- whether this is a STATICCALL context
+impl<'evm, 'gas, 'db, T: EvmTypes> LeafageStorageProvider<'evm, 'gas, 'db, T> {
+    /// Creates a storage provider charging a precompile frame's gas tracker.
     pub fn new(
-        internals: EvmInternals<'a>,
-        gas_limit: u64,
-        chain_id: u64,
+        evm: &'evm mut Evm<'db, T>,
+        gas: &'gas mut GasTracker,
+        spec: TempoHardfork,
         is_static: bool,
     ) -> Self {
-        // Derive hardfork from block timestamp for archive mode support.
-        let timestamp: u64 = internals.block_timestamp().saturating_to();
-        let spec = TempoHardfork::for_chain(chain_id, timestamp);
-        Self::new_with_spec(internals, gas_limit, chain_id, is_static, spec)
+        Self::with_gas(evm, ProviderGas::Borrowed(gas), spec, is_static)
     }
 
-    /// Creates a storage provider with an explicitly selected Tempo hardfork.
-    pub fn new_with_spec(
-        internals: EvmInternals<'a>,
-        gas_limit: u64,
-        chain_id: u64,
-        is_static: bool,
-        spec: TempoHardfork,
-    ) -> Self {
-        let gas_params = Self::gas_params_for_spec(spec);
-        Self::new_with_spec_and_gas_params(
-            internals, gas_limit, chain_id, is_static, spec, gas_params,
+    /// Creates a non-static storage provider with the maximum gas limit.
+    pub fn new_max_gas(evm: &'evm mut Evm<'db, T>, spec: TempoHardfork) -> Self {
+        Self::with_gas(
+            evm,
+            ProviderGas::Owned(GasTracker::new(u64::MAX)),
+            spec,
+            false,
         )
     }
 
-    /// Creates a storage provider with explicitly supplied gas parameters.
-    pub fn new_with_spec_and_gas_params(
-        internals: EvmInternals<'a>,
-        gas_limit: u64,
-        chain_id: u64,
-        is_static: bool,
+    /// Charges gas with `gas_params` instead of the EVM version's.
+    pub fn set_gas_params(&mut self, gas_params: GasParams) {
+        self.gas_params = gas_params;
+    }
+
+    fn with_gas(
+        evm: &'evm mut Evm<'db, T>,
+        gas: ProviderGas<'gas>,
         spec: TempoHardfork,
-        gas_params: GasParams,
+        is_static: bool,
     ) -> Self {
+        let version = evm.version();
         Self {
-            internals,
-            gas_remaining: gas_limit,
-            gas_refunded: 0,
-            gas_limit,
-            gas_params,
-            chain_id,
+            gas_params: version.gas_params,
+            chain_id: version.chain_id,
+            evm,
+            gas,
             spec,
             is_static,
             tip1060_storage_credits_enabled: spec.is_t7(),
@@ -330,64 +331,81 @@ impl<'a> LeafageStorageProvider<'a> {
         }
     }
 
-    /// Creates a new storage provider with maximum gas limit and non-static context.
-    pub fn new_max_gas(internals: EvmInternals<'a>, chain_id: u64) -> Self {
-        Self::new(internals, u64::MAX, chain_id, false)
+    /// Performs a raw journaled SLOAD without metering gas.
+    fn sload_journal(
+        &mut self,
+        address: Address,
+        key: U256,
+        skip_cold_load: bool,
+    ) -> core::result::Result<SLoad, LoadError> {
+        let eip2929 = self.evm.feature(EvmFeatures::EIP2929);
+        let mut account = self.evm.state_mut().account_with_skip(&address, false)?;
+        account.warm();
+        let storage = account.storage();
+        let (slot, is_cold) = if eip2929 {
+            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+        } else {
+            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+        };
+        Ok(SLoad {
+            value: slot.current(),
+            is_cold,
+            _non_exhaustive: (),
+        })
     }
 
-    /// Creates a maximum-gas storage provider with an explicit Tempo hardfork.
-    pub fn new_max_gas_with_spec(
-        internals: EvmInternals<'a>,
-        chain_id: u64,
-        spec: TempoHardfork,
-    ) -> Self {
-        Self::new_with_spec(internals, u64::MAX, chain_id, false, spec)
+    /// Performs a raw journaled SSTORE without metering gas.
+    fn sstore_journal(
+        &mut self,
+        address: Address,
+        key: U256,
+        value: U256,
+    ) -> core::result::Result<SStore, LoadError> {
+        let eip2929 = self.evm.feature(EvmFeatures::EIP2929);
+        let mut account = self.evm.state_mut().account_with_skip(&address, false)?;
+        account.warm();
+        let storage = account.storage();
+        let (mut slot, is_cold) = if eip2929 {
+            storage.into_slot_with_skip_and_warm(key, false)?
+        } else {
+            (storage.into_slot_with_skip(key, false)?, false)
+        };
+        let (original_value, present_value) = slot.write(value);
+        Ok(SStore {
+            original_value,
+            present_value,
+            new_value: value,
+            is_cold,
+            _non_exhaustive: (),
+        })
     }
 
-    /// Constructs a [`GasParams`] matching the TempoEvm configuration for this hardfork.
-    fn gas_params_for_spec(spec: TempoHardfork) -> GasParams {
-        use revm::context_interface::cfg::gas_params::{GasId, GasParams};
-        let mut gp = GasParams::new_spec(revm::primitives::hardfork::SpecId::OSAKA);
-        if spec.is_t1() {
-            gp.override_gas([
-                (GasId::sstore_set_without_load_cost(), 250_000),
-                (GasId::create(), 500_000),
-                (GasId::tx_create_cost(), 500_000),
-                (GasId::new_account_cost(), 250_000),
-                (GasId::new_account_cost_for_selfdestruct(), 250_000),
-                (GasId::code_deposit_cost(), 1_000),
-                (GasId::tx_eip7702_regular_gas(), 12_500),
-                (GasId::new(255), 250_000),
-            ]);
-        }
-        if spec.is_t7() {
-            gp.override_gas([
-                (GasId::sstore_set_without_load_cost(), 5_000),
-                (GasId::sstore_set_refund(), 5_000),
-                (GasId::sstore_clearing_slot_refund(), 0),
-            ]);
-        }
-        gp
+    /// Loads `address` with its code, warming it; returns its info and whether it was cold.
+    fn load_account_code(&mut self, address: Address) -> Result<(AccountInfo, bool)> {
+        let eip2929 = self.evm.feature(EvmFeatures::EIP2929);
+        let mut account = self.evm.state_mut().account(&address)?;
+        let is_cold = account.warm() && eip2929;
+        let code = account.load_code()?;
+        let mut info = account.get().cloned().unwrap_or_default();
+        info.code = Some(code);
+        Ok((info, is_cold))
     }
 }
 
-impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
+fn load_error(error: LoadError) -> TempoPrecompileError {
+    match error {
+        LoadError::Database(error) => TempoPrecompileError::Fatal(error.to_string()),
+        LoadError::ColdLoadSkipped => TempoPrecompileError::OutOfGas,
+    }
+}
+
+impl<T: EvmTypes> PrecompileStorageProvider for LeafageStorageProvider<'_, '_, '_, T> {
     fn warm_caller_code_matches(&mut self, address: Address, hash: B256) -> Result<bool> {
-        Ok(self
-            .internals
-            .load_account_code(address)?
-            .data
-            .account()
-            .info
-            .code_hash
-            == hash)
+        Ok(self.load_account_code(address)?.0.code_hash == hash)
     }
 
     fn config_commitment(&mut self, address: Address) -> Result<B256> {
-        Ok(crate::tempo::commitment::read(
-            &mut self.internals,
-            address,
-        )?)
+        Ok(crate::tempo::commitment::read(self.evm, address)?)
     }
 
     fn set_config_commitment(
@@ -408,33 +426,25 @@ impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
         let previous = self.config_commitment(address)?;
         if previous.is_zero() {
             if gas == ConfigCommitmentWriteGas::Precompile {
-                let empty = self
-                    .internals
-                    .load_account_code(address)?
-                    .data
-                    .account()
-                    .info
-                    .is_empty();
-                let creation = self.gas_params.get(revm::context_interface::cfg::gas_params::GasId::new_account_cost());
+                let empty = self.load_account_code(address)?.0.is_empty();
+                let creation = self.gas_params.get(GasId::NewAccountCost);
                 self.deduct_gas(creation.saturating_sub(UPDATE_GAS))?;
                 if empty {
                     self.deduct_gas(creation)?;
                 }
             }
-            self.internals.set_code(
-                address,
-                Bytecode::new_legacy(super::configurable_account::CONFIGURABLE_ACCOUNT_CODE),
-            )?;
+            self.evm
+                .state_mut()
+                .account(&address)?
+                .set_code_slow(Bytecode::new_legacy(
+                    super::configurable_account::CONFIGURABLE_ACCOUNT_CODE,
+                ));
         } else if gas == ConfigCommitmentWriteGas::Intrinsic {
             return Err(TempoPrecompileError::Fatal(
                 "commitment already registered".into(),
             ));
         }
-        Ok(crate::tempo::commitment::write(
-            &mut self.internals,
-            address,
-            value,
-        )?)
+        Ok(crate::tempo::commitment::write(self.evm, address, value)?)
     }
 
     fn chain_id(&self) -> u64 {
@@ -442,24 +452,29 @@ impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
     }
 
     fn timestamp(&self) -> U256 {
-        self.internals.block_timestamp()
+        self.evm.block().timestamp
     }
 
     fn beneficiary(&self) -> Address {
-        self.internals.block_env().beneficiary()
+        self.evm.block().beneficiary
     }
 
     fn block_number(&self) -> u64 {
-        self.internals.block_env().number().to::<u64>()
+        self.evm.block().number.saturating_to::<u64>()
     }
 
     #[inline]
     fn set_code(&mut self, address: Address, code: Bytecode) -> Result<()> {
         // Gas: code-deposit cost per byte * code length (hardfork-aware).
-        let deposit_cost = self.gas_params.code_deposit_cost(code.len());
+        let deposit_cost = self
+            .gas_params
+            .get(GasId::CodeDepositCost)
+            .saturating_mul(code.len() as u64);
         self.deduct_gas(deposit_cost)?;
 
-        self.internals.set_code(address, code)?;
+        let mut account = self.evm.state_mut().account(&address)?;
+        account.warm();
+        account.set_code_slow(code);
         Ok(())
     }
 
@@ -467,16 +482,11 @@ impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
     fn with_account_info(
         &mut self,
         address: Address,
-        f: &mut dyn FnMut(&revm::state::AccountInfo),
+        f: &mut dyn FnMut(&AccountInfo),
     ) -> Result<()> {
-        // alloy-evm 0.29.2 load_account_code returns StateLoad<Box<dyn JournaledAccountTr>>.
-        // Extract info and cold flag, then drop the borrow before calling deduct_gas.
-        let (info, is_cold) = {
-            let result = self.internals.load_account_code(address)?;
-            (result.data.account().info.clone(), result.is_cold)
-        };
+        let (info, is_cold) = self.load_account_code(address)?;
 
-        self.deduct_gas(self.gas_params.warm_storage_read_cost())?;
+        self.deduct_gas(self.gas_params.get(GasId::WarmStorageReadCost))?;
 
         if is_cold {
             self.deduct_gas(self.gas_params.cold_account_additional_cost())?;
@@ -488,32 +498,32 @@ impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
 
     #[inline]
     fn sload(&mut self, address: Address, key: U256) -> Result<U256> {
-        let result = self.internals.sload(address, key)?;
+        let result = self.sload_journal(address, key, false).map_err(load_error)?;
 
         // Gas: WARM_STORAGE_READ_COST + cold storage additional cost if cold
-        self.deduct_gas(self.gas_params.warm_storage_read_cost())?;
+        self.deduct_gas(self.gas_params.get(GasId::WarmStorageReadCost))?;
 
         if result.is_cold {
-            self.deduct_gas(self.gas_params.cold_storage_additional_cost())?;
+            self.deduct_gas(self.gas_params.get(GasId::ColdStorageAdditionalCost))?;
         }
 
-        Ok(result.data)
+        Ok(result.value)
     }
 
     #[inline]
     fn tload(&mut self, address: Address, key: U256) -> Result<U256> {
-        self.deduct_gas(self.gas_params.warm_storage_read_cost())?;
-        Ok(self.internals.tload(address, key))
+        self.deduct_gas(self.gas_params.get(GasId::WarmStorageReadCost))?;
+        Ok(self.evm.state_mut().tload(&address, &key))
     }
 
     #[inline]
     fn sstore(&mut self, address: Address, key: U256, value: U256) -> Result<()> {
         // T12+: EIP-2200 sentry. SSTORE fails if the frame only has the call stipend
         // remaining (writer: storage/evm.rs `sstore_inner`).
-        if self.spec.is_t12() && self.gas_remaining <= self.gas_params.call_stipend() {
+        if self.spec.is_t12() && self.gas.remaining() <= self.gas_params.get(GasId::CallStipend) {
             return Err(TempoPrecompileError::OutOfGas);
         }
-        let result = self.internals.sstore(address, key, value)?;
+        let result = self.sstore_journal(address, key, value).map_err(load_error)?;
         if self.tip1060_storage_credits_enabled {
             account_storage_write(self, address, Some(key), &result).map_err(
                 |error| match error {
@@ -524,21 +534,16 @@ impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
                 },
             )?;
         }
-        let sstore_data = &result.data;
 
-        // Use GasParams API for all sstore gas (static + dynamic + cold + refund)
-        // to ensure exact parity with writer's gas_params.sstore_*() methods.
-        let gas_params = self.gas_params.clone();
+        // Static gas (WARM_STORAGE_READ_COST = 100 post-Berlin)
+        self.deduct_gas(self.gas_params.get(GasId::SstoreStatic))?;
 
-        // Static gas (sstore_static_gas = WARM_STORAGE_READ_COST = 100 post-Berlin)
-        self.deduct_gas(gas_params.sstore_static_gas())?;
-
-        // Dynamic gas (sstore_dynamic_gas handles all EIP-2200 cases)
-        let dynamic_gas = gas_params.sstore_dynamic_gas(true, sstore_data, result.is_cold);
+        // Dynamic gas (handles all EIP-2200 cases, cold access included)
+        let dynamic_gas = self.gas_params.sstore_dynamic_gas(true, &result);
         self.deduct_gas(dynamic_gas)?;
 
         // Refund gas
-        let refund = gas_params.sstore_refund(true, sstore_data);
+        let refund = self.gas_params.sstore_refund(true, &result);
         self.refund_gas(refund);
 
         Ok(())
@@ -546,20 +551,20 @@ impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
 
     #[inline]
     fn tstore(&mut self, address: Address, key: U256, value: U256) -> Result<()> {
-        self.deduct_gas(self.gas_params.warm_storage_read_cost())?;
-        self.internals.tstore(address, key, value);
+        self.deduct_gas(self.gas_params.get(GasId::WarmStorageReadCost))?;
+        self.evm.state_mut().tstore(&address, &key, &value);
         Ok(())
     }
 
     #[inline]
     fn emit_event(&mut self, address: Address, event: LogData) -> Result<()> {
-        let gas = LOG.saturating_add(
+        let gas = u64::from(LOG).saturating_add(
             self.gas_params
-                .log_cost(event.topics().len() as u8, event.data.len() as u64),
+                .log_cost(event.topics().len() as u8, event.data.len()),
         );
         self.deduct_gas(gas)?;
 
-        self.internals.log(Log {
+        self.evm.log(Log {
             address,
             data: event,
         });
@@ -569,26 +574,27 @@ impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
 
     #[inline]
     fn deduct_gas(&mut self, gas: u64) -> Result<()> {
-        self.gas_remaining = self
-            .gas_remaining
-            .checked_sub(gas)
-            .ok_or(TempoPrecompileError::OutOfGas)?;
-        Ok(())
+        self.gas
+            .try_spend(gas)
+            .map_err(|_| TempoPrecompileError::OutOfGas)
     }
 
+    /// Like the writer, only a T4+ precompile call surfaces its SSTORE refund.
     #[inline]
     fn refund_gas(&mut self, gas: i64) {
-        self.gas_refunded = self.gas_refunded.saturating_add(gas);
+        if self.spec.is_t4() {
+            self.gas.record_refund(gas);
+        }
     }
 
     #[inline]
     fn gas_used(&self) -> u64 {
-        self.gas_limit - self.gas_remaining
+        self.gas.spent()
     }
 
     #[inline]
     fn gas_refunded(&self) -> i64 {
-        self.gas_refunded
+        self.gas.refunded()
     }
 
     #[inline]
@@ -610,36 +616,33 @@ impl PrecompileStorageProvider for LeafageStorageProvider<'_> {
     }
 
     #[inline]
-    fn checkpoint(&mut self) -> JournalCheckpoint {
-        self.internals.checkpoint()
+    fn checkpoint(&mut self) -> StateCheckpoint {
+        self.evm.state_mut().checkpoint()
     }
 
     #[inline]
-    fn checkpoint_commit(&mut self, _checkpoint: JournalCheckpoint) {
-        self.internals.checkpoint_commit()
-    }
+    fn checkpoint_commit(&mut self, _checkpoint: StateCheckpoint) {}
 
     #[inline]
-    fn checkpoint_revert(&mut self, checkpoint: JournalCheckpoint) {
-        self.internals.checkpoint_revert(checkpoint)
+    fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint) {
+        let features = self.evm.version().features;
+        self.evm.state_mut().rollback(checkpoint, features);
     }
 }
 
-impl StorageCreditsBackend for LeafageStorageProvider<'_> {
-    fn gas_params(&self) -> revm::context_interface::cfg::gas_params::GasParams {
-        self.gas_params.clone()
+impl<T: EvmTypes> StorageCreditsBackend for LeafageStorageProvider<'_, '_, '_, T> {
+    fn gas_params(&self) -> &GasParams {
+        &self.gas_params
     }
 
     fn remaining_gas(&self) -> u64 {
-        self.gas_remaining
+        self.gas.remaining()
     }
 
     fn charge_gas(&mut self, gas: u64) -> core::result::Result<(), AccountingError> {
-        self.gas_remaining = self
-            .gas_remaining
-            .checked_sub(gas)
-            .ok_or(AccountingError::OutOfGas)?;
-        Ok(())
+        self.gas
+            .try_spend(gas)
+            .map_err(|_| AccountingError::OutOfGas)
     }
 
     fn sload_raw(
@@ -647,9 +650,8 @@ impl StorageCreditsBackend for LeafageStorageProvider<'_> {
         address: Address,
         key: U256,
         _skip_cold: bool,
-    ) -> core::result::Result<revm::interpreter::StateLoad<U256>, AccountingError> {
-        self.internals
-            .sload(address, key)
+    ) -> core::result::Result<SLoad, AccountingError> {
+        self.sload_journal(address, key, false)
             .map_err(|_| AccountingError::Fatal)
     }
 
@@ -658,21 +660,17 @@ impl StorageCreditsBackend for LeafageStorageProvider<'_> {
         address: Address,
         key: U256,
         value: U256,
-    ) -> core::result::Result<
-        revm::interpreter::StateLoad<revm::interpreter::SStoreResult>,
-        AccountingError,
-    > {
-        self.internals
-            .sstore(address, key, value)
+    ) -> core::result::Result<SStore, AccountingError> {
+        self.sstore_journal(address, key, value)
             .map_err(|_| AccountingError::Fatal)
     }
 
     fn tload_raw(&mut self, address: Address, key: U256) -> U256 {
-        self.internals.tload(address, key)
+        self.evm.state_mut().tload(&address, &key)
     }
 
     fn tstore_raw(&mut self, address: Address, key: U256, value: U256) {
-        self.internals.tstore(address, key, value);
+        self.evm.state_mut().tstore(&address, &key, &value);
     }
 
     fn storage_credit_minting_enabled(&self) -> bool {
@@ -685,21 +683,6 @@ impl StorageCreditsBackend for LeafageStorageProvider<'_> {
 // ---------------------------------------------------------------------------
 
 scoped_thread_local!(static STORAGE: RefCell<&mut dyn PrecompileStorageProvider>);
-
-thread_local! {
-    static LAST_PRECOMPILE_REFUND: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
-}
-
-/// Sets the gas refund from the current precompile execution.
-/// Called from the `tempo_precompile!` macro inside `StorageCtx::enter` closure.
-pub fn set_last_precompile_refund(refund: i64) {
-    LAST_PRECOMPILE_REFUND.with(|c| c.set(refund));
-}
-
-/// Returns and resets the gas refund from the last precompile execution.
-pub fn take_last_precompile_refund() -> i64 {
-    LAST_PRECOMPILE_REFUND.with(|c| c.replace(0))
-}
 
 /// Thread-local storage accessor that delegates to the current `PrecompileStorageProvider`.
 ///
@@ -798,7 +781,7 @@ impl StorageCtx {
     pub fn with_account_info<T>(
         &self,
         address: Address,
-        mut f: impl FnMut(&revm::state::AccountInfo) -> Result<T>,
+        mut f: impl FnMut(&AccountInfo) -> Result<T>,
     ) -> Result<T> {
         let mut result: Option<Result<T>> = None;
         Self::try_with_storage(|s| {
@@ -938,7 +921,7 @@ impl StorageCtx {
 ///
 /// Only active on T1C+ hardforks; prior to that it is a no-op.
 pub struct CheckpointGuard {
-    checkpoint: Option<JournalCheckpoint>,
+    checkpoint: Option<StateCheckpoint>,
 }
 
 impl CheckpointGuard {
@@ -963,33 +946,86 @@ impl Drop for CheckpointGuard {
 // ---------------------------------------------------------------------------
 // Ported from Tempo writer: crates/revm/src/common.rs ReadOnlyStorageProvider
 
-use revm::DatabaseRef;
+
+/// State read by [`ReadOnlyStorageProvider`], without loading it into an EVM.
+pub trait ReadOnlyState {
+    fn account(&mut self, address: Address) -> Result<Option<AccountInfo>>;
+    fn storage(&mut self, address: Address, key: U256) -> Result<U256>;
+}
+
+impl<DB: evm2::evm::DatabaseRef + ?Sized> ReadOnlyState for &DB {
+    fn account(&mut self, address: Address) -> Result<Option<AccountInfo>> {
+        self.get_account(&address)
+            .map_err(|e| TempoPrecompileError::Fatal(format!("basic_ref: {e:?}")))
+    }
+
+    fn storage(&mut self, address: Address, key: U256) -> Result<U256> {
+        self.get_storage(&address, &key)
+            .map_err(|e| TempoPrecompileError::Fatal(format!("storage_ref: {e:?}")))
+    }
+}
+
+#[cfg(test)]
+impl<ExtDB: evm2::evm::DynDatabase> ReadOnlyState for &mut evm2::evm::CacheDB<ExtDB> {
+    fn account(&mut self, address: Address) -> Result<Option<AccountInfo>> {
+        evm2::evm::DynDatabase::get_account(*self, &address)
+            .map_err(|e| TempoPrecompileError::Fatal(format!("basic_ref: {e:?}")))
+    }
+
+    fn storage(&mut self, address: Address, key: U256) -> Result<U256> {
+        evm2::evm::DynDatabase::get_storage(*self, &address, &key)
+            .map_err(|e| TempoPrecompileError::Fatal(format!("storage_ref: {e:?}")))
+    }
+}
+
+#[cfg(test)]
+impl ReadOnlyState for &mut evm2::evm::EmptyDB {
+    fn account(&mut self, _address: Address) -> Result<Option<AccountInfo>> {
+        Ok(None)
+    }
+
+    fn storage(&mut self, _address: Address, _key: U256) -> Result<U256> {
+        Ok(U256::ZERO)
+    }
+}
+
+/// Reads through the EVM's accepted state without warming or journaling anything.
+impl<T: EvmTypes> ReadOnlyState for &mut Evm<'_, T> {
+    fn account(&mut self, address: Address) -> Result<Option<AccountInfo>> {
+        self.read_account_info(&address)
+            .map_err(|e| TempoPrecompileError::Fatal(format!("basic_ref: {e:?}")))
+    }
+
+    fn storage(&mut self, address: Address, key: U256) -> Result<U256> {
+        self.state_mut()
+            .storage_slot_untracked(&address, &key)
+            .map_err(|e| TempoPrecompileError::Fatal(format!("storage_ref: {e:?}")))
+    }
+}
 
 /// Read-only storage provider for accessing precompile state outside EVM execution.
 ///
 /// Used by `caller_gas_allowance` to read TIP-20 balances and FeeManager
-/// preferences during `estimateGas` without starting an EVM context.
+/// preferences during `estimateGas` without executing in the EVM.
 ///
 /// Only read operations are supported; all write operations panic.
-pub struct ReadOnlyStorageProvider<'a, DB: DatabaseRef> {
-    db: &'a DB,
+pub struct ReadOnlyStorageProvider<S> {
+    state: S,
     spec: TempoHardfork,
     chain_id: u64,
 }
 
-impl<'a, DB: DatabaseRef> ReadOnlyStorageProvider<'a, DB>
-where
-    DB::Error: core::fmt::Debug,
-{
-    pub fn new(db: &'a DB, spec: TempoHardfork, chain_id: u64) -> Self {
-        Self { db, spec, chain_id }
+impl<S: ReadOnlyState> ReadOnlyStorageProvider<S> {
+    pub fn new(state: S, spec: TempoHardfork, chain_id: u64) -> Self {
+        Self {
+            state,
+            spec,
+            chain_id,
+        }
     }
 }
 
-impl<DB: DatabaseRef> PrecompileStorageProvider for ReadOnlyStorageProvider<'_, DB>
-where
-    DB::Error: core::fmt::Debug,
-{
+impl<S: ReadOnlyState> PrecompileStorageProvider for ReadOnlyStorageProvider<S> {
     fn chain_id(&self) -> u64 {
         self.chain_id
     }
@@ -1008,20 +1044,14 @@ where
     fn with_account_info(
         &mut self,
         address: Address,
-        f: &mut dyn FnMut(&revm::state::AccountInfo),
+        f: &mut dyn FnMut(&AccountInfo),
     ) -> Result<()> {
-        let info = self
-            .db
-            .basic_ref(address)
-            .map_err(|e| TempoPrecompileError::Fatal(format!("basic_ref: {e:?}")))?
-            .unwrap_or_default();
+        let info = self.state.account(address)?.unwrap_or_default();
         f(&info);
         Ok(())
     }
     fn sload(&mut self, address: Address, key: U256) -> Result<U256> {
-        self.db
-            .storage_ref(address, key)
-            .map_err(|e| TempoPrecompileError::Fatal(format!("storage_ref: {e:?}")))
+        self.state.storage(address, key)
     }
     fn tload(&mut self, _: Address, _: U256) -> Result<U256> {
         Ok(U256::ZERO) // transient storage is empty outside execution
@@ -1051,13 +1081,13 @@ where
     fn is_static(&self) -> bool {
         true
     }
-    fn checkpoint(&mut self) -> JournalCheckpoint {
+    fn checkpoint(&mut self) -> StateCheckpoint {
         unreachable!("read-only provider")
     }
-    fn checkpoint_commit(&mut self, _: JournalCheckpoint) {
+    fn checkpoint_commit(&mut self, _: StateCheckpoint) {
         unreachable!("read-only provider")
     }
-    fn checkpoint_revert(&mut self, _: JournalCheckpoint) {
+    fn checkpoint_revert(&mut self, _: StateCheckpoint) {
         unreachable!("read-only provider")
     }
 }
@@ -1067,17 +1097,16 @@ where
 /// Sets up a `StorageCtx` backed by `ReadOnlyStorageProvider`, executes the
 /// closure, and tears down. Used for `caller_gas_allowance` to read TIP-20
 /// balances and FeeManager preferences.
-pub fn with_read_only_storage_ctx<DB, R>(
-    db: &DB,
+pub fn with_read_only_storage_ctx<S, R>(
+    state: S,
     spec: TempoHardfork,
     chain_id: u64,
     f: impl FnOnce() -> R,
 ) -> R
 where
-    DB: DatabaseRef,
-    DB::Error: core::fmt::Debug,
+    S: ReadOnlyState,
 {
-    let mut provider = ReadOnlyStorageProvider::new(db, spec, chain_id);
+    let mut provider = ReadOnlyStorageProvider::new(state, spec, chain_id);
     StorageCtx::enter(&mut provider, f)
 }
 
@@ -1144,7 +1173,7 @@ impl PrecompileStorageProvider for AccessLogProvider {
     fn with_account_info(
         &mut self,
         address: Address,
-        f: &mut dyn FnMut(&revm::state::AccountInfo),
+        f: &mut dyn FnMut(&AccountInfo),
     ) -> Result<()> {
         let cold = self.warm_accounts.insert(address);
         self.inner.deduct_gas(if cold { 2_600 } else { 100 })?;
@@ -1194,13 +1223,13 @@ impl PrecompileStorageProvider for AccessLogProvider {
     fn set_tip1060_storage_credit_minting(&mut self, enabled: bool) {
         self.inner.set_tip1060_storage_credit_minting(enabled)
     }
-    fn checkpoint(&mut self) -> JournalCheckpoint {
+    fn checkpoint(&mut self) -> StateCheckpoint {
         self.inner.checkpoint()
     }
-    fn checkpoint_commit(&mut self, checkpoint: JournalCheckpoint) {
+    fn checkpoint_commit(&mut self, checkpoint: StateCheckpoint) {
         self.inner.checkpoint_commit(checkpoint)
     }
-    fn checkpoint_revert(&mut self, checkpoint: JournalCheckpoint) {
+    fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint) {
         self.inner.checkpoint_revert(checkpoint)
     }
 }
@@ -1209,14 +1238,14 @@ impl PrecompileStorageProvider for AccessLogProvider {
 mod tests {
     use super::*;
     use alloy::primitives::address;
-    use revm::database::EmptyDB;
+    use evm2::evm::EmptyDB;
 
     #[test]
     fn contract_storage_reader_load_returns_zero_from_empty_db() {
         let addr = address!("0x1111111111111111111111111111111111111111");
         let reader = ContractStorageReader::new(addr);
         let value =
-            with_read_only_storage_ctx(&EmptyDB::default(), TempoHardfork::T3, 4217, || {
+            with_read_only_storage_ctx(&mut EmptyDB::default(), TempoHardfork::T3, 4217, || {
                 reader.load(U256::from(42u8))
             })
             .unwrap();
@@ -1226,25 +1255,27 @@ mod tests {
     // Mirrors official v1.16.0 storage/evm.rs `test_sstore_reentrancy_sentry_blocks_dirty_write`.
     #[test]
     fn sstore_stipend_sentry_blocks_dirty_write_from_t12() {
-        use crate::tempo::api::TempoEvm;
-        use alloy_evm::{EvmEnv, EvmInternals};
-        use revm::context::{BlockEnv, CfgEnv};
-        use revm::database::CacheDB;
-        use revm::inspector::NoOpInspector;
+        use crate::tempo::api::TempoEvmTypes;
+        use crate::tempo::block::TempoBlockEnv;
+        use evm2::interpreter::GasTracker;
 
         let address = address!("0x5555555555555555555555555555555555555555");
         let key = U256::from(42);
         for spec in [TempoHardfork::T11, TempoHardfork::T12] {
-            let mut cfg = CfgEnv::new_with_spec(spec);
-            cfg.chain_id = 4217;
-            let env = EvmEnv::new(cfg, BlockEnv::default());
             let mut evm =
-                TempoEvm::new(env, CacheDB::new(EmptyDB::default()), NoOpInspector, false);
-            let call_stipend = evm.inner.ctx.cfg.gas_params.call_stipend();
-            let mut with_gas = |gas: u64, f: &mut dyn FnMut(&mut LeafageStorageProvider<'_>)| {
-                let internals = EvmInternals::from_context(&mut evm.inner.ctx);
-                let mut provider =
-                    LeafageStorageProvider::new_with_spec(internals, gas, 4217, false, spec);
+                crate::tempo::api::new_tempo_evm(
+                    spec,
+                    4217,
+                    TempoBlockEnv::default(),
+                    EmptyDB::default(),
+                );
+            let call_stipend = evm.version().gas_params.get(evm2::version::GasId::CallStipend);
+            let mut with_gas = |gas: u64,
+                                f: &mut dyn FnMut(
+                &mut LeafageStorageProvider<'_, '_, '_, TempoEvmTypes>,
+            )| {
+                let mut tracker = GasTracker::new(gas);
+                let mut provider = LeafageStorageProvider::new(&mut evm, &mut tracker, spec, false);
                 f(&mut provider);
             };
 

@@ -12,7 +12,6 @@ use jsonrpsee::http_client::HttpClientBuilder;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -53,7 +52,7 @@ async fn rpc_smoke_over_layered_state() {
     let bob = Address::repeat_byte(0x22);
 
     // Genesis holds alice with 1 ETH; committed straight to the DB.
-    let db = MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
     let mut genesis_diff = BlockStorageDiff::default();
     genesis_diff.new_accounts.push(NewAccount {
         address: keccak256(alice.as_slice()),
@@ -320,7 +319,7 @@ async fn multicall_prefetch_matches_scalar_semantics() {
     // decode path rewrites a zero code hash to KECCAK_EMPTY, but diff
     // layers serve the raw `NewAccount` value, which is where the
     // prefetch/lazy divergence is observable.
-    let db = MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
     let mut genesis_diff = BlockStorageDiff::default();
     for n in 0..6u8 {
         let code = sload0_code(n);
@@ -496,6 +495,298 @@ async fn multicall_prefetch_matches_scalar_semantics() {
         resp.results[8].result,
         word(0),
         "zero code_hash was normalized on the way into the cache"
+    );
+
+    handle.stop().unwrap();
+    let _ = std::fs::remove_dir_all(&db_path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_and_erc20_mapping_prefetch_matches_scalar_eth_call_over_archive_v4() {
+    use leafage_evm_storage::{init_archive_schema, set_inverted_block_encoding, ArchiveSchema};
+    use leafage_evm_types::{BlockType, DebankBlockContext};
+
+    let db_path = std::env::temp_dir().join(format!(
+        "leafage-e2e-v4-proxy-prefetch-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&db_path);
+    std::fs::create_dir_all(&db_path).unwrap();
+    init_archive_schema(&db_path, ArchiveSchema::V4).unwrap();
+    set_inverted_block_encoding(true);
+
+    let eip1967_impl_slot_bytes: [u8; 32] = [
+        0x36, 0x08, 0x94, 0xa1, 0x3b, 0xa1, 0xa3, 0x21, 0x06, 0x67, 0xc8, 0x28, 0x49, 0x2d, 0xb9,
+        0x8d, 0xca, 0x3e, 0x20, 0x76, 0xcc, 0x37, 0x35, 0xa9, 0x20, 0xa3, 0xca, 0x50, 0x5d, 0x38,
+        0x2b, 0xbc,
+    ];
+    let eip1967_impl_slot = U256::from_be_bytes(eip1967_impl_slot_bytes);
+
+    // EIP-1967 Proxy bytecode forwarding calldata via DELEGATECALL to SLOAD(EIP1967_IMPL_SLOT).
+    let mut proxy_code = vec![0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f, 0x7f];
+    proxy_code.extend_from_slice(&eip1967_impl_slot_bytes);
+    proxy_code.extend_from_slice(&[
+        0x54, 0x5a, 0xf4, 0x3d, 0x5f, 0x5f, 0x3e, 0x60, 54, 0x57, 0x3d, 0x5f, 0xfd, 0x5b, 0x3d,
+        0x5f, 0xf3,
+    ]);
+    let proxy_code = Bytes::from(proxy_code);
+
+    // ERC20 implementation bytecode: `balanceOf(address)` reading
+    // `SLOAD(keccak256(pad32(user) || pad32(51))) * SLOAD(7)`.
+    let mut impl_code = vec![
+        0x60, 36, 0x36, 0x10, 0x15, 0x60, 11, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x60, 4, 0x35, 0x73,
+    ];
+    impl_code.extend_from_slice(&[0xff; 20]);
+    impl_code.extend_from_slice(&[
+        0x16, 0x5f, 0x52, 0x60, 51, 0x60, 0x20, 0x52, 0x60, 0x40, 0x5f, 0x20, 0x54, 0x60, 7, 0x54,
+        0x02, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+    ]);
+    let impl_code = Bytes::from(impl_code);
+
+    let proxy_addr = Address::repeat_byte(0x70);
+    let impl_addr = Address::repeat_byte(0x80);
+    let alice = Address::repeat_byte(0x11);
+    let user = |i: usize| Address::from_slice(&keccak256((10_000 + i as u64).to_be_bytes())[..20]);
+    let balance_slot = |u: Address| -> H256 {
+        let mut pre = [0u8; 64];
+        pre[12..32].copy_from_slice(u.as_slice());
+        pre[32..64].copy_from_slice(&U256::from(51).to_be_bytes::<32>());
+        keccak256(pre)
+    };
+
+    let mut diff1 = BlockStorageDiff::default();
+    diff1.new_codes.push(NewCode {
+        code_hash: keccak256(&proxy_code),
+        code: proxy_code.clone(),
+    });
+    diff1.new_codes.push(NewCode {
+        code_hash: keccak256(&impl_code),
+        code: impl_code.clone(),
+    });
+    diff1.new_accounts.push(NewAccount {
+        address: keccak256(alice.as_slice()),
+        balance: U256::from(ONE_ETH),
+        nonce: 0,
+        code_hash: H256::ZERO,
+    });
+    diff1.new_accounts.push(NewAccount {
+        address: keccak256(proxy_addr.as_slice()),
+        balance: U256::ZERO,
+        nonce: 1,
+        code_hash: keccak256(&proxy_code),
+    });
+    diff1.new_accounts.push(NewAccount {
+        address: keccak256(impl_addr.as_slice()),
+        balance: U256::ZERO,
+        nonce: 1,
+        code_hash: keccak256(&impl_code),
+    });
+
+    let mut impl_word = [0u8; 32];
+    impl_word[12..32].copy_from_slice(impl_addr.as_slice());
+    let mut proxy_slots = vec![
+        IndexValuePair {
+            index: keccak256(eip1967_impl_slot.to_be_bytes::<32>()),
+            value: U256::from_be_bytes(impl_word),
+        },
+        IndexValuePair {
+            index: keccak256(U256::from(7).to_be_bytes::<32>()),
+            value: U256::from(3u64), // multiplier = 3
+        },
+    ];
+    for i in 0..40usize {
+        proxy_slots.push(IndexValuePair {
+            index: keccak256(balance_slot(user(i)).as_slice()),
+            value: U256::from((i as u64 + 1) * 100),
+        });
+    }
+    diff1.storage_diffs.push(AccountStorageDiff {
+        address: keccak256(proxy_addr.as_slice()),
+        diffs: proxy_slots,
+    });
+
+    let db = MultiStorage::open(&db_path, 32, true, true, false).unwrap();
+    StateDBWrapper(
+        db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
+            .unwrap()
+            .unwrap(),
+    )
+    .update_block(block_info(1, h(0xa1), H256::ZERO), diff1)
+    .unwrap();
+    if let MultiStorage::RocksDBArchive(ref arch) = db {
+        arch.flush().unwrap();
+    }
+
+    let tree =
+        Arc::new(StateTree::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, false)).unwrap());
+    tree.update_block(block_info(2, h(0xa2), h(0xa1)), BlockStorageDiff::default())
+        .unwrap();
+
+    let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::AMSTERDAM);
+    cfg.disable_balance_check = true;
+    cfg.disable_eip3607 = true;
+    cfg.disable_block_gas_limit = true;
+    cfg.disable_base_fee = true;
+    cfg.chain_id = 1;
+    cfg.tx_gas_limit_cap = Some(100_000_000);
+
+    let addr = "127.0.0.1:18559";
+    let handle = ApiBuilder::new(tree, MultiChainCfgEnv::Mainnet(cfg))
+        .build_and_run(
+            addr,
+            100,
+            Duration::from_secs(10),
+            false,
+            false,
+            "e2e-v4-proxy".to_string(),
+            100,
+            1024,
+        )
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+
+    let make_balance_call = |u: Address| {
+        let mut data = vec![0x70, 0xa0, 0x82, 0x31];
+        data.extend_from_slice(&[0u8; 12]);
+        data.extend_from_slice(u.as_slice());
+        CallRequest {
+            inner: TransactionRequest::default()
+                .from(alice)
+                .to(proxy_addr)
+                .input(TransactionInput::new(Bytes::from(data))),
+            other: Default::default(),
+        }
+    };
+    let batch1: Vec<CallRequest> = (0..20).map(|i| make_balance_call(user(i))).collect();
+    let batch2: Vec<CallRequest> = (20..40).map(|i| make_balance_call(user(i))).collect();
+    // Historical height 1 hits Archive Schema v4 directly (below StateTree diff layer 2).
+    let hist_ctx = Some(DebankBlockContext {
+        block_id: BlockId::Number(BlockNumberOrTag::Number(1)),
+        block_type: BlockType::Equals,
+    });
+
+    // `batch1` exercises first-touch mid-batch learning; `batch2` exercises
+    // pre-execution proxy + mapping + verified fixed-slot prefetch. Compare
+    // against `eth_call` (which never runs `prefetch_multi_call`).
+    let full1 = DebankApiClient::contract_multi_call(
+        &client,
+        batch1.clone(),
+        hist_ctx.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let full2 = DebankApiClient::contract_multi_call(
+        &client,
+        batch2.clone(),
+        hist_ctx.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let hist_id = BlockId::Number(BlockNumberOrTag::Number(1));
+    for i in 0..20usize {
+        let expected_1 = U256::from((i as u64 + 1) * 100 * 3);
+        let expected_2 = U256::from(((20 + i) as u64 + 1) * 100 * 3);
+        assert_eq!(
+            full1.results[i].result,
+            Bytes::from(expected_1.to_be_bytes::<32>().to_vec())
+        );
+        assert_eq!(
+            full2.results[i].result,
+            Bytes::from(expected_2.to_be_bytes::<32>().to_vec())
+        );
+    }
+    let scalar_ref = EthApiClient::call(&client, batch2[0].clone(), hist_id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(full2.results[0].result, scalar_ref);
+
+    // Verify `stateDiff` override and full `state` override are never clobbered by slot prefetch.
+    let mut diff_map = alloy::primitives::map::B256HashMap::default();
+    diff_map.insert(balance_slot(user(20)), U256::from(777u64).into());
+    let mut state_ov = StateOverride::default();
+    state_ov.insert(
+        proxy_addr,
+        AccountOverride {
+            state_diff: Some(diff_map),
+            ..Default::default()
+        },
+    );
+    let ov_full = DebankApiClient::contract_multi_call(
+        &client,
+        batch2.clone(),
+        hist_ctx.clone(),
+        None,
+        Some(state_ov.clone()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let ov_scalar = EthApiClient::call(&client, batch2[0].clone(), hist_id, Some(state_ov), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        ov_full.results[0].result,
+        Bytes::from(U256::from(777u64 * 3).to_be_bytes::<32>().to_vec())
+    );
+    assert_eq!(ov_full.results[0].result, ov_scalar);
+
+    // Full `state` clear override (`AccountState::StorageCleared`): unpopulated
+    // slots must read as zero rather than leaking prefetched on-disk slots.
+    let mut cleared_map = alloy::primitives::map::B256HashMap::default();
+    cleared_map.insert(
+        H256::from(eip1967_impl_slot_bytes),
+        U256::from_be_bytes(impl_word).into(),
+    );
+    cleared_map.insert(
+        H256::from(U256::from(7).to_be_bytes::<32>()),
+        U256::from(5u64).into(),
+    );
+    cleared_map.insert(balance_slot(user(20)), U256::from(10u64).into());
+    let mut full_clear_ov = StateOverride::default();
+    full_clear_ov.insert(
+        proxy_addr,
+        AccountOverride {
+            state: Some(cleared_map),
+            ..Default::default()
+        },
+    );
+    let cleared_res = DebankApiClient::contract_multi_call(
+        &client,
+        batch2,
+        hist_ctx,
+        None,
+        Some(full_clear_ov),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cleared_res.results[0].result,
+        Bytes::from(U256::from(50u64).to_be_bytes::<32>().to_vec())
+    );
+    assert_eq!(
+        cleared_res.results[1].result,
+        Bytes::from(U256::ZERO.to_be_bytes::<32>().to_vec()),
+        "cleared state leaked on-disk balance slot"
     );
 
     handle.stop().unwrap();

@@ -2,7 +2,7 @@
 
 use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::sol_types::{SolError, SolInterface, SolValue};
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::precompiles::{PrecompileHalt, PrecompileResult};
 
 use super::address_registry::AddressRegistry;
 use super::error::{Result, TempoPrecompileError};
@@ -112,7 +112,7 @@ impl ReceivePolicyGuard {
     }
 
     pub fn initialize(&mut self) -> Result<()> {
-        let bytecode = revm::state::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
+        let bytecode = evm2::bytecode::Bytecode::new_legacy(Bytes::from_static(&[0xef]));
         self.storage.set_code(self.address, bytecode)
     }
 
@@ -286,11 +286,10 @@ impl Precompile for ReceivePolicyGuard {
                 .get(..4)
                 .and_then(|bytes| bytes.try_into().ok())
                 .unwrap_or([0; 4]);
-            return unknown_selector(selector, 0);
+            return unknown_selector(selector);
         }
         if self.storage.deduct_gas(input_cost(calldata.len())).is_err() {
-            // Reservoir is filled in by `tempo_precompile!` from the call input.
-            return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, 0));
+            return Err(PrecompileHalt::OutOfGas.into());
         }
 
         dispatch_call(
@@ -324,6 +323,7 @@ impl Precompile for ReceivePolicyGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::precompile::test_utils::{is_revert, output_bytes};
     use crate::tempo::hardfork::TempoHardfork;
     use crate::tempo::precompile::test_utils::TestStorageProvider;
     use crate::tempo::precompile::UnknownFunctionSelector;
@@ -366,9 +366,8 @@ mod tests {
         };
         let output = StorageCtx::enter(&mut provider, || {
             ReceivePolicyGuard::new().call(&call.abi_encode(), Address::ZERO)
-        })
-        .unwrap();
-        assert!(output.status.is_revert());
+        });
+        assert!(is_revert(&output));
     }
 
     #[test]
@@ -382,11 +381,10 @@ mod tests {
             let mut provider = TestStorageProvider::new(TempoHardfork::T6);
             let output = StorageCtx::enter(&mut provider, || {
                 ReceivePolicyGuard::new().call(&calldata, Address::ZERO)
-            })
-            .unwrap();
+            });
 
-            assert!(output.status.is_revert());
-            let error = UnknownFunctionSelector::abi_decode(&output.bytes).unwrap();
+            assert!(is_revert(&output));
+            let error = UnknownFunctionSelector::abi_decode(&output_bytes(&output)).unwrap();
             assert_eq!(error.selector, FixedBytes::new(selector));
         }
     }

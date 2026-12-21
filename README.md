@@ -10,8 +10,8 @@ leafage-evm is a lightweight EVM executor built with [alloy](https://github.com/
   - **State Node**: Only retains recent block states (default 64 blocks), ~90GB for ETH mainnet (as of 2025.1)
   - **Archive Node**: Retains complete historical state, ~360GB for ETH mainnet (as of 2025.1)
 - **Multi-chain Support**: Ethereum mainnet, Optimism, BSC, Cosmos EVM
-- **Multiple Database Backends**: RocksDB (default), MDBX
-- **Database Tooling**: Bulk archive initialization, RocksDB/MDBX migration, compaction and rewind
+- **Storage**: RocksDB
+- **Database Tooling**: Bulk archive initialization, archive → state migration, compaction and rewind
 
 ## Supported Write Node Repositories
 
@@ -31,6 +31,7 @@ Any EVM-compatible chain can potentially be supported. The following chains are 
 | Kava                                          | [Chaintable/kava](https://github.com/Chaintable/kava)                                            |
 | IoTeX                                         | [Chaintable/iotex-core-x](https://github.com/Chaintable/iotex-core-x)                            |
 | RSK (Rootstock)                               | [Chaintable/rskj](https://github.com/Chaintable/rskj)                                            |
+| Conflux eSpace                                | [Chaintable/conflux-rust-x](https://github.com/Chaintable/conflux-rust-x)                        |
 | Scrl                                          | [Chaintable/go-ethereum-scrl](https://github.com/Chaintable/go-ethereum-scrl)                    |
 | Bera                                          | [Chaintable/bera-geth](https://github.com/Chaintable/bera-geth)                                  |
 | Story                                         | [Chaintable/story-geth](https://github.com/Chaintable/story-geth)                                |
@@ -144,7 +145,6 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--evm-type` | mainnet | EVM type: mainnet/apertum/hyper/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | Chain ID |
 | `--spec-id` | automatic | For `--evm-type mainnet`, Ethereum mainnet and Sepolia follow the block number and timestamp in Alloy's fork schedule. An explicit ID pins all RPC calls to one fork (19 for Osaka, 20 for Amsterdam). |
-| `--db-type` | rocksdb | Database type: rocksdb/mdbx |
 | `--db-cache` | 2048 | Database cache size (MB) |
 | `--diff-depth-limit` | 64 | Block diff depth retained in memory |
 | `--catchup-safe-depth` | 0 | S3 catch-up reorg buffer: blocks below the Kafka head backfilled via the exact parent-hash chain instead of the by-number index. 0 disables it (legacy behavior); set above the chain's max reorg depth (e.g. 64 for Moonriver) |
@@ -203,7 +203,7 @@ Both `standalone` and `archive-init` accept the optional `--statediff-key` flag 
 
 When omitted, the historical default is preserved: S3 chain ID `"999"` uses block hashes; all others use state roots. Explicit values override this default, including on chain 999. The resolved strategy is logged at startup. Match the producer's setting and keep it consistent when resuming the same dataset; chain ID 42161 does not distinguish Classic from Nitro.
 
-Block-hash mode requires a source diff for every block, including genesis and blocks with unchanged/zero state roots. Missing or malformed objects fail the read without falling back to a state-root key. Bundle entries marked as synthesized are rejected before applying any block in the requested range; disable bundle reads to read the original per-block objects, or regenerate the bundle with real diffs. Roots inside each diff remain state roots.
+Block-hash mode requires a source diff for every block, including genesis and blocks with unchanged/zero state roots. Missing or malformed objects fail the read without falling back to a state-root key. Bundle entries marked as synthesized are rejected before applying any block in the requested range; disable bundle reads to read the original per-block objects, or regenerate the bundle with real diffs. In block-hash mode, each bundled diff must contain either the current and parent state roots or the current and parent block hashes. Mixed pairs are rejected. State-root mode continues to require state roots.
 
 `s3_read_timeout_secs` is a positive integer, defaulting to 20. It sets the AWS SDK operation timeout for GET and LIST calls, including bundle GET/range requests and SDK retries. Response body consumption after `send()` returns is outside this timeout; the SDK's existing stalled-stream protection remains unchanged. Errors propagate to the existing caller handling. `archive-init` uses the same default 20-second operation timeout.
 
@@ -215,7 +215,7 @@ Both `standalone` and `archive-init` accept `--bundle-range-size <MIB>` to tune 
 |------------|---------|
 | `standalone` | Start the node |
 | `archive-init` | Initialize an archive database in bulk from S3 and RPC |
-| `db-migrate` | Migrate between databases (RocksDB ↔ MDBX, archive → state) |
+| `db-migrate` | Copy the latest state of a state DB or a v1/v2/v4 archive (`--src-is-archive`) into a new state DB; `--reencode-inverted` re-encodes a legacy archive |
 | `compact` | Compact the database to reclaim space |
 | `force-compact` | Force bottommost compaction so bulk-loaded SSTs regenerate the prefix bloom / partitioned index |
 | `rewind` | Reset the committed head to an earlier block and resync from S3 |
@@ -227,9 +227,9 @@ Run `leafage-evm <subcommand> --help` for the full parameter list.
 # Initialize an archive database
 RUST_LOG=info ./target/release/leafage-evm archive-init --help
 
-# Migrate a database (e.g. archive → state)
+# Migrate a v1/v2/v4 archive to a state database (v3 archives are not supported)
 RUST_LOG=info ./target/release/leafage-evm db-migrate \
-  --src /path/to/source/db \
+  --src /path/to/archive/db --src-is-archive \
   --dst /path/to/leafage/db
 ```
 
@@ -331,7 +331,7 @@ leafage-evm/
 ├── bin/leafage-evm/           # CLI entry point
 ├── crates/
 │   ├── leafage-evm-types/     # Type definitions
-│   ├── leafage-evm-storage/   # Storage layer (RocksDB/MDBX, StateTree)
+│   ├── leafage-evm-storage/   # Storage layer (RocksDB, StateTree)
 │   ├── leafage-evm-rpc/       # JSON-RPC implementation
 │   └── leafage-evm-chains/    # Chain-specific logic (BSC/Cosmos precompiles)
 └── docs/                      # Documentation

@@ -1,4 +1,4 @@
-use crate::api_impl::core::{ApiCore, EvmExecutor, GasFeeHandler};
+use crate::api_impl::core::{ApiCore, CallExecutor, EvmExecutor, GasFeeHandler};
 use crate::api_impl::op::evm::create_op_txn_env;
 use crate::api_impl::ApiImpl;
 use crate::error::invalid_params_rpc_err;
@@ -10,7 +10,6 @@ use revm::context::result::EVMError;
 use revm::context::{result::ExecutionResult, BlockEnv, TxEnv};
 use revm::database::WrapDatabaseRef;
 use revm::inspector::NoOpInspector;
-use revm::ExecuteEvm;
 use revm::InspectCommitEvm;
 use revm::{DatabaseCommit, DatabaseRef};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
@@ -68,7 +67,29 @@ where
             NoOpInspector {},
         )
         .map_err(EVMError::Custom)?;
-        evm.transact(tx).map(|res| res.result.into())
+        evm.transact_read_only(tx)
+    }
+
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + std::fmt::Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let mut evm = match create_celo_evm(
+            block_env.clone(),
+            self.evm_cfg.cfg.clone(),
+            WrapDatabaseRef(state),
+            NoOpInspector {},
+        ) {
+            Ok(evm) => evm,
+            Err(err) => return f(&mut |_tx| Err(EVMError::Custom(err.clone()))),
+        };
+        f(&mut |tx| evm.transact_read_only(tx))
     }
 
     fn inspect_tx_commit<

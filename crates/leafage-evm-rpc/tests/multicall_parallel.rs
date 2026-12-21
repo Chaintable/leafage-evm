@@ -11,7 +11,6 @@ use jsonrpsee::http_client::HttpClientBuilder;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
     EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -109,7 +108,7 @@ async fn run_differential(serial_addr: &'static str, parallel_addr: &'static str
     std::fs::create_dir_all(&db_path).unwrap();
 
     let alice = Address::repeat_byte(0x11);
-    let db = MultiStorage::open(&db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
     let mut genesis_diff = BlockStorageDiff::default();
     genesis_diff.new_accounts.push(NewAccount {
         address: keccak256(alice.as_slice()),

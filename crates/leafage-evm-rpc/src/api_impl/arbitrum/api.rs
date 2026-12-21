@@ -14,7 +14,7 @@ use crate::api_impl::arbitrum::evm::create_arbitrum_evm_from_state;
 use crate::api_impl::arbitrum::node_interface::{
     configured_legacy_zero_base_fee_until, header_l1_and_arbos_version, NodeInterfaceAction,
 };
-use crate::api_impl::core::{ApiCore, EvmExecutor, GasFeeHandler, TxSetter};
+use crate::api_impl::core::{ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, TxSetter};
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::ApiImpl;
 use crate::error::rpc_error_with_code;
@@ -61,9 +61,7 @@ fn precompile_env(
         current_refund_to: retryable.map(|retryable| retryable.refund_to),
         allow_debug_precompiles: custom_cfg.is_some_and(|cfg| cfg.allow_debug_precompiles),
         ape_yield: custom_cfg.is_some_and(|cfg| cfg.ape_yield),
-        current_chain_config: custom_cfg
-            .and_then(|cfg| cfg.chain_config.as_ref())
-            .map(|chain_config| Bytes::copy_from_slice(chain_config.get().as_bytes())),
+        current_chain_config: custom_cfg.and_then(ArbitrumEvmConfig::chain_config_bytes),
         ..Default::default()
     }
 }
@@ -310,7 +308,7 @@ impl<DB> ArbitrumApiImpl<DB> {
         ))
     }
 
-    pub(super) fn transact_arbitrum<StateDB: DatabaseRef>(
+    fn transact_arbitrum_commit<StateDB: DatabaseRef>(
         &self,
         block_env: &BlockEnv,
         state: StateDB,
@@ -325,6 +323,39 @@ impl<DB> ArbitrumApiImpl<DB> {
         Self::run_scheduled_retryables(&context, root_result, scheduled, |retryable| {
             self.transact_evm_commit(block_env, &mut state, retryable)
         })
+    }
+
+    pub(super) fn transact_arbitrum<StateDB: DatabaseRef>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        submit: ArbitrumTxEnv,
+    ) -> Result<(ExecutionResult<HaltReason>, Vec<Log>), EVMError<StateDB::Error, InvalidTransaction>>
+    where
+        StateDB::Error: Sync + Send + 'static,
+    {
+        if submit.submit_retryable_tx().is_some() {
+            return self.transact_arbitrum_commit(block_env, state, submit);
+        }
+        let (evm_block_env, execution_context) = self.execution_env(block_env, &submit);
+        let precompile_env = precompile_env(&submit, self.evm_cfg.custom_cfg.as_ref());
+        let mut evm = create_arbitrum_evm_from_state(
+            evm_block_env,
+            self.cfg_for_tx(&submit),
+            &state,
+            NoOpInspector {},
+            precompile_env,
+            execution_context,
+        )
+        .map_err(EVMError::Database)?;
+
+        let (root_result, scheduled) = evm.transact_read_only(submit)?;
+        if scheduled.is_empty() {
+            return Ok((root_result, Vec::new()));
+        }
+        let submit = evm.ctx().tx().clone();
+        drop(evm);
+        self.transact_arbitrum_commit(block_env, state, submit)
     }
 
     fn inspect_arbitrum<StateDB: DatabaseRef + DatabaseCommit>(
@@ -494,6 +525,97 @@ where
                 .transact_arbitrum(block_env, state, tx)
                 .map(|(result, _)| result),
         }
+    }
+
+    /// Reuses a single `ArbitrumEvm` across independent read-only calls sharing
+    /// `block_env` and `state` (`contractMultiCall` / `eth_multiCall`), avoiding
+    /// repeated ArbOS version/feature DB lookups, instruction table creation,
+    /// precompile initialization, and `CacheDB` commits per subcall.
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let is_classic = self.is_classic();
+        let base_cap = self
+            .evm_cfg
+            .cfg
+            .tx_gas_limit_cap
+            .filter(|&cap| cap != 0)
+            .unwrap_or(u64::MAX);
+        let mut cached_evm = None;
+
+        f(&mut |tx| {
+            match self.node_interface_action(block_env, &state, &tx)? {
+                Some(NodeInterfaceAction::Return(result)) => return Ok(result),
+                Some(NodeInterfaceAction::Replace(submit)) => {
+                    return self
+                        .transact_arbitrum(block_env, state.clone(), submit)
+                        .map(|(result, _)| result);
+                }
+                None => {}
+            }
+
+            if tx.is_retryable_redeem() || tx.submit_retryable_tx().is_some() {
+                return self
+                    .transact_arbitrum(block_env, state.clone(), tx)
+                    .map(|(result, _)| result);
+            }
+
+            if cached_evm.is_none() {
+                let (evm_block_env, execution_context) = self.execution_env(block_env, &tx);
+                let precompile_env = precompile_env(&tx, self.evm_cfg.custom_cfg.as_ref());
+                let evm = create_arbitrum_evm_from_state(
+                    evm_block_env,
+                    self.cfg_for_tx(&tx),
+                    state.clone(),
+                    NoOpInspector {},
+                    precompile_env,
+                    execution_context,
+                )
+                .map_err(EVMError::Database)?;
+                cached_evm = Some((tx.context.current_arbos_version, evm));
+            }
+
+            let (cached_arbos_version, evm) = cached_evm.as_mut().expect("initialized above");
+            if *cached_arbos_version != tx.context.current_arbos_version {
+                return self
+                    .transact_arbitrum(block_env, state.clone(), tx)
+                    .map(|(result, _)| result);
+            }
+
+            if !is_classic {
+                evm.inner.ctx.block.number = if tx.context.current_l1_block_number != 0 {
+                    U256::from(tx.context.current_l1_block_number)
+                } else {
+                    block_env.number
+                };
+                evm.inner.ctx.block.basefee =
+                    if tx.effective_gas_price(block_env.basefee as u128) == 0 {
+                        0
+                    } else {
+                        block_env.basefee
+                    };
+                evm.inner
+                    .precompiles
+                    .set_current_l1_block_number(tx.context.current_l1_block_number);
+            }
+            evm.inner.ctx.cfg.tx_gas_limit_cap =
+                Some(base_cap.saturating_add(tx.context.rpc_posting_gas));
+
+            let (root_result, scheduled) = evm.transact_read_only(tx)?;
+            if scheduled.is_empty() {
+                return Ok(root_result);
+            }
+            let replay_tx = evm.ctx().tx().clone();
+            self.transact_arbitrum_commit(block_env, state.clone(), replay_tx)
+                .map(|(result, _)| result)
+        })
     }
 
     fn inspect_tx_commit<
@@ -1303,5 +1425,138 @@ mod tests {
         assert_eq!(traces[1].parent, Some(0));
         assert_eq!(traces[2].parent, Some(1));
         assert_eq!(traces[3].parent, Some(0));
+    }
+
+    #[test]
+    fn with_call_executor_matches_transact_and_skips_beneficiary_reads() {
+        use revm::bytecode::Bytecode;
+        use revm::database::EmptyDB;
+        use revm::state::AccountInfo;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug)]
+        struct TrackingDb {
+            inner: CacheDB<EmptyDB>,
+            basic_reads: Arc<Mutex<Vec<Address>>>,
+        }
+
+        impl DatabaseRef for TrackingDb {
+            type Error = core::convert::Infallible;
+
+            fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                self.basic_reads.lock().unwrap().push(address);
+                self.inner.basic_ref(address)
+            }
+
+            fn code_by_hash_ref(
+                &self,
+                code_hash: B256,
+            ) -> Result<Bytecode, Self::Error> {
+                self.inner.code_by_hash_ref(code_hash)
+            }
+
+            fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+                self.inner.storage_ref(address, index)
+            }
+
+            fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+                self.inner.block_hash_ref(number)
+            }
+        }
+
+        let api = test_api(ArbitrumHardfork::Osaka);
+        let beneficiary = Address::with_last_byte(0xbe);
+        let caller = Address::with_last_byte(0xca);
+        let contract = Address::with_last_byte(0xc0);
+        // Contract: SLOAD(0), ADD(1), DUP1, SSTORE(0), PUSH1 0, MSTORE,
+        //           BASEFEE, PUSH1 32, MSTORE, NUMBER, PUSH1 64, MSTORE,
+        //           PUSH1 96, PUSH1 0, RETURN
+        let bytecode = Bytecode::new_raw(Bytes::from_static(&[
+            0x60, 0x00, 0x54, // PUSH1 0; SLOAD
+            0x60, 0x01, 0x01, // PUSH1 1; ADD
+            0x80, 0x60, 0x00, 0x55, // DUP1; PUSH1 0; SSTORE
+            0x60, 0x00, 0x52, // PUSH1 0; MSTORE
+            0x48, 0x60, 0x20, 0x52, // BASEFEE; PUSH1 32; MSTORE
+            0x43, 0x60, 0x40, 0x52, // NUMBER; PUSH1 64; MSTORE
+            0x60, 0x60, 0x60, 0x00, 0xf3, // PUSH1 96; PUSH1 0; RETURN
+        ]));
+
+        let mut inner = CacheDB::new(EmptyDB::default());
+        inner.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(10_000_000_000_000_000_000u128),
+                nonce: 1,
+                ..Default::default()
+            },
+        );
+        inner.insert_account_info(
+            contract,
+            AccountInfo {
+                code_hash: bytecode.hash_slow(),
+                code: Some(bytecode),
+                ..Default::default()
+            },
+        );
+
+        let block_env = BlockEnv {
+            number: U256::from(300_000_000u64),
+            beneficiary,
+            basefee: 100_000_000,
+            gas_limit: 30_000_000,
+            ..Default::default()
+        };
+
+        let mk_tx = |gas_price: u128, l1_block: u64, gas_limit: u64| {
+            ArbitrumTxEnv::new(
+                TxEnv {
+                    caller,
+                    kind: TxKind::Call(contract),
+                    gas_limit,
+                    gas_price,
+                    nonce: 1,
+                    ..Default::default()
+                },
+                ArbitrumTxContext {
+                    current_l1_block_number: l1_block,
+                    current_arbos_version: 50,
+                    ..Default::default()
+                },
+            )
+        };
+
+        let txs = vec![
+            mk_tx(0, 21_000_001, 500_000),            // unpriced (basefee -> 0), mutates slot 0
+            mk_tx(200_000_000, 21_000_002, 500_000),  // priced (basefee -> 100_000_000), must NOT see slot 0 mutation!
+            mk_tx(200_000_000, 21_000_002, 100),      // invalid intrinsic gas error
+            mk_tx(0, 21_000_003, 500_000),            // subsequent call after error still works identically
+        ];
+
+        let tracking = TrackingDb {
+            inner,
+            basic_reads: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let expected: Vec<_> = txs
+            .iter()
+            .cloned()
+            .map(|tx| api.transact(&block_env, tracking.clone(), tx))
+            .collect();
+
+        tracking.basic_reads.lock().unwrap().clear();
+        let actual: Vec<_> = api.with_call_executor(&block_env, tracking.clone(), |exec| {
+            txs.into_iter().map(&mut *exec).collect()
+        });
+
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a, e);
+        }
+
+        let reads = tracking.basic_reads.lock().unwrap();
+        assert!(
+            !reads.contains(&beneficiary),
+            "read-only calls must not load beneficiary from DB, got reads: {reads:?}"
+        );
     }
 }

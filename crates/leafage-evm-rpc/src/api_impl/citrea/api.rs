@@ -1,4 +1,5 @@
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
+use crate::api_impl::core::CallExecutor;
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::{ApiCore, ApiImpl, EvmExecutor};
 use alloy_evm::EvmEnv;
@@ -12,7 +13,7 @@ use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransa
 use revm::context::TxEnv;
 use revm::database::{CacheDB, WrapDatabaseRef};
 use revm::inspector::NoOpInspector;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
+use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
@@ -73,7 +74,25 @@ where
             cfg_env: self.evm_cfg.cfg.clone(),
         };
         let mut evm = CitreaEvm::new(env, WrapDatabaseRef(state), NoOpInspector {}, false);
-        evm.transact(tx).map(|res| res.result.into())
+        leafage_evm_chains::transact_main_read_only(&mut evm, tx)
+    }
+
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let env = EvmEnv {
+            block_env: block_env.clone(),
+            cfg_env: self.evm_cfg.cfg.clone(),
+        };
+        let mut evm = CitreaEvm::new(env, WrapDatabaseRef(state), NoOpInspector {}, false);
+        f(&mut |tx| leafage_evm_chains::transact_main_read_only(&mut evm, tx))
     }
 
     fn inspect_tx_commit<StateDB, R, F>(

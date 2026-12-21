@@ -109,20 +109,23 @@ impl StylusTarget {
     /// separates host classes inside the in-memory key; persisted caches would
     /// additionally need the exact CPU feature set and libstylus version.
     pub(crate) fn native() -> Self {
-        let endian = if cfg!(target_endian = "little") {
-            "little"
-        } else {
-            "big"
-        };
-        Self {
-            name: Arc::from(""),
-            fingerprint: Arc::from(format!(
-                "native:{}:{}:{}:{endian}",
-                env::consts::ARCH,
-                env::consts::OS,
-                usize::BITS
-            )),
-        }
+        static NATIVE: std::sync::LazyLock<StylusTarget> = std::sync::LazyLock::new(|| {
+            let endian = if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            };
+            StylusTarget {
+                name: Arc::from(""),
+                fingerprint: Arc::from(format!(
+                    "native:{}:{}:{}:{endian}",
+                    env::consts::ARCH,
+                    env::consts::OS,
+                    usize::BITS
+                )),
+            }
+        });
+        NATIVE.clone()
     }
 }
 

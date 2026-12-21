@@ -7,10 +7,10 @@ use alloy::sol_types::{decode_revert_reason, SolValue};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_storage::{BlockContext, BlockIndex, EvmStorageRead};
 use leafage_evm_types::{
-    block_env_from_block, calc_next_block_base_fee, Address, BaseFeeParams, Block, BlockId, BlockInfo,
-    BlockNumberOrTag, BlockOverrides, Bytes, CallRequest, DebankErrorCode, Header, JsonStorageKey,
-    MultiCallErrorCode, MultiCallResp, MultiCallStats, SingleCallResult, H256, KECCAK256_EMPTY,
-    U256,
+    block_env_from_block, calc_next_block_base_fee, Address, BaseFeeParams, Block, BlockId,
+    BlockInfo, BlockNumberOrTag, BlockOverrides, Bytes, CallRequest, DebankErrorCode, Header,
+    JsonStorageKey, MultiCallErrorCode, MultiCallResp, MultiCallStats, SingleCallResult, H256,
+    KECCAK256_EMPTY, U256,
 };
 use revm::context::result::ExecutionResult;
 use revm::database::{CacheDB, DatabaseRef};
@@ -75,7 +75,7 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let mut block_env = block_env_from_block(&block);
-        let mut db = CacheDB::new(self.inner.wrap_storage(state.clone()));
+        let mut db = CacheDB::new(self.inner.wrap_storage(state));
         if let Some(overrides) = block_overrides {
             super::utils::apply_block_overrides(
                 overrides,
@@ -87,6 +87,7 @@ where
         if let Some(state_override) = state_override {
             super::utils::apply_state_overrides(state_override, &mut db)?;
         }
+        let db = super::utils::RequestCacheDB::new(db);
         let tx = self.inner.create_txn_env(
             &block,
             &block_env,
@@ -272,7 +273,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let state = self.inner.wrap_storage(state.clone());
+        let state = self.inner.wrap_storage(state);
         let block_env = block_env_from_block(&block);
         let mut stats = MultiCallStats {
             block_num: block.header.number,
@@ -310,7 +311,7 @@ where
             if let Some(txkind) = request.to {
                 if let Some(address) = txkind.to() {
                     if *address == *utils::NATIVE_TOKEN_SENTINEL {
-                        let mut res = Self::eth_erc20_handle(&block.header, state.clone(), request);
+                        let mut res = Self::eth_erc20_handle(&block.header, &state, request);
                         if res.code != MultiCallErrorCode::Success as i32 {
                             stats.success = false;
                         }
@@ -324,13 +325,13 @@ where
                 &block,
                 &block_env,
                 request,
-                state.clone(),
+                &state,
                 self.inner.evm_cfg().cfg.chain_id,
             )?;
 
             let mut res: SingleCallResult = self
                 .inner
-                .transact(&block_env, state.clone(), tx)
+                .transact(&block_env, &state, tx)
                 .map_err(|e| e.to_rpc_error())?
                 .into();
             res.time_cost = start.elapsed().as_secs_f64();
@@ -362,10 +363,7 @@ where
 
     fn get_balance_inner(&self, address: Address, block_id: BlockId) -> RpcResult<U256> {
         let state = self.resolve_state(block_id)?;
-        Self::get_balance_from_state(
-            self.inner.wrap_storage(state),
-            address,
-        )
+        Self::get_balance_from_state(self.inner.wrap_storage(state), address)
     }
 
     async fn get_balance_impl(&self, address: Address, block_id: BlockId) -> RpcResult<U256> {
@@ -438,9 +436,9 @@ where
                 return Ok(Bytes::new());
             }
             let code = state
-                .code_by_hash_ref(account.code_hash)
+                .raw_code_by_hash_ref(account.code_hash)
                 .map_err(|e| database_rpc_err(e.to_string()))?;
-            Ok(code.original_bytes().0.clone().into())
+            Ok(code)
         }
     }
 
@@ -626,5 +624,85 @@ mod tests {
 
         assert_eq!(balance_of_account(&data[..35]), None);
         assert_eq!(balance_of_account(&data[..4]), None);
+    }
+
+    #[test]
+    fn request_cache_db_eliminates_duplicate_caller_reads_across_call_setup_and_execution() {
+        use crate::api_impl::{core::EvmExecutor, mainnet::api::MainnetApiImpl};
+        use leafage_evm_types::{AccountInfo, BlockInfo, Bytecode, MainnetSpecId};
+        use revm::database::InMemoryDB;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug)]
+        struct CountingDb {
+            inner: InMemoryDB,
+            basic_reads: Arc<Mutex<Vec<Address>>>,
+        }
+
+        impl DatabaseRef for CountingDb {
+            type Error = <InMemoryDB as DatabaseRef>::Error;
+
+            fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                self.basic_reads.lock().unwrap().push(address);
+                self.inner.basic_ref(address)
+            }
+
+            fn code_by_hash_ref(&self, code_hash: H256) -> Result<Bytecode, Self::Error> {
+                self.inner.code_by_hash_ref(code_hash)
+            }
+
+            fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+                self.inner.storage_ref(address, index)
+            }
+
+            fn block_hash_ref(&self, number: u64) -> Result<H256, Self::Error> {
+                self.inner.block_hash_ref(number)
+            }
+        }
+
+        let caller = Address::repeat_byte(0xca);
+        let target = Address::repeat_byte(0x42);
+        let mut inner = InMemoryDB::default();
+        inner.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: U256::from(1_000_000_000u64),
+                nonce: 3,
+                ..Default::default()
+            },
+        );
+        let code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]));
+        inner.insert_account_info(target, AccountInfo::from_bytecode(code));
+
+        let counting = CountingDb {
+            inner,
+            basic_reads: Arc::new(Mutex::new(Vec::new())),
+        };
+        let api = MainnetApiImpl::for_test(MainnetSpecId::OSAKA, None);
+        let mut block = BlockInfo::default();
+        block.inner.header.inner.gas_limit = 15_000_000;
+        let block_env = block_env_from_block(&block);
+        let db = super::super::utils::RequestCacheDB::new(CacheDB::new(&counting));
+
+        let mut req = CallRequest::default();
+        req.inner.from = Some(caller);
+        req.inner.to = Some(alloy::primitives::TxKind::Call(target));
+
+        let tx1 = api.create_txn_env(&block, &block_env, req.clone(), &db, 1).unwrap();
+        let res1 = api.transact(&block_env, &db, tx1).unwrap();
+        assert!(res1.is_success());
+
+        let tx2 = api.create_txn_env(&block, &block_env, req, &db, 1).unwrap();
+        let res2 = api.transact(&block_env, &db, tx2).unwrap();
+        assert!(res2.is_success());
+
+        let caller_reads = counting
+            .basic_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&addr| addr == caller)
+            .count();
+        assert_eq!(caller_reads, 1, "caller must be read from underlying DB only once");
     }
 }

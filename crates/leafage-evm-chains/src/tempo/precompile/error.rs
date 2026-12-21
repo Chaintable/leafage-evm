@@ -1,7 +1,7 @@
 //! Unified error handling for Tempo precompiles (leafage-evm adaptation).
 //!
 //! Provides [`TempoPrecompileError`] -- a simplified error enum with Fatal/Revert variants,
-//! plus the [`IntoPrecompileResult`] trait for converting into revm's `PrecompileResult`.
+//! plus the [`IntoPrecompileResult`] trait for converting into evm2's `PrecompileResult`.
 //!
 //! Unlike the original Tempo node which has per-precompile typed error variants (and an
 //! ABI-selector decoder registry), leafage-evm is a read-only node and only needs the
@@ -9,7 +9,8 @@
 
 use alloy::primitives::{Bytes, FixedBytes};
 use alloy::sol_types::{Panic, SolError};
-use revm::precompile::{PrecompileError, PrecompileHalt, PrecompileOutput, PrecompileResult};
+use evm2::evm::precompile::PrecompileOutput;
+use evm2::precompiles::{PrecompileError, PrecompileHalt, PrecompileResult};
 
 use super::UnknownFunctionSelector;
 
@@ -88,38 +89,26 @@ impl TempoPrecompileError {
         ]))
     }
 
-    /// ABI-encodes this error and wraps it as a reverted [`PrecompileResult`].
-    ///
-    /// `reservoir` is the EIP-8037 state gas reservoir handed back unchanged
-    /// (Tempo never charges state gas from precompiles).
-    ///
-    /// # Errors
-    /// - `PrecompileError::Fatal` -- if the variant is [`Fatal`](Self::Fatal)
-    ///
-    /// [`OutOfGas`](Self::OutOfGas) maps to a non-fatal `PrecompileHalt::OutOfGas` halt,
-    /// equivalent to the pre-revm-37 `Err(PrecompileError::OutOfGas)`.
-    pub fn into_precompile_result(self, gas_used: u64, reservoir: u64) -> PrecompileResult {
+    /// ABI-encodes this error as a precompile revert, or a halt for
+    /// [`OutOfGas`](Self::OutOfGas) and a fatal error for [`Fatal`](Self::Fatal).
+    pub fn into_precompile_result(self) -> PrecompileResult {
         match self {
-            Self::OutOfGas => Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir)),
-            Self::Fatal(msg) => Err(PrecompileError::Fatal(msg)),
-            Self::UnknownFunctionSelector(selector) => {
-                Ok(PrecompileOutput::revert(
-                    gas_used,
-                    UnknownFunctionSelector {
-                        selector: FixedBytes::new(selector),
-                    }
-                    .abi_encode()
-                    .into(),
-                    reservoir,
-                ))
-            }
-            Self::Revert(data) => Ok(PrecompileOutput::revert(gas_used, data, reservoir)),
+            Self::OutOfGas => Err(PrecompileHalt::OutOfGas.into()),
+            Self::Fatal(msg) => Err(PrecompileError::Fatal(msg.into())),
+            Self::UnknownFunctionSelector(selector) => Err(PrecompileError::Revert(
+                UnknownFunctionSelector {
+                    selector: FixedBytes::new(selector),
+                }
+                .abi_encode()
+                .into(),
+            )),
+            Self::Revert(data) => Err(PrecompileError::Revert(data)),
         }
     }
 }
 
-impl From<alloy_evm::EvmInternalsError> for TempoPrecompileError {
-    fn from(value: alloy_evm::EvmInternalsError) -> Self {
+impl From<evm2::DatabaseError> for TempoPrecompileError {
+    fn from(value: evm2::DatabaseError) -> Self {
         Self::Fatal(value.to_string())
     }
 }
@@ -127,36 +116,21 @@ impl From<alloy_evm::EvmInternalsError> for TempoPrecompileError {
 /// Extension trait to convert `Result<T, TempoPrecompileError>` into a [`PrecompileResult`].
 pub trait IntoPrecompileResult<T> {
     /// Converts `self` into a [`PrecompileResult`], using `encode_ok` for the success path.
-    fn into_precompile_result(
-        self,
-        gas_used: u64,
-        reservoir: u64,
-        encode_ok: impl FnOnce(T) -> Bytes,
-    ) -> PrecompileResult;
+    fn into_precompile_result(self, encode_ok: impl FnOnce(T) -> Bytes) -> PrecompileResult;
 }
 
 impl<T> IntoPrecompileResult<T> for Result<T> {
-    fn into_precompile_result(
-        self,
-        gas_used: u64,
-        reservoir: u64,
-        encode_ok: impl FnOnce(T) -> Bytes,
-    ) -> PrecompileResult {
+    fn into_precompile_result(self, encode_ok: impl FnOnce(T) -> Bytes) -> PrecompileResult {
         match self {
-            Ok(res) => Ok(PrecompileOutput::new(gas_used, encode_ok(res), reservoir)),
-            Err(err) => err.into_precompile_result(gas_used, reservoir),
+            Ok(res) => Ok(PrecompileOutput::new(encode_ok(res))),
+            Err(err) => err.into_precompile_result(),
         }
     }
 }
 
 impl<T> IntoPrecompileResult<T> for TempoPrecompileError {
-    fn into_precompile_result(
-        self,
-        gas_used: u64,
-        reservoir: u64,
-        _encode_ok: impl FnOnce(T) -> Bytes,
-    ) -> PrecompileResult {
-        TempoPrecompileError::into_precompile_result(self, gas_used, reservoir)
+    fn into_precompile_result(self, _encode_ok: impl FnOnce(T) -> Bytes) -> PrecompileResult {
+        TempoPrecompileError::into_precompile_result(self)
     }
 }
 

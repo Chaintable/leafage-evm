@@ -1,4 +1,4 @@
-use crate::api_impl::core::{ApiCore, EvmExecutor, GasFeeHandler};
+use crate::api_impl::core::{ApiCore, CallExecutor, EvmExecutor, GasFeeHandler};
 use super::hl_read_precompile::ReadPrecompileForwarder;
 use crate::api_impl::mainnet::api::apply_blockhashes_contract_call;
 use crate::api_impl::mainnet::evm::{
@@ -14,7 +14,7 @@ use revm::context::TxEnv;
 use revm::handler::EthPrecompiles;
 use revm::inspector::NoOpInspector;
 use revm::primitives::hardfork::SpecId;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
+use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -130,7 +130,28 @@ where
             precompiles,
         );
 
-        evm.transact(tx).map(|res| res.result.into())
+        leafage_evm_chains::transact_main_read_only(&mut evm, tx)
+    }
+
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let precompiles = self.precompiles(block_env.number.saturating_to::<u64>());
+        let mut evm = create_main_evm_from_state_with_precompiles(
+            block_env.clone(),
+            self.evm_cfg.cfg.clone(),
+            state,
+            NoOpInspector {},
+            precompiles,
+        );
+        f(&mut |tx| leafage_evm_chains::transact_main_read_only(&mut evm, tx))
     }
 
     fn apply_pre_execution_changes<StateDB>(

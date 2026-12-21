@@ -1,5 +1,5 @@
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
-use crate::api_impl::core::{ApiCore, EvmExecutor, GasFeeHandler};
+use crate::api_impl::core::{ApiCore, CallExecutor, EvmExecutor, GasFeeHandler};
 use crate::api_impl::hemi::evm::{create_hemi_evm_from_state, create_hemi_txn_env};
 use crate::api_impl::ApiImpl;
 use jsonrpsee::core::RpcResult;
@@ -9,7 +9,7 @@ use op_revm::{OpHaltReason, OpTransaction, OpTransactionError};
 use revm::context::result::{EVMError, ExecutionResult};
 use revm::context::TxEnv;
 use revm::inspector::NoOpInspector;
-use revm::{DatabaseCommit, DatabaseRef, ExecuteEvm, InspectCommitEvm};
+use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
@@ -59,7 +59,26 @@ where
             state,
             NoOpInspector {},
         );
-        evm.transact(tx).map(|res| res.result.into())
+        leafage_evm_chains::transact_main_read_only(&mut evm, tx)
+    }
+
+    fn with_call_executor<StateDB, R>(
+        &self,
+        block_env: &BlockEnv,
+        state: StateDB,
+        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
+    ) -> R
+    where
+        StateDB: DatabaseRef + Debug + Clone,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let mut evm = create_hemi_evm_from_state(
+            block_env.clone(),
+            self.evm_cfg.cfg.clone(),
+            state,
+            NoOpInspector {},
+        );
+        f(&mut |tx| leafage_evm_chains::transact_main_read_only(&mut evm, tx))
     }
 
     fn inspect_tx_commit<StateDB, R, F>(

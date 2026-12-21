@@ -4,7 +4,7 @@ use aws_sdk_s3::config::timeout::TimeoutConfig;
 use clap::Parser;
 use jsonrpsee::http_client::HttpClientBuilder;
 use leafage_evm_storage::{
-    EvmStorageWrite, MultiStorage, StateDBProvider, StateDBRead, StateDBWrapper, StorageKind,
+    EvmStorageWrite, MultiStorage, StateDBProvider, StateDBRead, StateDBWrapper,
 };
 use leafage_evm_types::{BlockId, BlockNumberOrTag, BlockStorageDiff, H256};
 use std::path::PathBuf;
@@ -33,10 +33,10 @@ pub struct Command {
     #[arg(long, value_name = "PATH")]
     db_path: PathBuf,
 
-    /// The type of database.
-    /// Default: rocksdb
-    #[arg(long, default_value = "rocksdb")]
-    db_type: StorageKind,
+    /// Accepted so existing deployment args keep parsing; RocksDB is the
+    /// only database backend, and `rocksdb` the only value.
+    #[arg(long = "db-type", hide = true, value_parser = ["rocksdb"])]
+    _db_type: Option<String>,
 
     /// The size of the database cache in MB.
     /// Default: 2048
@@ -99,7 +99,6 @@ impl Command {
             let target = MultiStorage::rewind_archive_offline(
                 &self.db_path,
                 self.db_cache,
-                self.db_type,
                 self.to_block,
                 self.inverted_block_encoding.then_some(true),
                 std::path::Path::new(&offset_file),
@@ -119,7 +118,6 @@ impl Command {
         let db = MultiStorage::open(
             self.db_path.as_path(),
             self.db_cache,
-            self.db_type,
             self.archive,
             false,
             false,
@@ -287,6 +285,16 @@ mod tests {
         assert!(!cmd.archive && cmd.keep_offset);
     }
 
+    #[test]
+    fn db_type_accepts_only_rocksdb() {
+        let mut a = args();
+        a.push("--db-type=rocksdb");
+        assert!(Command::try_parse_from(a).is_ok());
+        let mut a = args();
+        a.extend(["--db-type", "mdbx"]);
+        assert!(Command::try_parse_from(a).is_err());
+    }
+
     #[tokio::test]
     async fn archive_truncation_rejects_keep_offset_before_opening() {
         let mut a = args();
@@ -320,21 +328,14 @@ mod tests {
     async fn archive_head_only_then_default_truncation() {
         use leafage_evm_types::{Block, BlockInfo, Header, NewAccount, RawHeader, U256};
         let _guard = crate::ARCHIVE_TEST_LOCK.lock().await;
-        for (kind, inverted, marked) in [
-            (StorageKind::MDBX, false, false),
-            (StorageKind::MDBX, true, false),
-            (StorageKind::Rocksdb, false, false),
-            (StorageKind::Rocksdb, true, false),
-            (StorageKind::Rocksdb, false, true),
-            (StorageKind::Rocksdb, true, true),
-        ] {
+        for (inverted, marked) in [(false, false), (true, false), (false, true), (true, true)] {
             leafage_evm_storage::set_inverted_block_encoding(inverted);
             let dir = std::env::temp_dir().join(format!(
-                "rewind-cli-{kind:?}-{inverted}-{marked}-{}",
+                "rewind-cli-{inverted}-{marked}-{}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            let db = MultiStorage::open(&dir, 16, kind, true, false, false).unwrap();
+            let db = MultiStorage::open(&dir, 16, true, false, false).unwrap();
             for n in 1..=2 {
                 let block = BlockInfo::new(Block {
                     header: Header {
@@ -377,7 +378,6 @@ mod tests {
             }
             let mut cmd = Command::try_parse_from(a).unwrap();
             cmd.db_path = dir.clone();
-            cmd.db_type = kind;
             cmd.db_cache = 16;
             std::fs::create_dir_all(dir.join("offset")).unwrap();
             std::fs::write(dir.join("offset/offset"), "123").unwrap();
@@ -386,7 +386,7 @@ mod tests {
                 std::fs::read_to_string(dir.join("offset/offset")).unwrap(),
                 "123"
             );
-            let db = MultiStorage::open(&dir, 16, kind, true, false, false).unwrap();
+            let db = MultiStorage::open(&dir, 16, true, false, false).unwrap();
             assert_eq!(
                 db.db_at(BlockId::latest())
                     .unwrap()
@@ -414,7 +414,6 @@ mod tests {
             }
             let mut cmd = Command::try_parse_from(a).unwrap();
             cmd.db_path = dir.clone();
-            cmd.db_type = kind;
             cmd.db_cache = 16;
             if marked && !inverted {
                 cmd.inverted_block_encoding = true;
@@ -428,7 +427,7 @@ mod tests {
                     std::fs::read_to_string(dir.join("offset/offset")).unwrap(),
                     "123"
                 );
-                let db = MultiStorage::open(&dir, 16, kind, true, false, false).unwrap();
+                let db = MultiStorage::open(&dir, 16, true, false, false).unwrap();
                 assert!(db.db_at(BlockId::number(2)).unwrap().is_some());
                 drop(db);
                 cmd.inverted_block_encoding = false;
@@ -437,7 +436,7 @@ mod tests {
             leafage_evm_storage::set_inverted_block_encoding(!inverted);
             cmd.run().await.unwrap();
             assert!(!dir.join("offset/offset").exists());
-            let db = MultiStorage::open(&dir, 16, kind, true, false, false).unwrap();
+            let db = MultiStorage::open(&dir, 16, true, false, false).unwrap();
             assert!(db.db_at(BlockId::number(2)).unwrap().is_none());
             assert_eq!(
                 db.db_at(BlockId::latest())

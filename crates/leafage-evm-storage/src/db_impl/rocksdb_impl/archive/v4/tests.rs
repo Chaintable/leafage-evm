@@ -3,10 +3,11 @@
 
 use super::super::udt::{init_archive_schema, ArchiveSchema};
 use super::super::*;
+use crate::db::LatestStateDBIterator;
 use crate::db::{StateDBRead, StateDBWrapper};
-use crate::db_impl::{set_inverted_block_encoding, MultiStorage, StorageKind};
+use crate::db_impl::{set_inverted_block_encoding, MultiStorage};
 use crate::interface::EvmStorageWrite;
-use leafage_evm_types::{AccountStorageDiff, BlockStorageDiff, IndexValuePair};
+use leafage_evm_types::{AccountStorageDiff, BlockStorageDiff, IndexValuePair, NewCode};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -337,6 +338,72 @@ fn v4_answers_as_v3_across_restarts_and_rewrites() {
     let _ = std::fs::remove_dir_all(&v4_dir);
 }
 
+/// What a state database made from an archive holds: the accounts, slots
+/// and code at its head.
+type Scans = (
+    Vec<(H256, NewAccount)>,
+    Vec<(H256, H256, U256)>,
+    Vec<(H256, Bytes)>,
+);
+
+fn scans(db: &DataBaseRef) -> Scans {
+    (
+        db.account_iter().collect::<Result<_, _>>().unwrap(),
+        db.storage_iter().collect::<Result<_, _>>().unwrap(),
+        db.code_iter().collect::<Result<_, _>>().unwrap(),
+    )
+}
+
+#[test]
+fn v4_latest_state_scans_give_what_v2_gives() {
+    let _g = ARCHIVE_DB_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = small_store();
+    let mut diffs = history(0x5eed_0002, 150);
+    // Code in every sixth block: two in a row share the first 8 bytes of
+    // their hash, and one comes twice.
+    for (i, diff) in diffs.iter_mut().enumerate().filter(|(i, _)| i % 6 == 0) {
+        let mut code_hash = H256::repeat_byte(0xc7);
+        code_hash.0[0] = (i / 12) as u8;
+        code_hash.0[31] = i as u8;
+        diff.new_codes.push(NewCode {
+            code_hash,
+            code: Bytes::from(vec![i as u8; i % 50 + 1]),
+        });
+    }
+    let again = diffs[0].new_codes[0].clone();
+    diffs[100].new_codes.push(again);
+    let (v2_dir, v4_dir) = (test_dir("scan-ref"), test_dir("scan-v4"));
+
+    // v3 has no latest-state scans: the reference is v2.
+    init_archive_schema(&v2_dir, ArchiveSchema::V2).unwrap();
+    let db = open(&v2_dir);
+    write(&db, 1, &diffs, 0);
+    let want = scans(&db);
+    assert!(!want.0.is_empty() && !want.1.is_empty() && want.2.len() == 25);
+    drop(db);
+
+    assert!(init_archive_schema(&v4_dir, ArchiveSchema::V4).unwrap());
+    let db = open(&v4_dir);
+    db.write_encoding_marker(true).unwrap();
+    write(&db, 1, &diffs, 0);
+    // The last blocks are only in memory: a scan would miss them.
+    assert!(db.account_iter().next().unwrap().is_err());
+    flush(&db);
+    // The base and segments as the background left them, then the base alone.
+    assert_eq!(scans(&db), want);
+    db.v4_compact().unwrap();
+    assert_eq!(scans(&db), want);
+    drop(db);
+    // Opened as db-migrate opens it.
+    let db = DataBaseRef::open_offline(&v4_dir, 64).unwrap();
+    assert_eq!(scans(&db), want);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&v2_dir);
+    let _ = std::fs::remove_dir_all(&v4_dir);
+}
+
 #[test]
 fn v4_rewind_goes_back_to_a_block_and_takes_another_chain() {
     let _g = ARCHIVE_DB_TEST_LOCK
@@ -367,7 +434,6 @@ fn v4_rewind_goes_back_to_a_block_and_takes_another_chain() {
         let rewound = MultiStorage::rewind_archive_offline(
             &v4_dir,
             64,
-            StorageKind::Rocksdb,
             target,
             None,
             &v4_dir.join("no-offset"),
@@ -400,15 +466,9 @@ fn v4_rewind_goes_back_to_a_block_and_takes_another_chain() {
     assert_eq!(head(&db), 90);
     assert_eq!(answers(&db, 90), want);
     drop(db);
-    let rewound = MultiStorage::rewind_archive_offline(
-        &v4_dir,
-        64,
-        StorageKind::Rocksdb,
-        50,
-        None,
-        &v4_dir.join("no-offset"),
-    )
-    .unwrap();
+    let rewound =
+        MultiStorage::rewind_archive_offline(&v4_dir, 64, 50, None, &v4_dir.join("no-offset"))
+            .unwrap();
     assert_eq!(rewound.header.number, 50);
     let db = open(&v3_dir);
     let want = answers(&db, 50);
@@ -495,6 +555,23 @@ fn v4_reads_give_the_state_cache_whole_spans() {
         (U256::from(3), Some(61))
     );
     assert_eq!(cached(60), Some((37, 60, true, U256::from(2))));
+
+    // Batched reads learn whole spans for missed keys too.
+    let (a2, s2) = (addrs()[3], slot(3, 2));
+    let key2 = {
+        let mut k = [0u8; 64];
+        k[..32].copy_from_slice(a2.as_slice());
+        k[32..].copy_from_slice(s2.as_slice());
+        k
+    };
+    let got_batch = at(&db, 20)
+        .read_storage_many(&[(a, s), (a2, s2), (a2, s2)])
+        .unwrap();
+    assert_eq!(got_batch, vec![U256::from(1), U256::ZERO, U256::ZERO]);
+    assert!(
+        matches!(cache.storage.lookup(&key2, 60), Lookup::Hit(sp) if !sp.found && sp.lo == 0 && sp.hi >= 60)
+    );
+
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -650,5 +727,60 @@ fn v4_restart_goes_back_to_the_last_flushed_block() {
     assert_eq!(answers(&db, 40), want);
     drop(db);
     let _ = std::fs::remove_dir_all(&v3_dir);
+    let _ = std::fs::remove_dir_all(&v4_dir);
+}
+
+#[test]
+fn v4_hot_pages_snapshot_persists_on_state_tree_shutdown() {
+    let _g = ARCHIVE_DB_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = small_store();
+    let v4_dir = test_dir("hot-pages-e2e");
+    let default_snap = v4_dir.join(v4::HOT_PAGES_FILE);
+
+    init_archive_schema(&v4_dir, ArchiveSchema::V4).unwrap();
+    set_inverted_block_encoding(true);
+
+    let diffs = history(0x5eed_7701, 40);
+    let want = {
+        let db = open(&v4_dir);
+        db.write_encoding_marker(true).unwrap();
+        write(&db, 1, &diffs, 0);
+        flush(&db);
+        db.v4_compact().unwrap();
+        answers(&db, 40)
+    };
+    let _ = std::fs::remove_file(&default_snap);
+
+    {
+        use crate::interface::{EvmStorageRead, StateDB as _};
+        let storage = MultiStorage::open(&v4_dir, 64, true, false, false).unwrap();
+        let tree: crate::StateTree<_> =
+            crate::StateTree::new(storage, crate::StateTreeConfig::default()).unwrap();
+        let state25 = tree
+            .state_at(BlockId::Number(BlockNumberOrTag::Number(25)))
+            .unwrap()
+            .unwrap();
+        for (i, a) in addrs().into_iter().enumerate() {
+            let _ = state25.basic(a).unwrap();
+            let slots: Vec<(H256, H256)> = (0..slots_of(i)).map(|s| (a, slot(i, s))).collect();
+            let _ = state25.storage_many(&slots).unwrap();
+        }
+        assert!(!default_snap.exists());
+        tree.on_shutdown();
+        assert!(default_snap.is_file());
+    }
+    let snap_bytes = std::fs::read(&default_snap).unwrap();
+
+    // Warm reopen and bulk-load non-clobbering.
+    {
+        let db = open(&v4_dir);
+        assert_eq!(answers(&db, 40), want);
+    }
+    let _ = DataBaseRef::open_for_bulk_load(&v4_dir, 64, false);
+    assert!(default_snap.is_file());
+    assert!(!snap_bytes.is_empty());
+
     let _ = std::fs::remove_dir_all(&v4_dir);
 }

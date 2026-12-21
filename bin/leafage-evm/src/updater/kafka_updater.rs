@@ -8,9 +8,7 @@ use anyhow::{Context, Result};
 use aws_sdk_s3::{config::timeout::TimeoutConfig, Client};
 use futures::stream::StreamExt;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use leafage_evm_storage::{
-    BlockContext, EvmStorageRead, EvmStorageWrite,
-};
+use leafage_evm_storage::{BlockContext, EvmStorageRead, EvmStorageWrite, RevmState, StateTypes};
 use leafage_evm_types::{
     BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, KafkaBlockChangeNotification,
     KafkaBlockContext, H256,
@@ -24,9 +22,10 @@ use rdkafka::{
     ClientConfig, Message, Offset, TopicPartitionList,
 };
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 use std::time::Duration;
 use tokio::{sync::watch, task::JoinSet, time};
@@ -34,7 +33,7 @@ use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Clone)]
 struct BlockContextWithOffset {
-    block_diff: BlockStorageDiff,
+    block_diff: Arc<BlockStorageDiff>,
     block_info: BlockInfo,
 }
 
@@ -104,7 +103,7 @@ fn split_chunk<M>(chunk: Vec<KafkaResult<M>>) -> (Vec<M>, ChunkSignal) {
 }
 
 /// [`Updater`] is used to update the snapshot tree to the latest block
-pub struct Updater<Tree> {
+pub struct Updater<Tree, T = RevmState> {
     rpc_client: Option<HttpClient>,
     kafka_s3_cfg: KafkaS3Config,
     state_diff_key: StateDiffKey,
@@ -127,12 +126,14 @@ pub struct Updater<Tree> {
     /// A batch whose newest block is at most this old marks the node as
     /// caught up with the chain head (see [`Updater::start`]).
     catchup_max_lag: Duration,
+    _state: PhantomData<fn() -> T>,
 }
 
-impl<Tree> Updater<Tree>
+impl<Tree, T> Updater<Tree, T>
 where
-    Tree: EvmStorageRead
-        + EvmStorageWrite<Error = <Tree as EvmStorageRead>::Error>
+    T: StateTypes,
+    Tree: EvmStorageRead<T>
+        + EvmStorageWrite<Error = <Tree as EvmStorageRead<T>>::Error>
         + Send
         + Sync
         + 'static,
@@ -181,6 +182,7 @@ where
             bundle_range_size_mib,
             read_from_bundle: AtomicBool::new(read_from_bundle),
             catchup_max_lag,
+            _state: PhantomData,
         })
     }
 
@@ -236,8 +238,9 @@ where
     async fn update_block_connected(
         &self,
         block_info: BlockInfo,
-        block_diff: BlockStorageDiff,
+        block_diff: impl Into<Arc<BlockStorageDiff>>,
     ) -> Result<()> {
+        let block_diff = block_diff.into();
         let mut missing = Vec::new();
         let mut parent_hash = block_info.header.parent_hash;
         // A block the tree has is taken again without its parent, which may
@@ -271,9 +274,10 @@ where
         }
         for (ancestor_info, ancestor_diff) in missing.into_iter().rev() {
             info!(target:"updater", "update from s3 by hash, block number {}, hash {}, parent hash {}", ancestor_info.header.number, ancestor_info.header.hash, ancestor_info.header.parent_hash);
-            self.tree.update_block(ancestor_info, ancestor_diff)?;
+            self.tree
+                .update_block_arc(ancestor_info, Arc::new(ancestor_diff))?;
         }
-        self.tree.update_block(block_info, block_diff)?;
+        self.tree.update_block_arc(block_info, block_diff)?;
         Ok(())
     }
 
@@ -348,7 +352,7 @@ where
         // get block diff
         while let Some(res) = get_block_diff_join_set.join_next().await {
             let (block_hash, block_diff) = res??;
-            blockhash_to_block_diff.insert(block_hash, block_diff);
+            blockhash_to_block_diff.insert(block_hash, Arc::new(block_diff));
         }
 
         let mut block_contexts = Vec::new();
@@ -365,11 +369,11 @@ where
                             new_block.hash
                         );
                         let parent_block_info = &blockhash_to_block_info[&new_block.parent_hash];
-                        BlockStorageDiff {
+                        Arc::new(BlockStorageDiff {
                             hash: block_info.header.state_root,
                             parent_hash: parent_block_info.header.state_root,
                             ..Default::default()
-                        }
+                        })
                     }
                 };
 
@@ -423,7 +427,8 @@ where
             match res {
                 Ok((block_info, block_diff)) => {
                     info!(target:"updater", "update block number {}, hash {}, parent hash {}", block_info.header.number, block_info.header.hash, block_info.header.parent_hash);
-                    self.update_block_connected(block_info, block_diff).await?;
+                    self.update_block_connected(block_info, Arc::new(block_diff))
+                        .await?;
                 }
                 Err(e) => {
                     error!(target: "etl", "Join error: {}", e);
@@ -455,12 +460,14 @@ where
                 &self.kafka_s3_cfg.s3_chain_id,
                 &self.kafka_s3_cfg.version,
                 self.state_diff_key,
+                Some(parent_state_root),
                 next_block_number,
                 current_bundle_end,
                 self.bundle_range_size_mib,
                 |block_info, block_diff| async move {
                     info!(target:"updater", "update bundle block number {}, hash {}, parent hash {}", block_info.header.number, block_info.header.hash, block_info.header.parent_hash);
-                    self.update_block_connected(block_info, block_diff).await
+                    self.update_block_connected(block_info, Arc::new(block_diff))
+                        .await
                 },
             )
             .await?;
@@ -501,7 +508,8 @@ where
                 )
                 .await?;
             info!(target:"updater", "update first per-block number {}, hash {}, parent hash {}", block_info.header.number, block_info.header.hash, block_info.header.parent_hash);
-            self.update_block_connected(block_info, block_diff).await?;
+            self.update_block_connected(block_info, Arc::new(block_diff))
+                .await?;
             if next_block_number == end_block_number {
                 return Ok(());
             }
@@ -612,7 +620,8 @@ where
         // buffer (see `update_block_connected`).
         for (block_info, block_diff) in backfill.into_iter().rev() {
             info!(target:"updater", "update from s3 by hash, block number {}, hash {}, parent hash {}", block_info.header.number, block_info.header.hash, block_info.header.parent_hash);
-            self.update_block_connected(block_info, block_diff).await?;
+            self.update_block_connected(block_info, Arc::new(block_diff))
+                .await?;
         }
         Ok(())
     }
@@ -816,7 +825,7 @@ mod tests {
     struct UnusedTree;
     impl EvmStorageRead for UnusedTree {
         type Error = std::io::Error;
-        type StateDB = leafage_evm_storage::StateDBWrapper<leafage_evm_storage::MDBXStateDB>;
+        type StateDB = leafage_evm_storage::StateDBWrapper<leafage_evm_storage::MultiStateDB>;
         fn state_at(&self, _: BlockId) -> std::result::Result<Option<Self::StateDB>, Self::Error> {
             panic!("prepare_update must not read the database");
         }
@@ -904,6 +913,7 @@ mod tests {
             bundle_range_size_mib: 32,
             read_from_bundle: AtomicBool::new(false),
             catchup_max_lag: Duration::from_secs(10),
+            _state: PhantomData,
         };
         let messages = vec![OwnedMessage::new(
             Some(gzip(&notification)),
@@ -952,7 +962,7 @@ mod tests {
     }
     impl EvmStorageRead for ChainTree {
         type Error = std::io::Error;
-        type StateDB = leafage_evm_storage::StateDBWrapper<leafage_evm_storage::MDBXStateDB>;
+        type StateDB = leafage_evm_storage::StateDBWrapper<leafage_evm_storage::MultiStateDB>;
         fn state_at(&self, _: BlockId) -> std::result::Result<Option<Self::StateDB>, Self::Error> {
             panic!("applying a block must not read the database");
         }
@@ -1034,6 +1044,7 @@ mod tests {
             bundle_range_size_mib: 32,
             read_from_bundle: AtomicBool::new(false),
             catchup_max_lag: Duration::from_secs(10),
+            _state: PhantomData,
         };
         (updater, requests, server)
     }

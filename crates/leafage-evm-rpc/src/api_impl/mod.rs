@@ -4,6 +4,7 @@ pub(crate) use api_impl::ApiImpl;
 mod eth;
 
 mod utils;
+mod prefetch;
 
 mod build;
 pub use build::ApiBuilder;
@@ -33,6 +34,7 @@ mod base;
 pub(crate) mod bsc;
 mod celo;
 mod citrea;
+mod conflux;
 mod op;
 pub use op::build_op_custom_config;
 mod hemi;
@@ -50,3 +52,7 @@ pub(crate) mod zksync_era;
 
 pub(crate) mod token_collector;
 pub use token_collector::TokenCollector;
+
+// No chain dispatches to the evm2 entry yet.
+#[allow(dead_code)]
+pub(crate) mod evm2;

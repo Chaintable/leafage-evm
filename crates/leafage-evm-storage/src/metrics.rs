@@ -205,6 +205,12 @@ pub struct ArchiveV4Metrics {
     pub page_cache_capacity_bytes: Gauge,
     /// Bytes held in the page cache.
     pub page_cache_usage_bytes: Gauge,
+    /// Pages preloaded into the page cache from `LEAFAGE_V4_HOT_PAGES` at open.
+    pub page_cache_warmed_pages: Counter,
+    /// Compressed stored bytes read during startup page-cache warmup.
+    pub page_cache_warmed_bytes: Counter,
+    /// Hot-page snapshots written (`LEAFAGE_V4_HOT_PAGES`).
+    pub page_cache_snapshots: Counter,
     /// Last block held by a file.
     pub durable_block: Gauge,
     /// 1 while segment merges or base rewrites wait for lookups to calm down.

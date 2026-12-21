@@ -3,6 +3,8 @@ pub use primitives::*;
 
 pub mod ape_yield;
 
+pub mod evm2;
+
 mod storage;
 pub use storage::*;
 

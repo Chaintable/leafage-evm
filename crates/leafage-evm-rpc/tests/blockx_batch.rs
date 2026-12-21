@@ -11,8 +11,8 @@ use jsonrpsee::core::ClientError;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use leafage_evm_rpc::{ApiBuilder, BlockxApiClient, DebankApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
-    EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
+    Evm2State, EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree,
+    StateTreeConfig, StateTypes,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -94,8 +94,8 @@ fn storage_diff_block1() -> BlockStorageDiff {
 /// Full three-block chain: genesis on disk, storage diff and an empty
 /// diff as in-memory layers, so batch reads cross diff layers, the
 /// shared cache and RocksDB.
-fn build_full_tree(db_path: &std::path::Path) -> Arc<StateTree<MultiStorage>> {
-    let db = MultiStorage::open(db_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+fn build_full_tree<T: StateTypes>(db_path: &std::path::Path) -> Arc<StateTree<MultiStorage, T>> {
+    let db = MultiStorage::open(db_path, 64, false, false, false).unwrap();
     StateDBWrapper(
         db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
             .unwrap()
@@ -385,12 +385,13 @@ async fn virtual_balance_answers_before_state_resolution() {
     ));
     let _ = std::fs::remove_dir_all(&db_path);
     std::fs::create_dir_all(&db_path).unwrap();
-    let tree = build_full_tree(&db_path);
+    let tree = build_full_tree::<Evm2State>(&db_path);
 
     let mut cfg = CfgEnv::new_with_spec(leafage_evm_chains::tempo::hardfork::TempoHardfork::T2);
     cfg.chain_id = 1;
     let addr = "127.0.0.1:18564";
-    let handle = ApiBuilder::new(tree.clone(), MultiChainCfgEnv::Tempo(cfg))
+    let cfg = MultiChainCfgEnv::Tempo(cfg).try_into().unwrap();
+    let handle = leafage_evm_rpc::evm2::ApiBuilder::new(tree.clone(), cfg)
         .build_and_run(
             addr,
             100,
@@ -521,8 +522,7 @@ async fn batch_falls_back_to_historical_per_item() {
         .unwrap();
 
     // Primary node: genesis only, historical fallback configured.
-    let primary_db =
-        MultiStorage::open(&primary_path, 64, StorageKind::Rocksdb, false, false, false).unwrap();
+    let primary_db = MultiStorage::open(&primary_path, 64, false, false, false).unwrap();
     StateDBWrapper(
         primary_db
             .db_at(BlockId::Number(BlockNumberOrTag::Latest))

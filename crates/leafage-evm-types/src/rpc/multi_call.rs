@@ -101,6 +101,43 @@ impl<T: Clone + Debug> From<ExecutionResult<T>> for SingleCallResult {
     }
 }
 
+impl<E: crate::evm2::RpcHalt> From<evm2::TxResultExt<E>> for SingleCallResult {
+    fn from(exec_res: evm2::TxResultExt<E>) -> Self {
+        let gas_used = exec_res.tx_gas_used();
+        let res = if exec_res.is_success() {
+            SingleCallResult {
+                code: MultiCallErrorCode::Success as i32,
+                err: "".to_string(),
+                from_cache: false,
+                result: exec_res.output.0.into(),
+                gas_used: gas_used as i64,
+                time_cost: 0.0,
+            }
+        } else if exec_res.is_revert() {
+            let output = exec_res.output;
+            SingleCallResult {
+                code: MultiCallErrorCode::EVMReverted as i32,
+                err: decode_revert_reason(&output).unwrap_or("execution revert".to_string()),
+                from_cache: false,
+                // Custom errors carry no reason string, and EIP-3668 clients need the raw data.
+                result: output,
+                gas_used: gas_used as i64,
+                time_cost: 0.0,
+            }
+        } else {
+            SingleCallResult {
+                code: MultiCallErrorCode::EVMCancelled as i32,
+                err: format!("Halted: {}", E::halt_text(&exec_res)),
+                from_cache: false,
+                result: Bytes::default(),
+                gas_used: gas_used as i64,
+                time_cost: 0.0,
+            }
+        };
+        res
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

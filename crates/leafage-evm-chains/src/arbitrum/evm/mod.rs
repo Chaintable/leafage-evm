@@ -11,7 +11,7 @@ use crate::arbitrum::hardforks::ArbitrumHardfork;
 use crate::arbitrum::precompile::{ArbitrumContext, ArbitrumPrecompileEnv, ArbitrumPrecompiles};
 use crate::arbitrum::tx::ArbitrumTxEnv;
 use leafage_evm_types::{BlockEnv, CfgEnv};
-use revm::context::{Context, ContextSetters, Evm, FrameStack, JournalTr};
+use revm::context::{Context, ContextSetters, Evm, FrameStack, JournalTr, LocalContextTr};
 use revm::handler::evm::{ContextDbError, FrameInitResult};
 use revm::handler::instructions::{EthInstructions, InstructionProvider};
 use revm::handler::{
@@ -109,6 +109,36 @@ impl<DB: Database + DatabaseRef, I> ArbitrumEvm<DB, I> {
 
     pub fn ctx_mut(&mut self) -> &mut ArbitrumContext<DB> {
         &mut self.inner.ctx
+    }
+
+    /// Execute one read-only transaction, skipping `reward_beneficiary` and
+    /// clearing all journaled and per-transaction execution state afterwards
+    /// (both on `Ok` and `Err`) so this EVM instance can be reused across calls.
+    /// Returns any retryables scheduled by the transaction so the caller can
+    /// replay with full state commitment if needed.
+    pub fn transact_read_only(
+        &mut self,
+        tx: ArbitrumTxEnv,
+    ) -> Result<
+        (
+            ExecutionResult<HaltReason>,
+            std::collections::VecDeque<crate::arbitrum::tx::ArbitrumRetryTx>,
+        ),
+        EVMError<<DB as Database>::Error>,
+    > {
+        self.inner.ctx.chain.reset_for_next_tx();
+        self.inner.ctx.set_tx(tx);
+        let res = if self.inner.precompiles.is_classic() {
+            classic::ClassicHandler::new().run(self)
+        } else {
+            ArbitrumHandler::new_without_beneficiary_reward().run(self)
+        };
+        let scheduled = self.inner.ctx.chain.take_scheduled_retryables();
+        let _ = self.inner.ctx.journal_mut().finalize();
+        self.inner.ctx.local.clear();
+        self.inner.frame_stack.clear();
+        self.inner.ctx.error = Ok(());
+        res.map(|result| (result, scheduled))
     }
 
     fn note_frame_context(&mut self, frame_init: &FrameInit) {

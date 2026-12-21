@@ -9,7 +9,7 @@ use revm::{
     context::{BlockEnv, ContextSetters, TxEnv},
     context_interface::{
         result::{EVMError, ExecutionResult, ResultAndState},
-        ContextTr,
+        ContextTr, LocalContextTr,
     },
     inspector::{InspectCommitEvm, InspectEvm, Inspector},
     state::EvmState,
@@ -44,6 +44,25 @@ where
             let state = self.finalize();
             ResultAndState::new(result, state)
         })
+    }
+}
+
+impl<DB, INSP> MonadEvm<DB, INSP>
+where
+    DB: Database,
+{
+    pub fn transact_read_only(
+        &mut self,
+        tx: TxEnv,
+    ) -> Result<ExecutionResult<MonadHaltReason>, EVMError<DB::Error>> {
+        self.inner.ctx.set_tx(tx);
+        let res = MonadHandler::new_without_beneficiary_reward().run(self);
+        self.reserve_balance_violation = false;
+        let _ = self.finalize();
+        self.inner.ctx.local.clear();
+        self.inner.frame_stack.clear();
+        self.inner.ctx.error = Ok(());
+        res
     }
 }
 

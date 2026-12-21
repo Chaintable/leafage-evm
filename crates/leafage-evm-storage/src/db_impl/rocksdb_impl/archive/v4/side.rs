@@ -38,10 +38,13 @@
 
 use super::super::mmap::Mmap;
 use super::corrupt;
-use super::file::{decompress_frame, sync_dir, write_file_synced, Dict};
+use super::file::{
+    decompress_frame, decompress_frame_dctx, sync_dir, with_thread_dctx, write_file_synced, Dict,
+};
 use crate::db_impl::error::Error;
 use quick_cache::sync::Cache as QuickCache;
 use quick_cache::Weighter;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -682,13 +685,220 @@ pub(crate) struct CodesAppend {
 /// Contract code by hash.
 pub(crate) struct Codes {
     dir: PathBuf,
-    dat: File,
+    dat: Arc<File>,
     idx: File,
     state: RwLock<CodesState>,
 }
 
+thread_local! {
+    /// Per-thread scratch buffer for reading compressed code records (`hash 32 | zstd frame`)
+    /// without allocating a temporary `Vec<u8>` per lookup.
+    static CODE_READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+const MAX_RETAINED_CODE_READ_BUF: usize = 256 << 10;
+/// Maximum byte gap between adjacent sorted records in `code.dat` that will be
+/// coalesced into a single `pread` syscall.
+const CODE_SPAN_MAX_GAP: u64 = 16 << 10;
+/// Maximum size of a single coalesced `pread` span in `code.dat`.
+const CODE_SPAN_MAX_BYTES: u64 = 256 << 10;
+/// Stack capacity for zero-heap-allocation batch metadata in [`Codes::get_many`].
+const STACK_CODE_BATCH: usize = 64;
+
+#[inline]
+fn advise_willneed_range(file: &File, offset: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            offset as libc::off_t,
+            len as libc::off_t,
+            libc::POSIX_FADV_WILLNEED,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
+enum CodeCandidates {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl CodeCandidates {
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::One(p) => std::slice::from_ref(p),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CodeTask {
+    /// First candidate `offset << 24 | len`. Sorting by this `u64` orders tasks
+    /// monotonically by `(offset, len)` without unpacking.
+    packed_first: u64,
+    order_start: u32,
+    order_end: u32,
+    /// `u32::MAX` when there is a single candidate; otherwise index into
+    /// `collision_lists` holding all candidates for a colliding 64-bit prefix.
+    extra_idx: u32,
+}
+
+impl CodeTask {
+    const EMPTY: Self = Self {
+        packed_first: 0,
+        order_start: 0,
+        order_end: 0,
+        extra_idx: u32::MAX,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct CodeSpan {
+    offset: u64,
+    len: usize,
+    task_start: u32,
+    task_end: u32,
+}
+
+impl CodeSpan {
+    const EMPTY: Self = Self {
+        offset: 0,
+        len: 0,
+        task_start: 0,
+        task_end: 0,
+    };
+}
+
+fn decode_code_record(
+    rec: &[u8],
+    hash: &[u8; 32],
+    dict: &Dict,
+    dctx: &mut zstd_safe::DCtx<'static>,
+) -> Result<Option<Vec<u8>>, Error> {
+    if rec.len() < 32 {
+        return Err(corrupt("short archive v4 code record"));
+    }
+    if rec[..32] == *hash {
+        return decompress_frame_dctx(dctx, &rec[32..], dict, MAX_RAW, "archive v4 code").map(Some);
+    }
+    if rec[..8] != hash[..8] {
+        return Err(corrupt("archive v4 code index points at another code"));
+    }
+    Ok(None)
+}
+
+fn read_code_candidates_with_ctx(
+    dat: &File,
+    buf: &mut Vec<u8>,
+    dctx: &mut zstd_safe::DCtx<'static>,
+    dict: &Dict,
+    hash: &[u8; 32],
+    candidates: &[u64],
+) -> Result<Option<Vec<u8>>, Error> {
+    for &packed in candidates {
+        let (offset, len) = unpack(packed);
+        if len < 32 {
+            return Err(corrupt("short archive v4 code record"));
+        }
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        dat.read_exact_at(&mut buf[..len], offset)?;
+        if let Some(code) = decode_code_record(&buf[..len], hash, dict, dctx)? {
+            return Ok(Some(code));
+        }
+    }
+    Ok(None)
+}
+
+/// A record of `code.dat`: the hash, then the code.
+fn read_code_record(dat: &File, packed: u64, dict: &Dict) -> Result<Code, Error> {
+    let (offset, len) = unpack(packed);
+    if len < 32 {
+        return Err(corrupt("short archive v4 code record"));
+    }
+    let mut record = vec![0u8; len];
+    dat.read_exact_at(&mut record, offset)?;
+    let code = decompress_frame(&record[32..], dict, MAX_RAW, "archive v4 code")?;
+    Ok((record[..32].try_into().unwrap(), code))
+}
+
+/// A code and its hash.
+pub(crate) type Code = ([u8; 32], Vec<u8>);
+
+/// Every code of the files once, in hash order, from the table on disk
+/// (`code.idx`), which has the whole hash of each. A code written twice is
+/// given once.
+pub(crate) struct CodeScan {
+    dat: Arc<File>,
+    dict: Arc<Dict>,
+    /// The hash and where the code is, sorted by hash.
+    entries: std::vec::IntoIter<([u8; 32], u64)>,
+    /// The hash given last.
+    last: Option<[u8; 32]>,
+}
+
+impl CodeScan {
+    pub(crate) fn next(&mut self) -> Result<Option<Code>, Error> {
+        for (hash, packed) in self.entries.by_ref() {
+            // Every entry is read, a repeat too: one that points at another
+            // code is found, not dropped as a repeat.
+            let code = read_code_record(&self.dat, packed, &self.dict)?;
+            // The hash in `code.dat` is outside the checksummed frame: it
+            // must be the one of the table.
+            if code.0 != hash {
+                return Err(corrupt("archive v4 code index points at another code"));
+            }
+            if self.last != Some(hash) {
+                self.last = Some(hash);
+                return Ok(Some(code));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn read_code_candidates(
+    dat: &File,
+    dict: &Dict,
+    hash: &[u8; 32],
+    candidates: &[u64],
+) -> Result<Option<Vec<u8>>, Error> {
+    CODE_READ_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let res = with_thread_dctx(|dctx| {
+            read_code_candidates_with_ctx(dat, &mut buf, dctx, dict, hash, candidates)
+        });
+        if buf.capacity() > MAX_RETAINED_CODE_READ_BUF {
+            *buf = Vec::new();
+        }
+        res
+    })
+}
+
 fn prefix(hash: &[u8; 32]) -> u64 {
     u64::from_be_bytes(hash[..8].try_into().unwrap())
+}
+
+#[inline]
+fn scatter_code(
+    out: &mut [Option<Vec<u8>>],
+    order: &[u32],
+    order_start: u32,
+    order_end: u32,
+    code: Vec<u8>,
+) {
+    let s = order_start as usize;
+    let e = order_end as usize;
+    for &orig_idx in &order[s..e - 1] {
+        out[orig_idx as usize] = Some(code.clone());
+    }
+    out[order[e - 1] as usize] = Some(code);
 }
 
 /// Compress each of `codes` with `dict` at `level`, on several threads when
@@ -751,7 +961,7 @@ impl Codes {
         };
         Ok(Self {
             dir: dir.to_path_buf(),
-            dat,
+            dat: Arc::new(dat),
             idx,
             state: RwLock::new(CodesState {
                 meta,
@@ -788,40 +998,281 @@ impl Codes {
         (out, st.dict.clone())
     }
 
-    /// A record as stored: the hash, then the frame of the code.
-    fn read_stored(&self, packed: u64) -> Result<Vec<u8>, Error> {
-        let (offset, len) = unpack(packed);
-        let mut record = vec![0u8; len];
-        self.dat.read_exact_at(&mut record, offset)?;
-        if record.len() < 32 {
-            return Err(corrupt("short archive v4 code record"));
-        }
-        Ok(record)
+    fn read_record(&self, packed: u64, dict: &Dict) -> Result<Code, Error> {
+        read_code_record(&self.dat, packed, dict)
     }
 
-    fn read_record(&self, packed: u64, dict: &Dict) -> Result<([u8; 32], Vec<u8>), Error> {
-        let record = self.read_stored(packed)?;
-        let code = decompress_frame(&record[32..], dict, MAX_RAW, "archive v4 code")?;
-        Ok((record[..32].try_into().unwrap(), code))
+    /// Every code of the files, in hash order: see [`CodeScan`].
+    pub(crate) fn scan(&self) -> Result<CodeScan, Error> {
+        let st = self.state.read().unwrap();
+        // The table on disk has the whole hash of every code; the one in
+        // memory only the first 8 bytes.
+        let len = st.meta.count * CODE_ENTRY;
+        let mut entries = Vec::with_capacity(st.meta.count as usize);
+        let mut buf = vec![0u8; (CODE_ENTRY as usize) << 14];
+        let mut at = 0u64;
+        while at < len {
+            let n = (len - at).min(buf.len() as u64) as usize;
+            self.idx.read_exact_at(&mut buf[..n], at)?;
+            for e in buf[..n].as_chunks::<{ CODE_ENTRY as usize }>().0 {
+                let offset = u64::from_le_bytes(e[32..40].try_into().unwrap());
+                let len = u32::from_le_bytes(e[40..44].try_into().unwrap());
+                entries.push((
+                    <[u8; 32]>::try_from(&e[..32]).unwrap(),
+                    pack(offset, len as u64)?,
+                ));
+            }
+            at += n as u64;
+        }
+        entries.sort_unstable();
+        Ok(CodeScan {
+            dat: self.dat.clone(),
+            dict: st.dict.clone(),
+            entries: entries.into_iter(),
+            last: None,
+        })
     }
 
     /// The code with hash `hash`.
     pub(crate) fn get(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
-        let (candidates, dict) = self.candidates(hash);
-        for packed in candidates {
-            // One read for the hash and the code: a candidate is the code
-            // asked for, unless two hashes start with the same 8 bytes.
-            let record = self.read_stored(packed)?;
-            if record[..32] == *hash {
-                let frame = &record[32..];
-                return decompress_frame(frame, &dict, MAX_RAW, "archive v4 code").map(Some);
-            }
-            if record[..8] != hash[..8] {
-                // The index said this place has a hash with these bytes.
-                return Err(corrupt("archive v4 code index points at another code"));
+        let (candidates, dict) = {
+            let p = prefix(hash);
+            let st = self.state.read().unwrap();
+            let mut cursor = 0usize;
+            let Some(cands) = Self::lookup_candidates(&st, &mut cursor, p) else {
+                return Ok(None);
+            };
+            (cands, st.dict.clone())
+        };
+        read_code_candidates(&self.dat, &dict, hash, candidates.as_slice())
+    }
+
+    #[inline]
+    fn lookup_candidates(st: &CodesState, cursor: &mut usize, p: u64) -> Option<CodeCandidates> {
+        let rel = st.sorted[*cursor..].partition_point(|e| e.0 < p);
+        *cursor += rel;
+        let sorted_matches = st.sorted[*cursor..]
+            .iter()
+            .take_while(|e| e.0 == p)
+            .map(|e| e.1);
+        let recent_matches = if st.recent_len > 0 {
+            st.recent.get(&p).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let mut iter = sorted_matches.chain(recent_matches.iter().copied());
+        let first = iter.next()?;
+        match iter.next() {
+            None => Some(CodeCandidates::One(first)),
+            Some(second) => {
+                let mut many = Vec::with_capacity(4);
+                many.push(first);
+                many.push(second);
+                many.extend(iter);
+                Some(CodeCandidates::Many(many))
             }
         }
-        Ok(None)
+    }
+
+    /// Batched [`Self::get`]: deduplicates input hashes on stack buffers (for
+    /// `N <= 64`), resolves all 64-bit prefixes in a single monotonic pass
+    /// under one read lock, sorts and coalesces nearby `code.dat` records into
+    /// shared `pread` spans, issues Linux `POSIX_FADV_WILLNEED` readahead
+    /// across spans, and decompresses under a single thread-local Zstd `DCtx`
+    /// borrow.
+    pub(crate) fn get_many(&self, hashes: &[&[u8; 32]]) -> Result<Vec<Option<Vec<u8>>>, Error> {
+        let n = hashes.len();
+        match n {
+            0 => return Ok(Vec::new()),
+            1 => return Ok(vec![self.get(hashes[0])?]),
+            _ => {}
+        }
+
+        let mut order_stack = [0u32; STACK_CODE_BATCH];
+        let mut order_heap = Vec::new();
+        let order: &mut [u32] = if n <= STACK_CODE_BATCH {
+            for (i, slot) in order_stack[..n].iter_mut().enumerate() {
+                *slot = i as u32;
+            }
+            &mut order_stack[..n]
+        } else {
+            order_heap.extend(0..n as u32);
+            order_heap.as_mut_slice()
+        };
+        // Lexicographical `[u8; 32]` order also sorts `prefix(hash)` (first 8
+        // bytes big-endian) monotonically, enabling a single narrowing scan
+        // over `st.sorted`.
+        order.sort_unstable_by(|&a, &b| hashes[a as usize].cmp(hashes[b as usize]));
+
+        let mut tasks_stack = [CodeTask::EMPTY; STACK_CODE_BATCH];
+        let mut tasks_heap = Vec::new();
+        let mut task_len = 0usize;
+        let mut collision_lists: Vec<Vec<u64>> = Vec::new();
+
+        let dict = {
+            let st = self.state.read().unwrap();
+            let mut sorted_cursor = 0usize;
+            let mut s = 0usize;
+            while s < n {
+                let h = hashes[order[s] as usize];
+                let mut e = s + 1;
+                while e < n && hashes[order[e] as usize] == h {
+                    e += 1;
+                }
+                if let Some(cands) = Self::lookup_candidates(&st, &mut sorted_cursor, prefix(h)) {
+                    let (packed_first, extra_idx) = match cands {
+                        CodeCandidates::One(p) => (p, u32::MAX),
+                        CodeCandidates::Many(v) => {
+                            let first = v[0];
+                            let idx = collision_lists.len() as u32;
+                            collision_lists.push(v);
+                            (first, idx)
+                        }
+                    };
+                    let task = CodeTask {
+                        packed_first,
+                        order_start: s as u32,
+                        order_end: e as u32,
+                        extra_idx,
+                    };
+                    if n <= STACK_CODE_BATCH {
+                        tasks_stack[task_len] = task;
+                    } else {
+                        tasks_heap.push(task);
+                    }
+                    task_len += 1;
+                }
+                s = e;
+            }
+            st.dict.clone()
+        };
+
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; n];
+        if task_len == 0 {
+            return Ok(out);
+        }
+
+        let tasks: &mut [CodeTask] = if n <= STACK_CODE_BATCH {
+            &mut tasks_stack[..task_len]
+        } else {
+            tasks_heap.as_mut_slice()
+        };
+        tasks.sort_unstable_by_key(|t| t.packed_first);
+
+        let mut spans_stack = [CodeSpan::EMPTY; STACK_CODE_BATCH];
+        let mut spans_heap = Vec::new();
+        let mut span_len = 0usize;
+        {
+            let mut push_span = |span: CodeSpan| {
+                if task_len <= STACK_CODE_BATCH {
+                    spans_stack[span_len] = span;
+                } else {
+                    spans_heap.push(span);
+                }
+                span_len += 1;
+            };
+            let mut i = 0usize;
+            while i < task_len {
+                let first = tasks[i];
+                let (start_off, first_len) = unpack(first.packed_first);
+                if first.extra_idx != u32::MAX || first_len < 32 {
+                    push_span(CodeSpan {
+                        offset: start_off,
+                        len: first_len,
+                        task_start: i as u32,
+                        task_end: (i + 1) as u32,
+                    });
+                    i += 1;
+                    continue;
+                }
+                let mut end_off = start_off + first_len as u64;
+                let mut j = i + 1;
+                while j < task_len {
+                    let next = tasks[j];
+                    if next.extra_idx != u32::MAX {
+                        break;
+                    }
+                    let (next_off, next_len) = unpack(next.packed_first);
+                    if next_len < 32 {
+                        break;
+                    }
+                    let next_end = next_off + next_len as u64;
+                    let merged_end = end_off.max(next_end);
+                    if next_off > end_off + CODE_SPAN_MAX_GAP
+                        || merged_end - start_off > CODE_SPAN_MAX_BYTES
+                    {
+                        break;
+                    }
+                    end_off = merged_end;
+                    j += 1;
+                }
+                push_span(CodeSpan {
+                    offset: start_off,
+                    len: (end_off - start_off) as usize,
+                    task_start: i as u32,
+                    task_end: j as u32,
+                });
+                i = j;
+            }
+        }
+
+        let spans: &[CodeSpan] = if task_len <= STACK_CODE_BATCH {
+            &spans_stack[..span_len]
+        } else {
+            spans_heap.as_slice()
+        };
+        if spans.len() >= 2 {
+            for span in spans {
+                advise_willneed_range(&self.dat, span.offset, span.len);
+            }
+        }
+
+        CODE_READ_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let res = with_thread_dctx(|dctx| -> Result<(), Error> {
+                for span in spans {
+                    let t_start = span.task_start as usize;
+                    let t_end = span.task_end as usize;
+                    if t_end == t_start + 1 && tasks[t_start].extra_idx != u32::MAX {
+                        let task = tasks[t_start];
+                        let h = hashes[order[task.order_start as usize] as usize];
+                        let cands = &collision_lists[task.extra_idx as usize];
+                        if let Some(code) = read_code_candidates_with_ctx(
+                            &self.dat, &mut buf, dctx, &dict, h, cands,
+                        )? {
+                            scatter_code(&mut out, order, task.order_start, task.order_end, code);
+                        }
+                        continue;
+                    }
+                    for task in &tasks[t_start..t_end] {
+                        if unpack(task.packed_first).1 < 32 {
+                            return Err(corrupt("short archive v4 code record"));
+                        }
+                    }
+                    if buf.len() < span.len {
+                        buf.resize(span.len, 0);
+                    }
+                    self.dat.read_exact_at(&mut buf[..span.len], span.offset)?;
+                    for task in &tasks[t_start..t_end] {
+                        let (rec_off, rec_len) = unpack(task.packed_first);
+                        let rel = (rec_off - span.offset) as usize;
+                        let h = hashes[order[task.order_start as usize] as usize];
+                        if let Some(code) =
+                            decode_code_record(&buf[rel..rel + rec_len], h, &dict, dctx)?
+                        {
+                            scatter_code(&mut out, order, task.order_start, task.order_end, code);
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if buf.capacity() > MAX_RETAINED_CODE_READ_BUF {
+                *buf = Vec::new();
+            }
+            res
+        })?;
+
+        Ok(out)
     }
 
     /// Whether the files hold the code with hash `hash`.
@@ -1331,6 +1782,84 @@ mod tests {
         reopened.publish(cut_tiny).unwrap();
         assert_eq!(reopened.mem_bytes(), 0);
         check(&reopened, 10, 15);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codes_get_many_matches_scalar_get_across_duplicates_misses_and_parallel_batches() {
+        let dir = dir("codes-many");
+        let codes = Codes::open(&dir, CodesMeta::default()).unwrap();
+
+        let mut stored: Vec<([u8; 32], Vec<u8>)> = (0..24u64)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[..8].copy_from_slice(&(i / 2).to_be_bytes()); // deliberate 8-byte prefix collisions!
+                h[24..].copy_from_slice(&i.to_be_bytes());
+                let body: Vec<u8> = (0..(128 + (i as usize) * 37))
+                    .map(|j| ((i as usize * 131 + j * 17) & 0xff) as u8)
+                    .collect();
+                (h, body)
+            })
+            .collect();
+
+        // First half persisted before reopen (in `sorted`), second half in `recent`.
+        let first_refs: Vec<(&[u8; 32], &[u8])> = stored[..12]
+            .iter()
+            .map(|(h, b)| (h, b.as_slice()))
+            .collect();
+        let app1 = codes.append(first_refs, LEVEL).unwrap();
+        let meta1 = app1.meta;
+        codes.publish(app1);
+
+        let reopened = Codes::open(&dir, meta1).unwrap();
+        let second_refs: Vec<(&[u8; 32], &[u8])> = stored[12..]
+            .iter()
+            .map(|(h, b)| (h, b.as_slice()))
+            .collect();
+        let app2 = reopened.append(second_refs, LEVEL).unwrap();
+        reopened.publish(app2);
+
+        // Add missing hashes (including one colliding on an existing 8-byte prefix).
+        let mut missing_colliding = stored[0].0;
+        missing_colliding[31] ^= 0xff;
+        stored.push((missing_colliding, Vec::new()));
+        stored.push(([0xee; 32], Vec::new()));
+
+        let mut query_hashes: Vec<&[u8; 32]> = Vec::new();
+        for idx in [
+            23, 0, 12, 5, 24, 0, 19, 1, 25, 12, 7, 18, 3, 22, 14, 9, 2, 15, 24, 11,
+        ] {
+            query_hashes.push(&stored[idx].0);
+        }
+
+        assert!(reopened.get_many(&[]).unwrap().is_empty());
+        assert_eq!(
+            reopened.get_many(&[query_hashes[0]]).unwrap(),
+            vec![reopened.get(query_hashes[0]).unwrap()]
+        );
+        // Small batch, mixed coalesced/non-coalesced batch, and >64 heap-fallback batch.
+        let mut large_batch = Vec::with_capacity(80);
+        for round in 0..4usize {
+            for (idx, &h) in query_hashes.iter().enumerate() {
+                large_batch.push(if (round + idx) % 5 == 0 {
+                    &stored[(idx * 3) % stored.len()].0
+                } else {
+                    h
+                });
+            }
+        }
+        assert!(large_batch.len() > STACK_CODE_BATCH);
+        for slice in [
+            &query_hashes[..3],
+            query_hashes.as_slice(),
+            large_batch.as_slice(),
+        ] {
+            let expected: Vec<Option<Vec<u8>>> =
+                slice.iter().map(|h| reopened.get(h).unwrap()).collect();
+            let got = reopened.get_many(slice).unwrap();
+            assert_eq!(got, expected);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -17,15 +17,18 @@ use leafage_evm_chains::celo::{
     CeloCfgEnv, CeloEvmConfig, CeloExecutionMode, CELO_CHAIN_ID, MAX_CODE_SIZE,
 };
 use leafage_evm_chains::citrea::CitreaHardfork;
+use leafage_evm_chains::conflux::ConfluxHardfork;
 use leafage_evm_chains::hemi::HemiHardfork;
 #[cfg(target_os = "linux")]
 use leafage_evm_rpc::InterceptorConfig;
 use leafage_evm_rpc::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
 use leafage_evm_storage::{
-    ArchiveSchema, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
-    StorageKind,
+    ArchiveSchema, Evm2State, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
+    StateTreeConfig,
 };
-use leafage_evm_types::{Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId};
+use leafage_evm_types::{
+    Address, BlockId, BlockNumberOrTag, CfgEnv, DebankBlock, MainnetSpecId, OpSpecId,
+};
 use metrics::gauge;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -70,6 +73,7 @@ pub struct Command {
             "rsk",
             "hemi",
             "monad",
+            "conflux",
         ],
         default_value = "mainnet"
     )]
@@ -109,10 +113,10 @@ pub struct Command {
     #[arg(long, value_name = "PATH")]
     db_path: PathBuf,
 
-    /// The type of database to use for this node.
-    /// Default: rocksdb
-    #[arg(long, default_value = "rocksdb")]
-    db_type: StorageKind,
+    /// Accepted so existing deployment args keep parsing; RocksDB is the
+    /// only database backend, and `rocksdb` the only value.
+    #[arg(long = "db-type", hide = true, value_parser = ["rocksdb"])]
+    _db_type: Option<String>,
 
     /// The size of the database cache in MB.
     /// Default: 2048
@@ -431,7 +435,6 @@ pub struct Command {
 
     /// Disables db automatic compactions.
     /// Default: false
-    /// This value is used when `db_type` is Rocksdb.
     #[arg(long, default_value = "false")]
     disable_auto_compactions: bool,
 
@@ -724,7 +727,9 @@ impl Command {
                     );
                 }
                 if self.spec_id != u8::MAX {
-                    bail!("arc evm-type does not accept --spec-id; its spec follows the Arc hardfork schedule");
+                    bail!(
+                        "arc evm-type does not accept --spec-id; its spec follows the Arc hardfork schedule"
+                    );
                 }
                 let mut chain_cfg = CfgEnv::new_with_spec(arc_config.ethereum_spec());
                 chain_cfg.disable_balance_check = true;
@@ -772,7 +777,9 @@ impl Command {
                     bail!("celo evm-type only supports --chain-cfg {CELO_CHAIN_ID}");
                 }
                 if self.spec_id != u8::MAX {
-                    bail!("celo evm-type follows its mainnet fork schedule; --spec-id is not supported");
+                    bail!(
+                        "celo evm-type follows its mainnet fork schedule; --spec-id is not supported"
+                    );
                 }
                 let custom: CeloEvmConfig =
                     serde_json::from_str(custom_evm_cfg.as_deref().unwrap_or("{}"))?;
@@ -956,6 +963,21 @@ impl Command {
                 chain_cfg.tx_gas_limit_cap = Some(gas_cap);
                 Ok(MultiChainCfgEnv::Hemi(chain_cfg))
             }
+            "conflux" => {
+                // Conflux eSpace: on mainnet (1030) the version follows the
+                // epoch, other chain ids run the latest one, see `ConfluxHardfork`.
+                if self.spec_id != u8::MAX {
+                    bail!("conflux follows its hardfork schedule; --spec-id is not supported");
+                }
+                let mut chain_cfg = CfgEnv::new_with_spec(ConfluxHardfork::default());
+                chain_cfg.disable_balance_check = true;
+                chain_cfg.disable_eip3607 = true;
+                chain_cfg.disable_block_gas_limit = true;
+                chain_cfg.disable_base_fee = true;
+                chain_cfg.chain_id = chain_id;
+                chain_cfg.tx_gas_limit_cap = Some(gas_cap);
+                Ok(MultiChainCfgEnv::Conflux(chain_cfg))
+            }
             _ => bail!("Unsupported evm type"),
         }
     }
@@ -966,6 +988,7 @@ impl Command {
         tokio::sync::watch::Sender<()>,
         jsonrpsee::server::ServerHandle,
         tokio::sync::watch::Sender<()>,
+        MultiStorage,
     )> {
         info!(target:"updater", "{:?}", self);
         info!(target:"updater", "start leafage server at {}, max_connections: {}, update_interval {:?}", self.listen_addr, self.max_connections, self.update_interval);
@@ -1084,7 +1107,9 @@ impl Command {
             };
             let offset_file = format!("{offset_dir}/offset");
             match std::fs::remove_file(&offset_file) {
-                Ok(()) => info!(target: "updater", "removed the offset file {offset_file} of an earlier version"),
+                Ok(()) => {
+                    info!(target: "updater", "removed the offset file {offset_file} of an earlier version")
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -1105,7 +1130,6 @@ impl Command {
         }
 
         let new_archive = self.archive
-            && matches!(self.db_type, StorageKind::Rocksdb)
             && crate::archive_udt::prepare_archive_schema(
                 &self.db_path,
                 self.archive_schema,
@@ -1114,7 +1138,6 @@ impl Command {
         let db = MultiStorage::open(
             self.db_path.as_path(),
             self.db_cache,
-            self.db_type,
             self.archive,
             self.disable_auto_compactions,
             self.archive_zstd_compression,
@@ -1159,28 +1182,32 @@ impl Command {
         )
         .await?;
 
-        // MDBX has per-handle ro_txn snapshots; the shared CacheDiskLayer
-        // would blur those boundaries, so disable it for MDBX backends.
-        let enable_cache = matches!(self.db_type, StorageKind::Rocksdb);
-        let tree = Arc::new(StateTree::new(
+        let shutdown_db = db.clone();
+        // A chain's migration to evm2 moves it from the revm entry to the
+        // evm2 entry; the two read the same database.
+        macro_rules! serve {
+            ($state:ty, $builder:ty, $cfg:expr $(, $fixed_mainnet_spec:expr)?) => {{
+        let tree: Arc<StateTree<_, $state>> = Arc::new(StateTree::new(
             db,
             StateTreeConfig::new(
                 self.diff_depth_limit,
                 self.account_cache_size,
                 self.storage_cache_size,
                 self.code_cache_size,
-                enable_cache,
+                true,
             ),
         )?);
 
         if (self.forward_simulate || self.forward_estimategas || self.forward_read_precompiles)
             && self.upstream_url.is_none()
         {
-            bail!("--upstream-url must be provided when --forward-simulate, --forward-estimategas or --forward-read-precompiles is enabled");
+            bail!(
+                "--upstream-url must be provided when --forward-simulate, --forward-estimategas or --forward-read-precompiles is enabled"
+            );
         }
 
-        let mut rpc_builder = ApiBuilder::new(tree.clone(), chain_cfg.clone())
-            .with_fixed_mainnet_spec(self.spec_id != u8::MAX)
+        let mut rpc_builder = <$builder>::new(tree.clone(), $cfg)
+            $(.with_fixed_mainnet_spec($fixed_mainnet_spec))?
             .with_ovm_address(self.ovm_address)
             .with_rpc_block_zero(self.rpc_block_zero.clone())
             .with_historical_config(self.historical_rpc.clone(), self.historical_height)
@@ -1225,7 +1252,13 @@ impl Command {
                 token_collector.clone(),
             )
             .await?;
-            rpc_builder = warmup.with_warmup_data(rpc_builder).await;
+            let (replay_blocks, erc20_addresses) = warmup.warmup_data().await;
+            if let Some(blocks) = replay_blocks {
+                rpc_builder = rpc_builder.with_replay_blocks(blocks);
+            }
+            if let Some((owner, tokens)) = erc20_addresses {
+                rpc_builder = rpc_builder.with_warmup_erc20_addresses(owner, tokens);
+            }
             rpc_builder = rpc_builder.with_token_collector(token_collector);
         }
 
@@ -1242,7 +1275,7 @@ impl Command {
             )
             .await?;
 
-        let (updater_handle, mut caught_up) = updater_build(
+        let (updater_handle, caught_up) = updater_build(
             tree.clone(),
             self.rpc_addr.clone(),
             self.kafka_s3_config.clone(),
@@ -1255,6 +1288,24 @@ impl Command {
             std::time::Duration::from_secs(self.catchup_max_lag_secs),
         )
         .await?;
+        (rpc_handle, updater_handle, caught_up)
+            }};
+        }
+        let (rpc_handle, updater_handle, mut caught_up) =
+            if leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
+                serve!(
+                    Evm2State,
+                    leafage_evm_rpc::evm2::ApiBuilder<_>,
+                    chain_cfg.clone().try_into()?
+                )
+            } else {
+                serve!(
+                    RevmState,
+                    ApiBuilder<_>,
+                    chain_cfg.clone(),
+                    self.spec_id != u8::MAX
+                )
+            };
 
         // Register to etcd only once the updater has caught up with the chain
         // head, so a backfilling replica is not counted by the consistency
@@ -1305,7 +1356,7 @@ impl Command {
         ready.store(true, std::sync::atomic::Ordering::SeqCst);
         info!(target:"updater", "leafage server started");
 
-        Ok((updater_handle, rpc_handle, registry_handle))
+        Ok((updater_handle, rpc_handle, registry_handle, shutdown_db))
     }
 
     pub async fn run(&mut self) -> Result<()> {
@@ -1315,7 +1366,7 @@ impl Command {
 
         // Fix the versioned-key encoding mode before any archive DB access.
         leafage_evm_storage::set_inverted_block_encoding(self.inverted_block_encoding);
-        let (updater_handle, rpc_handle, resgitry_handle) =
+        let (updater_handle, rpc_handle, resgitry_handle, shutdown_db) =
             self.start(self.build_chain_cfg_env()?).await?;
         run_until_ctrl_c(async move {
             info!("stopping leafage server...");
@@ -1333,6 +1384,8 @@ impl Command {
             ))
             .await;
             let _ = rpc_handle.stop();
+            let _ = time::timeout(std::time::Duration::from_secs(2), rpc_handle.stopped()).await;
+            shutdown_db.on_shutdown();
             Ok(())
         })
         .await?;
@@ -1592,7 +1645,10 @@ mod tests {
             "--forward-estimategas",
             "--forward-read-precompiles",
         ]);
-        assert_eq!(command.upstream_url.as_deref(), Some("http://127.0.0.1:8545"));
+        assert_eq!(
+            command.upstream_url.as_deref(),
+            Some("http://127.0.0.1:8545")
+        );
         assert!(command.forward_simulate);
         assert!(command.forward_estimategas);
         assert!(command.forward_read_precompiles);
@@ -1704,6 +1760,19 @@ mod statediff_key_tests {
                 Command::try_parse_from(base.into_iter().chain(["--statediff-key", invalid]))
                     .is_err()
             );
+        }
+    }
+
+    /// Deployments still pass `--db-type=rocksdb`; anything else must fail to
+    /// parse rather than be silently ignored.
+    #[test]
+    fn db_type_accepts_only_rocksdb() {
+        let base = ["standalone", "--db-path", "/tmp/test"];
+        for args in [&["--db-type=rocksdb"][..], &["--db-type", "rocksdb"]] {
+            assert!(Command::try_parse_from(base.iter().chain(args)).is_ok());
+        }
+        for invalid in ["mdbx", ""] {
+            assert!(Command::try_parse_from(base.iter().chain(&["--db-type", invalid])).is_err());
         }
     }
 }
