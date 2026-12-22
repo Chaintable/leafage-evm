@@ -84,7 +84,7 @@ const FLAG_EIP1967_BEACON: u8 = 1 << 3;
 
 /// Compact 24-byte bytecode proxy summary cached in [`CODE_PROFILES`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CodePrefetchProfile {
+pub struct CodePrefetchProfile {
     /// Static delegate target embedded in EIP-1167 or EIP-7702 bytecode.
     direct_delegate: Option<Address>,
     /// Bitmask of standard `PUSH32` proxy slots referenced in the bytecode.
@@ -93,7 +93,12 @@ pub(crate) struct CodePrefetchProfile {
 
 impl CodePrefetchProfile {
     #[inline]
-    fn proxy_impl_slot(&self) -> Option<U256> {
+    pub fn direct_delegate(&self) -> Option<Address> {
+        self.direct_delegate
+    }
+
+    #[inline]
+    pub fn proxy_impl_slot(&self) -> Option<U256> {
         if (self.flags & FLAG_EIP1967_IMPL) != 0 {
             Some(U256::from_be_bytes(EIP1967_IMPL_SLOT_BYTES))
         } else if (self.flags & FLAG_OZ_LEGACY_IMPL) != 0 {
@@ -106,7 +111,7 @@ impl CodePrefetchProfile {
     }
 
     #[inline]
-    fn proxy_beacon_slot(&self) -> Option<U256> {
+    pub fn proxy_beacon_slot(&self) -> Option<U256> {
         let has_impl_slot =
             (self.flags & (FLAG_EIP1967_IMPL | FLAG_OZ_LEGACY_IMPL | FLAG_EIP1822_PROXIABLE)) != 0;
         if !has_impl_slot && (self.flags & FLAG_EIP1967_BEACON) != 0 {
@@ -256,14 +261,31 @@ fn code_shard(hash: &H256) -> usize {
     hash.0[0] as usize
 }
 
-fn get_or_analyze_code(code_hash: H256, bytecode: &Bytecode) -> CodePrefetchProfile {
+/// Lookup an already-classified proxy profile in [`CODE_PROFILES`] without
+/// inserting a negative placeholder on miss.
+pub fn lookup_proxy_profile(code_hash: H256) -> Option<CodePrefetchProfile> {
+    CODE_PROFILES.get(code_shard(&code_hash), &code_hash)
+}
+
+/// Classify raw contract bytecode for EIP-1167, EIP-7702, EIP-1967,
+/// ZeppelinOS/USDC legacy and EIP-1822 UUPS proxy patterns, memoized in
+/// [`CODE_PROFILES`] so both startup warmup and live `contractMultiCall`
+/// share the cached result.
+pub fn classify_proxy_bytecode(code_hash: H256, raw: &[u8]) -> CodePrefetchProfile {
     let shard = code_shard(&code_hash);
     if let Some(profile) = CODE_PROFILES.get(shard, &code_hash) {
         return profile;
     }
-    let profile = analyze_bytecode(bytecode.original_byte_slice());
+    if raw.is_empty() && !code_hash.is_zero() && code_hash != leafage_evm_types::KECCAK256_EMPTY {
+        return CodePrefetchProfile::default();
+    }
+    let profile = analyze_bytecode(raw);
     CODE_PROFILES.insert(shard, code_hash, profile);
     profile
+}
+
+fn get_or_analyze_code(code_hash: H256, bytecode: &Bytecode) -> CodePrefetchProfile {
+    classify_proxy_bytecode(code_hash, bytecode.original_byte_slice())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

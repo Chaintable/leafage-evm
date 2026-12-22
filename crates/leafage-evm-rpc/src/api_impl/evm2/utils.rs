@@ -34,6 +34,57 @@ pub(crate) fn supports_batched_reads<S: StateDB<Evm2State>>(
     storage.ovm_address.is_none() && !storage.zksync && storage.db.supports_batched_reads()
 }
 
+pub(crate) fn sample_evm2_cache_db<DB>(
+    db: &CacheDB<DB>,
+    max_contracts: usize,
+    max_slots: usize,
+) -> (Vec<Address>, Vec<(Address, U256, bool)>) {
+    let mut contracts = Vec::new();
+    for (&addr, maybe_info) in &db.cache.accounts {
+        if addr.is_zero() || addr == *NATIVE_TOKEN_SENTINEL {
+            continue;
+        }
+        if let Some(info) = maybe_info {
+            if !info.is_empty_code_hash() && contracts.len() < max_contracts {
+                contracts.push(addr);
+            }
+        }
+    }
+
+    let mut nonzero_slots = Vec::new();
+    let mut zero_slots = Vec::new();
+    for (&addr, storage) in &db.cache.storage {
+        if addr.is_zero() || addr == *NATIVE_TOKEN_SENTINEL {
+            continue;
+        }
+        let mut taken_owner = 0usize;
+        for (&slot_u256, &val_u256) in &storage.slots {
+            if taken_owner >= 16 {
+                break;
+            }
+            if !val_u256.is_zero() {
+                if nonzero_slots.len() < max_slots {
+                    nonzero_slots.push((addr, slot_u256, true));
+                    taken_owner += 1;
+                }
+            } else if nonzero_slots.len() + zero_slots.len() < max_slots * 2 {
+                zero_slots.push((addr, slot_u256, false));
+                taken_owner += 1;
+            }
+        }
+        if nonzero_slots.len() >= max_slots {
+            break;
+        }
+    }
+    if nonzero_slots.len() < max_slots && !zero_slots.is_empty() {
+        let rem = (max_slots - nonzero_slots.len()).min(zero_slots.len());
+        nonzero_slots.extend_from_slice(&zero_slots[..rem]);
+    }
+    (contracts, nonzero_slots)
+}
+
+pub(crate) use crate::api_impl::utils::merge_execution_samples;
+
 /// Applies the given block overrides to the [`CacheDB`] and [`BlockEnvExt`].
 ///
 /// When `overrides.number` is greater than the current `env.number`, ensures that

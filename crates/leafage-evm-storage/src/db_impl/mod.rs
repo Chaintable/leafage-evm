@@ -17,8 +17,8 @@ pub(crate) use rocksdb_impl::ARCHIVE_DB_TEST_LOCK;
 pub use rocksdb_impl::{
     init_archive_schema, is_archive_schema_v4, replay_get_trace, verify_udt_against_v2,
     verify_v4_against_source, ArchiveRocksDBStorage, ArchiveSchema, ArchiveStateDB, BulkColumn,
-    RocksDBStorage, UdtConvertReport, UdtVerifyReport, V4ConvertReport, V4ReplayReport,
-    V4VerifyReport,
+    PageCacheRestoreReport, RecentHotKeys, RocksDBStorage, UdtConvertReport, UdtVerifyReport,
+    V4ConvertReport, V4ReplayReport, V4VerifyReport,
 };
 pub(crate) use rocksdb_impl::{
     state_account_value, state_block_num_key, state_sst_writer_options, state_storage_key, SstSink,
@@ -140,6 +140,41 @@ impl StateDBProvider for MultiStorage {
     fn on_shutdown(&self) {
         if let MultiStorage::RocksDBArchive(db) = self {
             ArchiveRocksDBStorage::on_shutdown(db);
+        }
+    }
+}
+
+impl MultiStorage {
+    pub fn save_page_cache_snapshot(&self, reason: &str) {
+        if let MultiStorage::RocksDBArchive(db) = self {
+            ArchiveRocksDBStorage::save_page_cache_snapshot(db, reason);
+        }
+    }
+
+    pub fn page_cache_restore_report(&self) -> Option<PageCacheRestoreReport> {
+        match self {
+            MultiStorage::RocksDBArchive(db) => db.page_cache_restore_report(),
+            MultiStorage::RocksDBState(_) => None,
+        }
+    }
+
+    pub fn scan_recent_hot_keys(
+        &self,
+        max_blocks: u64,
+        max_io_bytes: u64,
+        max_accounts: usize,
+        max_slots: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<RecentHotKeys> {
+        match self {
+            MultiStorage::RocksDBArchive(db) => db.scan_recent_hot_keys(
+                max_blocks,
+                max_io_bytes,
+                max_accounts,
+                max_slots,
+                cancel,
+            ),
+            MultiStorage::RocksDBState(_) => None,
         }
     }
 }

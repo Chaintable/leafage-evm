@@ -20,6 +20,7 @@ pub use archive::udt::{
 pub use archive::v4::convert::{
     replay_get_trace, verify_v4_against_source, V4ConvertReport, V4ReplayReport, V4VerifyReport,
 };
+pub use archive::v4::{PageCacheRestoreReport, RecentHotKeys};
 pub use archive::{DataBaseRef as ArchiveRocksDBStorage, StateDB as ArchiveStateDB};
 
 #[cfg(test)]

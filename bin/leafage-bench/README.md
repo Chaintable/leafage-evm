@@ -378,6 +378,5 @@ standalone
 --meta=<meta-endpoint>
 --kafka-s3-config=<kafka-s3-config-json>
 --etcd-config=<etcd-config-json>
---warmup-tokens=50000
 --readiness-addr=0.0.0.0:6000
 ```

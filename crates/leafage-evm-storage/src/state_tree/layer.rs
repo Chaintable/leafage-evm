@@ -27,26 +27,34 @@ fn new_fast_cache<K: Eq + Hash, V: Clone>(capacity: u64) -> FastCache<K, V> {
 }
 
 /// Cache `value` read at height `tag` under `key`, unless the key already
-/// holds a value tagged `tag` or higher. Atomic per key: an occupied entry is
-/// compared and replaced under the shard lock, and a plain `insert` (the
-/// commit write-through) that lands while this refill holds the key's
-/// placeholder wins, the refill being dropped. Skipped if another refill of
-/// the key is in flight.
+/// holds a value tagged `tag` or higher, or a newer commit has raised
+/// `min_tag` above `tag` (preventing an older state handle from repopulating
+/// an entry that a newer commit already wrote and subsequently evicted).
+/// Atomic per key: an occupied entry is compared and replaced under the shard
+/// lock, and a plain `insert` (the commit write-through) that lands while this
+/// refill holds the key's placeholder wins, the refill being dropped. Skipped
+/// if another refill of the key is in flight.
 fn refill<K: Eq + Hash + Clone, V: Clone>(
     cache: &FastCache<K, (u64, V)>,
+    min_tag: &AtomicU64,
     key: K,
     tag: u64,
     value: V,
 ) {
+    if tag < min_tag.load(Ordering::Acquire) {
+        return;
+    }
     let mut value = Some(value);
     let result = cache.entry(&key, Some(Duration::ZERO), |_, current| {
-        if current.0 < tag {
+        if current.0 < tag && tag >= min_tag.load(Ordering::Acquire) {
             *current = (tag, value.take().expect("the callback runs once"));
         }
         EntryAction::Retain(())
     });
     if let EntryResult::Vacant(guard) = result {
-        let _ = guard.insert((tag, value.take().expect("the callback did not run")));
+        if tag >= min_tag.load(Ordering::Acquire) {
+            let _ = guard.insert((tag, value.take().expect("the callback did not run")));
+        }
     }
 }
 
@@ -166,7 +174,8 @@ impl<T: StateTypes> LinkedDiffLayer<T> {
 /// write-through, handle snapshot for refill). Refills go through
 /// [`refill`], so the "only overwrite if new tag is strictly higher" rule
 /// holds atomically — no TOCTOU window between the tag check and the write.
-#[derive(Debug)]
+pub type CommitDiffObserver = Arc<dyn Fn(u64, Arc<BlockStorageDiff>) + Send + Sync>;
+
 pub struct CacheDiskLayer<T: StateTypes = RevmState> {
     accounts: FastCache<H256, (u64, Option<T::Account>)>,
     storages: FastCache<(H256, H256), (u64, U256)>,
@@ -180,9 +189,28 @@ pub struct CacheDiskLayer<T: StateTypes = RevmState> {
     /// Latest committed block height. Published after write-through so
     /// handles snapshotting it find the diff's keys already tagged.
     committed_height: AtomicU64,
+    /// Minimum refill tag accepted by [`refill`]. Raised *before* each commit's
+    /// disk and cache write-through so older pinned handles can never re-insert
+    /// stale values into entries evicted after a newer commit.
+    min_refill_height: AtomicU64,
+    /// Optional non-blocking observer notified after each canonical block diff
+    /// is durably committed to disk.
+    commit_observer: RwLock<Option<CommitDiffObserver>>,
     /// When false the caches are never read or written and every read
     /// goes to the disk DB.
     enabled: bool,
+}
+
+impl<T: StateTypes> std::fmt::Debug for CacheDiskLayer<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheDiskLayer")
+            .field(
+                "committed_height",
+                &self.committed_height.load(Ordering::Relaxed),
+            )
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: StateTypes> CacheDiskLayer<T> {
@@ -211,8 +239,24 @@ impl<T: StateTypes> CacheDiskLayer<T> {
             has_deleted_accounts: AtomicBool::new(false),
             old_diff_layer: Mutex::new(None),
             committed_height: AtomicU64::new(initial_committed_height),
+            min_refill_height: AtomicU64::new(initial_committed_height),
+            commit_observer: RwLock::new(None),
             enabled,
         }
+    }
+
+    pub fn set_commit_observer(&self, observer: CommitDiffObserver) {
+        *self
+            .commit_observer
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = Some(observer);
+    }
+
+    pub fn clear_commit_observer(&self) {
+        *self
+            .commit_observer
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = None;
     }
 
     #[inline]
@@ -280,7 +324,14 @@ impl<T: StateTypes> CacheDiskLayer<T> {
             );
         }
 
-        // DB write is expected atomic; on Err nothing below runs.
+        // Raise `min_refill_height` before disk/cache mutation so any older
+        // handle (`tag < block_num`) cannot repopulate an evicted entry with
+        // pre-`block_num` state. Deliberately not rolled back on error: if a
+        // multi-step backend (e.g. Archive v4 `commit` + `flush_if_due`)
+        // partially published `block_num` before returning `Err`, keeping
+        // `min_refill_height == block_num` suppresses cache refills until a
+        // retry reconciles `committed_height` to `block_num`.
+        self.min_refill_height.store(block_num, Ordering::Release);
         db.update_block_arc(diff.block_info.as_ref().clone(), diff.block_diff.clone())?;
         *self.old_diff_layer_lock() = Some(diff_layer.clone());
 
@@ -317,6 +368,17 @@ impl<T: StateTypes> CacheDiskLayer<T> {
         // Publish AFTER write-through: later handles snapshot block_num
         // and find diff keys already tagged, so their refills skip.
         self.committed_height.store(block_num, Ordering::Release);
+
+        if !diff.block_diff.new_accounts.is_empty() || !diff.block_diff.storage_diffs.is_empty() {
+            let observer = self
+                .commit_observer
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            if let Some(observer) = observer {
+                observer(block_num, diff.block_diff.clone());
+            }
+        }
 
         Ok(())
     }
@@ -1005,7 +1067,7 @@ impl<DB: StateDB<T>, T: StateTypes> StateDB<T> for HybridStateDB<DB, T> {
                     None => {
                         let res = self.statedb.basic(address)?;
                         if let Some(h) = self.cache_view_height {
-                            refill(&cache.accounts, address, h, res.clone());
+                            refill(&cache.accounts, &cache.min_refill_height, address, h, res.clone());
                         }
                         Ok(res)
                     }
@@ -1029,7 +1091,7 @@ impl<DB: StateDB<T>, T: StateTypes> StateDB<T> for HybridStateDB<DB, T> {
                     None => {
                         let res = self.statedb.storage(address, index)?;
                         if let Some(h) = self.cache_view_height {
-                            refill(&cache.storages, key, h, res);
+                            refill(&cache.storages, &cache.min_refill_height, key, h, res);
                         }
                         Ok(res)
                     }
@@ -1062,7 +1124,9 @@ impl<DB: StateDB<T>, T: StateTypes> StateDB<T> for HybridStateDB<DB, T> {
             addresses,
             |step, key| step.get_account(key).cloned(),
             |cache, key| cache.accounts.get(key).map(|(_, value)| value),
-            |cache, key, h, value| refill(&cache.accounts, *key, h, value.clone()),
+            |cache, key, h, value| {
+                refill(&cache.accounts, &cache.min_refill_height, *key, h, value.clone())
+            },
             |keys| self.statedb.basic_many(keys),
         )
     }
@@ -1072,7 +1136,9 @@ impl<DB: StateDB<T>, T: StateTypes> StateDB<T> for HybridStateDB<DB, T> {
             keys,
             |step, key| step.get_storage(key),
             |cache, key| cache.get_storage(key),
-            |cache, key, h, value| refill(&cache.storages, *key, h, *value),
+            |cache, key, h, value| {
+                refill(&cache.storages, &cache.min_refill_height, *key, h, *value)
+            },
             |keys| self.statedb.storage_many(keys),
         )
     }
@@ -1126,7 +1192,7 @@ impl<DB: StateDB<T>, T: StateTypes> StateDB<T> for HybridStateDB<DB, T> {
                     None => {
                         let res = self.statedb.block_hash(number)?;
                         if let Some(h) = self.cache_view_height {
-                            refill(&cache.block_hashes, number, h, res);
+                            refill(&cache.block_hashes, &cache.min_refill_height, number, h, res);
                         }
                         Ok(res)
                     }
@@ -1506,16 +1572,25 @@ mod tests {
     #[test]
     fn refill_keeps_the_highest_tag() {
         let cache: FastCache<u64, (u64, u64)> = new_fast_cache(16);
+        let min_tag = AtomicU64::new(0);
         // Vacant: inserted.
-        refill(&cache, 1, 5, 50);
+        refill(&cache, &min_tag, 1, 5, 50);
         assert_eq!(cache.get(&1), Some((5, 50)));
         // Same or lower tag: kept.
-        refill(&cache, 1, 5, 51);
-        refill(&cache, 1, 4, 40);
+        refill(&cache, &min_tag, 1, 5, 51);
+        refill(&cache, &min_tag, 1, 4, 40);
         assert_eq!(cache.get(&1), Some((5, 50)));
         // Higher tag: replaced.
-        refill(&cache, 1, 6, 60);
+        refill(&cache, &min_tag, 1, 6, 60);
         assert_eq!(cache.get(&1), Some((6, 60)));
+
+        // Once a newer commit advances `min_tag` to 10 (and even if key 4 is
+        // evicted back to Vacant), an obsolete handle at tag 9 cannot re-insert.
+        min_tag.store(10, Ordering::Release);
+        refill(&cache, &min_tag, 4, 9, 90);
+        assert_eq!(cache.get(&4), None);
+        refill(&cache, &min_tag, 4, 10, 100);
+        assert_eq!(cache.get(&4), Some((10, 100)));
 
         // A write-through landing while a refill holds the key's placeholder
         // wins; the refill is dropped.
@@ -1533,7 +1608,7 @@ mod tests {
         else {
             panic!("key 3 is vacant");
         };
-        refill(&cache, 3, 7, 70);
+        refill(&cache, &min_tag, 3, 10, 70);
         drop(guard);
         assert_eq!(cache.get(&3), None);
     }

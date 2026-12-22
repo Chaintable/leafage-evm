@@ -3,7 +3,7 @@ use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
 use crate::api_impl::tempo::api::TempoEvmCustomConfig;
-use crate::api_impl::token_collector::TokenCollector;
+use crate::api_impl::hotspot_collector::HotspotCollector;
 #[cfg(target_os = "linux")]
 use crate::api_impl::{InterceptorConfig, InterceptorLayer};
 use crate::metrics::{HttpMetricLayer, RpcMetric};
@@ -13,9 +13,9 @@ use jsonrpsee::{
     RpcModule,
 };
 use leafage_evm_storage::{BlockIndex, Evm2State, EvmStorageRead};
-use leafage_evm_types::{Address, DebankBlock, DebankTransaction};
+use leafage_evm_types::{Address, DebankBlock};
 use std::time::Duration;
-use tracing::{error, warn};
+use tracing::warn;
 
 pub struct ApiBuilder<DB> {
     db: DB,
@@ -35,9 +35,7 @@ pub struct ApiBuilder<DB> {
     forward_read_precompiles: bool,
     trace_block_client: Option<HttpClient>,
     trace_block_check_state: bool,
-    replay_blocks: Option<Vec<Vec<DebankTransaction>>>,
-    warmup_erc20_addresses: Option<(Address, Vec<Address>)>,
-    token_collector: Option<TokenCollector>,
+    hotspot_collector: Option<HotspotCollector>,
     evm_exec_concurrency: usize,
     state_read_concurrency: usize,
     multicall_parallelism: usize,
@@ -64,9 +62,7 @@ where
             forward_read_precompiles: false,
             trace_block_client: None,
             trace_block_check_state: true,
-            replay_blocks: None,
-            warmup_erc20_addresses: None,
-            token_collector: None,
+            hotspot_collector: None,
             evm_exec_concurrency: 0,
             state_read_concurrency: 0,
             multicall_parallelism: 0,
@@ -158,18 +154,8 @@ where
         Ok(self)
     }
 
-    pub fn with_replay_blocks(mut self, blocks: Vec<Vec<DebankTransaction>>) -> Self {
-        self.replay_blocks = Some(blocks);
-        self
-    }
-
-    pub fn with_warmup_erc20_addresses(mut self, owner: Address, addresses: Vec<Address>) -> Self {
-        self.warmup_erc20_addresses = Some((owner, addresses));
-        self
-    }
-
-    pub fn with_token_collector(mut self, collector: TokenCollector) -> Self {
-        self.token_collector = Some(collector);
+    pub fn with_hotspot_collector(mut self, collector: HotspotCollector) -> Self {
+        self.hotspot_collector = Some(collector);
         self
     }
 
@@ -233,7 +219,7 @@ where
     DB: EvmStorageRead<Evm2State> + BlockIndex + Clone + Sync + Send + 'static,
 {
     pub async fn build_and_run(
-        mut self,
+        self,
         addr: &str,
         max_connects: u32,
         rpc_timeout: Duration,
@@ -285,7 +271,7 @@ where
         let mut rpc_module = RpcModule::new(());
         macro_rules! run_chain_setup {
             ($cfg:expr, $custom_evm_cfg: expr) => {
-                run_chain_setup!($cfg, $custom_evm_cfg, |_api| {})
+                run_chain_setup!(self.db, $cfg, $custom_evm_cfg, |_api| {})
             };
             ($cfg:expr, $custom_evm_cfg: expr, |$api:ident| $extra:block) => {
                 run_chain_setup!(self.db, $cfg, $custom_evm_cfg, |$api| $extra)
@@ -302,7 +288,7 @@ where
                     normalize_state_key,
                     version.clone(),
                     estimate_gas_buffer,
-                    self.token_collector.clone(),
+                    self.hotspot_collector.clone(),
                     exec_limiter.clone(),
                     state_read_limiter.clone(),
                 );
@@ -313,15 +299,9 @@ where
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
                 let api = Api::new(api_impl);
-                warmup_api(
-                    &api,
-                    self.replay_blocks.take(),
-                    self.warmup_erc20_addresses.take(),
-                )
-                .await;
-                let $api = api.clone();
+                register_api(&mut rpc_module, api.clone())?;
+                let $api = api;
                 $extra
-                register_api(&mut rpc_module, api)?;
             }};
         }
 
@@ -372,26 +352,6 @@ where
 
         let handle = server.start(rpc_module);
         Ok(handle)
-    }
-}
-
-async fn warmup_api<A>(
-    api: &Api<A>,
-    blocks: Option<Vec<Vec<DebankTransaction>>>,
-    erc20_addresses: Option<(Address, Vec<Address>)>,
-) where
-    A: ApiCore,
-    A::DB: EvmStorageRead<Evm2State> + BlockIndex,
-{
-    if let Some(blocks) = blocks {
-        if let Err(err) = api.replay_blocks(blocks).await {
-            error!("Error while replaying blocks: {}", err);
-        }
-    }
-    if let Some((owner, erc20_addresses)) = erc20_addresses {
-        if let Err(err) = api.warmup_erc20_address(&owner, &erc20_addresses).await {
-            error!("Error while warmup erc20 address: {}", err);
-        }
     }
 }
 

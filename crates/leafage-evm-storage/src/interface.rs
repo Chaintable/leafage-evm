@@ -18,6 +18,7 @@ pub trait StateTypes: Clone + Debug + Send + Sync + 'static {
     fn account(account: NewAccount) -> Self::Account;
     fn code(code: Bytes) -> Self::Code;
     fn raw_code(code: &Self::Code) -> Bytes;
+    fn account_code_hash(account: &Self::Account) -> H256;
     fn cache_code(code_hash: H256, code: Self::Code);
     fn code_cache_len() -> usize;
 }
@@ -40,6 +41,10 @@ impl StateTypes for RevmState {
 
     fn raw_code(code: &Bytecode) -> Bytes {
         code.original_bytes()
+    }
+
+    fn account_code_hash(account: &AccountInfo) -> H256 {
+        account.code_hash.0.into()
     }
 
     fn cache_code(code_hash: H256, code: Bytecode) {
@@ -69,6 +74,10 @@ impl StateTypes for Evm2State {
 
     fn raw_code(code: &evm2::bytecode::Bytecode) -> Bytes {
         code.original_bytes()
+    }
+
+    fn account_code_hash(account: &evm2::AccountInfo) -> H256 {
+        account.code_hash.0.into()
     }
 
     fn cache_code(code_hash: H256, code: evm2::bytecode::Bytecode) {

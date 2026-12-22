@@ -32,6 +32,7 @@ mod tests;
 pub(crate) use codec::Val;
 pub(crate) use side::BlockRec;
 pub(crate) use store::{BlockVersions, Options, Read, Store};
+pub use store::{PageCacheRestoreReport, RecentHotKeys};
 
 use crate::db_impl::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
