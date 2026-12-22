@@ -1128,26 +1128,15 @@ mod tests {
                 .await;
             assert_eq!(res.unwrap(), json!(format!("0x{balance:064x}")));
         }
-        // A max fee below the base fee is rejected by evm2; revm runs it.
+        // A max fee below the base fee runs on both entries.
         let below_base_fee = rpc_params![
             with(&count, &json!({"maxFeePerGas": "0x1"})),
             "latest",
             Value::Null,
             json!({"baseFee": "0x2"})
         ];
-        let err = pair
-            .evm2
-            .0
-            .request::<Value, _>("eth_call", below_base_fee.clone())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("base fee"), "{err}");
-        pair.revm
-            .0
-            .request::<Value, _>("eth_call", below_base_fee)
-            .await
-            .unwrap();
+        let res = pair.compare("eth_call", below_base_fee).await;
+        assert!(res.is_ok(), "{res:?}");
         // A blob or set-code request with no recipient is rejected; revm runs
         // it as a contract creation.
         for (extra, expected) in [

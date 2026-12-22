@@ -90,9 +90,9 @@ pub(crate) fn ensure_fees(
 
 /// The gas price of a dynamic-fee request, as reth's `get_effective_gas_price`.
 ///
-/// A max fee below the base fee is rejected unless both fees are zero, and a
-/// priority fee above the max fee is rejected; the errors are the ones evm2
-/// reports when its own fee checks fail.
+/// A priority fee above the max fee is rejected with the error evm2 reports
+/// when its own fee check fails. A max fee below the base fee is accepted and
+/// sets the price, as on the revm entry.
 fn effective_gas_price(
     max_fee_per_gas: Option<U256>,
     max_priority_fee_per_gas: Option<U256>,
@@ -102,14 +102,6 @@ fn effective_gas_price(
     let tip_too_high = || invalid_params_rpc_err("max priority fee per gas higher than 2^256-1");
     match max_fee_per_gas {
         Some(max_fee) => {
-            if !(max_fee.is_zero() && priority_fee.is_zero()) && max_fee < block_base_fee {
-                return Err(invalid_transaction_error(
-                    &HandlerError::FeeCapLessThanBaseFee {
-                        max_fee_per_gas: max_fee,
-                        base_fee: block_base_fee,
-                    },
-                ));
-            }
             if max_fee < priority_fee {
                 return Err(invalid_transaction_error(
                     &HandlerError::PriorityFeeGreaterThanMaxFee,
@@ -314,7 +306,9 @@ mod tests {
         assert_eq!(price(None, Some(2_000), Some(1_000)), BASE_FEE + 1_000);
         assert_eq!(price(None, Some(1_200), Some(1_000)), 1_200);
         assert_eq!(price(None, Some(BASE_FEE), None), BASE_FEE);
-        // Zero fees skip the base fee check.
+        // A max fee below the base fee is accepted and sets the price.
+        assert_eq!(price(None, Some(BASE_FEE - 1), None), BASE_FEE - 1);
+        assert_eq!(price(None, Some(1), Some(0)), 1);
         assert_eq!(price(None, Some(0), Some(0)), 0);
         assert_eq!(price(None, Some(0), None), 0);
         // Legacy and fee-less requests are unchanged.
@@ -323,16 +317,8 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_fees_below_the_base_fee_or_under_the_tip_are_rejected() {
+    fn dynamic_fees_under_the_tip_are_rejected() {
         let code = |res: RpcResult<(U256, Option<U256>)>| res.unwrap_err().code();
-        assert_eq!(
-            code(fees(None, Some(BASE_FEE - 1), None)),
-            DebankErrorCode::EvmFailed as i32
-        );
-        assert_eq!(
-            code(fees(None, Some(1), Some(0))),
-            DebankErrorCode::EvmFailed as i32
-        );
         assert_eq!(
             code(fees(None, Some(2_000), Some(2_001))),
             DebankErrorCode::EvmFailed as i32
@@ -341,7 +327,5 @@ mod tests {
             code(fees(Some(1), Some(2_000), None)),
             jsonrpsee::types::error::INVALID_PARAMS_CODE
         );
-        let err = fees(None, Some(1), None).unwrap_err();
-        assert!(err.message().contains("base fee"), "{}", err.message());
     }
 }
