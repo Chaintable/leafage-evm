@@ -360,15 +360,16 @@ impl<'evm, 'gas, 'db, T: EvmTypes> LeafageStorageProvider<'evm, 'gas, 'db, T> {
         address: Address,
         key: U256,
         value: U256,
+        skip_cold_load: bool,
     ) -> core::result::Result<SStore, LoadError> {
         let eip2929 = self.evm.feature(EvmFeatures::EIP2929);
         let mut account = self.evm.state_mut().account_with_skip(&address, false)?;
         account.warm();
         let storage = account.storage();
         let (mut slot, is_cold) = if eip2929 {
-            storage.into_slot_with_skip_and_warm(key, false)?
+            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
         } else {
-            (storage.into_slot_with_skip(key, false)?, false)
+            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
         };
         let (original_value, present_value) = slot.write(value);
         Ok(SStore {
@@ -498,10 +499,22 @@ impl<T: EvmTypes> PrecompileStorageProvider for LeafageStorageProvider<'_, '_, '
 
     #[inline]
     fn sload(&mut self, address: Address, key: U256) -> Result<U256> {
-        let result = self.sload_journal(address, key, false).map_err(load_error)?;
+        // Gas: WARM_STORAGE_READ_COST + cold storage additional cost if cold.
+        // T4+: the warm cost is charged first, and a cold load the remaining gas
+        // cannot pay is not read (writer: storage/evm.rs `sload_inner`).
+        let skip_cold_load = if self.spec.is_t4() {
+            self.deduct_gas(self.gas_params.get(GasId::WarmStorageReadCost))?;
+            self.gas.remaining() < self.gas_params.get(GasId::ColdStorageAdditionalCost)
+        } else {
+            false
+        };
+        let result = self
+            .sload_journal(address, key, skip_cold_load)
+            .map_err(load_error)?;
 
-        // Gas: WARM_STORAGE_READ_COST + cold storage additional cost if cold
-        self.deduct_gas(self.gas_params.get(GasId::WarmStorageReadCost))?;
+        if !self.spec.is_t4() {
+            self.deduct_gas(self.gas_params.get(GasId::WarmStorageReadCost))?;
+        }
 
         if result.is_cold {
             self.deduct_gas(self.gas_params.get(GasId::ColdStorageAdditionalCost))?;
@@ -523,7 +536,20 @@ impl<T: EvmTypes> PrecompileStorageProvider for LeafageStorageProvider<'_, '_, '
         if self.spec.is_t12() && self.gas.remaining() <= self.gas_params.get(GasId::CallStipend) {
             return Err(TempoPrecompileError::OutOfGas);
         }
-        let result = self.sstore_journal(address, key, value).map_err(load_error)?;
+        // T4+: the static cost is charged first, and a cold load the remaining gas
+        // cannot pay is not read (writer: storage/evm.rs `sstore_inner`).
+        let skip_cold_load = if self.spec.is_t4() {
+            self.deduct_gas(self.gas_params.get(GasId::SstoreStatic))?;
+            self.gas.remaining() < self.gas_params.get(GasId::ColdStorageAdditionalCost)
+        } else {
+            false
+        };
+        let result = self
+            .sstore_journal(address, key, value, skip_cold_load)
+            .map_err(load_error)?;
+        if !self.spec.is_t4() {
+            self.deduct_gas(self.gas_params.get(GasId::SstoreStatic))?;
+        }
         if self.tip1060_storage_credits_enabled {
             account_storage_write(self, address, Some(key), &result).map_err(
                 |error| match error {
@@ -534,9 +560,6 @@ impl<T: EvmTypes> PrecompileStorageProvider for LeafageStorageProvider<'_, '_, '
                 },
             )?;
         }
-
-        // Static gas (WARM_STORAGE_READ_COST = 100 post-Berlin)
-        self.deduct_gas(self.gas_params.get(GasId::SstoreStatic))?;
 
         // Dynamic gas (handles all EIP-2200 cases, cold access included)
         let dynamic_gas = self.gas_params.sstore_dynamic_gas(true, &result);
@@ -661,7 +684,7 @@ impl<T: EvmTypes> StorageCreditsBackend for LeafageStorageProvider<'_, '_, '_, T
         key: U256,
         value: U256,
     ) -> core::result::Result<SStore, AccountingError> {
-        self.sstore_journal(address, key, value)
+        self.sstore_journal(address, key, value, false)
             .map_err(|_| AccountingError::Fatal)
     }
 

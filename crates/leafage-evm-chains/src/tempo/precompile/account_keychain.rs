@@ -1003,9 +1003,10 @@ impl AccountKeychain {
         // touches the `.remaining` sub-slot to match writer's storage diff.
         let limit_key = Self::spending_limit_key(msg_sender, call.keyId);
         if self.storage.spec().is_t3() {
-            let max = Self::t3_spending_limit_cap(call.newLimit)?;
             let handler = &mut self.spending_limits[limit_key][call.token];
+            // The state is read before the cap is checked, as in the writer.
             let mut state = handler.read()?;
+            let max = Self::t3_spending_limit_cap(call.newLimit)?;
             state.remaining = call.newLimit;
             state.max = max;
             handler.write(state)?;
@@ -1732,6 +1733,40 @@ impl AccountKeychain {
         Ok(())
     }
 
+    /// Returns `KeyAlreadyExists` if any call-scope set a new authorization would
+    /// replace is not empty. A key that was never authorized has no call-scope rows.
+    /// Mirrors writer `account_keychain/mod.rs` `ensure_no_stale_call_scopes`.
+    pub(crate) fn ensure_no_stale_call_scopes(
+        &self,
+        account: Address,
+        key_id: Address,
+        allowed_calls: &[IAccountKeychain::CallScope],
+    ) -> Result<()> {
+        let spec = self.storage.spec();
+        if !spec.is_t3() {
+            return Ok(());
+        }
+
+        let key_hash = Self::spending_limit_key(account, key_id);
+        let mut stale = !self.targets_handler(key_hash).is_empty()?;
+        for scope in allowed_calls {
+            stale |= !self.selectors_handler(key_hash, scope.target).is_empty()?;
+            for rule in &scope.selectorRules {
+                // T4+ doesn't touch an unrestricted selector's recipients.
+                if !spec.is_t4() || !rule.recipients.is_empty() {
+                    stale |= !self
+                        .recipients_handler(key_hash, scope.target, rule.selector)
+                        .is_empty()?;
+                }
+            }
+        }
+
+        if stale {
+            return Err(err_key_already_exists());
+        }
+        Ok(())
+    }
+
     /// Replaces the full call-scope tree of a freshly authorized key. `None` means
     /// unrestricted, `Some([])` scoped deny-all. Mirrors writer
     /// `account_keychain/mod.rs:880-911 replace_allowed_calls`: the tree is cleared and
@@ -2419,6 +2454,128 @@ mod tests {
         .unwrap();
 
         assert!(provider.events(ACCOUNT_KEYCHAIN_ADDRESS).is_empty());
+    }
+
+    /// Like the writer, an over-cap limit is rejected after the limit state is
+    /// read, so the failure pays for the same reads as a valid update.
+    #[test]
+    fn update_spending_limit_reads_the_state_before_checking_the_cap() {
+        let account = Address::repeat_byte(0x71);
+        let key_id = Address::repeat_byte(0x72);
+        let token = tip20_addr();
+        let mut provider = TestStorageProvider::new(TempoHardfork::T12);
+        StorageCtx::enter(&mut provider, || -> Result<()> {
+            let mut keychain = AccountKeychain::new();
+            keychain.set_tx_origin(account)?;
+            keychain.authorize_key_with_restrictions(
+                account,
+                key_id,
+                IAccountKeychain::SignatureType::Secp256k1,
+                IAccountKeychain::KeyRestrictions {
+                    expiry: 1_000,
+                    enforceLimits: true,
+                    limits: vec![IAccountKeychain::TokenLimit {
+                        token,
+                        amount: U256::from(5),
+                        period: 0,
+                    }],
+                    allowAnyCalls: true,
+                    allowedCalls: Vec::new(),
+                },
+                None,
+            )
+        })
+        .unwrap();
+
+        let mut update = |new_limit: U256| {
+            provider.reset_counters();
+            let result = StorageCtx::enter(&mut provider, || {
+                AccountKeychain::new().update_spending_limit(
+                    account,
+                    IAccountKeychain::updateSpendingLimitCall {
+                        keyId: key_id,
+                        token,
+                        newLimit: new_limit,
+                    },
+                )
+            });
+            (result, provider.counter_sload())
+        };
+        let (over_cap, over_cap_reads) = update(U256::from(u128::MAX) + U256::ONE);
+        let (valid, valid_reads) = update(U256::from(7));
+        assert!(over_cap.is_err());
+        valid.unwrap();
+        assert_eq!(over_cap_reads, valid_reads);
+    }
+
+    /// A new authorization finds no call-scope rows left by an earlier key; rows
+    /// that are there make it `KeyAlreadyExists` from T3.
+    #[test]
+    fn stale_call_scopes_block_a_new_authorization() {
+        let account = Address::repeat_byte(0x73);
+        let key_id = Address::repeat_byte(0x74);
+        let target = Address::repeat_byte(0x75);
+        let selector = FixedBytes::<4>::new([1, 2, 3, 4]);
+        let scope = |recipients: Vec<Address>| IAccountKeychain::CallScope {
+            target,
+            selectorRules: vec![IAccountKeychain::SelectorRule {
+                selector,
+                recipients,
+            }],
+        };
+        let check = |spec: TempoHardfork,
+                     residue: &dyn Fn(&AccountKeychain, B256) -> Result<()>,
+                     scopes: &[IAccountKeychain::CallScope]| {
+            let mut provider = TestStorageProvider::new(spec);
+            StorageCtx::enter(&mut provider, || -> Result<()> {
+                let keychain = AccountKeychain::new();
+                residue(
+                    &keychain,
+                    AccountKeychain::spending_limit_key(account, key_id),
+                )?;
+                keychain.ensure_no_stale_call_scopes(account, key_id, scopes)
+            })
+        };
+        let none = |_: &AccountKeychain, _: B256| Ok(());
+        let targets = |keychain: &AccountKeychain, key_hash: B256| {
+            keychain
+                .targets_handler(key_hash)
+                .insert(target)
+                .map(|_| ())
+        };
+        let selectors = |keychain: &AccountKeychain, key_hash: B256| {
+            keychain
+                .selectors_handler(key_hash, target)
+                .insert(selector)
+                .map(|_| ())
+        };
+        let recipients = |keychain: &AccountKeychain, key_hash: B256| {
+            keychain
+                .recipients_handler(key_hash, target, selector)
+                .insert(Address::repeat_byte(0x76))
+                .map(|_| ())
+        };
+
+        check(TempoHardfork::T3, &none, &[scope(vec![])]).unwrap();
+        for (spec, residue, scopes) in [
+            (TempoHardfork::T3, &targets as &dyn Fn(&_, _) -> _, vec![]),
+            (TempoHardfork::T3, &selectors, vec![scope(vec![])]),
+            (TempoHardfork::T3, &recipients, vec![scope(vec![])]),
+            (
+                TempoHardfork::T4,
+                &recipients,
+                vec![scope(vec![Address::ZERO])],
+            ),
+        ] {
+            assert_eq!(
+                check(spec, residue, &scopes).unwrap_err(),
+                err_key_already_exists(),
+                "{spec:?}"
+            );
+        }
+        // T4+ leaves an unrestricted selector's recipients alone; earlier forks ignore residue.
+        check(TempoHardfork::T4, &recipients, &[scope(vec![])]).unwrap();
+        check(TempoHardfork::T2, &targets, &[]).unwrap();
     }
 
     #[test]

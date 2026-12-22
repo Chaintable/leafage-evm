@@ -271,6 +271,17 @@ fn review_self_sponsorship_gate_and_incomplete_requests() {
         resolve_fee_payer(4217, &request, &extension, &[], None, TempoHardfork::T1C).unwrap(),
         Some(caller)
     );
+    // The writer recovers from normalized fees: a gas price is two equal caps.
+    let mut flat = json.clone();
+    let flat_fields = flat.as_object_mut().unwrap();
+    flat_fields.remove("maxFeePerGas");
+    flat_fields.remove("maxPriorityFeePerGas");
+    flat_fields.insert("gasPrice".into(), json!("0x0"));
+    let flat: CallRequest = serde_json::from_value(flat).unwrap();
+    assert_eq!(
+        resolve_fee_payer(4217, &flat, &extension, &[], None, TempoHardfork::T1C).unwrap(),
+        Some(caller)
+    );
     assert!(resolve_fee_payer(4217, &request, &extension, &[], None, TempoHardfork::T2)
         .unwrap_err()
         .message()
