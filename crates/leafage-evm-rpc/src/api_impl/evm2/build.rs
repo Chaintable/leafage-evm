@@ -906,17 +906,6 @@ mod tests {
                     "latest"
                 ],
             ),
-            // No priority fee: revm prices the transaction at its max fee.
-            (
-                "eth_call",
-                rpc_params![
-                    with(
-                        &read_balance(ALICE),
-                        &json!({"maxFeePerGas": "0x64", "gas": "0xc350"})
-                    ),
-                    "latest"
-                ],
-            ),
             // State and block overrides.
             (
                 "eth_call",
@@ -1066,17 +1055,15 @@ mod tests {
 
         // Known differences. With a fee the caller cannot pay, evm2 tops the
         // balance up to the most the transaction can cost (gas limit times
-        // max fee, plus blob gas times max blob fee) and then charges the
-        // paid price; revm charges what it can and leaves zero.
+        // the effective gas price, plus blob gas times max blob fee) and then
+        // charges the paid price; revm charges what it can and leaves zero.
+        // Only the blob fee is charged below its cap.
         let blob_gas = 131_072u64;
         for (request, evm2_balance) in [
-            (
-                with(&read_balance(CAROL), &dynamic_fee),
-                50_000 * 100 - 50_000,
-            ),
+            (with(&read_balance(CAROL), &dynamic_fee), 0),
             (
                 with(&with(&read_balance(CAROL), &blob), &dynamic_fee),
-                50_000 * 100 + blob_gas * 10 - 50_000 - blob_gas,
+                blob_gas * 10 - blob_gas,
             ),
         ] {
             for (client, balance) in [(&pair.evm2.0, evm2_balance), (&pair.revm.0, 0)] {
@@ -1086,6 +1073,30 @@ mod tests {
                 assert_eq!(res.unwrap(), json!(format!("0x{balance:064x}")));
             }
         }
+        // Dynamic fees are priced like reth's eth_call: without a priority fee
+        // evm2 pays the base fee (zero here), revm the max fee.
+        let max_fee_only = with(
+            &read_balance(ALICE),
+            &json!({"maxFeePerGas": "0x64", "gas": "0xc350"}),
+        );
+        for (client, balance) in [
+            (&pair.evm2.0, 10u64.pow(18)),
+            (&pair.revm.0, 10u64.pow(18) - 50_000 * 100),
+        ] {
+            let res = client
+                .request::<Value, _>("eth_call", rpc_params![max_fee_only.clone(), "latest"])
+                .await;
+            assert_eq!(res.unwrap(), json!(format!("0x{balance:064x}")));
+        }
+        // A max fee below the base fee runs on both entries.
+        let below_base_fee = rpc_params![
+            with(&count, &json!({"maxFeePerGas": "0x1"})),
+            "latest",
+            Value::Null,
+            json!({"baseFee": "0x2"})
+        ];
+        let res = pair.compare("eth_call", below_base_fee).await;
+        assert!(res.is_ok(), "{res:?}");
         // A blob or set-code request with no recipient is rejected; revm runs
         // it as a contract creation.
         for (extra, expected) in [
