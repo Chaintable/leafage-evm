@@ -130,6 +130,7 @@ COPY --from=builder /out/leafage-evm /usr/local/bin/leafage-evm
 COPY --from=libstylus /libstylus.so /usr/local/lib/libstylus.so
 
 ENV RUST_LOG=info \
-    LEAFAGE_ARB_STYLUS_LIB=/usr/local/lib/libstylus.so
+    LEAFAGE_ARB_STYLUS_LIB=/usr/local/lib/libstylus.so \
+    MALLOC_CONF="narenas:16,dirty_decay_ms:3000"
 
 ENTRYPOINT ["/usr/local/bin/leafage-evm"]

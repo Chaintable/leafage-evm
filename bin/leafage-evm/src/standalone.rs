@@ -456,12 +456,13 @@ pub struct Command {
     #[arg(long, default_value = "0")]
     iterator_timeout_secs: u64,
 
-    /// Size (MB) of the in-memory content-addressed code cache
-    /// (code_hash → code) for archive reads. Serves debank_getAddressCode /
-    /// eth_getCode / multicall code loads at any block height without
-    /// touching the HashToCode CF. 0 disables.
+    /// Size (MB) of the in-memory content-addressed raw code cache
+    /// (code_hash → code) for archive reads. Caches raw-only archive code
+    /// reads (`debank_getAddressCode` / `eth_getCode`) that are not already
+    /// resident in the analyzed bytecode cache without touching the
+    /// HashToCode CF. 0 disables.
     /// Archive-only (RocksDB archive mode).
-    #[arg(long, env = "ARCHIVE_CODE_CACHE_MB", default_value = "256")]
+    #[arg(long, env = "ARCHIVE_CODE_CACHE_MB", default_value = "64")]
     archive_code_cache_mb: u64,
 
     /// Gas estimation buffer percentage (100 = no buffer, 120 = +20% buffer)
@@ -1064,6 +1065,8 @@ impl Command {
                     .expect("Failed to serve readiness");
             });
         }
+
+        crate::pprof::enable_jemalloc_background_threads();
 
         match crate::pprof::set_heap_profiling(self.heap_profiling).await {
             Ok(Some(on)) => info!("jemalloc heap profiling {}", if on { "on" } else { "off" }),

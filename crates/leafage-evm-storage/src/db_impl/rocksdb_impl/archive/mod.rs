@@ -160,20 +160,39 @@ fn build_block_info_cache() -> Option<QuickCache<H256, Arc<BlockInfo>>> {
     Some(QuickCache::new(entries.try_into().unwrap_or(usize::MAX)))
 }
 
-/// Default weighted capacity (MB) of the content-addressed code cache.
-const DEFAULT_CODE_CACHE_MB: u64 = 256;
+/// Default weighted capacity (MB) of the content-addressed raw code cache.
+/// Contracts resident in `AnalyzedCodeCache` (default 128 MB) are represented
+/// here only by a lightweight per-DB membership marker (`CachedCode::AnalyzedRef`),
+/// so this budget exclusively holds raw-only archive code payloads.
+const DEFAULT_CODE_CACHE_MB: u64 = 64;
 
-/// Weighs a cached code by its payload: key and code bytes.
+/// Approximate per-entry slot + key + metadata overhead for a zero-payload
+/// membership marker in `QuickCache`.
+const ANALYZED_REF_WEIGHT_BYTES: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CachedCode {
+    /// Raw bytecode owned directly in this database's raw code cache.
+    Raw(Bytes),
+    /// Zero-payload database-local positive membership marker whose bytecode
+    /// currently resides in the process-wide `AnalyzedCodeCache`.
+    AnalyzedRef,
+}
+
+/// Weighs a cached code entry by its owned raw bytecode payload plus slot overhead.
 #[derive(Clone, Copy)]
 struct CodeWeighter;
 
-impl Weighter<H256, Bytes> for CodeWeighter {
-    fn weight(&self, _: &H256, code: &Bytes) -> u64 {
-        (code.len() + std::mem::size_of::<H256>()) as u64
+impl Weighter<H256, CachedCode> for CodeWeighter {
+    fn weight(&self, _: &H256, entry: &CachedCode) -> u64 {
+        match entry {
+            CachedCode::Raw(code) => (code.len() + std::mem::size_of::<H256>()) as u64,
+            CachedCode::AnalyzedRef => ANALYZED_REF_WEIGHT_BYTES as u64,
+        }
     }
 }
 
-type CodeCache = QuickCache<H256, Bytes, CodeWeighter>;
+type CodeCache = QuickCache<H256, CachedCode, CodeWeighter>;
 
 /// Typical size of a cached contract, to size the code cache's table.
 const TYPICAL_CODE_BYTES: u64 = 8 * 1024;
@@ -1787,17 +1806,8 @@ impl DataBaseRef {
         Ok(block_hash)
     }
 
-    /// Read a contract's code by hash through the content-addressed cache.
-    /// Only present codes are cached: an absent hash may be written by a
-    /// later block commit, so negative results always re-check the CF.
-    pub fn read_code(&self, code_hash: H256) -> Result<Option<Bytes>, Error> {
-        if let Some(cache) = &self.code_cache {
-            if let Some(code) = cache.get(&code_hash) {
-                STORAGE_METRICS.code_cache_hits.increment(1);
-                return Ok(Some(code));
-            }
-            STORAGE_METRICS.code_cache_misses.increment(1);
-        }
+    /// Read a contract's raw code directly from disk, bypassing `self.code_cache`.
+    pub(crate) fn read_code_uncached(&self, code_hash: H256) -> Result<Option<Bytes>, Error> {
         let start = std::time::Instant::now();
         let code_hash_bytes: [u8; 32] = code_hash.into();
         let code = match &self.v4 {
@@ -1814,79 +1824,207 @@ impl DataBaseRef {
         STORAGE_METRICS
             .read_code_latency
             .record(start.elapsed().as_secs_f64());
-        let Some(code) = code else {
+        Ok(code.map(Bytes::from))
+    }
+
+    /// Batched [`Self::read_code_uncached`] bypassing `self.code_cache`,
+    /// deduplicating identical hashes within the batch so duplicate cold misses
+    /// never perform redundant disk reads or decompressions.
+    pub(crate) fn read_code_many_uncached(
+        &self,
+        hashes: &[H256],
+    ) -> Result<Vec<Option<Bytes>>, Error> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<H256> = Vec::with_capacity(hashes.len());
+        let mut slot_to_unique: Vec<usize> = Vec::with_capacity(hashes.len());
+        for &h in hashes {
+            if let Some(pos) = unique.iter().position(|&u| u == h) {
+                slot_to_unique.push(pos);
+            } else {
+                slot_to_unique.push(unique.len());
+                unique.push(h);
+            }
+        }
+        let unique_found: Vec<Option<Bytes>> = if unique.len() < udt::MIN_MULTIGET_KEYS {
+            unique
+                .iter()
+                .map(|hash| self.read_code_uncached(*hash))
+                .collect::<Result<Vec<_>, _>>()?
+        } else if let Some(v4) = &self.v4 {
+            let pending_hashes: Vec<&[u8; 32]> = unique.iter().map(|h| &h.0).collect();
+            let start = std::time::Instant::now();
+            let found = v4.code_many(&pending_hashes)?;
+            STORAGE_METRICS
+                .read_code_many_latency
+                .record(start.elapsed().as_secs_f64());
+            found.into_iter().map(|c| c.map(Bytes::from)).collect()
+        } else {
+            let cf = self
+                .db
+                .cf_handle(StorageTypeColumn::HashToCode.to_str())
+                .unwrap();
+            let start = std::time::Instant::now();
+            let found = self.db.batched_multi_get_cf_opt(
+                cf,
+                unique.iter().map(|h| h.as_slice()),
+                false,
+                &rocksdb_read_options(),
+            );
+            STORAGE_METRICS
+                .read_code_many_latency
+                .record(start.elapsed().as_secs_f64());
+            found
+                .into_iter()
+                .map(|code| Ok(code?.map(|code| Bytes::copy_from_slice(&code))))
+                .collect::<Result<Vec<_>, Error>>()?
+        };
+        Ok(slot_to_unique
+            .into_iter()
+            .map(|idx| unique_found[idx].clone())
+            .collect())
+    }
+
+    /// Look up `code_hash` through this database's local `code_cache`.
+    /// Never consults the process-wide `AnalyzedCodeCache` unless `self.code_cache`
+    /// already holds a positive per-DB entry (`Raw` or `AnalyzedRef`).
+    fn lookup_cached_code(&self, code_hash: &H256) -> Option<Bytes> {
+        let cache = self.code_cache.as_ref()?;
+        match cache.get(code_hash)? {
+            CachedCode::Raw(code) => {
+                if crate::db::has_analyzed_code(code_hash) {
+                    cache.insert(*code_hash, CachedCode::AnalyzedRef);
+                }
+                Some(code)
+            }
+            CachedCode::AnalyzedRef => {
+                let found = crate::db::get_analyzed_raw_code(code_hash);
+                if found.is_none() {
+                    let _ = cache.remove_if(code_hash, |entry| {
+                        matches!(entry, CachedCode::AnalyzedRef)
+                            && !crate::db::has_analyzed_code(code_hash)
+                    });
+                }
+                found
+            }
+        }
+    }
+
+    /// Insert raw bytecode into `self.code_cache` while preventing co-residency
+    /// with `AnalyzedCodeCache` under concurrent raw and EVM promotions.
+    fn insert_cached_raw(&self, code_hash: H256, code: Bytes) {
+        let Some(cache) = &self.code_cache else {
+            return;
+        };
+        if crate::db::has_analyzed_code(&code_hash) {
+            cache.insert(code_hash, CachedCode::AnalyzedRef);
+        } else {
+            cache.insert(code_hash, CachedCode::Raw(code));
+            if crate::db::has_analyzed_code(&code_hash) {
+                cache.insert(code_hash, CachedCode::AnalyzedRef);
+            }
+        }
+    }
+
+    /// Replace any raw payload copy in `self.code_cache` with a zero-payload
+    /// per-DB membership marker once `code_hash` is admitted to `AnalyzedCodeCache`.
+    pub(crate) fn mark_code_analyzed(&self, code_hash: H256) {
+        if let Some(cache) = &self.code_cache {
+            cache.insert(code_hash, CachedCode::AnalyzedRef);
+        }
+    }
+
+    /// Fallback raw cache admission when `AnalyzedCodeCache` is disabled or
+    /// rejects an overweight contract.
+    pub(crate) fn cache_raw_code(&self, code_hash: H256, code: Bytes) {
+        self.insert_cached_raw(code_hash, code);
+    }
+
+    /// Read a contract's code by hash through the content-addressed cache.
+    /// Only present codes are cached: an absent hash may be written by a
+    /// later block commit, so negative results always re-check the CF.
+    pub fn read_code(&self, code_hash: H256) -> Result<Option<Bytes>, Error> {
+        if self.code_cache.is_some() {
+            if let Some(code) = self.lookup_cached_code(&code_hash) {
+                STORAGE_METRICS.code_cache_hits.increment(1);
+                return Ok(Some(code));
+            }
+            STORAGE_METRICS.code_cache_misses.increment(1);
+        }
+        let Some(code) = self.read_code_uncached(code_hash)? else {
             return Ok(None);
         };
-        let code = Bytes::from(code);
-        if let Some(cache) = &self.code_cache {
-            cache.insert(code_hash, code.clone());
-        }
+        self.insert_cached_raw(code_hash, code.clone());
         Ok(Some(code))
     }
 
-    fn read_code_many(&self, hashes: &[H256]) -> Result<Vec<Option<Bytes>>, Error> {
-        let mut out: Vec<_> = hashes
+    /// Read a contract's raw code for EVM analysis: consumes any existing cache
+    /// hit in memory, and on a miss reads from disk without inserting `Raw`
+    /// (since `AnalyzedCodeCache` immediately calls `mark_code_analyzed` or
+    /// `cache_raw_code`).
+    pub(crate) fn read_code_for_analysis(&self, code_hash: H256) -> Result<Option<Bytes>, Error> {
+        if self.code_cache.is_some() {
+            if let Some(code) = self.lookup_cached_code(&code_hash) {
+                STORAGE_METRICS.code_cache_hits.increment(1);
+                return Ok(Some(code));
+            }
+            STORAGE_METRICS.code_cache_misses.increment(1);
+        }
+        self.read_code_uncached(code_hash)
+    }
+
+    fn read_code_many_inner(
+        &self,
+        hashes: &[H256],
+        cache_raw_on_miss: bool,
+    ) -> Result<Vec<Option<Bytes>>, Error> {
+        if self.code_cache.is_none() {
+            return self.read_code_many_uncached(hashes);
+        }
+        let mut out: Vec<Option<Bytes>> = hashes
             .iter()
             .map(|hash| {
-                let hit = self.code_cache.as_ref().and_then(|cache| cache.get(hash));
+                let hit = self.lookup_cached_code(hash);
                 if hit.is_some() {
                     STORAGE_METRICS.code_cache_hits.increment(1);
                 }
                 hit
             })
             .collect();
-        let pending: Vec<_> = out
+        let pending: Vec<usize> = out
             .iter()
             .enumerate()
             .filter_map(|(i, hit)| hit.is_none().then_some(i))
             .collect();
-        if pending.len() < udt::MIN_MULTIGET_KEYS {
-            for i in pending {
-                out[i] = self.read_code(hashes[i])?;
-            }
+        if pending.is_empty() {
             return Ok(out);
         }
-        if self.code_cache.is_some() {
-            STORAGE_METRICS
-                .code_cache_misses
-                .increment(pending.len() as u64);
-        }
-        if let Some(v4) = &self.v4 {
-            let pending_hashes: Vec<&[u8; 32]> = pending.iter().map(|&i| &hashes[i].0).collect();
-            let start = std::time::Instant::now();
-            let found = v4.code_many(&pending_hashes)?;
-            STORAGE_METRICS
-                .read_code_many_latency
-                .record(start.elapsed().as_secs_f64());
-            for (i, code) in pending.into_iter().zip(found) {
-                out[i] = code.map(Bytes::from);
-                if let (Some(cache), Some(code)) = (&self.code_cache, &out[i]) {
-                    cache.insert(hashes[i], code.clone());
+        STORAGE_METRICS
+            .code_cache_misses
+            .increment(pending.len() as u64);
+        let pending_hashes: Vec<H256> = pending.iter().map(|&i| hashes[i]).collect();
+        let found = self.read_code_many_uncached(&pending_hashes)?;
+        for (i, code) in pending.into_iter().zip(found) {
+            if cache_raw_on_miss {
+                if let Some(ref code) = code {
+                    self.insert_cached_raw(hashes[i], code.clone());
                 }
             }
-            return Ok(out);
-        }
-        let cf = self
-            .db
-            .cf_handle(StorageTypeColumn::HashToCode.to_str())
-            .unwrap();
-        let start = std::time::Instant::now();
-        let found = self.db.batched_multi_get_cf_opt(
-            cf,
-            pending.iter().map(|i| hashes[*i].as_slice()),
-            false,
-            &rocksdb_read_options(),
-        );
-        STORAGE_METRICS
-            .read_code_many_latency
-            .record(start.elapsed().as_secs_f64());
-        for (i, code) in pending.into_iter().zip(found) {
-            out[i] = code?.map(|code| Bytes::copy_from_slice(&code));
-            if let (Some(cache), Some(code)) = (&self.code_cache, &out[i]) {
-                cache.insert(hashes[i], code.clone());
-            }
+            out[i] = code;
         }
         Ok(out)
+    }
+
+    fn read_code_many(&self, hashes: &[H256]) -> Result<Vec<Option<Bytes>>, Error> {
+        self.read_code_many_inner(hashes, true)
+    }
+
+    pub(crate) fn read_code_many_for_analysis(
+        &self,
+        hashes: &[H256],
+    ) -> Result<Vec<Option<Bytes>>, Error> {
+        self.read_code_many_inner(hashes, false)
     }
 
     pub fn read_latest_block_num(&self) -> Result<Option<u64>, Error> {
@@ -3923,8 +4061,27 @@ impl StateDBRead for StateDB {
         self.db.read_code(code_hash)
     }
 
+    fn read_code_for_analysis(&self, code_hash: H256) -> Result<Option<Bytes>, Error> {
+        self.db.read_code_for_analysis(code_hash)
+    }
+
     fn read_code_many(&self, code_hashes: &[H256]) -> Result<Vec<Option<Bytes>>, Error> {
         self.db.read_code_many(code_hashes)
+    }
+
+    fn read_code_many_for_analysis(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<Option<Bytes>>, Error> {
+        self.db.read_code_many_for_analysis(code_hashes)
+    }
+
+    fn mark_code_analyzed(&self, code_hash: H256) {
+        self.db.mark_code_analyzed(code_hash);
+    }
+
+    fn cache_raw_code(&self, code_hash: H256, code: Bytes) {
+        self.db.cache_raw_code(code_hash, code);
     }
 
     fn read_account_many(&self, addresses: &[H256]) -> Result<Vec<Option<NewAccount>>, Error> {
@@ -4886,6 +5043,177 @@ mod tests {
             decoded.other.get("customField"),
             original.other.get("customField")
         );
+    }
+
+    /// Exclusive two-tier bytecode caching:
+    /// 1. `eth_getCode` (`raw_code_by_hash`) caches `CachedCode::Raw(bytes)` in
+    ///    `db.code_cache` without inserting into `REVM_CODE_CACHE`.
+    /// 2. Subsequent EVM execution (`code_by_hash`) consumes the warm raw cache
+    ///    entry directly from memory (verified by deleting the CF row beforehand!)
+    ///    and replaces `Raw` with a 32-byte `CachedCode::AnalyzedRef` marker.
+    /// 3. Repeat `db.read_code` / `read_code_many` serves `original_bytes()`
+    ///    in O(1) via `AnalyzedRef -> get_analyzed_raw_code` with zero payload
+    ///    duplication (`raw_cache.weight() == 32`).
+    /// 4. An independent second database `db2` that never stored `code_hash`
+    ///    returns `None` on `db2.read_code` / `db2.read_code_many` (no cross-DB
+    ///    membership leak from the process-wide `REVM_CODE_CACHE`).
+    /// 5. Concurrent raw readers and EVM promoters never leave `CachedCode::Raw`
+    ///    co-resident with `REVM_CODE_CACHE`.
+    #[test]
+    fn test_exclusive_bytecode_cache_avoids_duplication() {
+        let _g = super::ARCHIVE_DB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("ARCHIVE_CODE_CACHE_MB", v),
+                    None => std::env::remove_var("ARCHIVE_CODE_CACHE_MB"),
+                }
+            }
+        }
+        let _env = EnvGuard(std::env::var("ARCHIVE_CODE_CACHE_MB").ok());
+        std::env::set_var("ARCHIVE_CODE_CACHE_MB", "64");
+
+        let dir = std::env::temp_dir().join(format!(
+            "leafage-archive-exclusive-code-cache-test-{}",
+            std::process::id()
+        ));
+        let dir2 = std::env::temp_dir().join(format!(
+            "leafage-archive-exclusive-code-cache-other-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        {
+            let db = Arc::new(DataBaseRef::open(&dir, 64, false, false));
+            let db2 = Arc::new(DataBaseRef::open(&dir2, 64, false, false));
+
+            // Unique bytecode not shared with any other test in this process.
+            let code = Bytes::from(vec![
+                0x60u8, 0x04, 0x56, 0xfe, 0x5b, 0x00, 0xca, 0xfe, 0xba, 0xbe, 0x12, 0x34,
+            ]);
+            let code_hash: H256 = alloy::primitives::keccak256(&code).0.into();
+            let mut batch = db.prepare_write_batch().unwrap();
+            db.write_code(&mut batch, code_hash, code.clone()).unwrap();
+            db.commit(batch).unwrap();
+
+            let state = db
+                .db_at(BlockId::Number(BlockNumberOrTag::Latest))
+                .unwrap()
+                .unwrap();
+            let wrapped = crate::db::StateDBWrapper(state);
+
+            // (1) Raw code read fills `db.code_cache` with `CachedCode::Raw` without polluting `REVM_CODE_CACHE`.
+            let raw = crate::interface::StateDB::<crate::interface::RevmState>::raw_code_by_hash(
+                &wrapped, code_hash,
+            )
+            .unwrap();
+            assert_eq!(raw, code);
+            let raw_cache = db.code_cache.as_ref().expect("archive code cache enabled");
+            assert_eq!(raw_cache.len(), 1);
+            assert_eq!(
+                raw_cache.peek(&code_hash),
+                Some(CachedCode::Raw(code.clone()))
+            );
+            assert_eq!(
+                raw_cache.weight(),
+                (code.len() + std::mem::size_of::<H256>()) as u64
+            );
+            assert!(!crate::db::has_analyzed_code(&code_hash));
+
+            // Delete the backing HashToCode CF row BEFORE EVM promotion: promotion must
+            // consume the warm `CachedCode::Raw` entry from memory with zero disk reads!
+            let cf = db
+                .db
+                .cf_handle(StorageTypeColumn::HashToCode.to_str())
+                .unwrap();
+            let code_hash_bytes: [u8; 32] = code_hash.into();
+            db.db.delete_cf(cf, code_hash_bytes).unwrap();
+            assert!(db.read_code_uncached(code_hash).unwrap().is_none());
+
+            // (2) EVM load promotes from `CachedCode::Raw` into `REVM_CODE_CACHE` and
+            // downgrades `db.code_cache` entry to a lightweight `AnalyzedRef` marker.
+            let analyzed = crate::interface::StateDB::<crate::interface::RevmState>::code_by_hash(
+                &wrapped, code_hash,
+            )
+            .unwrap();
+            assert_eq!(analyzed.original_bytes(), code);
+            if *crate::db::ANALYZED_CODE_CACHE_BYTES != 0 {
+                assert_eq!(
+                    crate::db::get_analyzed_raw_code(&code_hash),
+                    Some(code.clone())
+                );
+                assert_eq!(raw_cache.peek(&code_hash), Some(CachedCode::AnalyzedRef));
+                assert_eq!(raw_cache.weight(), ANALYZED_REF_WEIGHT_BYTES as u64);
+            }
+
+            // (3) Repeat `db.read_code` / `read_code_many` serves via `AnalyzedRef`
+            // without re-inserting `CachedCode::Raw`.
+            assert_eq!(db.read_code(code_hash).unwrap(), Some(code.clone()));
+            assert_eq!(
+                db.read_code_many(&[code_hash, code_hash]).unwrap(),
+                vec![Some(code.clone()), Some(code.clone())]
+            );
+            if *crate::db::ANALYZED_CODE_CACHE_BYTES != 0 {
+                assert_eq!(raw_cache.peek(&code_hash), Some(CachedCode::AnalyzedRef));
+                assert_eq!(raw_cache.weight(), ANALYZED_REF_WEIGHT_BYTES as u64);
+            }
+
+            // (4) Second database `db2` must NOT leak `code_hash` from global `REVM_CODE_CACHE`.
+            assert_eq!(db2.read_code(code_hash).unwrap(), None);
+            assert_eq!(
+                db2.read_code_many(&[code_hash, code_hash]).unwrap(),
+                vec![None, None]
+            );
+
+            // (5) Concurrent raw read vs EVM promotion race never leaves `CachedCode::Raw`
+            // co-resident once `REVM_CODE_CACHE` holds the contract.
+            if *crate::db::ANALYZED_CODE_CACHE_BYTES != 0 {
+                for round in 0..16u8 {
+                    let race_code = Bytes::from(vec![
+                        0x60u8,
+                        0x04,
+                        0x56,
+                        0xfe,
+                        0x5b,
+                        0x00,
+                        0xd0,
+                        0x0d,
+                        round,
+                    ]);
+                    let race_hash: H256 = alloy::primitives::keccak256(&race_code).0.into();
+                    let mut b = db.prepare_write_batch().unwrap();
+                    db.write_code(&mut b, race_hash, race_code.clone()).unwrap();
+                    db.commit(b).unwrap();
+
+                    let barrier = Arc::new(std::sync::Barrier::new(2));
+                    let db_raw = db.clone();
+                    let b_raw = barrier.clone();
+                    let wrapped_evm = wrapped.clone();
+                    std::thread::scope(|s| {
+                        s.spawn(move || {
+                            b_raw.wait();
+                            assert_eq!(db_raw.read_code(race_hash).unwrap(), Some(race_code));
+                        });
+                        s.spawn(move || {
+                            barrier.wait();
+                            let c = crate::interface::StateDB::<crate::interface::RevmState>::code_by_hash(
+                                &wrapped_evm,
+                                race_hash,
+                            )
+                            .unwrap();
+                            assert!(!c.is_empty());
+                        });
+                    });
+                    // Assert immediately after joining both racing threads (no follow-up repair read).
+                    assert_eq!(raw_cache.peek(&race_hash), Some(CachedCode::AnalyzedRef));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
 

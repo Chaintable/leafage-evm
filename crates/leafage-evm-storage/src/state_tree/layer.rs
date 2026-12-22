@@ -336,7 +336,9 @@ impl<T: StateTypes> CacheDiskLayer<T> {
         *self.old_diff_layer_lock() = Some(diff_layer.clone());
 
         for (key, value) in diff.contracts.iter() {
-            T::cache_code(*key, value.clone());
+            if T::cache_code(*key, value.clone()) {
+                db.mark_code_analyzed(*key);
+            }
         }
 
         if self.enabled {

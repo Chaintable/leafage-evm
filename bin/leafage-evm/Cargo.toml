@@ -42,3 +42,6 @@ futures.workspace = true
 lru.workspace = true
 axum.workspace = true
 pprof = { workspace = true, features = ["cpp", "prost-codec"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemalloc-ctl = { workspace = true }
