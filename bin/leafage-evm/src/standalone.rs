@@ -353,6 +353,13 @@ pub struct Command {
     #[arg(long, default_value_t = false)]
     forward_read_precompiles: bool,
 
+    /// Execute with the evm2 engine instead of revm. For Ethereum mainnet only;
+    /// trace_debankBlock is not served.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+    #[arg(long, default_value_t = false)]
+    use_evm2_engine: bool,
+
     /// Upstream RPC of the chain serving full block bodies. Enables
     /// `trace_debankBlock` on BSC, Ethereum, Arc and Apertum mainnet archive nodes, which
     /// replays a block on the archive state to regenerate its pipeline traces
@@ -1290,7 +1297,7 @@ impl Command {
             }};
         }
         let (rpc_handle, updater_handle, mut caught_up) =
-            if leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
+            if self.use_evm2_engine || leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
                 serve!(
                     Evm2State,
                     leafage_evm_rpc::evm2::ApiBuilder<_>,
@@ -1424,6 +1431,22 @@ mod chain_config_tests {
         assert_eq!(cfg.spec, MainnetSpecId::CANCUN);
         assert!(parse(&["--chain-cfg=1"]).is_err());
         assert!(parse(&["--chain-cfg=2786", "--spec-id=17"]).is_err());
+    }
+
+    #[test]
+    fn evm2_is_off_unless_requested() {
+        let parse = |args: &[&str]| {
+            Command::try_parse_from(
+                ["standalone", "--db-path=/unused", "--chain-cfg=1"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap()
+        };
+        assert!(!parse(&[]).use_evm2_engine);
+        assert!(parse(&["--use-evm2-engine"]).use_evm2_engine);
+        let cfg = parse(&[]).build_chain_cfg_env().unwrap();
+        assert!(!leafage_evm_rpc::evm2::runs_on_evm2(&cfg));
     }
 
     #[test]
