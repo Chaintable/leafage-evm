@@ -35,8 +35,11 @@ pub fn block_env_from_block<T>(block: &Block<T>) -> BlockEnv {
     }
 }
 
-/// [`block_env_from_block`] for evm2.
-pub fn block_env_from_block_evm2<T>(block: &Block<T>) -> evm2::env::BlockEnvExt {
+/// [`block_env_from_block`] for evm2, with blob gas priced by `blob_params`.
+pub fn block_env_from_block_evm2<T>(
+    block: &Block<T>,
+    blob_params: alloy::eips::eip7840::BlobParams,
+) -> evm2::env::BlockEnvExt {
     evm2::env::BlockEnvExt {
         number: U256::from(block.header.number),
         beneficiary: block.header.beneficiary,
@@ -51,9 +54,7 @@ pub fn block_env_from_block_evm2<T>(block: &Block<T>) -> evm2::env::BlockEnvExt 
         },
         blob_basefee: {
             let excess_gas = block.header.excess_blob_gas.unwrap_or(0);
-            let blob_gasprice =
-                alloy::eips::eip7840::BlobParams::cancun().calc_blob_fee(excess_gas);
-            U256::from(blob_gasprice)
+            U256::from(blob_params.calc_blob_fee(excess_gas))
         },
         ..Default::default()
     }

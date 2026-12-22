@@ -365,7 +365,8 @@ mod tests {
             header.excess_blob_gas = excess_blob_gas;
 
             let revm = block_env_from_block(&block);
-            let evm2 = block_env_from_block_evm2(&block);
+            let evm2 =
+                block_env_from_block_evm2(&block, alloy::eips::eip7840::BlobParams::cancun());
             assert_eq!(evm2.number, revm.number);
             assert_eq!(evm2.beneficiary, revm.beneficiary);
             assert_eq!(evm2.timestamp, revm.timestamp);

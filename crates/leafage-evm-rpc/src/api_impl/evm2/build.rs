@@ -1,4 +1,5 @@
-use super::api_impl::{ApiImpl, NoneEvmCustomConfig};
+use super::api_impl::ApiImpl;
+use super::mainnet::api::EthereumSchedule;
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
@@ -20,6 +21,7 @@ use tracing::{error, warn};
 pub struct ApiBuilder<DB> {
     db: DB,
     cfg: MultiChainCfgEnv,
+    fixed_mainnet_spec: bool,
     ovm_address: Option<Address>,
     #[cfg(target_os = "linux")]
     interceptor_cfg: Option<InterceptorConfig>,
@@ -51,6 +53,7 @@ where
         Self {
             db,
             cfg,
+            fixed_mainnet_spec: false,
             ovm_address: None,
             #[cfg(target_os = "linux")]
             interceptor_cfg: None,
@@ -71,6 +74,12 @@ where
             state_read_concurrency: 0,
             multicall_parallelism: 0,
         }
+    }
+
+    /// Keep an explicitly selected spec even on Ethereum networks with a fork schedule.
+    pub fn with_fixed_mainnet_spec(mut self, fixed: bool) -> Self {
+        self.fixed_mainnet_spec = fixed;
+        self
     }
 
     pub fn with_ovm_address(mut self, ovm_address: Option<Address>) -> Self {
@@ -332,7 +341,8 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+                let schedule = EthereumSchedule::for_chain(env.chain_id, self.fixed_mainnet_spec);
+                run_chain_setup!(env, schedule)
             }
             MultiChainCfgEnv::Tempo(env) => {
                 // Tempo: set virtual balance placeholder (no native token).
@@ -480,8 +490,9 @@ mod tests {
         StateTreeConfig, StateTypes, StorageKind,
     };
     use leafage_evm_types::{
-        Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff, BsrbContext, BsrbRead,
-        BsrbRequest, Bytes, CfgEnv, MainnetSpecId, NewAccount, NewCode, H256, U256,
+        AccountStorageDiff, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
+        BsrbContext, BsrbRead, BsrbRequest, Bytes, CfgEnv, IndexValuePair, MainnetSpecId,
+        NewAccount, NewCode, H256, U256,
     };
     use serde_json::{json, Value};
     use std::collections::HashMap;
@@ -518,6 +529,9 @@ mod tests {
     const BALANCE_READER: Address = Address::repeat_byte(0x66);
     const BLOBHASH_READER: Address = Address::repeat_byte(0x77);
     const COINBASE_READER: Address = Address::repeat_byte(0x88);
+    /// No account, but storage slot 0 holds 5: the rows a non-archive store
+    /// keeps for an account that self-destructed before Cancun.
+    const STALE: Address = Address::repeat_byte(0x99);
 
     /// A state tree over a new database: genesis holds the test accounts,
     /// and blocks 1 and 2 are applied the way the updater applies them.
@@ -577,6 +591,13 @@ mod tests {
                 Some(&history),
             ),
         ]);
+        genesis.storage_diffs.push(AccountStorageDiff {
+            address: keccak256(STALE.as_slice()),
+            diffs: vec![IndexValuePair {
+                index: keccak256(H256::ZERO),
+                value: U256::from(5),
+            }],
+        });
         StateDBWrapper(
             db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
                 .unwrap()
@@ -720,7 +741,9 @@ mod tests {
                 )
             };
             let (evm2_addr, timeout, version) = serve(&free_addr());
+            // The revm builder keeps the configured spec on every block.
             let evm2 = ApiBuilder::new(evm2_tree, revm_cfg.clone().try_into().unwrap())
+                .with_fixed_mainnet_spec(true)
                 .build_and_run(&evm2_addr, 100, timeout, false, false, version, 100, 1024)
                 .await
                 .unwrap();
@@ -1025,6 +1048,7 @@ mod tests {
                         &json!({
                             "authorizationList": [delegation(0)],
                             "maxFeePerGas": "0x64", "maxPriorityFeePerGas": "0x1",
+                            "gas": "0x186a0",
                         })
                     ),
                     read_balance(ALICE)
@@ -1226,6 +1250,207 @@ mod tests {
             pair.expect_ok(method, params).await;
         }
         pair.stop();
+    }
+
+    /// Calls are run like reth's eth_call where Leafage used to differ: a
+    /// zero gas price sees a zero base fee, a request without a gas limit
+    /// may use only the gas its caller can pay, a caller that cannot pay the
+    /// gas limit pays only the gas used, the native token sentinel reads the
+    /// request's state overrides, and code put on an account the store does
+    /// not have reads its storage as zero.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evm2_builder_runs_calls_like_reth() {
+        let pair = Pair::serve("reth-calls", mainnet_cfg()).await;
+        let evm2 = &pair.evm2.0;
+        let revm = &pair.revm.0;
+        let word = |value: U256| json!(format!("0x{value:064x}"));
+
+        // return basefee
+        let basefee_reader = Address::repeat_byte(0xb0);
+        let overrides = json!({basefee_reader.to_string(): {"code": "0x485f5260205ff3"}});
+        let read_basefee = |fees: Value| {
+            let mut request = json!({"from": ALICE, "to": basefee_reader});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(fees.as_object().unwrap().clone());
+            rpc_params![
+                request,
+                "latest",
+                overrides.clone(),
+                json!({"baseFee": "0x7"})
+            ]
+        };
+        for (client, fees, basefee) in [
+            (evm2, json!({}), 0),
+            (
+                evm2,
+                json!({"maxFeePerGas": "0x0", "maxPriorityFeePerGas": "0x0"}),
+                0,
+            ),
+            (evm2, json!({"gasPrice": "0x7"}), 7),
+            (revm, json!({}), 7),
+        ] {
+            let res = client
+                .request::<Value, _>("eth_call", read_basefee(fees))
+                .await
+                .unwrap();
+            assert_eq!(res, word(U256::from(basefee)));
+        }
+
+        // CAROL's 1,000 wei pays 1,000 gas at a price of 1, too little for a call.
+        let count = json!({"from": CAROL, "to": COUNTER, "gasPrice": "0x1"});
+        let err = evm2
+            .request::<Value, _>("eth_call", rpc_params![count.clone(), "latest"])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid gas limit"), "{err}");
+        revm.request::<Value, _>("eth_call", rpc_params![count.clone(), "latest"])
+            .await
+            .unwrap();
+        let mut with_gas = count.clone();
+        with_gas["gas"] = json!("0xc350");
+        evm2.request::<Value, _>("eth_call", rpc_params![with_gas, "latest"])
+            .await
+            .unwrap();
+
+        // ALICE's 1 ETH cannot pay 200,000 gas at 10^13 wei but pays the gas used.
+        let price = 10u64.pow(13);
+        let res = evm2
+            .request::<Value, _>(
+                "simulateTransactions",
+                rpc_params![vec![
+                    json!({
+                        "from": ALICE, "to": COUNTER,
+                        "gasPrice": format!("{price:#x}"), "gas": "0x30d40",
+                    }),
+                    json!({"from": ALICE, "to": BALANCE_READER}),
+                ]],
+            )
+            .await
+            .unwrap();
+        let gas_used = res["results"][0]["gas_used"].as_u64().unwrap();
+        assert_eq!(
+            res["results"][1]["traces"][0]["output"],
+            json!(format!(
+                "0x{:064x}",
+                U256::from(10u64.pow(18) - gas_used * price)
+            )),
+            "{res}"
+        );
+
+        // A multicall discards each call's state, the lent fee included.
+        let res = evm2
+            .request::<Value, _>(
+                "contractMultiCall",
+                rpc_params![vec![
+                    json!({
+                        "from": ALICE, "to": COUNTER,
+                        "gasPrice": format!("{price:#x}"), "gas": "0x30d40",
+                    }),
+                    json!({"from": ALICE, "to": BALANCE_READER}),
+                ]],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res["results"][1]["result"],
+            word(U256::from(10u64.pow(18))),
+            "{res}"
+        );
+
+        // The sentinel reads the overridden balance, as the contracts do.
+        let sentinel = json!({
+            "to": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "data": format!("0x70a08231000000000000000000000000{}", alloy::hex::encode(ALICE)),
+        });
+        let multicall = rpc_params![
+            vec![sentinel, json!({"from": ALICE, "to": BALANCE_READER})],
+            Value::Null,
+            Value::Null,
+            json!({ALICE.to_string(): {"balance": "0x5"}})
+        ];
+        let res = evm2
+            .request::<Value, _>("contractMultiCall", multicall.clone())
+            .await
+            .unwrap();
+        for result in res["results"].as_array().unwrap() {
+            assert_eq!(result["result"], word(U256::from(5)), "{res}");
+        }
+        let res = revm
+            .request::<Value, _>("contractMultiCall", multicall)
+            .await
+            .unwrap();
+        assert_eq!(res["results"][0]["result"], word(U256::from(10u64.pow(18))));
+
+        // return sload(0)
+        let read_slot = rpc_params![
+            json!({"from": ALICE, "to": STALE}),
+            "latest",
+            json!({STALE.to_string(): {"code": "0x5f545f5260205ff3"}})
+        ];
+        for (client, value) in [(evm2, 0), (revm, 5)] {
+            let res = client
+                .request::<Value, _>("eth_call", read_slot.clone())
+                .await
+                .unwrap();
+            assert_eq!(res, word(U256::from(value)));
+        }
+        pair.stop();
+    }
+
+    /// Without an explicit spec, Ethereum mainnet calls run under the fork of
+    /// their block: the test blocks are at timestamp 0, before PUSH0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evm2_mainnet_follows_the_fork_schedule() {
+        let (tree, path) = tree::<Evm2State>("fork-schedule");
+        let addr = free_addr();
+        let server = ApiBuilder::new(
+            tree,
+            crate::api_impl::MultiChainCfgEnv::Mainnet(mainnet_cfg())
+                .try_into()
+                .unwrap(),
+        )
+        .build_and_run(
+            &addr,
+            100,
+            Duration::from_secs(10),
+            false,
+            false,
+            "build-test".to_string(),
+            100,
+            1024,
+        )
+        .await
+        .unwrap();
+        let client = jsonrpsee::http_client::HttpClientBuilder::default()
+            .build(format!("http://{addr}"))
+            .unwrap();
+        // push0 push0 return
+        let push0 = Address::repeat_byte(0xb1);
+        let call = |blocks: Value| {
+            rpc_params![
+                json!({"from": ALICE, "to": push0}),
+                "latest",
+                json!({push0.to_string(): {"code": "0x5f5ff3"}}),
+                blocks
+            ]
+        };
+        let err = client
+            .request::<Value, _>("eth_call", call(Value::Null))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Halted"), "{err}");
+        let osaka = alloy_hardforks::ethereum::mainnet::MAINNET_OSAKA_TIMESTAMP;
+        let res = client
+            .request::<Value, _>("eth_call", call(json!({"time": format!("{osaka:#x}")})))
+            .await
+            .unwrap();
+        assert_eq!(res, json!("0x"));
+        server.stop().unwrap();
+        let _ = std::fs::remove_dir_all(path);
     }
 
     /// A chain the evm2 entry does not serve fails to build.

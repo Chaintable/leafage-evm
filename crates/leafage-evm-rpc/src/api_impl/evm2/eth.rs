@@ -8,10 +8,10 @@ use evm2::evm::{CacheDB, DatabaseRef, DbRef};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_storage::{BlockContext, BlockIndex, Evm2State, EvmStorageRead};
 use leafage_evm_types::{
-    block_env_from_block_evm2 as block_env_from_block, calc_next_block_base_fee, evm2::RpcHalt,
-    Address, BaseFeeParams, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockOverrides, Bytes,
-    CallRequest, DebankErrorCode, Header, JsonStorageKey, MultiCallErrorCode, MultiCallResp,
-    MultiCallStats, SingleCallResult, H256, KECCAK256_EMPTY, U256,
+    calc_next_block_base_fee, evm2::RpcHalt, Address, BaseFeeParams, Block, BlockId, BlockInfo,
+    BlockNumberOrTag, BlockOverrides, Bytes, CallRequest, DebankErrorCode, Header, JsonStorageKey,
+    MultiCallErrorCode, MultiCallResp, MultiCallStats, SingleCallResult, H256, KECCAK256_EMPTY,
+    U256,
 };
 use serde_json::Value;
 use std::error::Error;
@@ -70,7 +70,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let mut block_env = block_env_from_block(&block);
+        let mut block_env = self.inner.block_env(&block);
         let mut db = CacheDB::new(DbRef::new(self.inner.wrap_storage(state.clone())));
         if let Some(overrides) = block_overrides {
             super::utils::apply_block_overrides(
@@ -265,7 +265,7 @@ where
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
         let state = self.inner.wrap_storage(state.clone());
-        let block_env = block_env_from_block(&block);
+        let block_env = self.inner.block_env(&block);
         let mut evm = self
             .inner
             .new_evm(block_env, CacheDB::new(DbRef::new(state.clone())));

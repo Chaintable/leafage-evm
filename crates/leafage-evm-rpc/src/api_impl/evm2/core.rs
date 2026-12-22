@@ -3,6 +3,7 @@ use alloy::consensus::transaction::Recovered;
 use alloy::consensus::BlockHeader;
 use alloy::eips::eip2718::Typed2718;
 use alloy::eips::eip7825;
+use alloy::eips::eip7840::BlobParams;
 use evm2::config::ExecutionConfig;
 use evm2::env::BlockEnvExt;
 use evm2::evm::DynDatabase;
@@ -30,7 +31,8 @@ use leafage_evm_chains::tempo::hardfork::TempoHardfork;
 use leafage_evm_storage::{Evm2State, EvmStorageRead};
 use leafage_evm_types::evm2::RpcHalt;
 use leafage_evm_types::{
-    BlockId, BlockInfo, CallRequest, DebankBlock, MainnetSpecId, OpSpecId, H256,
+    block_env_from_block_evm2, BlockId, BlockInfo, CallRequest, DebankBlock, MainnetSpecId,
+    OpSpecId, H256,
 };
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -246,6 +248,16 @@ pub(crate) trait EvmExecutor: Sync + Send + 'static {
             db,
             self.precompiles(spec),
         )
+    }
+
+    /// The blob parameters that price blob gas in a block at `timestamp`.
+    fn blob_params(&self, _timestamp: u64) -> BlobParams {
+        BlobParams::cancun()
+    }
+
+    /// The environment of `block`.
+    fn block_env(&self, block: &BlockInfo) -> BlockEnvExt {
+        block_env_from_block_evm2(block, self.blob_params(block.header.timestamp))
     }
 
     fn create_txn_env(

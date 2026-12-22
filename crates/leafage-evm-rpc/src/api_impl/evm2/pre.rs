@@ -9,8 +9,7 @@ use evm2_inspectors::tracing::TracingInspectorConfig;
 use jsonrpsee::core::RpcResult;
 use leafage_evm_storage::{BlockContext, Evm2State, EvmStorageRead};
 use leafage_evm_types::{
-    block_env_from_block_evm2 as block_env_from_block, BlockId, BlockNumberOrTag, CallRequest,
-    DefaultFrame, PreResult, TransactionInfo, H256,
+    BlockId, BlockNumberOrTag, CallRequest, DefaultFrame, PreResult, TransactionInfo, H256,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::error;
@@ -49,7 +48,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let block_env = block_env_from_block(&block);
+        let block_env = self.inner.block_env(&block);
         let mut evm = self.inner.new_evm(
             block_env,
             CacheDB::new(DbRef::new(self.inner.wrap_storage(state))),
@@ -118,7 +117,7 @@ where
         let block = state
             .block_info_arc()
             .map_err(|e| database_rpc_err(e.to_string()))?;
-        let block_env = block_env_from_block(&block);
+        let block_env = self.inner.block_env(&block);
         let mut evm = self.inner.new_evm(
             block_env,
             CacheDB::new(DbRef::new(self.inner.wrap_storage(state))),
