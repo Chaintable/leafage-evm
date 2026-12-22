@@ -353,13 +353,8 @@ pub struct Command {
     #[arg(long, default_value_t = false)]
     forward_read_precompiles: bool,
 
-    /// Execute with the evm2 engine instead of revm.
-    ///
-    /// Meant for Ethereum mainnet (--evm-type=mainnet --chain-cfg=1), to move nodes
-    /// over one at a time; the database is the same for both entries. The chain is not
-    /// checked: do not set it for another chain with mainnet settings, such as Apertum,
-    /// whose own rules evm2 lacks. Chains evm2 does not serve fail to start. Tempo
-    /// always runs on evm2. trace_debankBlock is not served on evm2.
+    /// Execute with the evm2 engine instead of revm. For Ethereum mainnet only;
+    /// trace_debankBlock is not served.
     ///
     /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
     #[arg(long, default_value_t = false)]
@@ -1438,7 +1433,6 @@ mod chain_config_tests {
         assert!(parse(&["--chain-cfg=2786", "--spec-id=17"]).is_err());
     }
 
-    /// Ethereum mainnet stays on revm unless the node asks for evm2.
     #[test]
     fn evm2_is_off_unless_requested() {
         let parse = |args: &[&str]| {
