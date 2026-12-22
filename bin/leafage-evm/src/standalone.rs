@@ -353,7 +353,7 @@ pub struct Command {
     #[arg(long, default_value_t = false)]
     forward_read_precompiles: bool,
 
-    /// Serve this node on the evm2 entry instead of revm.
+    /// Execute with the evm2 engine instead of revm.
     ///
     /// Meant for Ethereum mainnet (--evm-type=mainnet --chain-cfg=1), to move nodes
     /// over one at a time; the database is the same for both entries. The chain is not
@@ -362,12 +362,8 @@ pub struct Command {
     /// always runs on evm2. trace_debankBlock is not served on evm2.
     ///
     /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
-    #[arg(
-        long,
-        env = "LEAFAGE_TEST_EVM2",
-        value_parser = clap::builder::FalseyValueParser::new()
-    )]
-    evm2: bool,
+    #[arg(long, default_value_t = false)]
+    use_evm2_engine: bool,
 
     /// Upstream RPC of the chain serving full block bodies. Enables
     /// `trace_debankBlock` on BSC, Ethereum, Arc and Apertum mainnet archive nodes, which
@@ -1306,7 +1302,7 @@ impl Command {
             }};
         }
         let (rpc_handle, updater_handle, mut caught_up) =
-            if self.evm2 || leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
+            if self.use_evm2_engine || leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
                 serve!(
                     Evm2State,
                     leafage_evm_rpc::evm2::ApiBuilder<_>,
@@ -1453,14 +1449,8 @@ mod chain_config_tests {
             )
             .unwrap()
         };
-        std::env::remove_var("LEAFAGE_TEST_EVM2");
-        assert!(!parse(&[]).evm2);
-        assert!(parse(&["--evm2"]).evm2);
-        for (value, expected) in [("1", true), ("true", true), ("0", false), ("false", false)] {
-            std::env::set_var("LEAFAGE_TEST_EVM2", value);
-            assert_eq!(parse(&[]).evm2, expected, "LEAFAGE_TEST_EVM2={value}");
-        }
-        std::env::remove_var("LEAFAGE_TEST_EVM2");
+        assert!(!parse(&[]).use_evm2_engine);
+        assert!(parse(&["--use-evm2-engine"]).use_evm2_engine);
         let cfg = parse(&[]).build_chain_cfg_env().unwrap();
         assert!(!leafage_evm_rpc::evm2::runs_on_evm2(&cfg));
     }

@@ -102,7 +102,7 @@ classification are preserved. Texts may differ from revm.
 Both engines read the same database. `StateTypes` (`RevmState` /
 `Evm2State`) only chooses the in-memory types. At startup, `runs_on_evm2`
 (`core.rs`) picks the evm2 or the revm `ApiBuilder`. A node started with
-`--evm2` (or `LEAFAGE_TEST_EVM2=1`) also takes the evm2 one, which is how
+`--use-evm2-engine` also takes the evm2 one, which is how
 Ethereum mainnet nodes are moved over one at a time. `trace_debankBlock` is
 not served on evm2 yet. A chain whose pipeline uses it must settle that before
 it switches.
