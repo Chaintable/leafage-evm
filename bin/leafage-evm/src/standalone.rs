@@ -353,6 +353,22 @@ pub struct Command {
     #[arg(long, default_value_t = false)]
     forward_read_precompiles: bool,
 
+    /// Serve this node on the evm2 entry instead of revm.
+    ///
+    /// Meant for Ethereum mainnet (--evm-type=mainnet --chain-cfg=1), to move nodes
+    /// over one at a time; the database is the same for both entries. The chain is not
+    /// checked: do not set it for another chain with mainnet settings, such as Apertum,
+    /// whose own rules evm2 lacks. Chains evm2 does not serve fail to start. Tempo
+    /// always runs on evm2. trace_debankBlock is not served on evm2.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+    #[arg(
+        long,
+        env = "LEAFAGE_TEST_EVM2",
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
+    evm2: bool,
+
     /// Upstream RPC of the chain serving full block bodies. Enables
     /// `trace_debankBlock` on BSC, Ethereum, Arc and Apertum mainnet archive nodes, which
     /// replays a block on the archive state to regenerate its pipeline traces
@@ -1290,7 +1306,7 @@ impl Command {
             }};
         }
         let (rpc_handle, updater_handle, mut caught_up) =
-            if leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
+            if self.evm2 || leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
                 serve!(
                     Evm2State,
                     leafage_evm_rpc::evm2::ApiBuilder<_>,
@@ -1424,6 +1440,29 @@ mod chain_config_tests {
         assert_eq!(cfg.spec, MainnetSpecId::CANCUN);
         assert!(parse(&["--chain-cfg=1"]).is_err());
         assert!(parse(&["--chain-cfg=2786", "--spec-id=17"]).is_err());
+    }
+
+    /// Ethereum mainnet stays on revm unless the node asks for evm2.
+    #[test]
+    fn evm2_is_off_unless_requested() {
+        let parse = |args: &[&str]| {
+            Command::try_parse_from(
+                ["standalone", "--db-path=/unused", "--chain-cfg=1"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap()
+        };
+        std::env::remove_var("LEAFAGE_TEST_EVM2");
+        assert!(!parse(&[]).evm2);
+        assert!(parse(&["--evm2"]).evm2);
+        for (value, expected) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            std::env::set_var("LEAFAGE_TEST_EVM2", value);
+            assert_eq!(parse(&[]).evm2, expected, "LEAFAGE_TEST_EVM2={value}");
+        }
+        std::env::remove_var("LEAFAGE_TEST_EVM2");
+        let cfg = parse(&[]).build_chain_cfg_env().unwrap();
+        assert!(!leafage_evm_rpc::evm2::runs_on_evm2(&cfg));
     }
 
     #[test]
