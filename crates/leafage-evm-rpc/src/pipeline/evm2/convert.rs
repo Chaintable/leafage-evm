@@ -1,4 +1,4 @@
-//! Flatten a revm-inspectors call arena into pipeline traces and events.
+//! Flatten an evm2-inspectors call arena into pipeline traces and events.
 //!
 //! Based on the reth-x `build_debank_traces` conversion, but aligned with the
 //! Go `callTracer` of `github.com/Chaintable/pipeline` (v0.0.69) where the two
@@ -12,11 +12,13 @@
 //!   its own events, then its direct child traces;
 //! - a log without topics has `topics = null`.
 
-use super::types::{addr_hex, hash_hex, to_hash, BlockFile, PipelineEvent, PipelineTrace};
+use crate::pipeline::types::{
+    addr_hex, hash_hex, to_hash, BlockFile, PipelineEvent, PipelineTrace,
+};
 use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::sol_types::{Panic, Revert, SolError};
-use revm::interpreter::InstructionResult;
-use revm_inspectors::tracing::{
+use evm2::interpreter::InstrStop;
+use evm2_inspectors::tracing::{
     types::{CallKind, CallTraceNode, TraceMemberOrder},
     CallTraceArena,
 };
@@ -100,7 +102,7 @@ fn build_frame(nodes: &[CallTraceNode], sstore: &[bool], idx: usize) -> Frame {
     } else {
         FrameKind::Call(trace.kind)
     };
-    let is_revert = trace.status == Some(InstructionResult::Revert);
+    let is_revert = trace.status == Some(InstrStop::Revert);
     let error = if failed {
         error_message(trace.status, &trace.output)
     } else {
@@ -119,17 +121,12 @@ fn build_frame(nodes: &[CallTraceNode], sstore: &[bool], idx: usize) -> Frame {
     };
     let self_storage_change = sstore.get(idx).copied().unwrap_or(false);
     // geth burns the whole frame gas on any failure but a revert, except
-    // for the checks done before the frame runs. revm leaves some halts
-    // (e.g. the SSTORE reentrancy sentry) with gas unspent.
+    // for the checks done before the frame runs.
     let burns_all_gas = failed
         && !is_revert
         && !matches!(
             trace.status,
-            Some(
-                InstructionResult::CallTooDeep
-                    | InstructionResult::OutOfFunds
-                    | InstructionResult::NonceOverflow
-            )
+            Some(InstrStop::CallTooDeep | InstrStop::OutOfFunds | InstrStop::NonceOverflow)
         );
     let gas_used = if burns_all_gas {
         trace.gas_limit
@@ -194,9 +191,9 @@ fn build_frame(nodes: &[CallTraceNode], sstore: &[bool], idx: usize) -> Frame {
         frame.order.push(Member::Call(frame.calls.len()));
         frame.calls.push(Frame {
             kind: FrameKind::Selfdestruct,
-            from: trace.selfdestruct_address.unwrap_or_default(),
-            to: Some(trace.selfdestruct_refund_target.unwrap_or_default()),
-            value: trace.selfdestruct_transferred_value.unwrap_or_default(),
+            from: trace.selfdestruct_address().unwrap_or_default(),
+            to: Some(trace.selfdestruct_refund_target().unwrap_or_default()),
+            value: trace.selfdestruct_transferred_value().unwrap_or_default(),
             gas: 0,
             gas_used: 0,
             input: Bytes::new(),
@@ -353,43 +350,44 @@ fn call_type(kind: CallKind) -> &'static str {
 
 /// Approximation of the go-ethereum VM error text; exact wording is not part
 /// of the comparison.
-fn error_message(status: Option<InstructionResult>, output: &Bytes) -> String {
+fn error_message(status: Option<InstrStop>, output: &Bytes) -> String {
     let Some(status) = status else {
         return "execution failed".to_string();
     };
     match status {
-        InstructionResult::Revert => match revert_reason(output) {
+        InstrStop::Revert => match revert_reason(output) {
             Some(reason) => format!("execution reverted: {reason}"),
             None => "execution reverted".to_string(),
         },
-        InstructionResult::OutOfGas
-        | InstructionResult::MemoryOOG
-        | InstructionResult::MemoryLimitOOG
-        | InstructionResult::PrecompileOOG
-        | InstructionResult::InvalidOperandOOG => "out of gas".to_string(),
-        InstructionResult::ReentrancySentryOOG => {
+        InstrStop::OutOfGas
+        | InstrStop::MemoryOOG
+        | InstrStop::MemoryLimitOOG
+        | InstrStop::PrecompileOOG
+        | InstrStop::InvalidOperandOOG => "out of gas".to_string(),
+        InstrStop::ReentrancySentryOOG => {
             "out of gas: not enough gas for reentrancy sentry".to_string()
         }
         // An opcode of a later fork (e.g. PUSH0 before Shanghai) is
         // undefined in go-ethereum's jump table too.
-        InstructionResult::OpcodeNotFound
-        | InstructionResult::InvalidFEOpcode
-        | InstructionResult::NotActivated => "invalid opcode".to_string(),
-        InstructionResult::InvalidJump => "invalid jump destination".to_string(),
-        InstructionResult::CallTooDeep => "max call depth exceeded".to_string(),
-        InstructionResult::OutOfFunds => "insufficient balance for transfer".to_string(),
-        InstructionResult::StateChangeDuringStaticCall
-        | InstructionResult::CallNotAllowedInsideStatic => "write protection".to_string(),
-        InstructionResult::CreateCollision => "contract address collision".to_string(),
-        InstructionResult::CreateContractSizeLimit => "max code size exceeded".to_string(),
-        InstructionResult::CreateInitCodeSizeLimit => "max initcode size exceeded".to_string(),
-        InstructionResult::CreateContractStartingWithEF => {
+        InstrStop::OpcodeNotFound | InstrStop::InvalidFEOpcode | InstrStop::NotActivated => {
+            "invalid opcode".to_string()
+        }
+        InstrStop::InvalidJump => "invalid jump destination".to_string(),
+        InstrStop::CallTooDeep => "max call depth exceeded".to_string(),
+        InstrStop::OutOfFunds => "insufficient balance for transfer".to_string(),
+        InstrStop::StateChangeDuringStaticCall | InstrStop::CallNotAllowedInsideStatic => {
+            "write protection".to_string()
+        }
+        InstrStop::CreateCollision => "contract address collision".to_string(),
+        InstrStop::CreateContractSizeLimit => "max code size exceeded".to_string(),
+        InstrStop::CreateInitCodeSizeLimit => "max initcode size exceeded".to_string(),
+        InstrStop::CreateContractStartingWithEF => {
             "invalid code: must not begin with 0xef".to_string()
         }
-        InstructionResult::StackUnderflow => "stack underflow".to_string(),
-        InstructionResult::StackOverflow => "stack limit reached 1024".to_string(),
-        InstructionResult::OutOfOffset => "return data out of bounds".to_string(),
-        InstructionResult::NonceOverflow => "nonce uint64 overflow".to_string(),
+        InstrStop::StackUnderflow => "stack underflow".to_string(),
+        InstrStop::StackOverflow => "stack limit reached 1024".to_string(),
+        InstrStop::OutOfOffset => "return data out of bounds".to_string(),
+        InstrStop::NonceOverflow => "nonce uint64 overflow".to_string(),
         // Not a frame result, or one go-ethereum has no text for.
         _ => "execution failed".to_string(),
     }
@@ -427,7 +425,7 @@ fn revert_reason(output: &Bytes) -> Option<String> {
 mod tests {
     use super::*;
     use alloy::primitives::{address, b256, LogData};
-    use revm_inspectors::tracing::types::{CallLog, CallTrace};
+    use evm2_inspectors::tracing::types::{CallLog, CallTrace, SelfdestructTrace};
 
     const TX: B256 = b256!("00000000000000000000000000000000000000000000000000000000000000aa");
 
@@ -439,9 +437,9 @@ mod tests {
                 kind,
                 success,
                 status: Some(if success {
-                    InstructionResult::Return
+                    InstrStop::Return
                 } else {
-                    InstructionResult::Revert
+                    InstrStop::Revert
                 }),
                 caller: address!("00000000000000000000000000000000000000c0"),
                 address: Address::with_last_byte(idx as u8 + 1),
@@ -522,10 +520,12 @@ mod tests {
     #[test]
     fn selfdestruct_without_calls_gets_child_address_zero() {
         let mut nodes = vec![node(0, None, CallKind::Call, true)];
-        nodes[0].trace.status = Some(InstructionResult::SelfDestruct);
-        nodes[0].trace.selfdestruct_address = Some(Address::with_last_byte(1));
-        nodes[0].trace.selfdestruct_refund_target = Some(Address::with_last_byte(9));
-        nodes[0].trace.selfdestruct_transferred_value = Some(U256::from(7));
+        nodes[0].trace.status = Some(InstrStop::SelfDestruct);
+        nodes[0].trace.selfdestruct = Some(Box::new(SelfdestructTrace {
+            address: Some(Address::with_last_byte(1)),
+            refund_target: Some(Address::with_last_byte(9)),
+            transferred_value: Some(U256::from(7)),
+        }));
         log(&mut nodes, 0, 1);
 
         let file = run(nodes, &mut 0);

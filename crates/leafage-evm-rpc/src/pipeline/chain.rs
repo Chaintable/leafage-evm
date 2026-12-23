@@ -3,7 +3,7 @@
 
 use super::blocks::FetchedBlock;
 use super::types::{BlockFile, PipelineHeader};
-use alloy::primitives::Bytes;
+use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::rpc::types::Block as RpcBlock;
 use anyhow::Result;
 use leafage_evm_types::BlockInfo;
@@ -40,6 +40,13 @@ pub(crate) struct ReplayOptions {
     /// Trace the transactions for the traces and events of the block file;
     /// without, its `traces`, `events` and `storage_contracts` stay empty.
     pub traces: bool,
+}
+
+/// A state that can list an account's storage.
+pub(crate) trait StorageSlots {
+    /// The slots of `address` holding a non-zero value, hashed keys with
+    /// the value, or `None` if the state cannot list them.
+    fn storage_slots(&self, address: Address) -> Result<Option<Vec<(B256, U256)>>>;
 }
 
 /// Fail on a failed check, or only log it when not `strict`.

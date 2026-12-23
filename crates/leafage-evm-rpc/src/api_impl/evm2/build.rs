@@ -1,17 +1,21 @@
 use super::api_impl::{ApiImpl, NoneEvmCustomConfig};
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
+use crate::api_impl::evm2::mainnet::trace::EthPipeline;
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
 use crate::api_impl::tempo::api::TempoEvmCustomConfig;
 use crate::api_impl::hotspot_collector::HotspotCollector;
 #[cfg(target_os = "linux")]
 use crate::api_impl::{InterceptorConfig, InterceptorLayer};
 use crate::metrics::{HttpMetricLayer, RpcMetric};
+use crate::pipeline::chain::PipelineChain;
+use crate::pipeline::rpc::{TraceDebank, TraceDebankApiServer};
 use jsonrpsee::server::{RpcServiceBuilder, ServerBuilder, ServerHandle};
 use jsonrpsee::{
     http_client::{HttpClient, HttpClientBuilder},
     RpcModule,
 };
+use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
 use leafage_evm_storage::{BlockIndex, Evm2State, EvmStorageRead};
 use leafage_evm_types::{Address, DebankBlock};
 use std::time::Duration;
@@ -219,7 +223,7 @@ where
     DB: EvmStorageRead<Evm2State> + BlockIndex + Clone + Sync + Send + 'static,
 {
     pub async fn build_and_run(
-        self,
+        mut self,
         addr: &str,
         max_connects: u32,
         rpc_timeout: Duration,
@@ -305,14 +309,28 @@ where
             }};
         }
 
-        // trace_debankBlock replays blocks on the revm entry's executors.
-        if self.trace_block_client.is_some() {
-            warn!("trace_debankBlock is not served by the evm2 entry");
+        // trace_debankBlock uses the selected chain's mainnet replay.
+        let mut trace_block_client = self.trace_block_client.take();
+        let traced_chain = match &self.cfg {
+            MultiChainCfgEnv::Mainnet(env) => env.chain_id == ETH_MAINNET_CHAIN_ID,
+            _ => false,
+        };
+        if trace_block_client.is_some() && !(is_archive && traced_chain) {
+            warn!("trace_debankBlock needs a supported mainnet archive database, not serving it");
+            trace_block_client = None;
         }
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+                run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
+                    merge_trace(
+                        &mut rpc_module,
+                        api,
+                        EthPipeline,
+                        trace_block_client.take(),
+                        self.trace_block_check_state,
+                    )?;
+                })
             }
             MultiChainCfgEnv::Tempo(env) => {
                 // Tempo: set virtual balance placeholder (no native token).
@@ -355,39 +373,38 @@ where
     }
 }
 
-// Commented out until `TraceDebank` takes the evm2 entry's `Api`; it takes
-// the revm entry's today.
-// /// Serve `trace_debankBlock` for `chain` when an upstream for its block
-// /// bodies is configured.
-// fn merge_trace<C, P>(
-//     rpc_module: &mut RpcModule<()>,
-//     api: Api<C>,
-//     chain: P,
-//     block_client: Option<HttpClient>,
-//     check_state: bool,
-// ) -> std::io::Result<()>
-// where
-//     C: ApiBase,
-//     C::DB: BlockIndex + EvmStorageRead<Evm2State> + Clone + Sync + Send + 'static,
-//     P: PipelineChain<C::DB>,
-// {
-//     let Some(block_client) = block_client else {
-//         return Ok(());
-//     };
-//     rpc_module
-//         .merge(TraceDebankApiServer::into_rpc(TraceDebank::new(
-//             api,
-//             chain,
-//             block_client,
-//             check_state,
-//         )))
-//         .map_err(|e| {
-//             std::io::Error::new(
-//                 std::io::ErrorKind::Other,
-//                 format!("Failed to merge rpc module: {}", e),
-//             )
-//         })
-// }
+/// Serve `trace_debankBlock` for `chain` when an upstream for its block
+/// bodies is configured.
+fn merge_trace<C, P>(
+    rpc_module: &mut RpcModule<()>,
+    api: Api<C>,
+    chain: P,
+    block_client: Option<HttpClient>,
+    check_state: bool,
+) -> std::io::Result<()>
+where
+    C: ApiCore,
+    C::DB: BlockIndex + Clone + Sync + Send + 'static,
+    P: PipelineChain<C::DB>,
+{
+    let Some(block_client) = block_client else {
+        return Ok(());
+    };
+    rpc_module
+        .merge(TraceDebankApiServer::into_rpc(TraceDebank::new(
+            api.inner.db().clone(),
+            api.inner.evm_cfg().exec_limiter.clone(),
+            chain,
+            block_client,
+            check_state,
+        )))
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("Failed to merge rpc module: {}", e),
+            )
+        })
+}
 
 fn register_api<A>(rpc_module: &mut RpcModule<()>, api: Api<A>) -> std::io::Result<()>
 where

@@ -8,15 +8,17 @@
 
 use super::blocks::FetchedBlock;
 use super::build::{pipeline_block, pipeline_header, pipeline_transaction, receipt_envelope};
-use super::chain::{check, ChainReplay, PipelineChain, ReplayOptions, ReplayOutput, ReplayTimings};
+use super::chain::{
+    check, ChainReplay, PipelineChain, ReplayOptions, ReplayOutput, ReplayTimings, StorageSlots,
+};
 use super::genesis::{genesis_output, GenesisOptions, GenesisState};
 use super::types::{addr_hex, BlockFile, PipelineTransaction};
 use alloy::consensus::{
     proofs::calculate_receipt_root, transaction::Recovered, EthereumTxEnvelope, ReceiptEnvelope,
     Transaction as _, TxEip4844, TxEnvelope,
 };
-use alloy::eips::Typed2718;
-use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::eips::{eip7685::Requests, Typed2718};
+use alloy::primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use alloy::rpc::types::{Block as RpcBlock, BlockTransactions, Header, Transaction};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use evm2::block::{
@@ -29,10 +31,10 @@ use evm2::evm::{
     TxStateChanges,
 };
 use evm2::{AccountInfo, Evm, EvmTypes, EvmTypesHost, Inspector, TxResult};
-use leafage_evm_storage::{Evm2State, EvmStorageRead, EvmStorageWrapper};
+use leafage_evm_storage::{Evm2State, EvmStorageRead, EvmStorageWrapper, StateDB};
 use leafage_evm_types::{BlockId, BlockInfo, BlockStorageDiff};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -70,8 +72,14 @@ pub(crate) trait ReplayChain: Clone + Send + Sync + 'static {
         Ok(())
     }
 
-    /// What the chain does after the transactions.
-    fn after_transactions(&self, run: &mut BlockRun<'_, Self>) -> Result<()>;
+    /// What the chain does after the transactions. Returns the EIP-7685 requests of a block whose
+    /// header has to commit to them, `None` if there is nothing to check.
+    fn after_transactions(&self, run: &mut BlockRun<'_, Self>) -> Result<Option<Requests>>;
+
+    /// Check the receipts against the header.
+    fn verify_receipts(&self, header: &Header, executed: &ExecutedTransactions) -> Result<()> {
+        verify_receipts_root(header, executed)
+    }
 
     /// The accounts of the genesis alloc, and how its outputs are built. Whether they deduplicate
     /// code is up to [`OutputFormat::DEDUPLICATE_GENESIS_CODE`].
@@ -106,8 +114,13 @@ pub(crate) trait OutputFormat<T: EvmTypes>: Default {
     /// The contracts whose storage the block changed, of a block that was inspected.
     fn storage_contracts(&self, changes: &BundleState) -> Vec<Address>;
 
-    /// The state diff of the block, without its hashes.
-    fn state_diff(&self, changes: BundleState) -> Result<BlockStorageDiff>;
+    /// The state diff of the block, without its hashes. `parent` lists the storage an account had
+    /// before the block, which `changes` does not hold for an account the block destroys.
+    fn state_diff(
+        &self,
+        changes: BundleState,
+        parent: &dyn StorageSlots,
+    ) -> Result<BlockStorageDiff>;
 }
 
 /// The transactions of a block, once executed.
@@ -288,6 +301,12 @@ impl<D: DatabaseRef> DatabaseRef for ArchiveState<D> {
     }
 }
 
+impl<D: StateDB<Evm2State>> StorageSlots for ArchiveState<D> {
+    fn storage_slots(&self, address: Address) -> Result<Option<Vec<(B256, U256)>>> {
+        Ok(self.get()?.storage_slots(keccak256(address))?)
+    }
+}
+
 /// [`ReplayChain::transaction`] by Ethereum's rules.
 pub(crate) fn ethereum_transaction<Tx: From<evm2::ethereum::TxEnvelope>>(
     header: &Header,
@@ -324,6 +343,10 @@ pub(crate) struct ReplayBlock<D> {
     pub parent: Header,
     /// State after the block, for the state check and the rules of the chain.
     pub post_state: ArchiveState<D>,
+    /// The storage accounts have after the block, for the state check of those it destroys.
+    pub post_slots: Box<dyn StorageSlots + Send>,
+    /// State before the block, for the storage of the accounts it destroys.
+    pub parent_state: Box<dyn StorageSlots + Send>,
     pub block: FetchedBlock,
 }
 
@@ -362,6 +385,8 @@ impl<C: ReplayChain, D: DatabaseRef> Replayer<C, D> {
         let ReplayBlock {
             parent,
             post_state,
+            post_slots,
+            parent_state,
             block,
         } = input;
         let post_state = DbRef::new(post_state);
@@ -401,11 +426,11 @@ impl<C: ReplayChain, D: DatabaseRef> Replayer<C, D> {
             transactions.len()
         );
         check(strict, verify_gas_used(header, &run.executed))?;
-        check(strict, verify_receipts(header, &run.executed))?;
+        check(strict, self.chain.verify_receipts(header, &run.executed))?;
         timings.verify = started.elapsed();
 
         let started = Instant::now();
-        self.chain.after_transactions(&mut run)?;
+        let requests = self.chain.after_transactions(&mut run)?;
         let (changes, touched, format, mut file) = run.finish();
         // Contracts the block created start without storage, whatever the archive still holds at
         // their address. The changes only say so of destroyed accounts.
@@ -416,11 +441,13 @@ impl<C: ReplayChain, D: DatabaseRef> Replayer<C, D> {
         timings.execute += started.elapsed();
 
         let started = Instant::now();
+        if let Some(requests) = requests {
+            check(strict, verify_requests(header, &requests))?;
+        }
         if self.options.check_state {
-            check(
-                strict,
-                verify_state(&changes, &touched, post_state.inner())?,
-            )?;
+            let post = post_state.inner();
+            let result = verify_state(&changes, &touched, post, post_slots.as_ref())?;
+            check(strict, result)?;
         }
         timings.verify += started.elapsed();
 
@@ -437,7 +464,7 @@ impl<C: ReplayChain, D: DatabaseRef> Replayer<C, D> {
         } else if header.state_root == parent.state_root {
             Some(Bytes::new())
         } else {
-            let mut diff = format.state_diff(changes)?;
+            let mut diff = format.state_diff(changes, parent_state.as_ref())?;
             diff.hash = header.state_root;
             diff.parent_hash = parent.state_root;
             Some(alloy::rlp::encode(diff).into())
@@ -464,7 +491,7 @@ fn verify_gas_used(header: &Header, executed: &ExecutedTransactions) -> Result<(
     Ok(())
 }
 
-fn verify_receipts(header: &Header, executed: &ExecutedTransactions) -> Result<()> {
+pub(crate) fn verify_receipts_root(header: &Header, executed: &ExecutedTransactions) -> Result<()> {
     let root = calculate_receipt_root(&executed.receipts);
     ensure!(
         root == header.receipts_root,
@@ -475,13 +502,27 @@ fn verify_receipts(header: &Header, executed: &ExecutedTransactions) -> Result<(
     Ok(())
 }
 
+fn verify_requests(header: &Header, requests: &Requests) -> Result<()> {
+    let hash = requests.requests_hash();
+    ensure!(
+        header.requests_hash == Some(hash),
+        "block {} requestsHash: replay {hash}, header {:?}",
+        header.number,
+        header.requests_hash
+    );
+    Ok(())
+}
+
 /// Every account and slot in `changes` or `touched` must be what `post` holds. Those in `touched`
 /// that did not change show writes the replay missed. The outer error is a
 /// failed read of `post`, which says nothing about the replay.
+///
+/// A destroyed account must not hold any other slot in `post_slots`, if that can list them.
 fn verify_state<D: DatabaseRef>(
     changes: &BundleState,
     touched: &Cache,
     post: &D,
+    post_slots: &dyn StorageSlots,
 ) -> Result<Result<()>> {
     let mut mismatches = Vec::new();
     let addresses: BTreeSet<_> = (changes.state.keys())
@@ -504,7 +545,8 @@ fn verify_state<D: DatabaseRef>(
                 (Some(a), Some(b))
                     if a.balance == b.balance
                         && a.nonce == b.nonce
-                        && a.code_hash == b.code_hash => {}
+                        && normalize_code_hash(a.code_hash) == normalize_code_hash(b.code_hash) => {
+                }
                 _ => mismatches.push(format!(
                     "account {address}: replay {info:?}, archive {actual:?}"
                 )),
@@ -519,12 +561,37 @@ fn verify_state<D: DatabaseRef>(
         if gone {
             continue;
         }
+        // A contract created and destroyed within the block, then touched into an empty account
+        // (before Spurious Dragon), may keep the slots its constructor wrote in the archive.
+        // Without code no one reads them, so only the slots the replay left non-zero count.
+        let unreadable = account.is_some_and(|account| {
+            let code_hash = account.info.as_ref().map(|info| info.code_hash);
+            account.was_destroyed()
+                && code_hash.is_some_and(|hash| normalize_code_hash(hash) == KECCAK256_EMPTY)
+        });
         let changed = account.into_iter().flat_map(|account| &account.storage);
         let slots: BTreeMap<_, _> = (storage.into_iter().flat_map(|storage| &storage.slots))
             .map(|(slot, value)| (*slot, *value))
             .chain(changed.map(|(slot, value)| (*slot, value.present_value())))
             .collect();
+        if !unreadable && account.is_some_and(|account| account.was_destroyed()) {
+            let known: HashSet<_> = slots
+                .keys()
+                .map(|slot| keccak256(slot.to_be_bytes::<32>()))
+                .collect();
+            let actual = post_slots.storage_slots(*address)?.unwrap_or_default();
+            for (hash, value) in actual {
+                if !known.contains(&hash) {
+                    mismatches.push(format!(
+                        "storage {address}[hash {hash}]: cleared by the replay, archive {value:#x}"
+                    ));
+                }
+            }
+        }
         for (slot, value) in slots {
+            if unreadable && value.is_zero() {
+                continue;
+            }
             let actual = post
                 .get_storage(address, &slot)
                 .with_context(|| format!("post storage {address}[{slot:#x}]"))?;
@@ -544,6 +611,15 @@ fn verify_state<D: DatabaseRef>(
         "replayed state differs from the archive in {total} places: {}",
         mismatches.join("; ")
     )))
+}
+
+/// An archive may hold a zero code hash for an account without code.
+fn normalize_code_hash(code_hash: B256) -> B256 {
+    if code_hash.is_zero() {
+        KECCAK256_EMPTY
+    } else {
+        code_hash
+    }
 }
 
 type State<DB> = EvmStorageWrapper<<DB as EvmStorageRead<Evm2State>>::StateDB>;
@@ -596,13 +672,25 @@ impl<C, DB> ChainReplay for ArchiveReplay<C, DB>
 where
     C: ReplayChain,
     DB: EvmStorageRead<Evm2State> + Send + Sync + 'static,
+    DB::StateDB: Send + 'static,
 {
     fn replay(&mut self, info: &BlockInfo, block: FetchedBlock) -> Result<ReplayOutput> {
         let header = block.block.header.clone();
         let (db, number, hash) = (self.db.clone(), info.header.number, info.header.hash);
+        let slots_after = |hash: B256| {
+            let db = self.db.clone();
+            Box::new(ArchiveState::new(move || {
+                db.state_at(BlockId::Hash(hash.into()))?
+                    .with_context(|| format!("the state of block {hash} is not in the archive"))
+            }))
+        };
+        let post_slots = slots_after(info.header.hash);
+        let parent_state = slots_after(info.header.parent_hash);
         let output = self.replayer.replay(ReplayBlock {
             parent: self.parent.clone(),
             post_state: ArchiveState::new(move || archive_state(db.as_ref(), number, hash)),
+            post_slots,
+            parent_state,
             block,
         })?;
         self.parent = header;
@@ -634,8 +722,10 @@ where
 pub(crate) mod tests {
     use super::*;
     use alloy::consensus::{Signed, TxLegacy};
+    use alloy::eips::eip7685::EMPTY_REQUESTS_HASH;
     use alloy::primitives::{bytes, Signature, TxKind};
     use alloy::rpc::types::TransactionInfo;
+    use evm2::block::bundle_state::{AccountStatus, BundleAccount, StorageSlot};
     use evm2::env::BlockEnvExt;
     use evm2::ethereum::ethereum_tx_registry;
     use evm2::{BaseEvmTypes, Precompiles, SpecId};
@@ -664,6 +754,13 @@ pub(crate) mod tests {
 
         fn get_block_hash(&self, _: &U256) -> Result<B256, Infallible> {
             Ok(B256::ZERO)
+        }
+    }
+
+    /// They have no storage to list.
+    impl StorageSlots for Accounts {
+        fn storage_slots(&self, _: Address) -> Result<Option<Vec<(B256, U256)>>> {
+            Ok(Some(vec![]))
         }
     }
 
@@ -737,8 +834,8 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn after_transactions(&self, _: &mut BlockRun<'_, Self>) -> Result<()> {
-            Ok(())
+        fn after_transactions(&self, _: &mut BlockRun<'_, Self>) -> Result<Option<Requests>> {
+            Ok(Some(Requests::default()))
         }
 
         fn genesis(&self) -> (Vec<Address>, GenesisOptions<'static>) {
@@ -784,7 +881,7 @@ pub(crate) mod tests {
             changes.state.keys().chain(&self.0).copied().collect()
         }
 
-        fn state_diff(&self, _: BundleState) -> Result<BlockStorageDiff> {
+        fn state_diff(&self, _: BundleState, _: &dyn StorageSlots) -> Result<BlockStorageDiff> {
             Ok(Default::default())
         }
     }
@@ -848,11 +945,14 @@ pub(crate) mod tests {
         block.header.gas_used = 21_000;
         block.header.receipts_root =
             calculate_receipt_root(&[receipt_envelope(Default::default(), &receipt, 21_000)]);
+        block.header.requests_hash = Some(EMPTY_REQUESTS_HASH);
         block.header.state_root = B256::repeat_byte(number as u8);
         block.transactions = BlockTransactions::Full(vec![tx]);
         ReplayBlock {
             parent: Header::default(),
             post_state: ArchiveState::new(|| bail!("no post-state")),
+            post_slots: Box::new(Accounts::default()),
+            parent_state: Box::new(Accounts::default()),
             block: FetchedBlock {
                 block,
                 ommers: vec![],
@@ -890,15 +990,20 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_strict_replay_fails_on_a_wrong_header() {
-        for (gas_used, receipts_root, expected) in [
-            (1, None, "gasUsed: replay 21000, header 1"),
-            (21_000, Some(B256::ZERO), "receiptsRoot: replay"),
+        let wrong = Some(B256::ZERO);
+        let right = Some(EMPTY_REQUESTS_HASH);
+        for (gas_used, receipts_root, requests_hash, expected) in [
+            (1, None, right, "gasUsed: replay 21000, header 1"),
+            (21_000, wrong, right, "receiptsRoot: replay"),
+            (21_000, None, wrong, "requestsHash: replay"),
+            (21_000, None, None, "requestsHash: replay"),
         ] {
             for strict in [true, false] {
                 let mut input = block(1);
                 let header = &mut input.block.block.header;
                 header.gas_used = gas_used;
                 header.receipts_root = receipts_root.unwrap_or(header.receipts_root);
+                header.requests_hash = requests_hash;
                 let options = ReplayOptions { strict, ..OPTIONS };
                 let result = Replayer::new(TestChain, state_after(0), options).replay(input);
                 assert_eq!(result.is_err(), strict);
@@ -1052,7 +1157,12 @@ pub(crate) mod tests {
         let mut touched = Cache::default();
         touched.accounts.insert(RECEIVER, Some(account(0, 3)));
         let check = |post: &Accounts| {
-            let result = verify_state(&BundleState::default(), &touched, post);
+            let result = verify_state(
+                &BundleState::default(),
+                &touched,
+                post,
+                &Accounts::default(),
+            );
             result.unwrap().map_err(|err| err.to_string())
         };
         assert_eq!(check(&archive(3)), Ok(()));
@@ -1111,12 +1221,12 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn after_transactions(&self, run: &mut BlockRun<'_, Self>) -> Result<()> {
+        fn after_transactions(&self, run: &mut BlockRun<'_, Self>) -> Result<Option<Requests>> {
             // What was set is part of the state the EVM reads.
             let slot = (run.evm.overlay_db_mut()).get_storage(&CONTRACT, &U256::ZERO)?;
             let set = run.evm.read_account_info(&CONTRACT)?.is_some();
             assert_eq!(slot, U256::from(if set { 5 } else { 0 }));
-            Ok(())
+            Ok(None)
         }
 
         fn genesis(&self) -> (Vec<Address>, GenesisOptions<'static>) {
@@ -1241,6 +1351,85 @@ pub(crate) mod tests {
             let listed = file.storage_contracts.contains(&addr_hex(&CONTRACT));
             assert_eq!(listed, traces);
         }
+    }
+
+    #[test]
+    fn state_check_accepts_what_no_one_can_read() {
+        let address = Address::with_last_byte(9);
+        let info = |code_hash| AccountInfo::new(U256::from(1), 0, code_hash, None);
+        // The archive writes no code as a zero hash, and kept 7 in slot 1.
+        let archive = TestState {
+            accounts: Accounts([(address, info(B256::ZERO))].into()),
+            slot_1: 7,
+            broken: false,
+        };
+        let check = |code_hash, status, value: u64| {
+            let slot = StorageSlot::new_changed(U256::ZERO, U256::from(value));
+            let storage = [(U256::from(1), slot)].into_iter().collect();
+            let account = BundleAccount::new(None, Some(info(code_hash)), storage, status);
+            let mut changes = BundleState::default();
+            changes.state.insert(address, account);
+            verify_state(
+                &changes,
+                &Default::default(),
+                &archive,
+                &Accounts::default(),
+            )
+            .unwrap()
+            .is_ok()
+        };
+        let destroyed = AccountStatus::DestroyedChanged;
+        assert!(check(KECCAK256_EMPTY, destroyed, 0));
+        assert!(!check(KECCAK256_EMPTY, destroyed, 5));
+        assert!(!check(KECCAK256_EMPTY, AccountStatus::Changed, 0));
+        assert!(check(KECCAK256_EMPTY, AccountStatus::Changed, 7));
+        assert!(!check(B256::repeat_byte(1), AccountStatus::Changed, 7));
+    }
+
+    /// Holds these slots in every account.
+    struct Slots(Vec<(U256, U256)>);
+
+    impl StorageSlots for Slots {
+        fn storage_slots(&self, _: Address) -> Result<Option<Vec<(B256, U256)>>> {
+            let slots = self.0.iter();
+            Ok(Some(
+                slots
+                    .map(|(slot, value)| (keccak256(slot.to_be_bytes::<32>()), *value))
+                    .collect(),
+            ))
+        }
+    }
+
+    #[test]
+    fn state_check_finds_storage_that_outlived_a_destroyed_account() {
+        let address = Address::with_last_byte(9);
+        let info = AccountInfo::new(U256::from(1), 1, B256::repeat_byte(1), None);
+        let archive = TestState {
+            accounts: Accounts([(address, info.clone())].into()),
+            slot_1: 7,
+            broken: false,
+        };
+        let (one, two, seven) = (U256::from(1), U256::from(2), U256::from(7));
+        let check = |status, slots: Vec<_>| {
+            // Created again, the contract sets slot 1.
+            let storage = [(one, StorageSlot::new_changed(U256::ZERO, seven))];
+            let storage = storage.into_iter().collect();
+            let account =
+                BundleAccount::new(Some(info.clone()), Some(info.clone()), storage, status);
+            let mut changes = BundleState::default();
+            changes.state.insert(address, account);
+            let result = verify_state(&changes, &Default::default(), &archive, &Slots(slots));
+            result.unwrap().map_err(|err| err.to_string())
+        };
+        let destroyed = AccountStatus::DestroyedChanged;
+        assert_eq!(check(destroyed, vec![(one, seven)]), Ok(()));
+        let err = check(destroyed, vec![(one, seven), (two, seven)]).unwrap_err();
+        assert!(
+            err.contains("in 1 places") && err.contains("cleared by the replay"),
+            "{err}"
+        );
+        // An account that was not destroyed keeps its other slots.
+        assert_eq!(check(AccountStatus::Changed, vec![(two, seven)]), Ok(()));
     }
 
     #[test]

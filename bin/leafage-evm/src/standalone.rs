@@ -353,8 +353,7 @@ pub struct Command {
     #[arg(long, default_value_t = false)]
     forward_read_precompiles: bool,
 
-    /// Execute with the evm2 engine instead of revm. For Ethereum mainnet only;
-    /// trace_debankBlock is not served.
+    /// Execute with the evm2 engine instead of revm. For Ethereum mainnet only.
     ///
     /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
     #[arg(long, default_value_t = false)]

@@ -1,61 +1,34 @@
-//! [`TracingInspector`] plus the SELFDESTRUCT frames it can miss, and which
-//! frames ran an SSTORE.
-//!
-//! revm only reports a selfdestruct to inspectors when the opcode leaves a
-//! journal entry. After Cancun (EIP-6780) a contract not created in the same
-//! transaction that selfdestructs to itself changes nothing, so the hook never
-//! fires and the trace node is left with `SelfDestruct` status but no
-//! addresses. geth still emits `OnEnter(SELFDESTRUCT, self, self, balance)`
-//! for it, so the missing data is recorded from the opcode step instead.
+//! [`TracingInspector`] plus which frames ran an SSTORE.
 //!
 //! Before Homestead, a contract creation without the gas to deposit its code
-//! succeeds with empty code; revm drops the code its constructor returned.
+//! succeeds with empty code; evm2 drops the code its constructor returned.
 //! geth keeps it as the frame's output and fails the transaction
 //! (`ErrCodeStoreOutOfGas`), so the code is taken from the constructor's
 //! RETURN once it has run, after its memory expansion was paid for.
 //!
-//! The tracer records no steps, so its own per-instruction hooks only check
-//! a byte budget that is unlimited here; they are skipped, leaving one opcode
-//! comparison and one flag check per instruction.
+//! The tracer records no steps, so it needs no step hooks. This one asks evm2
+//! for the steps of SSTORE only, and of RETURN before Homestead.
+//!
+//! Unlike revm, evm2 reports every selfdestruct, so none is filled in here.
 
 use alloy::primitives::{Address, Bytes, Log, U256};
-use revm::{
-    bytecode::opcode,
-    context::{ContextTr, JournalTr},
-    inspector::JournalExt,
-    interpreter::{
-        interpreter_types::{Jumps, LoopControl},
-        CallInputs, CallOutcome, CreateInputs, CreateOutcome, InstructionResult, Interpreter,
-        InterpreterAction,
-    },
-    Inspector,
-};
-use revm_inspectors::tracing::{
-    types::CallTraceNode, CallTraceArena, TracingInspector, TracingInspectorConfig,
-};
-
-#[derive(Debug, Clone, Copy)]
-struct PendingSelfdestruct {
-    contract: Address,
-    target: Address,
-    balance: U256,
-}
+use evm2::interpreter::{opcode::op, InstrStop, Interpreter, Message, MessageResult};
+use evm2::{EvmFeatures, EvmTypes, Inspector, InspectorConfig, OpcodeSet};
+use evm2_inspectors::tracing::{CallTraceArena, TracingInspector, TracingInspectorConfig};
 
 #[derive(Debug)]
 pub(crate) struct PipelineInspector {
     tracer: TracingInspector,
     /// Arena index of every open call frame, innermost last.
     frames: Vec<usize>,
-    /// SELFDESTRUCT seen in the open frame with the same position.
-    pending: Vec<Option<PendingSelfdestruct>>,
     /// Whether the frame with this arena index ran an SSTORE. Recording
     /// the tracer's steps for that costs a step entry per instruction.
     sstore: Vec<bool>,
     /// For the open frame with the same position: `Some` for a creation,
     /// holding the code its constructor returned once it returns.
     returned: Vec<Option<Bytes>>,
-    /// The instruction being run is a RETURN.
-    returning: bool,
+    /// Before Homestead, where a creation may keep no code.
+    frontier: bool,
     /// The transaction's own creation could not deposit its code.
     code_deposit_failed: bool,
 }
@@ -64,15 +37,13 @@ impl PipelineInspector {
     pub(crate) fn new() -> Self {
         let config = TracingInspectorConfig::default_parity()
             .set_steps(false)
-            .set_record_logs(true)
-            .set_exclude_precompile_calls(false);
+            .set_record_logs(true);
         Self {
             tracer: TracingInspector::new(config),
             frames: Vec::new(),
-            pending: Vec::new(),
             sstore: Vec::new(),
             returned: Vec::new(),
-            returning: false,
+            frontier: false,
             code_deposit_failed: false,
         }
     }
@@ -88,33 +59,16 @@ impl PipelineInspector {
         (self.tracer.into_traces(), self.sstore)
     }
 
-    fn open_frame<CTX: ContextTr>(&mut self, context: &CTX, nodes_before: usize, create: bool) {
+    fn open_frame(&mut self, depth: u16, nodes_before: usize, create: bool) {
         // The root frame overwrites node 0; nested frames are appended.
-        let idx = if context.journal_ref().depth() == 0 {
-            0
-        } else {
-            nodes_before
-        };
+        let idx = if depth == 0 { 0 } else { nodes_before };
         self.frames.push(idx);
-        self.pending.push(None);
         self.returned.push(create.then(Bytes::new));
     }
 
-    fn close_frame(&mut self, result: InstructionResult) {
+    fn close_frame(&mut self) {
         self.returned.pop();
-        let (Some(idx), Some(pending)) = (self.frames.pop(), self.pending.pop()) else {
-            return;
-        };
-        let Some(pending) = pending else {
-            return;
-        };
-        if result != InstructionResult::SelfDestruct {
-            return;
-        }
-        let Some(node) = self.tracer.traces_mut().nodes_mut().get_mut(idx) else {
-            return;
-        };
-        fill_selfdestruct(node, pending);
+        self.frames.pop();
     }
 }
 
@@ -131,28 +85,22 @@ impl PipelineInspector {
     /// The code a constructor returned, once its RETURN has run: before
     /// that, the stack's length is not paid for and may be huge.
     #[cold]
-    fn record_return(&mut self, interp: &mut Interpreter) {
-        self.returning = false;
+    fn record_return<T: EvmTypes>(&mut self, interp: &Interpreter<'_, '_, T>) {
         let Some(Some(returned)) = self.returned.last_mut() else {
             return;
         };
-        if let Some(InterpreterAction::Return(result)) = interp.bytecode.action() {
-            if result.result == InstructionResult::Return {
-                *returned = result.output.clone();
-            }
+        if interp.result() == Err(InstrStop::Return) {
+            *returned = Bytes::copy_from_slice(interp.output());
         }
     }
 
     /// A creation that succeeded with no code although its constructor
     /// returned some: it could not pay for the code.
-    fn check_code_deposit(&mut self, outcome: &CreateOutcome) {
+    fn check_code_deposit<T: EvmTypes>(&mut self, result: &MessageResult<T>) {
         let Some(Some(returned)) = self.returned.last() else {
             return;
         };
-        if returned.is_empty()
-            || !outcome.result.result.is_ok()
-            || !outcome.result.output.is_empty()
-        {
+        if returned.is_empty() || !result.is_success() || !result.output.is_empty() {
             return;
         }
         let returned = returned.clone();
@@ -166,136 +114,154 @@ impl PipelineInspector {
             node.trace.output = returned;
         }
     }
+}
 
-    #[cold]
-    fn record_selfdestruct<CTX: ContextTr>(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        let Ok(target) = interp.stack.peek(0) else {
-            return;
-        };
-        let contract = interp.input.target_address;
-        let balance = context
-            .journal_mut()
-            .load_account(contract)
-            .map(|account| account.info.balance)
-            .unwrap_or_default();
-        if let Some(slot) = self.pending.last_mut() {
-            *slot = Some(PendingSelfdestruct {
-                contract,
-                target: Address::from_word(target.into()),
-                balance,
-            });
+impl<T: EvmTypes> Inspector<T> for PipelineInspector {
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        self.tracer.initialize_interp(interp);
+    }
+
+    fn inspector_config(&self) -> InspectorConfig {
+        let mut steps = OpcodeSet::EMPTY;
+        steps.insert(op::SSTORE);
+        if self.frontier {
+            steps.insert(op::RETURN);
         }
-    }
-}
-
-fn fill_selfdestruct(node: &mut CallTraceNode, pending: PendingSelfdestruct) {
-    let trace = &mut node.trace;
-    if trace.selfdestruct_refund_target.is_some() {
-        return;
-    }
-    trace.selfdestruct_address = Some(pending.contract);
-    trace.selfdestruct_refund_target = Some(pending.target);
-    trace.selfdestruct_transferred_value = Some(pending.balance);
-}
-
-impl<CTX> Inspector<CTX> for PipelineInspector
-where
-    CTX: ContextTr<Journal: JournalExt>,
-{
-    fn initialize_interp(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        self.tracer.initialize_interp(interp, context);
+        InspectorConfig::new().with_steps(steps)
     }
 
     #[inline(always)]
-    fn step(&mut self, interp: &mut Interpreter, context: &mut CTX) {
-        let op = interp.bytecode.opcode();
-        if op == opcode::SSTORE {
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        if interp.opcode() == op::SSTORE {
             self.mark_sstore();
-        } else if op == opcode::SELFDESTRUCT {
-            self.record_selfdestruct(interp, context);
-        } else if op == opcode::RETURN {
-            self.returning = true;
         }
     }
 
     #[inline(always)]
-    fn step_end(&mut self, interp: &mut Interpreter, _context: &mut CTX) {
-        if self.returning {
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        if self.frontier {
             self.record_return(interp);
         }
     }
 
-    fn log(&mut self, context: &mut CTX, log: Log) {
-        self.tracer.log(context, log);
+    fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
+        Inspector::<T>::log(&mut self.tracer, log, host);
     }
 
-    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+    fn call(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        self.frontier = !interp.version().feature(EvmFeatures::EIP2);
         let nodes_before = self.tracer.traces().nodes().len();
-        let outcome = self.tracer.call(context, inputs);
+        let outcome = self.tracer.call(interp, message);
         if outcome.is_none() {
-            self.open_frame(context, nodes_before, false);
+            self.open_frame(message.depth, nodes_before, false);
         }
         outcome
     }
 
-    fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
-        self.tracer.call_end(context, inputs, outcome);
-        self.close_frame(outcome.result.result);
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
+        self.tracer.call_end(interp, message, result);
+        self.close_frame();
     }
 
-    fn create(&mut self, context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
+    fn create(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        self.frontier = !interp.version().feature(EvmFeatures::EIP2);
         let nodes_before = self.tracer.traces().nodes().len();
-        let outcome = self.tracer.create(context, inputs);
+        let outcome = self.tracer.create(interp, message);
         if outcome.is_none() {
-            self.open_frame(context, nodes_before, true);
+            self.open_frame(message.depth, nodes_before, true);
         }
         outcome
     }
 
     fn create_end(
         &mut self,
-        context: &mut CTX,
-        inputs: &CreateInputs,
-        outcome: &mut CreateOutcome,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        result: &mut MessageResult<T>,
     ) {
-        self.tracer.create_end(context, inputs, outcome);
-        self.check_code_deposit(outcome);
-        self.close_frame(outcome.result.result);
+        self.tracer.create_end(interp, message, result);
+        self.check_code_deposit::<T>(result);
+        self.close_frame();
     }
 
-    fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        Inspector::<CTX>::selfdestruct(&mut self.tracer, contract, target, value);
+    fn selfdestruct(
+        &mut self,
+        contract: &Address,
+        target: &Address,
+        value: &U256,
+        host: &mut T::Host<'_>,
+    ) {
+        Inspector::<T>::selfdestruct(&mut self.tracer, contract, target, value, host);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use revm::context::TxEnv;
-    use revm::database::{CacheDB, EmptyDB};
-    use revm::primitives::hardfork::SpecId;
-    use revm::primitives::TxKind;
-    use revm::{Context, InspectEvm, MainBuilder, MainContext};
+    use alloy::consensus::{transaction::Recovered, TxLegacy};
+    use alloy::primitives::TxKind;
+    use evm2::env::BlockEnvExt;
+    use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
+    use evm2::evm::InMemoryDB;
+    use evm2::{AccountInfo, BaseEvmTypes, Evm, Precompiles, SpecId};
 
     /// PUSH1 100, PUSH1 0, RETURN: 100 zero bytes of code.
     const RETURN_100: &[u8] = &[0x60, 0x64, 0x60, 0x00, 0xf3];
 
+    /// Run a transaction of `gas_limit` to `to` with `input` on `db`.
+    fn run(
+        spec: SpecId,
+        db: InMemoryDB,
+        to: TxKind,
+        input: &'static [u8],
+        gas_limit: u64,
+    ) -> (bool, PipelineInspector) {
+        let block = BlockEnvExt {
+            gas_limit: U256::from(30_000_000),
+            ..Default::default()
+        };
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            spec,
+            block,
+            ethereum_tx_registry(spec),
+            db,
+            Precompiles::base(spec),
+        );
+        let tx = TxEnvelope::Legacy(TxLegacy {
+            gas_limit,
+            to,
+            input: Bytes::from_static(input),
+            ..Default::default()
+        });
+        let tx = Recovered::new_unchecked(tx, Address::with_last_byte(1));
+        let mut inspector = PipelineInspector::new();
+        let result = evm.transact_with_inspector(&tx, &mut inspector).unwrap();
+        let success = result.commit().is_success();
+        (success, inspector)
+    }
+
     /// Deploy `initcode` with `gas_limit`.
     fn deploy(spec: SpecId, initcode: &'static [u8], gas_limit: u64) -> (bool, PipelineInspector) {
-        let mut evm = Context::mainnet()
-            .with_db(CacheDB::new(EmptyDB::default()))
-            .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(spec))
-            .build_mainnet_with_inspector(PipelineInspector::new());
-        let tx = TxEnv::builder()
-            .caller(Address::with_last_byte(1))
-            .kind(TxKind::Create)
-            .data(Bytes::from_static(initcode))
-            .gas_limit(gas_limit)
-            .gas_price(0)
-            .build()
-            .unwrap();
-        let result = evm.inspect_tx(tx).unwrap();
-        (result.result.is_success(), evm.inspector)
+        run(
+            spec,
+            InMemoryDB::default(),
+            TxKind::Create,
+            initcode,
+            gas_limit,
+        )
     }
 
     fn output(inspector: PipelineInspector) -> Bytes {
@@ -308,7 +274,7 @@ mod tests {
         // Enough to run the constructor (21000 + 276 calldata + 18), not
         // to deposit 100 bytes (20000).
         let (success, inspector) = deploy(SpecId::FRONTIER, RETURN_100, 22_000);
-        assert!(success, "revm keeps the contract, without code");
+        assert!(success, "evm2 keeps the contract, without code");
         assert!(inspector.code_deposit_failed());
         assert_eq!(output(inspector), Bytes::from(vec![0u8; 100]));
 
@@ -334,5 +300,43 @@ mod tests {
             assert!(!inspector.code_deposit_failed());
             assert!(output(inspector).is_empty());
         }
+    }
+
+    /// After Cancun a selfdestruct to itself changes nothing, and geth still
+    /// traces it with the contract's balance.
+    #[test]
+    fn selfdestruct_to_itself_is_traced() {
+        let contract = Address::with_last_byte(0x42);
+        let mut db = InMemoryDB::default();
+        // ADDRESS, SELFDESTRUCT.
+        let code = evm2::bytecode::Bytecode::new_raw(Bytes::from_static(&[0x30, 0xff]));
+        db.insert_account_info(
+            &contract,
+            AccountInfo::new(U256::from(7), 1, code.hash_slow(), Some(code)),
+        );
+        let (success, inspector) = run(SpecId::CANCUN, db, contract.into(), &[], 100_000);
+        assert!(success);
+        let (arena, _) = inspector.into_traces();
+        let trace = &arena.nodes()[0].trace;
+        assert_eq!(trace.selfdestruct_address(), Some(contract));
+        assert_eq!(trace.selfdestruct_refund_target(), Some(contract));
+        assert_eq!(trace.selfdestruct_transferred_value(), Some(U256::from(7)));
+    }
+
+    #[test]
+    fn sstore_marks_its_frame() {
+        let contract = Address::with_last_byte(0x42);
+        let mut db = InMemoryDB::default();
+        // SSTORE(0, 1), then STOP.
+        let code = evm2::bytecode::Bytecode::new_raw(Bytes::from_static(&[
+            0x60, 0x01, 0x60, 0x00, 0x55, 0x00,
+        ]));
+        db.insert_account_info(
+            &contract,
+            AccountInfo::new(U256::ZERO, 1, code.hash_slow(), Some(code)),
+        );
+        let (success, inspector) = run(SpecId::OSAKA, db, contract.into(), &[], 100_000);
+        assert!(success);
+        assert_eq!(inspector.into_traces().1, vec![true]);
     }
 }

@@ -23,9 +23,9 @@ use super::patches::{self, StoragePatch};
 use crate::pipeline::build::{
     pipeline_block, pipeline_header, pipeline_transaction, receipt_envelope,
 };
-use crate::pipeline::chain::{check, ReplayOptions, ReplayOutput, ReplayTimings};
+use crate::pipeline::chain::{check, ReplayOptions, ReplayOutput, ReplayTimings, StorageSlots};
 use crate::pipeline::changes::{
-    delete_touched_empty, normalize_code_hash, AccountChange, ChangeSet, StorageSlots,
+    delete_touched_empty, normalize_code_hash, AccountChange, ChangeSet,
 };
 use crate::pipeline::convert::append_tx_traces;
 use crate::pipeline::inspector::PipelineInspector;

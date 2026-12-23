@@ -15,11 +15,10 @@ pub(crate) mod bundle;
 pub(crate) mod chain;
 pub(crate) mod changes;
 pub(crate) mod convert;
+pub(crate) mod evm2;
 pub(crate) mod export;
 pub(crate) mod genesis;
 pub(crate) mod inspector;
-// [evm2-migration] No chain replays on evm2 yet; the first one removes this.
-#[allow(dead_code)]
 pub(crate) mod replay;
 pub(crate) mod rpc;
 pub(crate) mod s3;
