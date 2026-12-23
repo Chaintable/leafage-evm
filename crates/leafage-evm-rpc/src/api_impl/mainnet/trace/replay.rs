@@ -21,8 +21,8 @@
 
 use crate::pipeline::blocks::FetchedBlock;
 use crate::pipeline::build::{pipeline_block, pipeline_header, pipeline_transaction};
-use crate::pipeline::chain::{ReplayOptions, ReplayOutput, ReplayTimings};
-use crate::pipeline::changes::{check, RecordingDb, StorageSlots};
+use crate::pipeline::chain::{check, ReplayOptions, ReplayOutput, ReplayTimings};
+use crate::pipeline::changes::{RecordingDb, StorageSlots};
 use crate::pipeline::convert::append_tx_traces;
 use crate::pipeline::inspector::PipelineInspector;
 use crate::pipeline::types::{addr_hex, BlockFile};

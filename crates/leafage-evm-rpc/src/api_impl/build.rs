@@ -468,7 +468,7 @@ fn merge_trace<C, P>(
 ) -> std::io::Result<()>
 where
     C: ApiBase,
-    C::DB: BlockIndex + EvmStorageRead + Clone + Sync + Send + 'static,
+    C::DB: BlockIndex + Clone + Sync + Send + 'static,
     P: PipelineChain<C::DB>,
 {
     let Some(block_client) = block_client else {
@@ -476,7 +476,8 @@ where
     };
     rpc_module
         .merge(TraceDebankApiServer::into_rpc(TraceDebank::new(
-            api,
+            api.inner.db().clone(),
+            api.inner.evm_cfg().exec_limiter.clone(),
             chain,
             block_client,
             check_state,

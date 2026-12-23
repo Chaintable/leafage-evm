@@ -4,8 +4,10 @@
 //! bundles.
 //!
 //! Everything here is chain-agnostic. A chain plugs in its block replay
-//! through [`chain::PipelineChain`]; the replay builds the outputs with the
-//! shared [`inspector`], [`convert`] and [`build`] pieces.
+//! through [`chain::PipelineChain`]. On evm2 it only names its rules and
+//! output format for the shared [`replay`]; on revm it has its own replay,
+//! which builds the outputs with the shared [`inspector`], [`convert`] and
+//! [`build`] pieces.
 
 pub(crate) mod blocks;
 pub(crate) mod build;
@@ -16,6 +18,9 @@ pub(crate) mod convert;
 pub(crate) mod export;
 pub(crate) mod genesis;
 pub(crate) mod inspector;
+// [evm2-migration] No chain replays on evm2 yet; the first one removes this.
+#[allow(dead_code)]
+pub(crate) mod replay;
 pub(crate) mod rpc;
 pub(crate) mod s3;
 pub(crate) mod types;

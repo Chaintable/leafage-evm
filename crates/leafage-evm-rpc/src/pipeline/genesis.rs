@@ -11,7 +11,8 @@ use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy::rpc::types::Block as RpcBlock;
 use anyhow::{anyhow, bail, ensure, Result};
 use leafage_evm_types::{
-    AccountStorageDiff, BlockStorageDiff, IndexValuePair, NewAccount, NewCode,
+    AccountInfo, AccountStorageDiff, BlockStorageDiff, Bytecode, IndexValuePair, NewAccount,
+    NewCode,
 };
 use revm::primitives::KECCAK_EMPTY;
 use revm::DatabaseRef;
@@ -39,6 +40,56 @@ impl Default for GenesisOptions<'_> {
 /// Stand-in contract of the native token (`0xeee…`).
 const NATIVE_TOKEN: &str = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
+
+/// An archive state of evm2 as [`genesis_output`] reads it.
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+pub(crate) struct GenesisState<'a, D>(pub &'a D);
+
+/// Its error, which only has to reach the log.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct GenesisStateError(anyhow::Error);
+impl revm::database_interface::DBErrorMarker for GenesisStateError {}
+
+impl<D: evm2::evm::DatabaseRef> DatabaseRef for GenesisState<'_, D> {
+    type Error = GenesisStateError;
+
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        let info = self
+            .0
+            .get_account(&address)
+            .map_err(|err| GenesisStateError(err.into()))?;
+        Ok(info.map(|info| {
+            AccountInfo::new(
+                info.balance,
+                info.nonce,
+                info.code_hash,
+                Bytecode::default(),
+            )
+        }))
+    }
+
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        let code = self
+            .0
+            .get_code_by_hash(&code_hash)
+            .map_err(|err| GenesisStateError(err.into()))?;
+        // Only its bytes are read, and parsing them panics on a malformed EIP-7702 delegation.
+        Ok(Bytecode::new_legacy(code.original_bytes()))
+    }
+
+    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        self.0
+            .get_storage(&address, &index)
+            .map_err(|err| GenesisStateError(err.into()))
+    }
+
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        self.0
+            .get_block_hash(&U256::from(number))
+            .map_err(|err| GenesisStateError(err.into()))
+    }
+}
 
 /// One account of the genesis alloc as stored in the archive.
 struct AllocAccount {

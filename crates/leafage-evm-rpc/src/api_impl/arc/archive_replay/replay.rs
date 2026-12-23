@@ -8,8 +8,7 @@ use super::{
 use crate::pipeline::{
     blocks::FetchedBlock,
     build::{pipeline_block, pipeline_header, pipeline_transaction, receipt_envelope},
-    chain::{ReplayOptions, ReplayOutput, ReplayTimings},
-    changes::check,
+    chain::{check, ReplayOptions, ReplayOutput, ReplayTimings},
     types::{addr_hex, BlockFile},
 };
 use alloy::{

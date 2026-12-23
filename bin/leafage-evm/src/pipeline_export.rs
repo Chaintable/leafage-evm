@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Result};
 use leafage_evm_rpc::{
     bundle_range, export_bundles, Chain, ExportConfig, Resource, S3Target, BUNDLE_SIZE,
 };
-use leafage_evm_storage::{MultiStorage, StateTree, StateTreeConfig};
+use leafage_evm_storage::{MultiStorage, StateTreeConfig};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -261,12 +261,9 @@ impl Command {
             false,
             self.archive_zstd_compression,
         )?;
-        let tree = Arc::new(StateTree::new(
+        export_bundles(
             db,
             StateTreeConfig::new(128, 10_000, 100_000, 10_000, true),
-        )?);
-        export_bundles(
-            tree,
             self.chain,
             ExportConfig {
                 block_rpc: self.block_rpc.clone(),

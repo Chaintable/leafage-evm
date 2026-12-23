@@ -493,17 +493,6 @@ fn describe(info: Option<&AccountInfo>) -> String {
     }
 }
 
-/// Fail on a failed check, or only log it when not `strict`.
-pub(crate) fn check(strict: bool, result: Result<()>) -> Result<()> {
-    match result {
-        Err(err) if !strict => {
-            tracing::warn!("ignoring failed check: {err:#}");
-            Ok(())
-        }
-        result => result,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

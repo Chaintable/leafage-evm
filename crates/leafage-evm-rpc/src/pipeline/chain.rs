@@ -42,6 +42,17 @@ pub(crate) struct ReplayOptions {
     pub traces: bool,
 }
 
+/// Fail on a failed check, or only log it when not `strict`.
+pub(crate) fn check(strict: bool, result: Result<()>) -> Result<()> {
+    match result {
+        Err(err) if !strict => {
+            tracing::warn!("ignoring failed check: {err:#}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// A chain whose blocks can be replayed on an archive `DB` into pipeline
 /// outputs.
 pub(crate) trait PipelineChain<DB>: Send + Sync + 'static {

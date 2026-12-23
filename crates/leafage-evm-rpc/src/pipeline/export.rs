@@ -29,7 +29,7 @@ use crate::api_impl::bsc::trace::BscPipeline;
 use crate::api_impl::mainnet::trace::EthPipeline;
 use anyhow::{anyhow, Context as _, Result};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use leafage_evm_storage::{BlockIndex, EvmStorageRead};
+use leafage_evm_storage::{BlockIndex, MultiStorage, RevmState, StateTree, StateTreeConfig};
 use leafage_evm_types::{BlockId, BlockInfo, BlockNumberOrTag};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,15 +112,28 @@ struct Progress {
 }
 
 /// Export the bundles of `config` from the archive `db` of `chain`.
-pub async fn export_bundles<DB>(db: Arc<DB>, chain: Chain, config: ExportConfig) -> Result<()>
-where
-    DB: EvmStorageRead + BlockIndex + Send + Sync + 'static,
-    DB::StateDB: Send + 'static,
-{
+///
+/// `tree` configures the state read from `db`, in the types of the engine that replays `chain`.
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+pub async fn export_bundles(
+    db: MultiStorage,
+    tree: StateTreeConfig,
+    chain: Chain,
+    config: ExportConfig,
+) -> Result<()> {
     match chain {
-        Chain::Arc => export_chain(db, Arc::new(ArcPipeline), config).await,
-        Chain::Bsc => export_chain(db, Arc::new(BscPipeline), config).await,
-        Chain::Eth => export_chain(db, Arc::new(EthPipeline), config).await,
+        Chain::Arc => {
+            let db = StateTree::<_, RevmState>::new(db, tree)?;
+            export_chain(Arc::new(db), Arc::new(ArcPipeline), config).await
+        }
+        Chain::Bsc => {
+            let db = StateTree::<_, RevmState>::new(db, tree)?;
+            export_chain(Arc::new(db), Arc::new(BscPipeline), config).await
+        }
+        Chain::Eth => {
+            let db = StateTree::<_, RevmState>::new(db, tree)?;
+            export_chain(Arc::new(db), Arc::new(EthPipeline), config).await
+        }
     }
 }
 
