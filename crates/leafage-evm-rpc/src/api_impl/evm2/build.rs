@@ -1,5 +1,6 @@
 use super::api_impl::{ApiImpl, NoneEvmCustomConfig};
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
+use crate::api_impl::arc::archive_replay::ArcPipeline;
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::evm2::mainnet::trace::EthPipeline;
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
@@ -15,6 +16,7 @@ use jsonrpsee::{
     http_client::{HttpClient, HttpClientBuilder},
     RpcModule,
 };
+use leafage_evm_chains::arc::ARC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
 use leafage_evm_storage::{BlockIndex, Evm2State, EvmStorageRead};
 use leafage_evm_types::{Address, DebankBlock};
@@ -313,6 +315,7 @@ where
         let mut trace_block_client = self.trace_block_client.take();
         let traced_chain = match &self.cfg {
             MultiChainCfgEnv::Mainnet(env) => env.chain_id == ETH_MAINNET_CHAIN_ID,
+            MultiChainCfgEnv::Arc((env, _)) => env.chain_id == ARC_MAINNET_CHAIN_ID,
             _ => false,
         };
         if trace_block_client.is_some() && !(is_archive && traced_chain) {
@@ -343,7 +346,15 @@ where
                 )
             }
             MultiChainCfgEnv::Arc((env, custom_evm_cfg)) => {
-                run_chain_setup!(env, Some(custom_evm_cfg), |_api| {})
+                run_chain_setup!(env, Some(custom_evm_cfg), |api| {
+                    merge_trace(
+                        &mut rpc_module,
+                        api,
+                        ArcPipeline,
+                        trace_block_client.take(),
+                        self.trace_block_check_state,
+                    )?;
+                })
             }
             MultiChainCfgEnv::Hyper(_)
             | MultiChainCfgEnv::Zksync(_)

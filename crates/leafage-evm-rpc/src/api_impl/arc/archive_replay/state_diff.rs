@@ -15,11 +15,12 @@
 // limitations under the License.
 
 //! Writer BundleState extraction, ported from arc-node 830ad37 debank_trace.rs.
-use alloy::primitives::{keccak256, Address, B256 as H256};
+use alloy::primitives::{keccak256, Address, Bytes, B256 as H256, KECCAK256_EMPTY};
+use anyhow::Context;
+use evm2::block::bundle_state::BundleState;
 use leafage_evm_types::{
     AccountStorageDiff, BlockStorageDiff, IndexValuePair, NewAccount, NewCode,
 };
-use revm::{database::BundleState, DatabaseRef};
 
 pub fn get_storage_contracts_from_bundle(bundle: &BundleState) -> Vec<Address> {
     let mut storage_contracts: Vec<_> = bundle
@@ -32,11 +33,12 @@ pub fn get_storage_contracts_from_bundle(bundle: &BundleState) -> Vec<Address> {
     storage_contracts
 }
 
-pub fn get_storage_diffs_from_bundle(bundle: BundleState) -> BlockStorageDiff {
+pub fn get_storage_diffs_from_bundle(bundle: BundleState) -> anyhow::Result<BlockStorageDiff> {
     let mut new_accounts = Vec::new();
     let mut deleted_accounts = Vec::new();
     let mut storage_diffs = Vec::new();
     let mut new_codes = Vec::new();
+    let contracts = bundle.contracts;
 
     for (address, account) in bundle.state {
         let Some(info) = account.info else {
@@ -57,7 +59,7 @@ pub fn get_storage_diffs_from_bundle(bundle: BundleState) -> BlockStorageDiff {
                 .into_iter()
                 .map(|(key, slot)| IndexValuePair {
                     index: keccak256::<[u8; 32]>(key.to_be_bytes()),
-                    value: slot.present_value,
+                    value: slot.present_value(),
                 })
                 .collect();
             if !diffs.is_empty() {
@@ -68,20 +70,24 @@ pub fn get_storage_diffs_from_bundle(bundle: BundleState) -> BlockStorageDiff {
             }
         }
 
-        if let Some(code) = info.code {
-            let code_hash = info.code_hash;
-            if account
-                .original_info
-                .as_ref()
-                .is_some_and(|old| old.code_hash == code_hash)
-            {
-                continue;
-            }
-            new_codes.push(NewCode {
-                code_hash,
-                code: code.original_bytes(),
-            });
+        let code_hash = info.code_hash;
+        if account
+            .original_info
+            .as_ref()
+            .is_some_and(|old| old.code_hash == code_hash)
+        {
+            continue;
         }
+        // The Writer lists the empty code of a new account too.
+        let code = if code_hash == KECCAK256_EMPTY {
+            Bytes::new()
+        } else {
+            contracts
+                .get(&code_hash)
+                .with_context(|| format!("no code for {address}, code hash {code_hash}"))?
+                .original_bytes()
+        };
+        new_codes.push(NewCode { code_hash, code });
     }
 
     let mut state_diff = BlockStorageDiff {
@@ -93,7 +99,7 @@ pub fn get_storage_diffs_from_bundle(bundle: BundleState) -> BlockStorageDiff {
         new_codes,
     };
     sort_block_storage_diff(&mut state_diff);
-    state_diff
+    Ok(state_diff)
 }
 
 fn sort_block_storage_diff(state_diff: &mut BlockStorageDiff) {
@@ -110,35 +116,4 @@ fn sort_block_storage_diff(state_diff: &mut BlockStorageDiff) {
     state_diff
         .new_codes
         .sort_unstable_by_key(|code| code.code_hash);
-}
-
-pub(crate) fn verify<D: DatabaseRef>(bundle: &BundleState, post: &D) -> anyhow::Result<()> {
-    for (address, account) in &bundle.state {
-        let actual = post
-            .basic_ref(*address)
-            .map_err(|e| anyhow::anyhow!("post account {address}: {e:?}"))?;
-        match (&account.info, &actual) {
-            (None, None) => {}
-            (Some(a), Some(b))
-                if a.balance == b.balance && a.nonce == b.nonce && a.code_hash == b.code_hash => {}
-            _ => anyhow::bail!(
-                "post-state account {address} differs: replay {:?}, archive {:?}",
-                account.info,
-                actual
-            ),
-        }
-        if account.info.is_some() {
-            for (slot, value) in &account.storage {
-                let actual = post
-                    .storage_ref(*address, *slot)
-                    .map_err(|e| anyhow::anyhow!("post storage {address}[{slot}]: {e:?}"))?;
-                anyhow::ensure!(
-                    actual == value.present_value,
-                    "post-state storage {address}[{slot}] differs: replay {}, archive {actual}",
-                    value.present_value
-                );
-            }
-        }
-    }
-    Ok(())
 }

@@ -847,6 +847,93 @@ mod tests {
     }
 
     #[test]
+    fn traced_halts_use_all_gas_and_return_nothing() {
+        use evm2::interpreter::{Interpreter, Message, MessageResult};
+
+        #[derive(Default)]
+        struct Ends(Vec<(InstrStop, u64, Bytes)>);
+        impl Ends {
+            fn push(&mut self, result: &MessageResult<ArcEvmTypes>) {
+                let output = result.output.clone();
+                self.0.push((result.stop, result.gas.spent(), output));
+            }
+        }
+        impl Inspector<ArcEvmTypes> for Ends {
+            fn call_end(
+                &mut self,
+                _: &mut Interpreter<'_, '_, ArcEvmTypes>,
+                _: &Message<ArcEvmTypes>,
+                result: &mut MessageResult<ArcEvmTypes>,
+            ) {
+                self.push(result);
+            }
+            fn create_end(
+                &mut self,
+                _: &mut Interpreter<'_, '_, ArcEvmTypes>,
+                _: &Message<ArcEvmTypes>,
+                result: &mut MessageResult<ArcEvmTypes>,
+            ) {
+                self.push(result);
+            }
+        }
+
+        const GAS: u64 = 50_000;
+        let run = |to: Address, code: Vec<u8>| {
+            let mut db = genesis_db();
+            insert_balance(&mut db, SOURCE, 1_000_000);
+            insert_contract(&mut db, TARGET, 0, code);
+            let tx = call_tx(SOURCE, to, 21_000 + GAS);
+            let mut evm = arc_evm_at(ZERO7, db);
+            let mut inspector = ArcInspector::new(Ends::default());
+            let result = evm
+                .transact_with_inspector(&tx, &mut inspector)
+                .unwrap()
+                .commit();
+            (result.tx_gas_used(), inspector.into_inner().0)
+        };
+        let all = 21_000 + GAS;
+        let none = Bytes::new;
+
+        for (code, stop) in [
+            (vec![opcode::INVALID], InstrStop::InvalidFEOpcode),
+            (vec![opcode::PUSH0, opcode::JUMP], InstrStop::InvalidJump),
+            (
+                vec![opcode::PUSH0, opcode::PUSH3, 255, 255, 255, opcode::MSTORE],
+                InstrStop::MemoryOOG,
+            ),
+            (vec![opcode::DUP1], InstrStop::StackUnderflow),
+        ] {
+            assert_eq!(
+                run(TARGET, code),
+                (all, vec![(stop, GAS, none())]),
+                "{stop:?}"
+            );
+        }
+
+        // The caller goes on after a creation that returns 256 bytes it cannot pay for:
+        // PUSH2 256, PUSH0, RETURN with 256 bytes of memory.
+        let init = [opcode::PUSH2, 1, 0, opcode::PUSH0, opcode::RETURN];
+        let mut code = vec![opcode::PUSH5];
+        code.extend(init);
+        code.extend([opcode::PUSH0, opcode::MSTORE]);
+        code.extend([
+            opcode::PUSH1,
+            5,
+            opcode::PUSH1,
+            27,
+            opcode::PUSH0,
+            opcode::CREATE,
+        ]);
+        code.push(opcode::STOP);
+        let (_, ends) = run(TARGET, code);
+        let (stop, spent, output) = &ends[0];
+        assert_eq!((*stop, output), (InstrStop::OutOfGas, &none()));
+        // All of the 63/64 the creation was given, not the 29 gas its code used.
+        assert!(*spent > 10_000, "{spent}");
+        assert_eq!(ends[1].0, InstrStop::Stop);
+    }
+
+    #[test]
     fn unassigned_opcode_of_refused_calls_stays_unknown_elsewhere() {
         let mut db = genesis_db();
         insert_balance(&mut db, SOURCE, 1_000_000);
