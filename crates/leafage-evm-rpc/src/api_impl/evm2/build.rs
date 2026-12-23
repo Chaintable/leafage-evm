@@ -342,9 +342,11 @@ where
                     |_api| {}
                 )
             }
+            MultiChainCfgEnv::Arc((env, custom_evm_cfg)) => {
+                run_chain_setup!(env, Some(custom_evm_cfg), |_api| {})
+            }
             MultiChainCfgEnv::Hyper(_)
             | MultiChainCfgEnv::Zksync(_)
-            | MultiChainCfgEnv::Arc(_)
             | MultiChainCfgEnv::Arbitrum(_)
             | MultiChainCfgEnv::Op(_)
             | MultiChainCfgEnv::Base(_)

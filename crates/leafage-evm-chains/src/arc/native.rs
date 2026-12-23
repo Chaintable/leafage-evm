@@ -3,7 +3,13 @@ use alloy::{
     sol,
     sol_types::SolEvent,
 };
-use revm::handler::SYSTEM_ADDRESS;
+use evm2::{
+    evm::{DbResult, SYSTEM_ADDRESS},
+    Evm,
+};
+
+use super::ArcEvmTypes;
+use crate::arc::{ArcHardfork, ArcHardforkFlags};
 
 // Single source shared with the precompiles, so EVM-level checks cannot drift from them.
 pub(crate) use super::precompile::{
@@ -34,11 +40,57 @@ pub fn is_blocklisted_status(status: U256) -> bool {
     !status.is_zero()
 }
 
+/// The log of a SELFDESTRUCT before Zero5; from Zero5 on evm2 emits transfer logs (EIP-7708).
 pub(crate) fn eip7708_transfer_log(from: Address, to: Address, amount: U256) -> Log {
     Log {
         address: SYSTEM_ADDRESS,
         data: Transfer { from, to, amount }.encode_log_data(),
     }
+}
+
+/// Reads the blocklist without charging gas. The slot read becomes warm.
+pub(crate) fn is_address_blocklisted(
+    evm: &mut Evm<'_, ArcEvmTypes>,
+    address: Address,
+) -> DbResult<bool> {
+    let mut slot = evm.state_mut().storage_slot(
+        &NATIVE_COIN_CONTROL_ADDRESS,
+        blocklist_storage_slot(address),
+    )?;
+    slot.warm();
+    Ok(is_blocklisted_status(slot.current()))
+}
+
+/// Why Arc refuses a transfer of `amount` from `from` to `to`, or `None` if it may proceed.
+pub(crate) fn transfer_refusal(
+    evm: &mut Evm<'_, ArcEvmTypes>,
+    from: Address,
+    to: Address,
+    amount: U256,
+) -> DbResult<Option<&'static str>> {
+    if amount.is_zero() {
+        return Ok(None);
+    }
+
+    let flags: ArcHardforkFlags = evm.config_spec_id();
+    if flags.is_active(ArcHardfork::Zero5) && (from.is_zero() || to.is_zero()) {
+        return Ok(Some(ERR_ZERO_ADDRESS));
+    }
+    if is_address_blocklisted(evm, from)? || is_address_blocklisted(evm, to)? {
+        return Ok(Some(ERR_BLOCKED_ADDRESS));
+    }
+    if flags.is_active(ArcHardfork::Zero5) {
+        let mut target = evm.state_mut().account(&to)?;
+        // Zero7 makes this an observation-only probe. The target must not remain
+        // warm merely because Arc checked whether it was already selfdestructed.
+        if !flags.is_active(ArcHardfork::Zero7) {
+            target.warm();
+        }
+        if target.is_destructed() {
+            return Ok(Some(ERR_SELFDESTRUCTED_BALANCE_INCREASED));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

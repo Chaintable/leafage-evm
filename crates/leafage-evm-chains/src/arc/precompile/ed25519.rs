@@ -17,7 +17,7 @@
 //! Ed25519 verification: ZIP-215 signature rules plus a stricter public-key policy.
 
 use super::helpers::{
-    record_cost_or_out_of_gas, PrecompileErrorOrRevert, ERR_EXECUTION_REVERTED,
+    new_reverted, new_reverted_with_penalty, record_cost_or_out_of_gas, ERR_EXECUTION_REVERTED,
     PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
 };
 use super::macros::precompile;
@@ -25,8 +25,7 @@ use alloy::primitives::{address, Address};
 use alloy::sol_types::{abi, sol, SolCall, SolType, SolValue};
 use curve25519_dalek_ng::edwards::CompressedEdwardsY;
 use ed25519_consensus::{Signature, VerificationKey};
-use revm::interpreter::Gas;
-use revm::precompile::PrecompileOutput;
+use evm2::evm::precompile::PrecompileOutput;
 
 pub const ED25519_ADDRESS: Address = address!("1800000000000000000000000000000000000006");
 
@@ -68,44 +67,37 @@ fn check_verifying_key(vk: &[u8; VK_LEN]) -> Result<(), &'static str> {
     Ok(())
 }
 
-precompile!(run_ed25519, precompile_input, hardfork_flags; {
+precompile!(run_ed25519, evm, message, gas_counter, hardfork_flags; {
     IEd25519::verifyEd25519Call => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let _ = hardfork_flags;
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let early_revert = |message| {
-                PrecompileErrorOrRevert::new_reverted_with_penalty(
-                    gas_counter,
-                    PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
-                    message,
-                )
-            };
+        let _ = hardfork_flags;
+        let mut early_revert = |message| {
+            new_reverted_with_penalty(
+                gas_counter,
+                PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+                message,
+            )
+        };
 
-            // Validated decode that keeps the byte arguments borrowed from the input.
-            let (vk, message, sig) = abi::decode_sequence::<CallTokens<'_>>(input)
-                .and_then(|tokens| CallParams::<'_>::type_check(&tokens).map(|()| tokens))
-                .map_err(|_| early_revert(ERR_EXECUTION_REVERTED))?;
-            let vk = <[u8; VK_LEN]>::try_from(vk.as_slice())
-                .map_err(|_| early_revert("Invalid verifying key length"))?;
-            let sig = <[u8; SIG_LEN]>::try_from(sig.as_slice())
-                .map_err(|_| early_revert("Invalid signature length"))?;
-            let message = message.as_slice();
+        // Validated decode that keeps the byte arguments borrowed from the input.
+        let (vk, message, sig) = abi::decode_sequence::<CallTokens<'_>>(input)
+            .and_then(|tokens| CallParams::<'_>::type_check(&tokens).map(|()| tokens))
+            .map_err(|_| early_revert(ERR_EXECUTION_REVERTED))?;
+        let vk = <[u8; VK_LEN]>::try_from(vk.as_slice())
+            .map_err(|_| early_revert("Invalid verifying key length"))?;
+        let sig = <[u8; SIG_LEN]>::try_from(sig.as_slice())
+            .map_err(|_| early_revert("Invalid signature length"))?;
+        let message = message.as_slice();
 
-            // GAS_PER_MSG_WORD (22) < 32, so the product cannot exceed u64::MAX
-            let msg_word_gas = (message.len() as u64).div_ceil(32) * GAS_PER_MSG_WORD;
-            record_cost_or_out_of_gas(&mut gas_counter, VERIFY_BASE_GAS)?;
-            record_cost_or_out_of_gas(&mut gas_counter, msg_word_gas)?;
+        // GAS_PER_MSG_WORD (22) < 32, so the product cannot exceed u64::MAX
+        let msg_word_gas = (message.len() as u64).div_ceil(32) * GAS_PER_MSG_WORD;
+        record_cost_or_out_of_gas(gas_counter, VERIFY_BASE_GAS)?;
+        record_cost_or_out_of_gas(gas_counter, msg_word_gas)?;
 
-            let revert = |message| PrecompileErrorOrRevert::new_reverted(gas_counter, message);
-            check_verifying_key(&vk).map_err(revert)?;
-            let vk = VerificationKey::try_from(vk).map_err(|_| revert(ERR_INVALID_VERIFYING_KEY))?;
-            let is_valid = vk.verify(&Signature::from(sig), message).is_ok();
+        let revert = |message| new_reverted(message);
+        check_verifying_key(&vk).map_err(revert)?;
+        let vk = VerificationKey::try_from(vk).map_err(|_| revert(ERR_INVALID_VERIFYING_KEY))?;
+        let is_valid = vk.verify(&Signature::from(sig), message).is_ok();
 
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                is_valid.abi_encode().into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        Ok(PrecompileOutput::new(is_valid.abi_encode().into()))
     },
 });

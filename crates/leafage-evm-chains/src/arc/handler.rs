@@ -1,501 +1,517 @@
 use super::{
-    evm::{ArcContext, ArcEvm},
     native::{
-        blocklist_storage_slot, is_blocklisted_status, ERR_BLOCKED_ADDRESS,
+        is_address_blocklisted, revert_message, transfer_refusal, ERR_BLOCKED_ADDRESS,
         ERR_SELFDESTRUCTED_BALANCE_INCREASED, NATIVE_COIN_CONTROL_ADDRESS,
     },
-    ArcHardfork, ArcHardforkFlags,
+    opcode::before_call,
+    ArcEvmTypes,
 };
-use alloy_evm::Database;
-use leafage_evm_types::{Address, U256};
-use revm::{
-    context::{
-        result::{EVMError, HaltReason, InvalidTransaction},
-        Block, Cfg, ContextTr, JournalTr, Transaction,
+use crate::arc::{ArcHardfork, ArcHardforkFlags};
+use alloy::{
+    consensus::Transaction,
+    primitives::{Address, TxKind, U256},
+};
+use evm2::{
+    env::TxEnvExt,
+    ethereum::{
+        self,
+        eip7702::{apply_auth_list, AuthRefunds},
+        PreparedTx, TxEnvelope,
     },
-    handler::{EthFrame, EvmTr, FrameTr, Handler, MainnetHandler},
-    inspector::{Inspector, InspectorHandler},
-    interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
-    primitives::TxKind,
+    evm::{
+        handler::{GasSettlement, TxHandlerHooks},
+        PrewarmSet,
+    },
+    interpreter::{GasTracker, InstrStop, MessageResultExt},
+    registry::{handler, HandlerError, HandlerResult, TxRegistry, TxRequest},
+    Evm, EvmFeatures, TxResult,
 };
 
-/// Arc transaction handler shared by normal and inspected execution.
-pub struct ArcHandler<DB: revm::Database, I> {
-    mainnet: MainnetHandler<ArcEvm<DB, I>, EVMError<DB::Error>, EthFrame>,
-    hardfork_flags: ArcHardforkFlags,
+/// Arc-specific transaction validation errors, returned in `HandlerError::External`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArcInvalidTransaction {
+    /// The sender, or the recipient of a value transfer, is blocklisted.
+    BlockedAddress,
+    /// The transaction selfdestructed the block's beneficiary.
+    BeneficiarySelfdestructed,
 }
 
-impl<DB: Database, I> ArcHandler<DB, I> {
-    pub fn new(hardfork_flags: ArcHardforkFlags) -> Self {
-        Self {
-            mainnet: MainnetHandler::default(),
-            hardfork_flags,
-        }
-    }
-
-    fn is_address_blocklisted(
-        &self,
-        evm: &mut ArcEvm<DB, I>,
-        address: Address,
-    ) -> Result<bool, EVMError<DB::Error>> {
-        let state_load = evm
-            .ctx_mut()
-            .journal_mut()
-            .sload(NATIVE_COIN_CONTROL_ADDRESS, blocklist_storage_slot(address))?;
-        Ok(is_blocklisted_status(state_load.data))
-    }
-
-    fn check_transaction_blocklist(
-        &self,
-        evm: &mut ArcEvm<DB, I>,
-        caller: Address,
-        kind: TxKind,
-        value: U256,
-        nonce: u64,
-    ) -> Result<(), EVMError<DB::Error>> {
-        if self.is_address_blocklisted(evm, caller)? {
-            return Err(InvalidTransaction::Str(ERR_BLOCKED_ADDRESS.into()).into());
-        }
-        let recipient = match kind {
-            TxKind::Call(to) => Some(to),
-            TxKind::Create if self.hardfork_flags.is_active(ArcHardfork::Zero9) => {
-                Some(caller.create(nonce))
-            }
-            // Before Zero9 a blocked creation is reverted at frame init instead.
-            TxKind::Create => None,
-        };
-        if let Some(recipient) = recipient {
-            if !value.is_zero() && self.is_address_blocklisted(evm, recipient)? {
-                return Err(InvalidTransaction::Str(ERR_BLOCKED_ADDRESS.into()).into());
-            }
-        }
-        Ok(())
+impl std::fmt::Display for ArcInvalidTransaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BlockedAddress => ERR_BLOCKED_ADDRESS,
+            Self::BeneficiarySelfdestructed => ERR_SELFDESTRUCTED_BALANCE_INCREASED,
+        })
     }
 }
 
-impl<DB: Database, I> Handler for ArcHandler<DB, I> {
-    type Evm = ArcEvm<DB, I>;
-    type Error = EVMError<DB::Error>;
-    type HaltReason = HaltReason;
+impl std::error::Error for ArcInvalidTransaction {}
 
-    // revm 43 validates against state and deducts the caller in `validate`, before
-    // `pre_execution`; the blocklist check keeps running right ahead of it, as it did
-    // at the start of the old `pre_execution`.
-    fn validate_against_state_and_deduct_caller(
-        &self,
-        evm: &mut Self::Evm,
-        init_and_floor_gas: &mut InitialAndFloorGas,
-    ) -> Result<(), Self::Error> {
-        let (caller, kind, value, nonce) = {
-            let ctx = evm.ctx();
-            let tx = ctx.tx();
-            (tx.caller(), tx.kind(), tx.value(), tx.nonce())
-        };
-
-        evm.ctx_mut()
-            .journal_mut()
-            .load_account(NATIVE_COIN_CONTROL_ADDRESS)?;
-        self.check_transaction_blocklist(evm, caller, kind, value, nonce)?;
-        self.mainnet
-            .validate_against_state_and_deduct_caller(evm, init_and_floor_gas)
-    }
-
-    fn reward_beneficiary(
-        &self,
-        evm: &mut Self::Evm,
-        exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
-    ) -> Result<(), Self::Error> {
-        let (beneficiary, effective_gas_price) = {
-            let ctx = evm.ctx();
-            let basefee = ctx.block().basefee() as u128;
-            (
-                ctx.block().beneficiary(),
-                ctx.tx().effective_gas_price(basefee),
-            )
-        };
-        // Exclude reservoir gas (EIP-8037) like upstream; it is zero before Amsterdam.
-        let gas = exec_result.gas();
-        let effective_used = gas.used().saturating_sub(gas.reservoir());
-        let total_fee = U256::from(effective_gas_price) * U256::from(effective_used);
-
-        // The caller was never charged, so there is no fee to credit. Avoid a
-        // redundant DB load of `beneficiary`: an account can only be marked
-        // selfdestructed during this transaction if it is already present in
-        // `journaled_state.state`.
-        if evm.ctx().cfg().is_fee_charge_disabled() {
-            if self.hardfork_flags.is_active(ArcHardfork::Zero8)
-                && evm
-                    .ctx()
-                    .journaled_state
-                    .state
-                    .get(&beneficiary)
-                    .is_some_and(|account| account.is_selfdestructed())
-            {
-                return Err(
-                    InvalidTransaction::Str(ERR_SELFDESTRUCTED_BALANCE_INCREASED.into()).into(),
-                );
-            }
-            return Ok(());
-        }
-
-        if self.hardfork_flags.is_active(ArcHardfork::Zero8) {
-            let account = evm.ctx_mut().journal_mut().load_account(beneficiary)?;
-            if account.is_selfdestructed() {
-                return Err(
-                    InvalidTransaction::Str(ERR_SELFDESTRUCTED_BALANCE_INCREASED.into()).into(),
-                );
-            }
-        }
-
-        evm.ctx_mut()
-            .journal_mut()
-            .balance_incr(beneficiary, total_fee)
-            .map_err(Into::into)
+impl From<ArcInvalidTransaction> for HandlerError {
+    fn from(error: ArcInvalidTransaction) -> Self {
+        Self::external(error)
     }
 }
 
-impl<DB, I> InspectorHandler for ArcHandler<DB, I>
-where
-    DB: Database,
-    I: Inspector<ArcContext<DB>, EthInterpreter>,
-{
-    type IT = EthInterpreter;
+/// Arc transaction hooks shared by normal and inspected execution.
+struct ArcHooks;
+
+fn check_transaction_blocklist(
+    evm: &mut Evm<'_, ArcEvmTypes>,
+    caller: Address,
+    kind: TxKind,
+    value: U256,
+    nonce: u64,
+) -> HandlerResult<()> {
+    if is_address_blocklisted(evm, caller)? {
+        return Err(ArcInvalidTransaction::BlockedAddress.into());
+    }
+    let flags: ArcHardforkFlags = evm.config_spec_id();
+    let recipient = match kind {
+        TxKind::Call(to) => Some(to),
+        TxKind::Create if flags.is_active(ArcHardfork::Zero9) => Some(caller.create(nonce)),
+        // Before Zero9 a blocked creation is reverted by its first message instead.
+        TxKind::Create => None,
+    };
+    if let Some(recipient) = recipient {
+        if !value.is_zero() && is_address_blocklisted(evm, recipient)? {
+            return Err(ArcInvalidTransaction::BlockedAddress.into());
+        }
+    }
+    Ok(())
+}
+
+impl TxHandlerHooks<ArcEvmTypes> for ArcHooks {
+    // The last hook before evm2 validates the sender's nonce, code and balance, which the
+    // blocklist check runs right ahead of.
+    fn adjust_intrinsic_gas(
+        evm: &mut Evm<'_, ArcEvmTypes>,
+        tx: &TxEnvelope,
+        intrinsic: &mut u64,
+        initial_state_gas: &mut u64,
+        floor_gas: &mut u64,
+    ) -> HandlerResult<()> {
+        // evm2 makes these checks after this hook; they come before the blocklist.
+        ethereum::validate_intrinsic_gas(tx.gas_limit(), *intrinsic, *initial_state_gas)?;
+        ethereum::validate_floor_gas(tx.gas_limit(), *floor_gas)?;
+
+        let flags: ArcHardforkFlags = evm.config_spec_id();
+        let mut warm_addresses = PrewarmSet::new();
+        if !flags.is_active(ArcHardfork::Zero8) {
+            evm.precompiles().warm_addresses(&mut warm_addresses);
+            warm_addresses.warm(&evm.block().beneficiary);
+            for item in tx.access_list().into_iter().flat_map(|list| list.iter()) {
+                warm_addresses.warm(&item.address);
+            }
+        }
+        let ext = evm.ext_mut();
+        ext.intrinsic_gas = *intrinsic;
+        ext.floor_gas = *floor_gas;
+        ext.selfdestruct_warm_addresses = warm_addresses;
+        let sender = ext.sender;
+
+        evm.state_mut()
+            .account(&NATIVE_COIN_CONTROL_ADDRESS)?
+            .warm();
+        check_transaction_blocklist(evm, sender, tx.kind(), tx.value(), tx.nonce())
+    }
+}
+
+/// Validates a transaction with evm2's `prepare`. The hooks do not receive the sender, so it is
+/// handed over in [`super::ArcEvmExt`].
+fn prepare<X>(
+    req: &mut TxRequest<'_, '_, ArcEvmTypes, X>,
+    prepare: impl FnOnce(&mut TxRequest<'_, '_, ArcEvmTypes, X>) -> HandlerResult<PreparedTx>,
+) -> HandlerResult<()> {
+    req.host.ext_mut().sender = req.tx.signer();
+    prepare(req).map(|_| ())
+}
+
+/// Executes and settles a prepared transaction of any type, as evm2's `execute_prepared` does,
+/// with Arc's checks around its first message.
+fn execute<X: Transaction>(
+    req: TxRequest<'_, '_, ArcEvmTypes, X>,
+    (): (),
+) -> HandlerResult<TxResult<ArcEvmTypes>> {
+    let evm = req.host;
+    let caller = req.tx.signer();
+    let tx: &X = req.tx.inner();
+    let gas_price = match tx.max_priority_fee_per_gas() {
+        Some(max_priority_fee) => ethereum::effective_gas_price(
+            U256::from(tx.max_fee_per_gas()),
+            U256::from(max_priority_fee),
+            evm.block().basefee,
+        ),
+        None => U256::from(tx.max_fee_per_gas()),
+    };
+    let (intrinsic_gas, floor_gas) = (evm.ext().intrinsic_gas, evm.ext().floor_gas);
+    // Validation has incremented the nonce. The request's own nonce can differ from the state's.
+    let sender_nonce = evm.state_mut().account(&caller)?.nonce().saturating_sub(1);
+
+    let chain_id = evm.version().chain_id;
+    *evm.tx_env_mut() = TxEnvExt {
+        origin: caller,
+        gas_price,
+        chain_id: U256::from(chain_id),
+        blob_hashes: tx
+            .blob_versioned_hashes()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .map(Into::into)
+            .collect(),
+        ..TxEnvExt::default()
+    };
+
+    let (execution_gas_limit, reservoir) =
+        ethereum::initial_gas_and_reservoir(evm.version(), tx.gas_limit(), intrinsic_gas, 0);
+    let mut tx_gas =
+        GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
+
+    // Before the first message, which reads the recipient's code, and outside its checkpoint, so
+    // the delegations survive a failed call.
+    let mut auth_refunds = AuthRefunds::new(evm.version());
+    if let Some(tx) = req.envelope.as_eip7702() {
+        apply_auth_list(evm, chain_id, tx.authorizations(), &mut auth_refunds)?;
+    }
+
+    let mut frame = ethereum::prepare_initial_frame(
+        evm,
+        caller,
+        sender_nonce,
+        tx.kind(),
+        tx.input(),
+        tx.value(),
+        &mut tx_gas,
+    )?;
+    let create_refusal = match tx.kind() {
+        TxKind::Call(_) => {
+            before_call(evm, &mut frame.message)?;
+            None
+        }
+        TxKind::Create => transfer_refusal(evm, caller, caller.create(tx.nonce()), tx.value())?,
+    };
+    let mut result = if let Some(reason) = create_refusal {
+        let halted = MessageResultExt {
+            stop: InstrStop::Revert,
+            gas: GasTracker::new_with_execution_gas_and_reservoir(
+                frame.message.gas_limit,
+                frame.message.reservoir,
+            ),
+            output: revert_message(reason),
+            ..Default::default()
+        };
+        let mut result = evm.execute_halted_message(&mut frame.message, halted)?;
+        ethereum::settle_initial_frame_gas(&mut tx_gas, &mut result, 0);
+        result
+    } else {
+        ethereum::execute_initial_frame(evm, frame, &mut tx_gas, execution_gas_limit, reservoir)?
+    };
+    // A creation that Arc refuses or that cannot pay its value does not use up the nonce.
+    if tx.kind().is_create() && (create_refusal.is_some() || result.stop == InstrStop::OutOfFunds) {
+        evm.state_mut().account(&caller)?.set_nonce(sender_nonce);
+    }
+    result.gas.set_refunded(
+        result
+            .gas
+            .refunded()
+            .saturating_add(i64::try_from(auth_refunds.execution_refund).unwrap_or(i64::MAX)),
+    );
+
+    check_beneficiary(evm)?;
+    let result = ethereum::default_settle_gas(
+        evm,
+        GasSettlement {
+            caller,
+            gas_price,
+            gas_limit: tx.gas_limit(),
+            floor_gas,
+            initial_state_gas: 0,
+            result,
+        },
+    )?;
+    // Arc does not burn the base fee: the beneficiary receives it with the tip.
+    if evm.feature(EvmFeatures::FEE_CHARGE) {
+        let (beneficiary, basefee) = (evm.block().beneficiary, evm.block().basefee);
+        let mut account = evm.state_mut().account(&beneficiary)?;
+        let base_fee = basefee
+            .min(gas_price)
+            .saturating_mul(U256::from(result.tx_gas_used()));
+        account.set_balance(account.balance().saturating_add(base_fee));
+    }
+    Ok(result)
+}
+
+/// From Zero8 a transaction that selfdestructs the block's beneficiary is invalid, also when no
+/// fee is paid.
+fn check_beneficiary(evm: &mut Evm<'_, ArcEvmTypes>) -> HandlerResult<()> {
+    let flags: ArcHardforkFlags = evm.config_spec_id();
+    if !flags.is_active(ArcHardfork::Zero8) {
+        return Ok(());
+    }
+    let beneficiary = evm.block().beneficiary;
+    // Avoid a redundant DB load of `beneficiary`: only a loaded account can be selfdestructed.
+    let is_loaded = evm
+        .state()
+        .loaded_accounts()
+        .any(|(address, _)| *address == beneficiary);
+    if is_loaded && evm.state_mut().account(&beneficiary)?.is_destructed() {
+        return Err(ArcInvalidTransaction::BeneficiarySelfdestructed.into());
+    }
+    Ok(())
+}
+
+/// The handlers of every Ethereum transaction type under Arc's rules.
+pub fn arc_tx_registry() -> TxRegistry<ArcEvmTypes, TxResult<ArcEvmTypes>> {
+    use ethereum::{eip1559, eip2930, eip4844, eip7702, legacy};
+
+    TxRegistry::new()
+        .with_handler(
+            0,
+            TxEnvelope::as_legacy,
+            handler(
+                |req| prepare(req, legacy::prepare_with_hooks::<ArcEvmTypes, ArcHooks>),
+                execute,
+            ),
+        )
+        .with_handler(
+            1,
+            TxEnvelope::as_eip2930,
+            handler(
+                |req| prepare(req, eip2930::prepare_with_hooks::<ArcEvmTypes, ArcHooks>),
+                execute,
+            ),
+        )
+        .with_handler(
+            2,
+            TxEnvelope::as_eip1559,
+            handler(
+                |req| prepare(req, eip1559::prepare_with_hooks::<ArcEvmTypes, ArcHooks>),
+                execute,
+            ),
+        )
+        .with_handler(
+            3,
+            TxEnvelope::as_eip4844,
+            handler(
+                |req| prepare(req, eip4844::prepare_with_hooks::<ArcEvmTypes, ArcHooks>),
+                execute,
+            ),
+        )
+        .with_handler(
+            4,
+            TxEnvelope::as_eip7702,
+            handler(
+                |req| prepare(req, eip7702::prepare_with_hooks::<ArcEvmTypes, ArcHooks>),
+                execute,
+            ),
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::arc::{
-        ArcChainConfig, ArcEvmFactory, ArcForkActivation, ArcHardforkSchedule, ARC_MAINNET_CHAIN_ID,
+        native::blocklist_storage_slot,
+        test_utils::{
+            arc_evm_at, balance, block_env, evm_with, genesis_db, insert_balance, mainnet_flags,
+            only_flags, tx, ArcEvm, PRE_ZERO7,
+        },
+        ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
     };
-    use alloy::primitives::{Address, B256};
-    use alloy_evm::EvmEnv;
-    use leafage_evm_types::{BlockEnv, CfgEnv, MainnetSpecId};
-    use revm::{
-        context::{ContextSetters, TxEnv},
-        database::InMemoryDB,
-        handler::FrameResult,
-        inspector::NoOpInspector,
-        interpreter::{CallOutcome, Gas, InstructionResult, InterpreterResult},
-        state::AccountInfo,
+    use alloy::{
+        consensus::{transaction::Recovered, TxLegacy},
+        primitives::{keccak256, Bytes},
     };
+    use evm2::{evm::InMemoryDB, interpreter::op};
 
-    fn env(beneficiary: Address) -> EvmEnv<MainnetSpecId> {
-        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
-        cfg.chain_id = ARC_MAINNET_CHAIN_ID;
-        EvmEnv::new(
-            cfg,
-            BlockEnv {
-                beneficiary,
-                number: U256::ONE,
-                timestamp: U256::ONE,
-                gas_limit: 30_000_000,
-                basefee: 7,
-                prevrandao: Some(B256::ZERO),
-                ..Default::default()
-            },
-        )
+    const CALLER: Address = Address::with_last_byte(1);
+    const RECIPIENT: Address = Address::with_last_byte(2);
+    const BENEFICIARY: Address = Address::with_last_byte(9);
+    const BALANCE: u64 = 10_000_000;
+
+    /// What the RPC entry turns off.
+    fn no_fees() -> EvmFeatures {
+        EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP
     }
 
-    fn evm_with_balance(caller: Address, balance: U256) -> ArcEvm<InMemoryDB, NoOpInspector> {
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(
-            caller,
-            AccountInfo {
-                balance,
-                ..Default::default()
-            },
-        );
-        ArcEvmFactory::new(ArcChainConfig::mainnet())
-            .create(env(Address::with_last_byte(9)), db, NoOpInspector {})
-            .unwrap()
-    }
-
-    fn value_call(caller: Address, to: Address, value: U256) -> TxEnv {
-        TxEnv {
-            caller,
-            kind: TxKind::Call(to),
-            value,
-            gas_limit: 21_000,
-            gas_price: 10,
-            chain_id: Some(ARC_MAINNET_CHAIN_ID),
-            ..Default::default()
+    fn db_with_blocked(blocked: &[Address]) -> InMemoryDB {
+        let mut db = genesis_db();
+        insert_balance(&mut db, CALLER, BALANCE);
+        for address in blocked {
+            db.insert_account_storage(
+                &NATIVE_COIN_CONTROL_ADDRESS,
+                &blocklist_storage_slot(*address),
+                &U256::ONE,
+            );
         }
+        db
     }
 
-    fn blocklist(evm: &mut ArcEvm<InMemoryDB, NoOpInspector>, address: Address) {
-        evm.ctx_mut()
-            .journal_mut()
-            .load_account(NATIVE_COIN_CONTROL_ADDRESS)
-            .unwrap();
-        evm.ctx_mut()
-            .journal_mut()
-            .sstore(
-                NATIVE_COIN_CONTROL_ADDRESS,
-                blocklist_storage_slot(address),
-                U256::ONE,
-            )
-            .unwrap();
+    fn value_call(value: U256) -> Recovered<TxEnvelope> {
+        let kind = TxKind::Call(RECIPIENT);
+        tx(CALLER, kind, value, Bytes::new(), 21_000, 0)
     }
 
-    fn hardfork_flags(zero7: bool, zero8: bool) -> ArcHardforkFlags {
-        let activation = |active| {
-            if active {
-                ArcForkActivation::Block(0)
-            } else {
-                ArcForkActivation::Never
-            }
-        };
-        ArcHardforkSchedule::new(
-            ArcForkActivation::Never,
-            ArcForkActivation::Never,
-            ArcForkActivation::Never,
-            ArcForkActivation::Never,
-            activation(zero7),
-            activation(zero8),
-            ArcForkActivation::Never,
-        )
-        .flags_at(0, 0)
+    fn arc_error(error: &HandlerError) -> Option<ArcInvalidTransaction> {
+        error.external_ref::<ArcInvalidTransaction>().copied()
     }
 
     #[test]
     fn transaction_sender_is_always_checked_and_receiver_only_for_nonzero_value() {
-        let caller = Address::with_last_byte(1);
-        let recipient = Address::with_last_byte(2);
-        let flags = ArcChainConfig::mainnet().execution_spec_at(1, 1).arc_flags;
+        let blocked = Some(ArcInvalidTransaction::BlockedAddress);
 
-        let mut sender_blocked = evm_with_balance(caller, U256::from(1_000_000));
-        blocklist(&mut sender_blocked, caller);
-        sender_blocked
-            .ctx_mut()
-            .set_tx(value_call(caller, recipient, U256::ZERO));
-        let err = ArcHandler::new(flags)
-            .validate(&mut sender_blocked)
+        let mut sender_blocked = arc_evm_at(PRE_ZERO7, db_with_blocked(&[CALLER]));
+        let error = sender_blocked
+            .transact(&value_call(U256::ZERO))
             .unwrap_err();
-        assert!(matches!(
-            err,
-            EVMError::Transaction(InvalidTransaction::Str(message))
-                if message == ERR_BLOCKED_ADDRESS
-        ));
+        assert_eq!(arc_error(&error), blocked);
+        assert_eq!(
+            ArcInvalidTransaction::BlockedAddress.to_string(),
+            ERR_BLOCKED_ADDRESS
+        );
 
-        let mut zero_value = evm_with_balance(caller, U256::from(1_000_000));
-        blocklist(&mut zero_value, recipient);
-        zero_value
-            .ctx_mut()
-            .set_tx(value_call(caller, recipient, U256::ZERO));
-        assert!(ArcHandler::new(flags).validate(&mut zero_value).is_ok());
+        let mut receiver_blocked = arc_evm_at(PRE_ZERO7, db_with_blocked(&[RECIPIENT]));
+        assert!(receiver_blocked.transact(&value_call(U256::ZERO)).is_ok());
+        let mut receiver_blocked = arc_evm_at(PRE_ZERO7, db_with_blocked(&[RECIPIENT]));
+        let error = receiver_blocked
+            .transact(&value_call(U256::ONE))
+            .unwrap_err();
+        assert_eq!(arc_error(&error), blocked);
+    }
 
-        let mut receiver_blocked = evm_with_balance(caller, U256::from(1_000_000));
-        blocklist(&mut receiver_blocked, recipient);
-        receiver_blocked
-            .ctx_mut()
-            .set_tx(value_call(caller, recipient, U256::ONE));
-        assert!(matches!(
-            ArcHandler::new(flags).validate(&mut receiver_blocked),
-            Err(EVMError::Transaction(InvalidTransaction::Str(message)))
-                if message == ERR_BLOCKED_ADDRESS
-        ));
+    #[test]
+    fn blocklist_check_comes_after_intrinsic_gas_and_before_the_nonce() {
+        let kind = TxKind::Call(RECIPIENT);
+        let mut evm = arc_evm_at(PRE_ZERO7, db_with_blocked(&[CALLER]));
+        let too_little_gas = tx(CALLER, kind, U256::ZERO, Bytes::new(), 20_999, 7);
+        let error = evm.transact(&too_little_gas).unwrap_err();
+        assert_eq!(arc_error(&error), None, "{error:?}");
+        let wrong_nonce = tx(CALLER, kind, U256::ZERO, Bytes::new(), 21_000, 7);
+        let error = evm.transact(&wrong_nonce).unwrap_err();
+        assert_eq!(
+            arc_error(&error),
+            Some(ArcInvalidTransaction::BlockedAddress)
+        );
     }
 
     #[test]
     fn blocklist_reads_are_unmetered_but_warm_the_slots() {
-        let caller = Address::with_last_byte(1);
-        let recipient = Address::with_last_byte(2);
-        let flags = ArcChainConfig::mainnet().execution_spec_at(1, 1).arc_flags;
-        let mut evm = evm_with_balance(caller, U256::from(1_000_000));
-        evm.ctx_mut()
-            .set_tx(value_call(caller, recipient, U256::ONE));
-
-        let intrinsic = ArcHandler::new(flags).validate(&mut evm).unwrap();
-        assert_eq!(intrinsic.initial_total_gas(), 21_000);
-
-        assert!(
-            !evm.ctx_mut()
-                .journal_mut()
-                .sload(NATIVE_COIN_CONTROL_ADDRESS, blocklist_storage_slot(caller),)
-                .unwrap()
-                .is_cold
+        // NativeCoinControl's query pays for its slot like SLOAD.
+        let gas_of_query = |account: Address, value: U256| {
+            let mut input = keccak256("isBlocklisted(address)")[..4].to_vec();
+            input.extend_from_slice(account.into_word().as_slice());
+            let kind = TxKind::Call(NATIVE_COIN_CONTROL_ADDRESS);
+            let mut evm = arc_evm_at(PRE_ZERO7, db_with_blocked(&[]));
+            let query = tx(CALLER, kind, value, input.into(), 100_000, 0);
+            let result = evm.call_tx(&query).unwrap();
+            assert!(result.is_success());
+            result.total_gas_spent
+        };
+        let unrelated = Address::with_last_byte(5);
+        let cold_minus_warm = 2_000;
+        assert_eq!(
+            gas_of_query(CALLER, U256::ZERO) + cold_minus_warm,
+            gas_of_query(unrelated, U256::ZERO)
         );
-        assert!(
-            !evm.ctx_mut()
-                .journal_mut()
-                .sload(
-                    NATIVE_COIN_CONTROL_ADDRESS,
-                    blocklist_storage_slot(recipient),
-                )
-                .unwrap()
-                .is_cold
+        // The recipient is only read when it receives value.
+        let recipient = NATIVE_COIN_CONTROL_ADDRESS;
+        assert_eq!(
+            gas_of_query(recipient, U256::ONE) + cold_minus_warm,
+            gas_of_query(recipient, U256::ZERO)
         );
+
+        let mut evm = arc_evm_at(PRE_ZERO7, db_with_blocked(&[]));
+        let result = evm.call_tx(&value_call(U256::ONE)).unwrap();
+        assert_eq!(result.total_gas_spent, 21_000);
+    }
+
+    fn with_gas_price(tx: Recovered<TxEnvelope>, gas_price: u128) -> Recovered<TxEnvelope> {
+        tx.map(|tx| match tx {
+            TxEnvelope::Legacy(tx) => TxEnvelope::Legacy(TxLegacy { gas_price, ..tx }),
+            _ => unreachable!("tests use legacy transactions"),
+        })
+    }
+
+    fn evm_with_beneficiary(
+        timestamp: u64,
+        beneficiary: Address,
+        disabled_features: EvmFeatures,
+    ) -> ArcEvm {
+        let mut block = block_env(timestamp);
+        block.beneficiary = beneficiary;
+        block.basefee = U256::from(7);
+        let flags = mainnet_flags(timestamp);
+        evm_with(flags, block, disabled_features, db_with_blocked(&[]))
     }
 
     #[test]
     fn beneficiary_receives_base_fee_and_tip_without_transfer_log() {
-        let caller = Address::with_last_byte(1);
-        let beneficiary = Address::with_last_byte(9);
-        let flags = ArcChainConfig::mainnet().execution_spec_at(1, 1).arc_flags;
-        let mut evm = evm_with_balance(caller, U256::from(1_000_000));
-        evm.ctx_mut().block.beneficiary = beneficiary;
-        evm.ctx_mut()
-            .set_tx(value_call(caller, Address::with_last_byte(2), U256::ZERO));
-        let mut result = FrameResult::Call(CallOutcome::new(
-            InterpreterResult::new(
-                InstructionResult::Return,
-                Default::default(),
-                Gas::new_spent_with_reservoir(21_000, 0),
-            ),
-            0..0,
-        ));
+        let mut evm = evm_with_beneficiary(PRE_ZERO7, BENEFICIARY, EvmFeatures::empty());
+        let tx = with_gas_price(value_call(U256::ZERO), 10);
+        let result = evm.transact(&tx).unwrap().commit();
+        assert!(result.logs.is_empty());
+        assert_eq!(balance(&mut evm, BENEFICIARY), U256::from(10 * 21_000));
+        assert_eq!(balance(&mut evm, CALLER), U256::from(BALANCE - 10 * 21_000));
+    }
 
-        ArcHandler::new(flags)
-            .reward_beneficiary(&mut evm, &mut result)
-            .unwrap();
-
-        assert_eq!(
-            evm.ctx_mut()
-                .journal_mut()
-                .load_account(beneficiary)
-                .unwrap()
-                .info
-                .balance,
-            U256::from(10 * 21_000)
-        );
-        assert!(evm.ctx().journaled_state.logs.is_empty());
+    #[test]
+    fn beneficiary_gets_only_the_paid_price_below_the_base_fee() {
+        let mut evm = evm_with_beneficiary(PRE_ZERO7, BENEFICIARY, EvmFeatures::BASE_FEE_CHECK);
+        let tx = with_gas_price(value_call(U256::ZERO), 5);
+        let _ = evm.transact(&tx).unwrap().commit();
+        assert_eq!(balance(&mut evm, BENEFICIARY), U256::from(5 * 21_000));
+        assert_eq!(balance(&mut evm, CALLER), U256::from(BALANCE - 5 * 21_000));
     }
 
     #[test]
     fn beneficiary_gets_no_fee_when_fee_charge_is_disabled() {
-        let caller = Address::with_last_byte(1);
-        let beneficiary = Address::with_last_byte(9);
-        for flags in [hardfork_flags(true, false), hardfork_flags(true, true)] {
-            let mut evm = evm_with_balance(caller, U256::from(1_000_000));
-            evm.ctx_mut().cfg.disable_fee_charge = true;
-            evm.ctx_mut()
-                .set_tx(value_call(caller, Address::with_last_byte(2), U256::ZERO));
-            let mut result = FrameResult::Call(CallOutcome::new(
-                InterpreterResult::new(
-                    InstructionResult::Return,
-                    Default::default(),
-                    Gas::new_spent_with_reservoir(21_000, 0),
-                ),
-                0..0,
-            ));
-
-            ArcHandler::new(flags)
-                .reward_beneficiary(&mut evm, &mut result)
-                .unwrap();
-
-            let account = evm
-                .ctx_mut()
-                .journal_mut()
-                .load_account(beneficiary)
-                .unwrap();
-            assert_eq!(account.info.balance, U256::ZERO);
+        for flags in [only_flags(true, false), only_flags(true, true)] {
+            let mut block = block_env(1);
+            block.beneficiary = BENEFICIARY;
+            block.basefee = U256::from(7);
+            let mut evm = evm_with(flags, block, no_fees(), db_with_blocked(&[]));
+            let tx = with_gas_price(value_call(U256::ZERO), 10);
+            let _ = evm.transact(&tx).unwrap().commit();
+            assert_eq!(balance(&mut evm, BENEFICIARY), U256::ZERO);
+            assert_eq!(balance(&mut evm, CALLER), U256::from(BALANCE));
         }
     }
 
     #[test]
-    fn zero8_rejects_reward_for_beneficiary_selfdestructed_in_this_transaction() {
-        for disable_fee_charge in [false, true] {
-            assert_zero8_rejects_selfdestructed_beneficiary(disable_fee_charge);
-        }
-    }
-
-    fn assert_zero8_rejects_selfdestructed_beneficiary(disable_fee_charge: bool) {
-        let caller = Address::with_last_byte(1);
-        let beneficiary = Address::with_last_byte(9);
-        let mut evm = evm_with_balance(caller, U256::from(1_000_000));
-        evm.ctx_mut().cfg.disable_fee_charge = disable_fee_charge;
-        evm.ctx_mut().block.beneficiary = beneficiary;
-        evm.ctx_mut()
-            .set_tx(value_call(caller, Address::with_last_byte(2), U256::ZERO));
-        evm.ctx_mut()
-            .journal_mut()
-            .load_account(beneficiary)
-            .unwrap();
-        evm.ctx_mut()
-            .journaled_state
-            .state
-            .get_mut(&beneficiary)
-            .unwrap()
-            .mark_selfdestruct();
-        let initial_balance = evm
-            .ctx_mut()
-            .journal_mut()
-            .load_account(beneficiary)
-            .unwrap()
-            .info
-            .balance;
-        let mut result = FrameResult::Call(CallOutcome::new(
-            InterpreterResult::new(
-                InstructionResult::Return,
-                Default::default(),
-                Gas::new_spent_with_reservoir(21_000, 0),
-            ),
-            0..0,
-        ));
-
-        let error = ArcHandler::new(hardfork_flags(false, true))
-            .reward_beneficiary(&mut evm, &mut result)
-            .unwrap_err();
-
-        assert!(matches!(
-            error,
-            EVMError::Transaction(InvalidTransaction::Str(message))
-                if message == ERR_SELFDESTRUCTED_BALANCE_INCREASED
-        ));
-        assert_eq!(
-            evm.ctx_mut()
-                .journal_mut()
-                .load_account(beneficiary)
-                .unwrap()
-                .info
-                .balance,
-            initial_balance
+    fn zero8_rejects_a_beneficiary_selfdestructed_in_this_transaction() {
+        // The creation is the beneficiary, and destroys itself in its initcode.
+        let beneficiary = CALLER.create(0);
+        let mut init_code = vec![op::PUSH20];
+        init_code.extend_from_slice(RECIPIENT.as_slice());
+        init_code.push(op::SELFDESTRUCT);
+        let create = tx(
+            CALLER,
+            TxKind::Create,
+            U256::ONE,
+            init_code.into(),
+            200_000,
+            0,
         );
-    }
 
-    #[test]
-    fn beneficiary_selfdestruct_check_is_gated_only_by_zero8() {
-        let caller = Address::with_last_byte(1);
-        let beneficiary = Address::with_last_byte(9);
+        for disabled_features in [EvmFeatures::empty(), no_fees()] {
+            let activation = ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET;
+            let mut before = evm_with_beneficiary(activation - 1, beneficiary, disabled_features);
+            let create = with_gas_price(create.clone(), 7);
+            assert!(before.transact(&create).unwrap().result().is_success());
 
-        for flags in [hardfork_flags(false, false), hardfork_flags(true, false)] {
-            let mut evm = evm_with_balance(caller, U256::from(1_000_000));
-            evm.ctx_mut().block.beneficiary = beneficiary;
-            evm.ctx_mut()
-                .set_tx(value_call(caller, Address::with_last_byte(2), U256::ZERO));
-            evm.ctx_mut()
-                .journal_mut()
-                .load_account(beneficiary)
-                .unwrap();
-            evm.ctx_mut()
-                .journaled_state
-                .state
-                .get_mut(&beneficiary)
-                .unwrap()
-                .mark_selfdestruct();
-            let mut result = FrameResult::Call(CallOutcome::new(
-                InterpreterResult::new(
-                    InstructionResult::Return,
-                    Default::default(),
-                    Gas::new_spent_with_reservoir(21_000, 0),
-                ),
-                0..0,
-            ));
-
-            ArcHandler::new(flags)
-                .reward_beneficiary(&mut evm, &mut result)
-                .unwrap();
-
+            let mut zero8 = evm_with_beneficiary(activation, beneficiary, disabled_features);
+            let error = zero8.transact(&create).unwrap_err();
             assert_eq!(
-                evm.ctx_mut()
-                    .journal_mut()
-                    .load_account(beneficiary)
-                    .unwrap()
-                    .info
-                    .balance,
-                U256::from(10 * 21_000)
+                arc_error(&error),
+                Some(ArcInvalidTransaction::BeneficiarySelfdestructed)
             );
+            assert_eq!(
+                arc_error(&error).unwrap().to_string(),
+                ERR_SELFDESTRUCTED_BALANCE_INCREASED
+            );
+            assert_eq!(balance(&mut zero8, CALLER), U256::from(BALANCE));
+            assert_eq!(balance(&mut zero8, RECIPIENT), U256::ZERO);
         }
     }
 }

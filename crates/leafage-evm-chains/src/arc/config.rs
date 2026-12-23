@@ -18,6 +18,9 @@ pub struct ArcExecutionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArcChainConfig {
     chain_id: u64,
+    /// In the revm type the node's settings use; evm2 runs `ARC_ETHEREUM_SPEC`.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
     ethereum_spec: MainnetSpecId,
     hardforks: ArcHardforkSchedule,
 }

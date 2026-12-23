@@ -24,7 +24,6 @@ use super::blocks::{fetch_raw_blocks, FetchedBlock};
 use super::bundle::{BundleObjects, BundleWriter, Resource, BUNDLE_SIZE};
 use super::chain::{Chain, ChainReplay, PipelineChain, ReplayOptions};
 use super::s3::{MultipartUpload, S3Target};
-use crate::api_impl::arc::archive_replay::ArcPipeline;
 use crate::api_impl::bsc::trace::BscPipeline;
 use crate::api_impl::mainnet::trace::EthPipeline;
 use anyhow::{anyhow, Context as _, Result};
@@ -122,10 +121,7 @@ pub async fn export_bundles(
     config: ExportConfig,
 ) -> Result<()> {
     match chain {
-        Chain::Arc => {
-            let db = StateTree::<_, RevmState>::new(db, tree)?;
-            export_chain(Arc::new(db), Arc::new(ArcPipeline), config).await
-        }
+        Chain::Arc => Err(anyhow!("the Arc replay is not on evm2 yet")),
         Chain::Bsc => {
             let db = StateTree::<_, RevmState>::new(db, tree)?;
             export_chain(Arc::new(db), Arc::new(BscPipeline), config).await

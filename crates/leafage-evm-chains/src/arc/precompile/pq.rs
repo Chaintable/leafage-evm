@@ -14,16 +14,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 use super::helpers::{
-    record_cost_or_out_of_gas, PrecompileErrorOrRevert, ERR_EXECUTION_REVERTED,
+    new_reverted, new_reverted_with_penalty, record_cost_or_out_of_gas, ERR_EXECUTION_REVERTED,
     PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
 };
 use super::macros::precompile;
 use crate::arc::ArcHardfork;
 use alloy::primitives::{address, Address};
 use alloy::sol_types::{abi, sol, SolCall, SolType, SolValue};
-use revm::interpreter::gas::KECCAK256WORD;
-use revm::interpreter::Gas;
-use revm::precompile::PrecompileOutput;
+use evm2::evm::precompile::PrecompileOutput;
+use evm2::interpreter::gas::KECCAK256WORD;
 use slh_dsa::{signature::Verifier, Sha2_128s, Signature, VerifyingKey as SlhDsaVerifyingKey};
 
 pub const PQ_ADDRESS: Address = address!("1800000000000000000000000000000000000004");
@@ -40,7 +39,7 @@ const VERIFY_BASE_GAS: u64 = 230_000;
 ///
 /// SLH-DSA-SHA2-128s hashes the message once via `H_msg` (SHA-256 + MGF1).
 /// This is comparable to KECCAK256, so we use the same per-word rate.
-const GAS_PER_MSG_WORD: u64 = KECCAK256WORD;
+const GAS_PER_MSG_WORD: u64 = KECCAK256WORD as u64;
 
 sol! {
     /// Experimental PQ Signature Verifier precompile interface.
@@ -77,62 +76,54 @@ fn check_lengths(vk: &[u8], sig: &[u8]) -> Result<(), &'static str> {
     }
 }
 
-precompile!(run_pq, precompile_input, hardfork_flags; {
+precompile!(run_pq, evm, message, gas_counter, hardfork_flags; {
     IPQ::verifySlhDsaSha2128sCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
+        // Tokenize and type-check without copying: same checks as
+        // `abi_decode_raw_validate`, but the byte arguments stay borrowed from the input
+        // until the gas below has been charged (arc-node v0.8.1, circlefin/arc-node#486).
+        let tokens = abi::decode_sequence::<CallTokens<'_>>(input)
+            .and_then(|tokens| CallParams::<'_>::type_check(&tokens).map(|()| tokens))
+            .map_err(|_| {
+                new_reverted_with_penalty(
+                    gas_counter,
+                    PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+                    ERR_EXECUTION_REVERTED,
+                )
+            })?;
 
-            // Tokenize and type-check without copying: same checks as
-            // `abi_decode_raw_validate`, but the byte arguments stay borrowed from the input
-            // until the gas below has been charged (arc-node v0.8.1, circlefin/arc-node#486).
-            let tokens = abi::decode_sequence::<CallTokens<'_>>(input)
-                .and_then(|tokens| CallParams::<'_>::type_check(&tokens).map(|()| tokens))
-                .map_err(|_| {
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter,
-                        PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
-                        ERR_EXECUTION_REVERTED,
-                    )
-                })?;
+        let lengths = check_lengths(tokens.0.as_slice(), tokens.2.as_slice());
+        if hardfork_flags.is_active(ArcHardfork::Zero9) {
+            lengths.map_err(|message| {
+                new_reverted_with_penalty(
+                    gas_counter,
+                    PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+                    message,
+                )
+            })?;
+        }
 
-            let lengths = check_lengths(tokens.0.as_slice(), tokens.2.as_slice());
-            if hardfork_flags.is_active(ArcHardfork::Zero9) {
-                lengths.map_err(|message| {
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter,
-                        PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
-                        message,
-                    )
-                })?;
-            }
+        // Charge base gas, then per-word message gas. Before Zero9, a wrong length reverts
+        // only after both charges.
+        record_cost_or_out_of_gas(gas_counter, VERIFY_BASE_GAS)?;
 
-            // Charge base gas, then per-word message gas. Before Zero9, a wrong length reverts
-            // only after both charges.
-            record_cost_or_out_of_gas(&mut gas_counter, VERIFY_BASE_GAS)?;
+        // GAS_PER_MSG_WORD (6) < 32, so the product cannot exceed u64::MAX
+        #[allow(clippy::arithmetic_side_effects)]
+        let msg_word_gas = (tokens.1.as_slice().len() as u64).div_ceil(32) * GAS_PER_MSG_WORD;
+        record_cost_or_out_of_gas(gas_counter, msg_word_gas)?;
 
-            // GAS_PER_MSG_WORD (6) < 32, so the product cannot exceed u64::MAX
-            #[allow(clippy::arithmetic_side_effects)]
-            let msg_word_gas = (tokens.1.as_slice().len() as u64).div_ceil(32) * GAS_PER_MSG_WORD;
-            record_cost_or_out_of_gas(&mut gas_counter, msg_word_gas)?;
+        lengths.map_err(new_reverted)?;
 
-            lengths.map_err(|message| PrecompileErrorOrRevert::new_reverted(gas_counter, message))?;
+        // Paid for: copy the byte arguments out of the input.
+        let args = IPQ::verifySlhDsaSha2128sCall::new(CallParams::<'_>::detokenize(tokens));
 
-            // Paid for: copy the byte arguments out of the input.
-            let args = IPQ::verifySlhDsaSha2128sCall::new(CallParams::<'_>::detokenize(tokens));
+        let verifying_key = SlhDsaVerifyingKey::<Sha2_128s>::try_from(args.vk.as_ref())
+            .map_err(|_| new_reverted("Failed to parse verifying key"))?;
 
-            let verifying_key = SlhDsaVerifyingKey::<Sha2_128s>::try_from(args.vk.as_ref())
-                .map_err(|_| PrecompileErrorOrRevert::new_reverted(gas_counter, "Failed to parse verifying key"))?;
+        let signature = Signature::<Sha2_128s>::try_from(args.sig.as_ref())
+            .map_err(|_| new_reverted("Failed to parse signature"))?;
 
-            let signature = Signature::<Sha2_128s>::try_from(args.sig.as_ref())
-                .map_err(|_| PrecompileErrorOrRevert::new_reverted(gas_counter, "Failed to parse signature"))?;
+        let is_valid = verifying_key.verify(args.message.as_ref(), &signature).is_ok();
 
-            let is_valid = verifying_key.verify(args.message.as_ref(), &signature).is_ok();
-
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                is_valid.abi_encode().into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        Ok(PrecompileOutput::new(is_valid.abi_encode().into()))
     },
 });

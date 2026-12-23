@@ -1688,6 +1688,7 @@ mod tests {
             let chain_cfg = command
                 .build_chain_cfg_env()
                 .expect("Arc mainnet config should build");
+            assert!(leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg));
 
             let MultiChainCfgEnv::Arc((cfg, arc_config)) = chain_cfg else {
                 panic!("expected Arc chain config");

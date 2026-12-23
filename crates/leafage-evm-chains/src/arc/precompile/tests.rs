@@ -1,6 +1,5 @@
 use super::{
     ed25519::{IEd25519, ED25519_ADDRESS},
-    extend_arc_precompiles,
     helpers::{
         revert_message_to_bytes, ERR_CLEAR_EMPTY, ERR_DELEGATE_CALL_NOT_ALLOWED,
         NATIVE_FIAT_TOKEN_ADDRESS, PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
@@ -13,6 +12,7 @@ use super::{
     system_accounting::{
         compute_gas_values_storage_slot, GasValues, ISystemAccounting, SYSTEM_ACCOUNTING_ADDRESS,
     },
+    ArcPrecompiles,
 };
 use crate::arc::config::{
     ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
@@ -20,36 +20,33 @@ use crate::arc::config::{
 };
 use crate::arc::{
     native::{blocklist_storage_slot, eip7708_transfer_log},
-    ArcChainConfig, ArcContext, ArcEvm, ArcEvmFactory, ArcForkActivation, ArcHardforkSchedule,
-    ARC_MAINNET_CHAIN_ID,
+    test_utils::{
+        arc_evm_at, balance as current_balance, commit, execute, genesis_db, mainnet_flags,
+        message, storage as current_storage, tx, ArcEvm, PRE_ZERO7,
+    },
+    ArcEvmTypes, ArcInspector,
 };
+use crate::arc::{ArcChainConfig, ArcForkActivation, ArcHardforkSchedule};
 use alloy::{
+    consensus::transaction::Recovered,
     hex,
-    primitives::{address, keccak256, Address, Bytes, StorageKey, B256, U256},
+    primitives::{address, keccak256, Address, Bytes, StorageKey, TxKind, B256, U256},
     sol_types::SolCall,
 };
-use alloy_evm::{precompiles::PrecompilesMap, Database as AlloyDatabase, EvmEnv};
-use leafage_evm_types::{BlockEnv, CfgEnv, MainnetSpecId};
-use revm::{
-    bytecode::{opcode, Bytecode},
-    context::{result::ExecutionResult, ContextTr, JournalTr, TxEnv},
-    context_interface::block::BlobExcessGasAndPrice,
-    database::InMemoryDB,
-    database_interface::DBErrorMarker,
-    handler::{EvmTr, FrameResult, ItemOrResult, PrecompileProvider, SYSTEM_ADDRESS},
-    inspector::NoOpInspector,
-    interpreter::{
-        interpreter_action::{FrameInit, FrameInput},
-        CallInput, CallInputs, CallValue, InstructionResult, SharedMemory,
+use evm2::{
+    bytecode::Bytecode,
+    ethereum::TxEnvelope,
+    evm::{
+        precompile::PrecompileProvider, Database, Db, DynDatabase, InMemoryDB, PendingState,
+        PrewarmSet, SYSTEM_ADDRESS,
     },
-    precompile::{PrecompileSpecId, Precompiles},
-    primitives::TxKind,
-    state::AccountInfo,
-    Database as RevmDatabase, ExecuteCommitEvm, ExecuteEvm, InspectEvm,
+    interpreter::{op as opcode, InstrStop, MessageKind, MessageResult},
+    registry::HandlerError,
+    AccountInfo, NoopInspector,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{convert::Infallible, error::Error, fmt};
+use std::{cell::RefCell, error::Error, fmt, rc::Rc};
 
 const USER: Address = address!("1000000000000000000000000000000000000001");
 const OTHER: Address = address!("2000000000000000000000000000000000000002");
@@ -57,176 +54,71 @@ const QUERY_CALLER: Address = address!("3000000000000000000000000000000000000003
 const P256_ADDRESS: Address = address!("0000000000000000000000000000000000000100");
 const TOTAL_SUPPLY_SLOT: U256 = U256::from_limbs([2, 0, 0, 0]);
 
-fn evm_env_at_timestamp(timestamp: u64) -> EvmEnv<MainnetSpecId> {
-    let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
-    cfg.chain_id = ARC_MAINNET_CHAIN_ID;
-    let block = BlockEnv {
-        number: U256::from(1),
-        timestamp: U256::from(timestamp),
-        gas_limit: 30_000_000,
-        prevrandao: Some(B256::ZERO),
-        blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
-            excess_blob_gas: 0,
-            blob_gasprice: 1,
-        }),
-        ..Default::default()
-    };
-    EvmEnv::new(cfg, block)
+fn arc_evm(db: impl DynDatabase + 'static) -> ArcEvm {
+    arc_evm_at(PRE_ZERO7, db)
 }
 
-fn evm_env() -> EvmEnv<MainnetSpecId> {
-    evm_env_at_timestamp(1)
-}
-
-fn arc_evm<DB: AlloyDatabase>(db: DB) -> ArcEvm<DB, NoOpInspector> {
-    ArcEvmFactory::new(ArcChainConfig::mainnet())
-        .create(evm_env(), db, NoOpInspector {})
-        .expect("valid Arc test environment")
-}
-
-fn arc_evm_with_zero8<DB: AlloyDatabase>(db: DB, active: bool) -> ArcEvm<DB, NoOpInspector> {
+fn arc_evm_with_zero8(db: impl DynDatabase + 'static, active: bool) -> ArcEvm {
     let timestamp = if active {
         ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET
     } else {
         ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - 1
     };
-    ArcEvmFactory::new(ArcChainConfig::mainnet())
-        .create(evm_env_at_timestamp(timestamp), db, NoOpInspector {})
-        .expect("valid Arc test environment")
+    arc_evm_at(timestamp, db)
 }
 
-fn call_tx(caller: Address, target: Address, data: Bytes, gas_limit: u64, nonce: u64) -> TxEnv {
-    TxEnv {
+fn call_tx(
+    caller: Address,
+    target: Address,
+    data: Bytes,
+    gas_limit: u64,
+    nonce: u64,
+) -> Recovered<TxEnvelope> {
+    tx(
         caller,
-        kind: TxKind::Call(target),
+        TxKind::Call(target),
+        U256::ZERO,
         data,
         gas_limit,
         nonce,
-        chain_id: Some(ARC_MAINNET_CHAIN_ID),
-        ..Default::default()
-    }
+    )
 }
 
-fn direct_call<DB: AlloyDatabase>(
-    evm: &mut ArcEvm<DB, NoOpInspector>,
+fn direct_call(
+    evm: &mut ArcEvm,
     caller: Address,
     target: Address,
     data: Bytes,
     gas_limit: u64,
     value: U256,
-) -> FrameResult {
-    // `EthFrame::make_call_frame` expects CALL participants to have been loaded by
-    // pre-execution/opcode handling. Direct frame tests reproduce that invariant.
-    evm.ctx_mut()
-        .journal_mut()
-        .load_account(caller)
-        .expect("load direct-call caller");
-    evm.ctx_mut()
-        .journal_mut()
-        .load_account(target)
-        .expect("load direct-call target");
-    evm.ctx_mut()
-        .journal_mut()
-        .load_account(NATIVE_COIN_CONTROL_ADDRESS)
-        .expect("load Arc blocklist account");
-
-    let frame = FrameInit {
-        frame_input: FrameInput::Call(Box::new(CallInputs {
-            target_address: target,
-            bytecode_address: target,
-            caller,
-            input: CallInput::Bytes(data),
-            value: CallValue::Transfer(value),
-            gas_limit,
-            is_static: false,
-            return_memory_offset: 0..0,
-            // Frames here target registered precompiles, which have no code.
-            known_bytecode: (
-                revm::primitives::KECCAK_EMPTY,
-                revm::bytecode::Bytecode::default(),
-            ),
-            reservoir: 0,
-            scheme: revm::interpreter::CallScheme::Call,
-            charged_new_account_state_gas: false,
-        })),
-        memory: SharedMemory::default(),
-        depth: 1,
-    };
-
-    match EvmTr::frame_init(evm, frame).expect("frame initialization must not return a DB error") {
-        ItemOrResult::Result(result) => result,
-        ItemOrResult::Item(_) => panic!("registered precompile must return an immediate result"),
-    }
+) -> MessageResult<ArcEvmTypes> {
+    execute(evm, message(caller, target, data, value, gas_limit))
 }
 
-fn direct_delegatecall<DB: AlloyDatabase>(
-    evm: &mut ArcEvm<DB, NoOpInspector>,
+fn direct_delegatecall(
+    evm: &mut ArcEvm,
     caller: Address,
     target: Address,
     bytecode_address: Address,
     data: Bytes,
     gas_limit: u64,
-) -> FrameResult {
-    for address in [
-        caller,
-        target,
-        bytecode_address,
-        NATIVE_COIN_CONTROL_ADDRESS,
-    ] {
-        evm.ctx_mut()
-            .journal_mut()
-            .load_account(address)
-            .expect("load delegatecall participant");
-    }
-
-    let frame = FrameInit {
-        frame_input: FrameInput::Call(Box::new(CallInputs {
-            target_address: target,
-            bytecode_address,
-            caller,
-            input: CallInput::Bytes(data),
-            value: CallValue::Apparent(U256::ZERO),
-            gas_limit,
-            is_static: false,
-            return_memory_offset: 0..0,
-            // Frames here target registered precompiles, which have no code.
-            known_bytecode: (
-                revm::primitives::KECCAK_EMPTY,
-                revm::bytecode::Bytecode::default(),
-            ),
-            reservoir: 0,
-            scheme: revm::interpreter::CallScheme::DelegateCall,
-            charged_new_account_state_gas: false,
-        })),
-        memory: SharedMemory::default(),
-        depth: 1,
-    };
-
-    match EvmTr::frame_init(evm, frame).expect("frame initialization must not return a DB error") {
-        ItemOrResult::Result(result) => result,
-        ItemOrResult::Item(_) => panic!("registered precompile must return an immediate result"),
-    }
+) -> MessageResult<ArcEvmTypes> {
+    let mut message = message(caller, bytecode_address, data, U256::ZERO, gas_limit);
+    message.kind = MessageKind::DelegateCall;
+    message.destination = target;
+    execute(evm, message)
 }
 
-fn call_output(result: &FrameResult) -> &[u8] {
-    match result {
-        FrameResult::Call(outcome) => outcome.result.output.as_ref(),
-        FrameResult::Create(_) => panic!("expected CALL result"),
-    }
+fn call_output(result: &MessageResult<ArcEvmTypes>) -> &[u8] {
+    &result.output
 }
 
-fn call_instruction(result: &FrameResult) -> InstructionResult {
-    match result {
-        FrameResult::Call(outcome) => outcome.result.result,
-        FrameResult::Create(_) => panic!("expected CALL result"),
-    }
+fn call_instruction(result: &MessageResult<ArcEvmTypes>) -> InstrStop {
+    result.stop
 }
 
-fn call_gas_spent(result: &FrameResult) -> u64 {
-    match result {
-        FrameResult::Call(outcome) => outcome.result.gas.total_gas_spent(),
-        FrameResult::Create(_) => panic!("expected CALL result"),
-    }
+fn call_gas_spent(result: &MessageResult<ArcEvmTypes>) -> u64 {
+    result.gas.spent()
 }
 
 fn decode_bool<C: SolCall<Return = bool>>(output: &[u8]) -> bool {
@@ -281,34 +173,16 @@ fn reverting_parent_code(calldata: &[u8]) -> Bytecode {
     Bytecode::new_raw(code.into())
 }
 
-fn current_storage(
-    evm: &mut ArcEvm<InMemoryDB, NoOpInspector>,
-    address: Address,
-    slot: U256,
-) -> U256 {
-    evm.ctx_mut()
-        .journal_mut()
-        .sload(address, slot)
-        .expect("in-memory storage read")
-        .data
-}
-
-fn current_balance(evm: &mut ArcEvm<InMemoryDB, NoOpInspector>, address: Address) -> U256 {
-    evm.ctx_mut()
-        .journal_mut()
-        .load_account(address)
-        .expect("in-memory account read")
-        .info
-        .balance
+fn is_prewarmed(precompiles: &ArcPrecompiles, address: Address) -> bool {
+    let mut warm = PrewarmSet::new();
+    precompiles.warm_addresses(&mut warm);
+    warm.is_warm(&address)
 }
 
 #[test]
 fn provider_uses_cold_dynamic_lookup_and_keeps_standard_p256() {
-    let flags = ArcChainConfig::mainnet().execution_spec_at(1, 1).arc_flags;
-    let mut precompiles = PrecompilesMap::from_static(Precompiles::new(
-        PrecompileSpecId::from_spec_id(MainnetSpecId::OSAKA),
-    ));
-    extend_arc_precompiles(&mut precompiles, flags);
+    let flags = ArcChainConfig::mainnet().hardforks().flags_at(1, 1);
+    let precompiles = ArcPrecompiles::new(flags);
 
     for address in [
         NATIVE_COIN_AUTHORITY_ADDRESS,
@@ -317,27 +191,13 @@ fn provider_uses_cold_dynamic_lookup_and_keeps_standard_p256() {
         PQ_ADDRESS,
     ] {
         assert!(
-            precompiles.get(&address).is_some(),
+            precompiles.contains(&address),
             "missing custom precompile {address}"
         );
-        assert!(<PrecompilesMap as PrecompileProvider<
-            ArcContext<InMemoryDB>,
-        >>::contains(&precompiles, &address,));
+        assert!(!is_prewarmed(&precompiles, address));
     }
-    assert!(precompiles.get(&P256_ADDRESS).is_some());
-
-    let warm: Vec<_> =
-        <PrecompilesMap as PrecompileProvider<ArcContext<InMemoryDB>>>::warm_addresses(
-            &precompiles,
-        )
-        .iter()
-        .copied()
-        .collect();
-    assert!(warm.contains(&P256_ADDRESS));
-    assert!(!warm.contains(&NATIVE_COIN_AUTHORITY_ADDRESS));
-    assert!(!warm.contains(&NATIVE_COIN_CONTROL_ADDRESS));
-    assert!(!warm.contains(&SYSTEM_ACCOUNTING_ADDRESS));
-    assert!(!warm.contains(&PQ_ADDRESS));
+    assert!(precompiles.contains(&P256_ADDRESS));
+    assert!(is_prewarmed(&precompiles, P256_ADDRESS));
 
     let pre_zero6 = ArcHardforkSchedule::new(
         ArcForkActivation::Block(0),
@@ -349,32 +209,30 @@ fn provider_uses_cold_dynamic_lookup_and_keeps_standard_p256() {
         ArcForkActivation::Never,
     )
     .flags_at(1, 1);
-    let mut gated = PrecompilesMap::from_static(Precompiles::new(PrecompileSpecId::from_spec_id(
-        MainnetSpecId::OSAKA,
-    )));
-    extend_arc_precompiles(&mut gated, pre_zero6);
-    assert!(gated.get(&NATIVE_COIN_AUTHORITY_ADDRESS).is_some());
-    assert!(gated.get(&PQ_ADDRESS).is_none());
+    let gated = ArcPrecompiles::new(pre_zero6);
+    assert!(gated.contains(&NATIVE_COIN_AUTHORITY_ADDRESS));
+    assert!(!gated.contains(&PQ_ADDRESS));
 }
 
 #[test]
 fn native_coin_control_commit_is_visible_and_any_nonzero_status_is_blocked() {
-    let mut evm = arc_evm(InMemoryDB::default());
+    let mut evm = arc_evm(genesis_db());
     let blocklist = INativeCoinControl::blocklistCall { account: USER }
         .abi_encode()
         .into();
-    let result = evm
-        .transact_commit(call_tx(
+    let result = commit(
+        &mut evm,
+        &call_tx(
             NATIVE_FIAT_TOKEN_ADDRESS,
             NATIVE_COIN_CONTROL_ADDRESS,
             blocklist,
             100_000,
             0,
-        ))
-        .expect("blocklist transaction");
+        ),
+    );
     assert!(result.is_success());
-    assert_eq!(result.logs().len(), 1);
-    assert_eq!(result.logs()[0].address, NATIVE_COIN_CONTROL_ADDRESS);
+    assert_eq!(result.logs.len(), 1);
+    assert_eq!(result.logs[0].address, NATIVE_COIN_CONTROL_ADDRESS);
 
     let canonical_slot = blocklist_storage_slot(USER);
     assert_eq!(
@@ -382,44 +240,38 @@ fn native_coin_control_commit_is_visible_and_any_nonzero_status_is_blocked() {
         StorageKey::from(canonical_slot.to_be_bytes::<32>())
     );
     assert_eq!(
-        evm.ctx_mut()
-            .db_mut()
-            .storage(NATIVE_COIN_CONTROL_ADDRESS, canonical_slot)
-            .expect("committed blocklist status"),
+        current_storage(&mut evm, NATIVE_COIN_CONTROL_ADDRESS, canonical_slot),
         U256::ONE
     );
 
     let query: Bytes = INativeCoinControl::isBlocklistedCall { account: USER }
         .abi_encode()
         .into();
-    let result = evm
-        .transact_commit(call_tx(
+    let result = commit(
+        &mut evm,
+        &call_tx(
             QUERY_CALLER,
             NATIVE_COIN_CONTROL_ADDRESS,
             query.clone(),
             100_000,
             0,
-        ))
-        .expect("blocklist query");
+        ),
+    );
     assert!(decode_bool::<INativeCoinControl::isBlocklistedCall>(
-        result.output().expect("query output")
+        &result.output
     ));
 
-    evm.ctx_mut()
-        .db_mut()
-        .insert_account_storage(NATIVE_COIN_CONTROL_ADDRESS, canonical_slot, U256::from(2))
-        .expect("overwrite blocklist status");
-    let result = evm
-        .transact_commit(call_tx(
-            QUERY_CALLER,
-            NATIVE_COIN_CONTROL_ADDRESS,
-            query,
-            100_000,
-            1,
-        ))
-        .expect("noncanonical blocklist query");
+    evm.state_mut()
+        .storage_slot(&NATIVE_COIN_CONTROL_ADDRESS, canonical_slot)
+        .unwrap()
+        .set(U256::from(2));
+    evm.state_mut().commit_transaction();
+    let result = commit(
+        &mut evm,
+        &call_tx(QUERY_CALLER, NATIVE_COIN_CONTROL_ADDRESS, query, 100_000, 1),
+    );
     assert!(decode_bool::<INativeCoinControl::isBlocklistedCall>(
-        result.output().expect("query output")
+        &result.output
     ));
 }
 
@@ -430,7 +282,7 @@ fn native_coin_control_zero6_auth_precedes_floor_and_late_oog_rolls_back_write()
         .into();
     let slot = blocklist_storage_slot(USER);
 
-    let mut unauthorized = arc_evm(InMemoryDB::default());
+    let mut unauthorized = arc_evm(genesis_db());
     let rejected = direct_call(
         &mut unauthorized,
         OTHER,
@@ -439,14 +291,14 @@ fn native_coin_control_zero6_auth_precedes_floor_and_late_oog_rolls_back_write()
         200,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&rejected), InstructionResult::Revert);
+    assert_eq!(call_instruction(&rejected), InstrStop::Revert);
     assert_eq!(call_gas_spent(&rejected), 200);
     assert_eq!(
         current_storage(&mut unauthorized, NATIVE_COIN_CONTROL_ADDRESS, slot),
         U256::ZERO
     );
 
-    let mut below_floor = arc_evm(InMemoryDB::default());
+    let mut below_floor = arc_evm(genesis_db());
     let oog = direct_call(
         &mut below_floor,
         NATIVE_FIAT_TOKEN_ADDRESS,
@@ -455,13 +307,13 @@ fn native_coin_control_zero6_auth_precedes_floor_and_late_oog_rolls_back_write()
         4_024,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&oog), InstructionResult::PrecompileOOG);
+    assert_eq!(call_instruction(&oog), InstrStop::PrecompileOOG);
     assert_eq!(
         current_storage(&mut below_floor, NATIVE_COIN_CONTROL_ADDRESS, slot),
         U256::ZERO
     );
 
-    let mut success_evm = arc_evm(InMemoryDB::default());
+    let mut success_evm = arc_evm(genesis_db());
     let success = direct_call(
         &mut success_evm,
         NATIVE_FIAT_TOKEN_ADDRESS,
@@ -470,7 +322,7 @@ fn native_coin_control_zero6_auth_precedes_floor_and_late_oog_rolls_back_write()
         100_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&success), InstructionResult::Return);
+    assert_eq!(call_instruction(&success), InstrStop::Return);
     assert_eq!(call_gas_spent(&success), 23_225);
 
     let repeated = direct_call(
@@ -481,7 +333,7 @@ fn native_coin_control_zero6_auth_precedes_floor_and_late_oog_rolls_back_write()
         4_025,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&repeated), InstructionResult::Return);
+    assert_eq!(call_instruction(&repeated), InstrStop::Return);
     assert_eq!(call_gas_spent(&repeated), 1_225);
     assert_eq!(
         current_storage(&mut success_evm, NATIVE_COIN_CONTROL_ADDRESS, slot),
@@ -498,15 +350,15 @@ fn native_coin_control_zero6_auth_precedes_floor_and_late_oog_rolls_back_write()
         4_025,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&unblocked), InstructionResult::Return);
+    assert_eq!(call_instruction(&unblocked), InstrStop::Return);
     assert_eq!(call_gas_spent(&unblocked), 1_225);
     assert_eq!(
         current_storage(&mut success_evm, NATIVE_COIN_CONTROL_ADDRESS, slot),
         U256::ZERO
     );
-    assert_eq!(success_evm.ctx().journaled_state.logs.len(), 3);
+    assert_eq!(success_evm.logs().len(), 3);
 
-    let mut late_oog = arc_evm(InMemoryDB::default());
+    let mut late_oog = arc_evm(genesis_db());
     let failed = direct_call(
         &mut late_oog,
         NATIVE_FIAT_TOKEN_ADDRESS,
@@ -515,12 +367,12 @@ fn native_coin_control_zero6_auth_precedes_floor_and_late_oog_rolls_back_write()
         call_gas_spent(&success) - 1,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&failed), InstructionResult::PrecompileOOG);
+    assert_eq!(call_instruction(&failed), InstrStop::PrecompileOOG);
     assert_eq!(
         current_storage(&mut late_oog, NATIVE_COIN_CONTROL_ADDRESS, slot),
         U256::ZERO
     );
-    assert!(late_oog.ctx().journaled_state.logs.is_empty());
+    assert!(late_oog.logs().is_empty());
 }
 
 #[test]
@@ -563,7 +415,7 @@ fn zero8_stateful_precompile_delegatecall_rejections_charge_200_gas() {
     ];
 
     for (name, caller, precompile, calldata) in cases {
-        let mut below_penalty = arc_evm_with_zero8(InMemoryDB::default(), true);
+        let mut below_penalty = arc_evm_with_zero8(genesis_db(), true);
         let result = direct_delegatecall(
             &mut below_penalty,
             caller,
@@ -574,10 +426,10 @@ fn zero8_stateful_precompile_delegatecall_rejections_charge_200_gas() {
         );
         assert_eq!(
             call_instruction(&result),
-            InstructionResult::PrecompileOOG,
+            InstrStop::PrecompileOOG,
             "{name}: 199 gas must halt as OOG"
         );
-        let mut exact_penalty = arc_evm_with_zero8(InMemoryDB::default(), true);
+        let mut exact_penalty = arc_evm_with_zero8(genesis_db(), true);
         let result = direct_delegatecall(
             &mut exact_penalty,
             caller,
@@ -588,7 +440,7 @@ fn zero8_stateful_precompile_delegatecall_rejections_charge_200_gas() {
         );
         assert_eq!(
             call_instruction(&result),
-            InstructionResult::Revert,
+            InstrStop::Revert,
             "{name}: 200 gas must reach the delegatecall revert"
         );
         assert_eq!(call_gas_spent(&result), PRECOMPILE_EARLY_REVERT_GAS_PENALTY);
@@ -597,10 +449,10 @@ fn zero8_stateful_precompile_delegatecall_rejections_charge_200_gas() {
             revert_message_to_bytes(ERR_DELEGATE_CALL_NOT_ALLOWED).as_ref()
         );
 
-        let mut pre_zero8 = arc_evm_with_zero8(InMemoryDB::default(), false);
+        let mut pre_zero8 = arc_evm_with_zero8(genesis_db(), false);
         let result =
             direct_delegatecall(&mut pre_zero8, caller, OTHER, precompile, calldata, 100_000);
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(
             call_gas_spent(&result),
             0,
@@ -629,7 +481,7 @@ fn native_coin_control_zero8_orders_auth_delegatecall_then_success_floor() {
     ];
 
     for (name, calldata, auth_error) in cases {
-        let mut unauthorized = arc_evm_with_zero8(InMemoryDB::default(), true);
+        let mut unauthorized = arc_evm_with_zero8(genesis_db(), true);
         let result = direct_delegatecall(
             &mut unauthorized,
             OTHER,
@@ -638,14 +490,14 @@ fn native_coin_control_zero8_orders_auth_delegatecall_then_success_floor() {
             calldata.clone(),
             PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
         );
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(
             call_output(&result),
             revert_message_to_bytes(auth_error).as_ref(),
             "{name}: authorization must run before delegatecall validation"
         );
 
-        let mut authorized_delegate = arc_evm_with_zero8(InMemoryDB::default(), true);
+        let mut authorized_delegate = arc_evm_with_zero8(genesis_db(), true);
         let result = direct_delegatecall(
             &mut authorized_delegate,
             NATIVE_FIAT_TOKEN_ADDRESS,
@@ -654,14 +506,14 @@ fn native_coin_control_zero8_orders_auth_delegatecall_then_success_floor() {
             calldata.clone(),
             PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
         );
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(
             call_output(&result),
             revert_message_to_bytes(ERR_DELEGATE_CALL_NOT_ALLOWED).as_ref(),
             "{name}: delegatecall validation must run before the success gas floor"
         );
 
-        let mut authorized_direct = arc_evm_with_zero8(InMemoryDB::default(), true);
+        let mut authorized_direct = arc_evm_with_zero8(genesis_db(), true);
         let result = direct_call(
             &mut authorized_direct,
             NATIVE_FIAT_TOKEN_ADDRESS,
@@ -672,11 +524,11 @@ fn native_coin_control_zero8_orders_auth_delegatecall_then_success_floor() {
         );
         assert_eq!(
             call_instruction(&result),
-            InstructionResult::PrecompileOOG,
+            InstrStop::PrecompileOOG,
             "{name}: a direct call must still enforce the success gas floor"
         );
 
-        let mut pre_zero8 = arc_evm_with_zero8(InMemoryDB::default(), false);
+        let mut pre_zero8 = arc_evm_with_zero8(genesis_db(), false);
         let result = direct_delegatecall(
             &mut pre_zero8,
             NATIVE_FIAT_TOKEN_ADDRESS,
@@ -687,7 +539,7 @@ fn native_coin_control_zero8_orders_auth_delegatecall_then_success_floor() {
         );
         assert_eq!(
             call_instruction(&result),
-            InstructionResult::PrecompileOOG,
+            InstrStop::PrecompileOOG,
             "{name}: pre-Zero8 must retain success-floor-before-delegatecall ordering"
         );
     }
@@ -696,9 +548,9 @@ fn native_coin_control_zero8_orders_auth_delegatecall_then_success_floor() {
 #[test]
 fn native_coin_authority_zero8_permits_draining_an_account_to_empty() {
     let make_db = || {
-        let mut db = InMemoryDB::default();
+        let mut db = genesis_db();
         db.insert_account_info(
-            USER,
+            &USER,
             AccountInfo {
                 balance: U256::from(10),
                 nonce: 0,
@@ -706,11 +558,10 @@ fn native_coin_authority_zero8_permits_draining_an_account_to_empty() {
             },
         );
         db.insert_account_storage(
-            NATIVE_COIN_AUTHORITY_ADDRESS,
-            TOTAL_SUPPLY_SLOT,
-            U256::from(10),
-        )
-        .expect("insert total supply");
+            &NATIVE_COIN_AUTHORITY_ADDRESS,
+            &TOTAL_SUPPLY_SLOT,
+            &U256::from(10),
+        );
         db
     };
     let burn: Bytes = INativeCoinAuthority::burnCall {
@@ -729,7 +580,7 @@ fn native_coin_authority_zero8_permits_draining_an_account_to_empty() {
         100_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&result), InstructionResult::Revert);
+    assert_eq!(call_instruction(&result), InstrStop::Revert);
     assert_eq!(
         call_output(&result),
         revert_message_to_bytes(ERR_CLEAR_EMPTY).as_ref()
@@ -753,7 +604,7 @@ fn native_coin_authority_zero8_permits_draining_an_account_to_empty() {
         100_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&result), InstructionResult::Return);
+    assert_eq!(call_instruction(&result), InstrStop::Return);
     assert_eq!(current_balance(&mut zero8, USER), U256::ZERO);
     assert_eq!(
         current_storage(&mut zero8, NATIVE_COIN_AUTHORITY_ADDRESS, TOTAL_SUPPLY_SLOT,),
@@ -763,8 +614,8 @@ fn native_coin_authority_zero8_permits_draining_an_account_to_empty() {
 
 #[test]
 fn native_coin_authority_commit_updates_slot_two_balance_and_system_logs() {
-    let mut db = InMemoryDB::default();
-    db.insert_account_info(USER, account_info(U256::ZERO));
+    let mut db = genesis_db();
+    db.insert_account_info(&USER, account_info(U256::ZERO));
     let mut evm = arc_evm(db);
 
     let mint: Bytes = INativeCoinAuthority::mintCall {
@@ -773,18 +624,19 @@ fn native_coin_authority_commit_updates_slot_two_balance_and_system_logs() {
     }
     .abi_encode()
     .into();
-    let minted = evm
-        .transact_commit(call_tx(
+    let minted = commit(
+        &mut evm,
+        &call_tx(
             NATIVE_FIAT_TOKEN_ADDRESS,
             NATIVE_COIN_AUTHORITY_ADDRESS,
             mint,
             120_000,
             0,
-        ))
-        .expect("mint transaction");
+        ),
+    );
     assert!(minted.is_success());
     assert_eq!(
-        minted.logs(),
+        minted.logs,
         &[eip7708_transfer_log(Address::ZERO, USER, U256::from(100))]
     );
 
@@ -794,60 +646,49 @@ fn native_coin_authority_commit_updates_slot_two_balance_and_system_logs() {
     }
     .abi_encode()
     .into();
-    let burned = evm
-        .transact_commit(call_tx(
+    let burned = commit(
+        &mut evm,
+        &call_tx(
             NATIVE_FIAT_TOKEN_ADDRESS,
             NATIVE_COIN_AUTHORITY_ADDRESS,
             burn,
             120_000,
             1,
-        ))
-        .expect("burn transaction");
+        ),
+    );
     assert!(burned.is_success());
     assert_eq!(
-        burned.logs(),
+        burned.logs,
         &[eip7708_transfer_log(USER, Address::ZERO, U256::from(40))]
     );
 
     assert_eq!(
-        evm.ctx_mut()
-            .db_mut()
-            .storage(NATIVE_COIN_AUTHORITY_ADDRESS, TOTAL_SUPPLY_SLOT)
-            .expect("committed total supply"),
+        current_storage(&mut evm, NATIVE_COIN_AUTHORITY_ADDRESS, TOTAL_SUPPLY_SLOT),
         U256::from(60)
     );
-    assert_eq!(
-        evm.ctx_mut()
-            .db_mut()
-            .basic(USER)
-            .expect("committed user")
-            .expect("user account")
-            .balance,
-        U256::from(60)
-    );
+    assert_eq!(current_balance(&mut evm, USER), U256::from(60));
 
-    let supply = evm
-        .transact_commit(call_tx(
+    let supply = commit(
+        &mut evm,
+        &call_tx(
             QUERY_CALLER,
             NATIVE_COIN_AUTHORITY_ADDRESS,
             INativeCoinAuthority::totalSupplyCall {}.abi_encode().into(),
             100_000,
             0,
-        ))
-        .expect("total supply query");
+        ),
+    );
     assert_eq!(
-        INativeCoinAuthority::totalSupplyCall::abi_decode_returns(
-            supply.output().expect("supply output")
-        )
-        .expect("uint256 output"),
+        INativeCoinAuthority::totalSupplyCall::abi_decode_returns(&supply.output)
+            .expect("uint256 output"),
         U256::from(60)
     );
 }
 
 #[test]
 fn zero_and_self_transfers_succeed_without_logs_and_self_transfer_runs_balance_path() {
-    let mut db = InMemoryDB::default();
-    db.insert_account_info(USER, account_info(U256::from(100)));
+    let mut db = genesis_db();
+    db.insert_account_info(&USER, account_info(U256::from(100)));
     let mut evm = arc_evm(db);
 
     let zero = direct_call(
@@ -864,11 +705,11 @@ fn zero_and_self_transfers_succeed_without_logs_and_self_transfer_runs_balance_p
         100_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&zero), InstructionResult::Return);
+    assert_eq!(call_instruction(&zero), InstrStop::Return);
     assert!(decode_bool::<INativeCoinAuthority::transferCall>(
         call_output(&zero)
     ));
-    assert!(evm.ctx().journaled_state.logs.is_empty());
+    assert!(evm.logs().is_empty());
 
     let self_transfer = direct_call(
         &mut evm,
@@ -884,12 +725,12 @@ fn zero_and_self_transfers_succeed_without_logs_and_self_transfer_runs_balance_p
         100_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&self_transfer), InstructionResult::Return);
+    assert_eq!(call_instruction(&self_transfer), InstrStop::Return);
     assert!(decode_bool::<INativeCoinAuthority::transferCall>(
         call_output(&self_transfer)
     ));
     assert_eq!(current_balance(&mut evm, USER), U256::from(100));
-    assert!(evm.ctx().journaled_state.logs.is_empty());
+    assert!(evm.logs().is_empty());
     assert!(
         call_gas_spent(&self_transfer) >= 2 * 2_900,
         "self transfer must not skip both balance writes"
@@ -905,8 +746,8 @@ fn native_coin_authority_empty_account_surcharge_is_exactly_25000() {
     .abi_encode()
     .into();
 
-    let mut nonempty_db = InMemoryDB::default();
-    nonempty_db.insert_account_info(USER, account_info(U256::ZERO));
+    let mut nonempty_db = genesis_db();
+    nonempty_db.insert_account_info(&USER, account_info(U256::ZERO));
     let mut nonempty = arc_evm(nonempty_db);
     let nonempty_result = direct_call(
         &mut nonempty,
@@ -916,12 +757,9 @@ fn native_coin_authority_empty_account_surcharge_is_exactly_25000() {
         100_000,
         U256::ZERO,
     );
-    assert_eq!(
-        call_instruction(&nonempty_result),
-        InstructionResult::Return
-    );
+    assert_eq!(call_instruction(&nonempty_result), InstrStop::Return);
 
-    let mut empty = arc_evm(InMemoryDB::default());
+    let mut empty = arc_evm(genesis_db());
     let empty_result = direct_call(
         &mut empty,
         NATIVE_FIAT_TOKEN_ADDRESS,
@@ -930,7 +768,7 @@ fn native_coin_authority_empty_account_surcharge_is_exactly_25000() {
         100_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&empty_result), InstructionResult::Return);
+    assert_eq!(call_instruction(&empty_result), InstrStop::Return);
     assert_eq!(
         call_gas_spent(&empty_result) - call_gas_spent(&nonempty_result),
         25_000
@@ -946,7 +784,7 @@ fn native_coin_authority_zero6_rejects_noncanonical_address_padding_before_state
     .abi_encode();
     data[4] = 1;
 
-    let mut evm = arc_evm(InMemoryDB::default());
+    let mut evm = arc_evm(genesis_db());
     let result = direct_call(
         &mut evm,
         NATIVE_FIAT_TOKEN_ADDRESS,
@@ -955,14 +793,14 @@ fn native_coin_authority_zero6_rejects_noncanonical_address_padding_before_state
         100_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&result), InstructionResult::Revert);
+    assert_eq!(call_instruction(&result), InstrStop::Revert);
     assert_eq!(call_gas_spent(&result), 200);
     assert_eq!(
         current_storage(&mut evm, NATIVE_COIN_AUTHORITY_ADDRESS, TOTAL_SUPPLY_SLOT,),
         U256::ZERO
     );
     assert_eq!(current_balance(&mut evm, USER), U256::ZERO);
-    assert!(evm.ctx().journaled_state.logs.is_empty());
+    assert!(evm.logs().is_empty());
 }
 
 #[test]
@@ -974,9 +812,9 @@ fn native_coin_authority_late_oog_reverts_state_value_and_both_logs() {
     .abi_encode()
     .into();
 
-    let mut success_db = InMemoryDB::default();
-    success_db.insert_account_info(USER, account_info(U256::from(5)));
-    success_db.insert_account_info(NATIVE_FIAT_TOKEN_ADDRESS, account_info(U256::from(100)));
+    let mut success_db = genesis_db();
+    success_db.insert_account_info(&USER, account_info(U256::from(5)));
+    success_db.insert_account_info(&NATIVE_FIAT_TOKEN_ADDRESS, account_info(U256::from(100)));
     let mut success_evm = arc_evm(success_db);
     let success = direct_call(
         &mut success_evm,
@@ -986,11 +824,11 @@ fn native_coin_authority_late_oog_reverts_state_value_and_both_logs() {
         100_000,
         U256::from(7),
     );
-    assert_eq!(call_instruction(&success), InstructionResult::Return);
+    assert_eq!(call_instruction(&success), InstrStop::Return);
     let exact_mint_gas = call_gas_spent(&success);
     assert_eq!(exact_mint_gas, 31_456);
     assert_eq!(
-        success_evm.ctx().journaled_state.logs,
+        success_evm.logs(),
         vec![
             eip7708_transfer_log(
                 NATIVE_FIAT_TOKEN_ADDRESS,
@@ -1001,9 +839,9 @@ fn native_coin_authority_late_oog_reverts_state_value_and_both_logs() {
         ]
     );
 
-    let mut failed_db = InMemoryDB::default();
-    failed_db.insert_account_info(USER, account_info(U256::from(5)));
-    failed_db.insert_account_info(NATIVE_FIAT_TOKEN_ADDRESS, account_info(U256::from(100)));
+    let mut failed_db = genesis_db();
+    failed_db.insert_account_info(&USER, account_info(U256::from(5)));
+    failed_db.insert_account_info(&NATIVE_FIAT_TOKEN_ADDRESS, account_info(U256::from(100)));
     let mut failed_evm = arc_evm(failed_db);
     let failed = direct_call(
         &mut failed_evm,
@@ -1013,7 +851,7 @@ fn native_coin_authority_late_oog_reverts_state_value_and_both_logs() {
         exact_mint_gas - 1,
         U256::from(7),
     );
-    assert_eq!(call_instruction(&failed), InstructionResult::PrecompileOOG);
+    assert_eq!(call_instruction(&failed), InstrStop::PrecompileOOG);
     assert_eq!(
         current_storage(
             &mut failed_evm,
@@ -1031,7 +869,7 @@ fn native_coin_authority_late_oog_reverts_state_value_and_both_logs() {
         current_balance(&mut failed_evm, NATIVE_COIN_AUTHORITY_ADDRESS),
         U256::ZERO
     );
-    assert!(failed_evm.ctx().journaled_state.logs.is_empty());
+    assert!(failed_evm.logs().is_empty());
 }
 
 #[test]
@@ -1042,10 +880,10 @@ fn parent_revert_rolls_back_successful_native_coin_authority_child() {
     }
     .abi_encode();
     let code = reverting_parent_code(&mint);
-    let mut db = InMemoryDB::default();
-    db.insert_account_info(USER, account_info(U256::from(5)));
+    let mut db = genesis_db();
+    db.insert_account_info(&USER, account_info(U256::from(5)));
     db.insert_account_info(
-        NATIVE_FIAT_TOKEN_ADDRESS,
+        &NATIVE_FIAT_TOKEN_ADDRESS,
         AccountInfo {
             nonce: 1,
             code_hash: keccak256(code.original_bytes()),
@@ -1055,7 +893,7 @@ fn parent_revert_rolls_back_successful_native_coin_authority_child() {
     );
     let mut evm = arc_evm(db);
     let result = evm
-        .transact(call_tx(
+        .transact(&call_tx(
             OTHER,
             NATIVE_FIAT_TOKEN_ADDRESS,
             Bytes::new(),
@@ -1064,28 +902,21 @@ fn parent_revert_rolls_back_successful_native_coin_authority_child() {
         ))
         .expect("parent transaction executes");
 
-    let ExecutionResult::Revert { output, .. } = &result.result else {
-        panic!("parent transaction must revert");
-    };
+    assert_eq!(result.result().stop, InstrStop::Revert);
     assert_eq!(
-        output.as_ref(),
+        result.result().output.as_ref(),
         U256::from(1).to_be_bytes::<32>(),
         "the NCA child CALL must succeed before its state is rolled back"
     );
-    assert!(result.result.logs().is_empty());
-    assert!(
-        result
-            .state
-            .get(&NATIVE_COIN_AUTHORITY_ADDRESS)
-            .and_then(|account| account.storage.get(&TOTAL_SUPPLY_SLOT))
-            .is_none_or(|slot| slot.present_value().is_zero()),
+    assert!(result.result().logs.is_empty());
+    let _ = result.commit();
+    assert_eq!(
+        current_storage(&mut evm, NATIVE_COIN_AUTHORITY_ADDRESS, TOTAL_SUPPLY_SLOT),
+        U256::ZERO,
         "parent REVERT must roll back the child totalSupply write"
     );
     assert_eq!(
-        result
-            .state
-            .get(&USER)
-            .map_or(U256::from(5), |account| account.info.balance),
+        current_balance(&mut evm, USER),
         U256::from(5),
         "parent REVERT must roll back the child balance increment"
     );
@@ -1095,7 +926,7 @@ fn parent_revert_rolls_back_successful_native_coin_authority_child() {
 fn total_supply_accepts_zero6_trailing_bytes() {
     let mut data = INativeCoinAuthority::totalSupplyCall {}.abi_encode();
     data.extend_from_slice(&[0u8; 32]);
-    let mut evm = arc_evm(InMemoryDB::default());
+    let mut evm = arc_evm(genesis_db());
     let result = direct_call(
         &mut evm,
         QUERY_CALLER,
@@ -1104,7 +935,7 @@ fn total_supply_accepts_zero6_trailing_bytes() {
         10_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&result), InstructionResult::Return);
+    assert_eq!(call_instruction(&result), InstrStop::Return);
     assert_eq!(call_gas_spent(&result), 2_100);
     assert_eq!(
         INativeCoinAuthority::totalSupplyCall::abi_decode_returns(call_output(&result))
@@ -1120,9 +951,10 @@ fn system_accounting_commit_uses_ring_64_and_exact_packing() {
         gasUsedSmoothed: 0x1112_1314_1516_1718,
         nextBaseFee: 0x2122_2324_2526_2728,
     };
-    let mut evm = arc_evm(InMemoryDB::default());
-    let stored = evm
-        .transact_commit(call_tx(
+    let mut evm = arc_evm(genesis_db());
+    let stored = commit(
+        &mut evm,
+        &call_tx(
             SYSTEM_ADDRESS,
             SYSTEM_ACCOUNTING_ADDRESS,
             ISystemAccounting::storeGasValuesCall {
@@ -1133,31 +965,25 @@ fn system_accounting_commit_uses_ring_64_and_exact_packing() {
             .into(),
             100_000,
             0,
-        ))
-        .expect("system accounting store");
+        ),
+    );
     assert!(stored.is_success());
-    assert!(stored.logs().is_empty());
+    assert!(stored.logs.is_empty());
     assert_eq!(
         compute_gas_values_storage_slot(5),
         compute_gas_values_storage_slot(69)
     );
 
-    let raw = evm
-        .ctx_mut()
-        .db_mut()
-        .storage(
-            SYSTEM_ACCOUNTING_ADDRESS,
-            compute_gas_values_storage_slot(5).into(),
-        )
-        .expect("stored packed values")
-        .to_be_bytes::<32>();
+    let slot = compute_gas_values_storage_slot(5).into();
+    let raw = current_storage(&mut evm, SYSTEM_ACCOUNTING_ADDRESS, slot).to_be_bytes::<32>();
     assert_eq!(&raw[0..8], &[0u8; 8]);
     assert_eq!(&raw[8..16], &values.nextBaseFee.to_be_bytes());
     assert_eq!(&raw[16..24], &values.gasUsedSmoothed.to_be_bytes());
     assert_eq!(&raw[24..32], &values.gasUsed.to_be_bytes());
 
-    let queried = evm
-        .transact_commit(call_tx(
+    let queried = commit(
+        &mut evm,
+        &call_tx(
             QUERY_CALLER,
             SYSTEM_ACCOUNTING_ADDRESS,
             ISystemAccounting::getGasValuesCall { blockNumber: 69 }
@@ -1165,12 +991,10 @@ fn system_accounting_commit_uses_ring_64_and_exact_packing() {
                 .into(),
             100_000,
             0,
-        ))
-        .expect("system accounting query");
-    let decoded = ISystemAccounting::getGasValuesCall::abi_decode_returns(
-        queried.output().expect("gas values output"),
-    )
-    .expect("gas values decode");
+        ),
+    );
+    let decoded = ISystemAccounting::getGasValuesCall::abi_decode_returns(&queried.output)
+        .expect("gas values decode");
     assert_eq!(decoded.gasUsed, values.gasUsed);
     assert_eq!(decoded.gasUsedSmoothed, values.gasUsedSmoothed);
     assert_eq!(decoded.nextBaseFee, values.nextBaseFee);
@@ -1190,7 +1014,7 @@ fn system_accounting_enforces_caller_and_sstore_gas_before_mutation() {
     .into();
     let slot: U256 = compute_gas_values_storage_slot(7).into();
 
-    let mut exact = arc_evm(InMemoryDB::default());
+    let mut exact = arc_evm(genesis_db());
     let success = direct_call(
         &mut exact,
         SYSTEM_ADDRESS,
@@ -1199,7 +1023,7 @@ fn system_accounting_enforces_caller_and_sstore_gas_before_mutation() {
         22_100,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&success), InstructionResult::Return);
+    assert_eq!(call_instruction(&success), InstrStop::Return);
     assert_eq!(call_gas_spent(&success), 22_100);
     assert_ne!(
         current_storage(&mut exact, SYSTEM_ACCOUNTING_ADDRESS, slot),
@@ -1207,7 +1031,7 @@ fn system_accounting_enforces_caller_and_sstore_gas_before_mutation() {
     );
 
     for gas_limit in [22_099, 2_300] {
-        let mut evm = arc_evm(InMemoryDB::default());
+        let mut evm = arc_evm(genesis_db());
         let failed = direct_call(
             &mut evm,
             SYSTEM_ADDRESS,
@@ -1216,15 +1040,15 @@ fn system_accounting_enforces_caller_and_sstore_gas_before_mutation() {
             gas_limit,
             U256::ZERO,
         );
-        assert_eq!(call_instruction(&failed), InstructionResult::PrecompileOOG);
+        assert_eq!(call_instruction(&failed), InstrStop::PrecompileOOG);
         assert_eq!(
             current_storage(&mut evm, SYSTEM_ACCOUNTING_ADDRESS, slot),
             U256::ZERO
         );
-        assert!(evm.ctx().journaled_state.logs.is_empty());
+        assert!(evm.logs().is_empty());
     }
 
-    let mut unauthorized = arc_evm(InMemoryDB::default());
+    let mut unauthorized = arc_evm(genesis_db());
     let failed = direct_call(
         &mut unauthorized,
         USER,
@@ -1233,7 +1057,7 @@ fn system_accounting_enforces_caller_and_sstore_gas_before_mutation() {
         100_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&failed), InstructionResult::Revert);
+    assert_eq!(call_instruction(&failed), InstrStop::Revert);
     assert_eq!(call_gas_spent(&failed), 200);
     assert_eq!(
         current_storage(&mut unauthorized, SYSTEM_ACCOUNTING_ADDRESS, slot),
@@ -1242,117 +1066,67 @@ fn system_accounting_enforces_caller_and_sstore_gas_before_mutation() {
 }
 
 #[derive(Debug)]
-struct InjectedStorageError;
+struct InjectedError;
 
-impl fmt::Display for InjectedStorageError {
+impl fmt::Display for InjectedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("injected native coin control storage error")
+        f.write_str("injected database error")
     }
 }
 
-impl Error for InjectedStorageError {}
-impl DBErrorMarker for InjectedStorageError {}
+impl Error for InjectedError {}
 
-#[derive(Clone, Debug)]
-struct FailingBlocklistDb {
+/// Fails to read one blocklist slot or one account, and records the reads.
+#[derive(Clone, Debug, Default)]
+struct FailingDb {
     inner: InMemoryDB,
-    failing_slot: U256,
-    ncc_reads: Vec<U256>,
+    failing_slot: Option<U256>,
+    failing_account: Option<Address>,
+    ncc_reads: Rc<RefCell<Vec<U256>>>,
+    failed_account_reads: Rc<RefCell<usize>>,
 }
 
-fn infallible<T>(result: Result<T, Infallible>) -> T {
-    match result {
-        Ok(value) => value,
-        Err(never) => match never {},
-    }
-}
+impl Database for FailingDb {
+    type Error = InjectedError;
 
-impl RevmDatabase for FailingBlocklistDb {
-    type Error = InjectedStorageError;
-
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        Ok(infallible(self.inner.basic(address)))
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, InjectedError> {
+        if self.failing_account == Some(*address) {
+            *self.failed_account_reads.borrow_mut() += 1;
+            return Err(InjectedError);
+        }
+        Ok(DynDatabase::get_account(&mut self.inner, address).unwrap())
     }
 
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        Ok(infallible(self.inner.code_by_hash(code_hash)))
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, InjectedError> {
+        Ok(DynDatabase::get_code_by_hash(&mut self.inner, code_hash).unwrap())
     }
 
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        if address == NATIVE_COIN_CONTROL_ADDRESS {
-            self.ncc_reads.push(index);
-            if index == self.failing_slot {
-                return Err(InjectedStorageError);
+    fn get_storage(&mut self, address: &Address, key: &U256) -> Result<U256, InjectedError> {
+        if *address == NATIVE_COIN_CONTROL_ADDRESS {
+            self.ncc_reads.borrow_mut().push(*key);
+            if self.failing_slot == Some(*key) {
+                return Err(InjectedError);
             }
         }
-        Ok(infallible(self.inner.storage(address, index)))
+        Ok(DynDatabase::get_storage(&mut self.inner, address, key).unwrap())
     }
 
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        Ok(infallible(self.inner.block_hash(number)))
-    }
-}
-
-#[derive(Debug)]
-struct InjectedRecipientError;
-
-impl fmt::Display for InjectedRecipientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("injected recipient account load error")
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, InjectedError> {
+        Ok(DynDatabase::get_block_hash(&mut self.inner, number).unwrap())
     }
 }
 
-impl Error for InjectedRecipientError {}
-impl DBErrorMarker for InjectedRecipientError {}
-
-#[derive(Clone, Debug)]
-struct FailingRecipientDb {
-    inner: InMemoryDB,
-    failed_recipient_reads: usize,
-}
-
-impl RevmDatabase for FailingRecipientDb {
-    type Error = InjectedRecipientError;
-
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        if address == USER {
-            self.failed_recipient_reads += 1;
-            return Err(InjectedRecipientError);
-        }
-        Ok(infallible(self.inner.basic(address)))
-    }
-
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        Ok(infallible(self.inner.code_by_hash(code_hash)))
-    }
-
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        Ok(infallible(self.inner.storage(address, index)))
-    }
-
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        Ok(infallible(self.inner.block_hash(number)))
-    }
-}
-
-#[test]
-fn blocklist_db_error_aborts_execution_and_clears_state_and_logs() {
-    let mut inner = InMemoryDB::default();
-    inner.insert_account_info(USER, account_info(U256::from(5)));
-    let db = FailingBlocklistDb {
-        inner,
-        failing_slot: blocklist_storage_slot(USER),
-        ncc_reads: Vec::new(),
-    };
-    let mut evm = arc_evm(db);
+/// Mints to `USER` in a transaction that must fail, and returns the EVM.
+fn mint_with_failing_db(db: FailingDb) -> ArcEvm {
+    let mut evm = arc_evm(Db::new(db));
     let mint = INativeCoinAuthority::mintCall {
         to: USER,
         amount: U256::from(10),
     }
     .abi_encode()
     .into();
-    let result = evm
-        .transact(call_tx(
+    let error = evm
+        .transact(&call_tx(
             NATIVE_FIAT_TOKEN_ADDRESS,
             NATIVE_COIN_AUTHORITY_ADDRESS,
             mint,
@@ -1360,84 +1134,54 @@ fn blocklist_db_error_aborts_execution_and_clears_state_and_logs() {
             0,
         ))
         .expect_err("DB failure must abort the transaction");
-
-    assert!(matches!(result, revm::context::result::EVMError::Custom(_)));
-    assert!(evm.ctx().journaled_state.state.is_empty());
-    assert!(evm.ctx().journaled_state.logs.is_empty());
+    assert!(matches!(error, HandlerError::Fatal(_)), "{error:?}");
+    assert_eq!(evm.state().loaded_accounts().count(), 0);
+    assert!(evm.logs().is_empty());
     assert_eq!(
-        evm.ctx().journaled_state.db().ncc_reads,
+        current_storage(&mut evm, NATIVE_COIN_AUTHORITY_ADDRESS, TOTAL_SUPPLY_SLOT),
+        U256::ZERO
+    );
+    evm
+}
+
+#[test]
+fn blocklist_db_error_aborts_execution_and_clears_state_and_logs() {
+    let mut inner = genesis_db();
+    inner.insert_account_info(&USER, account_info(U256::from(5)));
+    let db = FailingDb {
+        inner,
+        failing_slot: Some(blocklist_storage_slot(USER)),
+        ..Default::default()
+    };
+    let ncc_reads = db.ncc_reads.clone();
+    let mut evm = mint_with_failing_db(db);
+
+    assert_eq!(
+        *ncc_reads.borrow(),
         [
             blocklist_storage_slot(NATIVE_FIAT_TOKEN_ADDRESS),
             blocklist_storage_slot(USER),
         ]
     );
-    assert_eq!(
-        infallible(evm.ctx_mut().db_mut().inner.basic(USER))
-            .unwrap()
-            .balance,
-        U256::from(5)
-    );
-    assert_eq!(
-        infallible(
-            evm.ctx_mut()
-                .db_mut()
-                .inner
-                .storage(NATIVE_COIN_AUTHORITY_ADDRESS, TOTAL_SUPPLY_SLOT)
-        ),
-        U256::ZERO
-    );
+    assert_eq!(current_balance(&mut evm, USER), U256::from(5));
 }
 
 #[test]
 fn recipient_db_error_after_total_supply_write_rolls_back_partial_mutation() {
-    let mut inner = InMemoryDB::default();
-    inner.insert_account_info(USER, account_info(U256::from(5)));
-    let db = FailingRecipientDb {
-        inner,
-        failed_recipient_reads: 0,
+    let db = FailingDb {
+        failing_account: Some(USER),
+        ..Default::default()
     };
-    let mut evm = arc_evm(db);
-    let result = evm
-        .transact(call_tx(
-            NATIVE_FIAT_TOKEN_ADDRESS,
-            NATIVE_COIN_AUTHORITY_ADDRESS,
-            INativeCoinAuthority::mintCall {
-                to: USER,
-                amount: U256::from(10),
-            }
-            .abi_encode()
-            .into(),
-            100_000,
-            0,
-        ))
-        .expect_err("recipient DB failure must abort the transaction");
-
-    assert!(matches!(result, revm::context::result::EVMError::Custom(_)));
-    assert!(evm.ctx().journaled_state.state.is_empty());
-    assert!(evm.ctx().journaled_state.logs.is_empty());
-    assert_eq!(evm.ctx().journaled_state.db().failed_recipient_reads, 1);
-    assert_eq!(
-        infallible(
-            evm.ctx_mut()
-                .db_mut()
-                .inner
-                .storage(NATIVE_COIN_AUTHORITY_ADDRESS, TOTAL_SUPPLY_SLOT)
-        ),
-        U256::ZERO,
-        "totalSupply was written before recipient load and must be discarded"
-    );
-    assert_eq!(
-        infallible(evm.ctx_mut().db_mut().inner.basic(USER))
-            .expect("fixture recipient")
-            .balance,
-        U256::from(5)
-    );
+    let failed_account_reads = db.failed_account_reads.clone();
+    // totalSupply was written before the recipient load and must be discarded.
+    mint_with_failing_db(db);
+    assert_eq!(*failed_account_reads.borrow(), 1);
 }
 
 #[test]
 fn transact_and_inspect_return_exactly_the_same_result_and_state() {
-    let mut db = InMemoryDB::default();
-    db.insert_account_info(USER, account_info(U256::from(5)));
+    let mut db = genesis_db();
+    db.insert_account_info(&USER, account_info(U256::from(5)));
     let tx = call_tx(
         NATIVE_FIAT_TOKEN_ADDRESS,
         NATIVE_COIN_AUTHORITY_ADDRESS,
@@ -1452,12 +1196,30 @@ fn transact_and_inspect_return_exactly_the_same_result_and_state() {
     );
 
     let mut normal = arc_evm(db.clone());
-    let normal_result = normal.transact(tx.clone()).expect("normal transaction");
+    let normal_result = normal.transact(&tx).expect("normal transaction").detach();
     let mut inspected = arc_evm(db);
+    let mut inspector = ArcInspector::new(NoopInspector::default());
     let inspect_result = inspected
-        .inspect(tx, NoOpInspector {})
-        .expect("inspected transaction");
-    assert_eq!(normal_result, inspect_result);
+        .transact_with_inspector(&tx, &mut inspector)
+        .expect("inspected transaction")
+        .detach();
+    assert_eq!(normal_result.result, inspect_result.result);
+    let changes = |state: PendingState| {
+        let mut changes: Vec<_> = state
+            .account_changes()
+            .map(|change| {
+                let mut slots: Vec<_> = change.storage.slots.iter().collect();
+                slots.sort_by_key(|(slot, _)| **slot);
+                let (original, current) = (change.original, change.current);
+                format!("{} {original:?} {current:?} {slots:?}", change.address)
+            })
+            .collect();
+        changes.sort();
+        changes
+    };
+    let normal_changes = changes(normal_result.pending_state);
+    assert!(!normal_changes.is_empty());
+    assert_eq!(normal_changes, changes(inspect_result.pending_state));
 }
 
 #[derive(Debug, Deserialize)]
@@ -1503,7 +1265,7 @@ fn pq_matches_arc_v073_checked_in_static_vectors_and_exact_gas() {
     for vector in &fixture.slh_dsa_sha2_128s {
         let message_len = decode_hex(&vector.message).len() as u64;
         let expected_gas = 230_000 + message_len.div_ceil(32) * 6;
-        let mut evm = arc_evm(InMemoryDB::default());
+        let mut evm = arc_evm(genesis_db());
         let result = direct_call(
             &mut evm,
             USER,
@@ -1512,7 +1274,7 @@ fn pq_matches_arc_v073_checked_in_static_vectors_and_exact_gas() {
             expected_gas,
             U256::ZERO,
         );
-        assert_eq!(call_instruction(&result), InstructionResult::Return);
+        assert_eq!(call_instruction(&result), InstrStop::Return);
         assert_eq!(call_gas_spent(&result), expected_gas);
         assert_eq!(
             decode_bool::<IPQ::verifySlhDsaSha2128sCall>(call_output(&result)),
@@ -1542,13 +1304,13 @@ fn pq_charges_before_length_validation_and_classifies_malformed_and_oog() {
         }
         .abi_encode()
         .into();
-        let mut evm = arc_evm(InMemoryDB::default());
+        let mut evm = arc_evm(genesis_db());
         let result = direct_call(&mut evm, USER, PQ_ADDRESS, data, exact_gas, U256::ZERO);
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(call_gas_spent(&result), exact_gas);
     }
 
-    let mut evm = arc_evm(InMemoryDB::default());
+    let mut evm = arc_evm(genesis_db());
     let malformed = direct_call(
         &mut evm,
         USER,
@@ -1557,10 +1319,10 @@ fn pq_charges_before_length_validation_and_classifies_malformed_and_oog() {
         1_000_000,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&malformed), InstructionResult::Revert);
+    assert_eq!(call_instruction(&malformed), InstrStop::Revert);
     assert_eq!(call_gas_spent(&malformed), 200);
 
-    let mut evm = arc_evm(InMemoryDB::default());
+    let mut evm = arc_evm(genesis_db());
     let oog = direct_call(
         &mut evm,
         USER,
@@ -1569,8 +1331,8 @@ fn pq_charges_before_length_validation_and_classifies_malformed_and_oog() {
         exact_gas - 1,
         U256::ZERO,
     );
-    assert_eq!(call_instruction(&oog), InstructionResult::PrecompileOOG);
-    assert!(evm.ctx().journaled_state.logs.is_empty());
+    assert_eq!(call_instruction(&oog), InstrStop::PrecompileOOG);
+    assert!(evm.logs().is_empty());
 }
 
 /// Calldata whose three dynamic offsets alias one `shared_len`-byte array. The ABI decoder
@@ -1594,7 +1356,7 @@ fn pq_aliased_input_reverts_or_runs_out_of_gas_at_each_charge() {
     ] {
         let exact_gas = 230_000 + (shared_len as u64).div_ceil(32) * 6;
         for gas in [0, 229_999, exact_gas - 1] {
-            let mut evm = arc_evm(InMemoryDB::default());
+            let mut evm = arc_evm(genesis_db());
             let result = direct_call(
                 &mut evm,
                 USER,
@@ -1605,12 +1367,12 @@ fn pq_aliased_input_reverts_or_runs_out_of_gas_at_each_charge() {
             );
             assert_eq!(
                 call_instruction(&result),
-                InstructionResult::PrecompileOOG,
+                InstrStop::PrecompileOOG,
                 "shared_len={shared_len} gas={gas}"
             );
         }
 
-        let mut evm = arc_evm(InMemoryDB::default());
+        let mut evm = arc_evm(genesis_db());
         let result = direct_call(
             &mut evm,
             USER,
@@ -1619,7 +1381,7 @@ fn pq_aliased_input_reverts_or_runs_out_of_gas_at_each_charge() {
             exact_gas,
             U256::ZERO,
         );
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(call_gas_spent(&result), exact_gas);
         assert_eq!(
             call_output(&result),
@@ -1634,27 +1396,17 @@ fn pq_zero_gas_call_does_not_copy_byte_arguments() {
     // that pays nothing (arc-node v0.8.1, circlefin/arc-node#486).
     const BODY_LEN: usize = 1 << 20;
     let data = pq_aliased_call(BODY_LEN);
-    let mut evm = arc_evm(InMemoryDB::default());
+    let mut evm = arc_evm(genesis_db());
 
     let before = alloc_counter::allocated_on_this_thread();
     let result = direct_call(&mut evm, USER, PQ_ADDRESS, data, 0, U256::ZERO);
     let allocated = alloc_counter::allocated_on_this_thread() - before;
 
-    assert_eq!(call_instruction(&result), InstructionResult::PrecompileOOG);
+    assert_eq!(call_instruction(&result), InstrStop::PrecompileOOG);
     assert!(
         allocated < BODY_LEN,
         "zero-gas PQ call allocated {allocated} bytes; the byte arguments are copied before gas is charged"
     );
-}
-
-fn arc_evm_at(timestamp: u64) -> ArcEvm<InMemoryDB, NoOpInspector> {
-    ArcEvmFactory::new(ArcChainConfig::mainnet())
-        .create(
-            evm_env_at_timestamp(timestamp),
-            InMemoryDB::default(),
-            NoOpInspector {},
-        )
-        .expect("valid Arc test environment")
 }
 
 #[test]
@@ -1664,7 +1416,7 @@ fn pq_zero9_rejects_wrong_lengths_before_base_gas() {
     let vector = &fixture.slh_dsa_sha2_128s[0];
     let exact_gas = 230_000 + (decode_hex(&vector.message).len() as u64).div_ceil(32) * 6;
     let call_at = |timestamp, data, gas| {
-        let mut evm = arc_evm_at(timestamp);
+        let mut evm = arc_evm_at(timestamp, genesis_db());
         direct_call(&mut evm, USER, PQ_ADDRESS, data, gas, U256::ZERO)
     };
     let call = |data, gas| call_at(1_797_346_800, data, gas);
@@ -1676,32 +1428,32 @@ fn pq_zero9_rejects_wrong_lengths_before_base_gas() {
         (4096, "Invalid verifying key length"),
     ] {
         let result = call(pq_aliased_call(shared_len), 200);
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(call_gas_spent(&result), 200);
         assert_eq!(
             call_output(&result),
             revert_message_to_bytes(error).as_ref()
         );
         let result = call(pq_aliased_call(shared_len), 199);
-        assert_eq!(call_instruction(&result), InstructionResult::PrecompileOOG);
+        assert_eq!(call_instruction(&result), InstrStop::PrecompileOOG);
 
         // One second earlier, the same input still pays the base and message gas first.
         let full_gas = 230_000 + (shared_len as u64).div_ceil(32) * 6;
         let result = call_before_zero9(pq_aliased_call(shared_len), full_gas);
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(call_gas_spent(&result), full_gas);
         assert_eq!(
             call_output(&result),
             revert_message_to_bytes(error).as_ref()
         );
         let result = call_before_zero9(pq_aliased_call(shared_len), full_gas - 1);
-        assert_eq!(call_instruction(&result), InstructionResult::PrecompileOOG);
+        assert_eq!(call_instruction(&result), InstrStop::PrecompileOOG);
     }
 
     for vector in &fixture.slh_dsa_sha2_128s {
         let gas = 230_000 + (decode_hex(&vector.message).len() as u64).div_ceil(32) * 6;
         let result = call(pq_call(vector), gas);
-        assert_eq!(call_instruction(&result), InstructionResult::Return);
+        assert_eq!(call_instruction(&result), InstrStop::Return);
         assert_eq!(call_gas_spent(&result), gas);
         assert_eq!(
             decode_bool::<IPQ::verifySlhDsaSha2128sCall>(call_output(&result)),
@@ -1709,7 +1461,7 @@ fn pq_zero9_rejects_wrong_lengths_before_base_gas() {
         );
     }
     let oog = call(pq_call(vector), exact_gas - 1);
-    assert_eq!(call_instruction(&oog), InstructionResult::PrecompileOOG);
+    assert_eq!(call_instruction(&oog), InstrStop::PrecompileOOG);
 }
 
 // RFC 8032 section 7.1, TEST 2.
@@ -1731,50 +1483,45 @@ fn ed25519_call(vk: &[u8], message: &[u8], sig: &[u8]) -> Bytes {
     .into()
 }
 
-fn run_ed25519(data: Bytes, gas: u64) -> FrameResult {
-    let mut evm = arc_evm_at(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
+fn run_ed25519(data: Bytes, gas: u64) -> MessageResult<ArcEvmTypes> {
+    let mut evm = arc_evm_at(
+        ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+        genesis_db(),
+    );
     direct_call(&mut evm, USER, ED25519_ADDRESS, data, gas, U256::ZERO)
 }
 
 #[test]
 fn ed25519_is_registered_cold_exactly_from_zero9() {
     for (timestamp, active) in [(1_797_346_799, false), (1_797_346_800, true)] {
-        let evm = arc_evm_at(timestamp);
-        let precompiles = &evm.inner.precompiles;
-        assert_eq!(precompiles.get(&ED25519_ADDRESS).is_some(), active);
-        assert!(
-            !<PrecompilesMap as PrecompileProvider<ArcContext<InMemoryDB>>>::warm_addresses(
-                precompiles
-            )
-            .contains(&ED25519_ADDRESS)
-        );
+        let precompiles = ArcPrecompiles::new(mainnet_flags(timestamp));
+        assert_eq!(precompiles.contains(&ED25519_ADDRESS), active);
+        assert!(!is_prewarmed(&precompiles, ED25519_ADDRESS));
     }
 }
 
 #[test]
-fn ed25519_follows_set_block_across_zero9() {
-    let before = evm_env_at_timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - 1);
-    let after = evm_env_at_timestamp(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET);
-    let tx = call_tx(
-        USER,
-        ED25519_ADDRESS,
-        ed25519_call(&ED25519_VK, ED25519_MSG, &ED25519_SIG),
-        100_000,
-        0,
-    );
-    for (created, executed, active) in [(&before, &after, true), (&after, &before, false)] {
-        let mut evm = ArcEvmFactory::new(ArcChainConfig::mainnet())
-            .create(created.clone(), InMemoryDB::default(), NoOpInspector {})
-            .unwrap();
-        evm.set_block(executed.block_env.clone());
-        let result = evm.transact(tx.clone()).unwrap().result;
+fn ed25519_runs_exactly_from_zero9() {
+    for active in [false, true] {
+        let timestamp = ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET - u64::from(!active);
+        let mut evm = arc_evm_at(timestamp, genesis_db());
+        let result = commit(
+            &mut evm,
+            &call_tx(
+                USER,
+                ED25519_ADDRESS,
+                ed25519_call(&ED25519_VK, ED25519_MSG, &ED25519_SIG),
+                100_000,
+                0,
+            ),
+        );
         assert!(result.is_success());
         let expected = if active {
             U256::ONE.to_be_bytes::<32>().to_vec()
         } else {
             Vec::new()
         };
-        assert_eq!(result.output().unwrap().as_ref(), expected);
+        assert_eq!(result.output.as_ref(), expected);
     }
 }
 
@@ -1822,7 +1569,7 @@ fn ed25519_matches_arc_v090_signature_vectors() {
     ] {
         let data = ed25519_call(&vk, message, &sig);
         let result = run_ed25519(data.clone(), gas);
-        assert_eq!(call_instruction(&result), InstructionResult::Return);
+        assert_eq!(call_instruction(&result), InstrStop::Return);
         assert_eq!(call_gas_spent(&result), gas);
         assert_eq!(
             decode_bool::<IEd25519::verifyEd25519Call>(call_output(&result)),
@@ -1830,7 +1577,7 @@ fn ed25519_matches_arc_v090_signature_vectors() {
             "message {message:x?}"
         );
         let oog = run_ed25519(data, gas - 1);
-        assert_eq!(call_instruction(&oog), InstructionResult::PrecompileOOG);
+        assert_eq!(call_instruction(&oog), InstrStop::PrecompileOOG);
     }
 }
 
@@ -1863,7 +1610,7 @@ fn ed25519_rejected_keys_revert_after_verify_gas() {
         ),
     ] {
         let result = run_ed25519(ed25519_call(&vk, ED25519_MSG, &ED25519_SIG), 100_000);
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(call_gas_spent(&result), 25_022, "{error}");
         assert_eq!(
             call_output(&result),
@@ -1901,21 +1648,21 @@ fn ed25519_malformed_input_costs_only_the_early_penalty() {
         ),
     ] {
         let result = run_ed25519(data.clone(), 200);
-        assert_eq!(call_instruction(&result), InstructionResult::Revert);
+        assert_eq!(call_instruction(&result), InstrStop::Revert);
         assert_eq!(call_gas_spent(&result), 200);
         assert_eq!(
             call_output(&result),
             revert_message_to_bytes(error).as_ref()
         );
         let oog = run_ed25519(data, 199);
-        assert_eq!(call_instruction(&oog), InstructionResult::PrecompileOOG);
+        assert_eq!(call_instruction(&oog), InstrStop::PrecompileOOG);
     }
 }
 
 /// Global allocator for this crate's test binary that counts bytes requested on the current
 /// thread, so tests running on other threads do not disturb the count. Every operation is
 /// forwarded to `System` unchanged.
-mod alloc_counter {
+pub(crate) mod alloc_counter {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -1923,7 +1670,7 @@ mod alloc_counter {
         static ALLOCATED: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub(super) fn allocated_on_this_thread() -> usize {
+    pub(crate) fn allocated_on_this_thread() -> usize {
         ALLOCATED.with(Cell::get)
     }
 

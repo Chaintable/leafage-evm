@@ -21,26 +21,28 @@
 
 use super::helpers::{
     abi_decode_raw_with_zero6_validation, balance_decr, balance_incr, check_delegatecall,
-    check_gas_remaining, check_staticcall, emit_event, new_reverted_with_early_penalty, read,
-    transfer, write, PrecompileErrorOrRevert, ERR_BLOCKED_ADDRESS, ERR_EXECUTION_REVERTED,
+    check_gas_remaining, check_staticcall, emit_event, new_reverted_with_early_penalty,
+    new_reverted_with_penalty, read, transfer, write, ERR_BLOCKED_ADDRESS, ERR_EXECUTION_REVERTED,
     LOG_BASE_COST, LOG_DATA_COST, LOG_TOPIC_COST, NATIVE_FIAT_TOKEN_ADDRESS,
     PRECOMPILE_EARLY_REVERT_GAS_PENALTY, PRECOMPILE_SLOAD_GAS_COST, PRECOMPILE_SSTORE_GAS_COST,
 };
 use super::macros::precompile;
 use super::native_coin_control::NATIVE_COIN_CONTROL_ADDRESS;
 use super::native_coin_control::{compute_is_blocklisted_storage_slot, UNBLOCKLISTED_STATUS};
+use crate::arc::ArcEvmTypes;
 use crate::arc::{ArcHardfork, ArcHardforkFlags};
 use alloy::primitives::{address, Address, StorageKey, U256};
 use alloy::sol_types::{sol, SolCall, SolValue};
-use alloy_evm::EvmInternals;
-use revm::interpreter::Gas;
-use revm::precompile::PrecompileOutput;
+use evm2::evm::precompile::PrecompileOutput;
+use evm2::interpreter::GasTracker;
+use evm2::precompiles::PrecompileError;
+use evm2::Evm;
 
 // Native coin authority precompile address
 pub const NATIVE_COIN_AUTHORITY_ADDRESS: Address =
     address!("0x1800000000000000000000000000000000000000");
 
-use revm::handler::SYSTEM_ADDRESS;
+use evm2::evm::SYSTEM_ADDRESS;
 
 // Allowed caller from NativeFiatToken
 const ALLOWED_CALLER_ADDRESS: Address = NATIVE_FIAT_TOKEN_ADDRESS;
@@ -143,14 +145,14 @@ sol! {
 
 /// Checks if the caller is authorized to call mutative native coin authority functions
 fn is_authorized(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     caller: Address,
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<bool, PrecompileErrorOrRevert> {
+) -> Result<bool, PrecompileError> {
     // Get allowed caller
     let allowed_caller_output = read(
-        internals,
+        evm,
         NATIVE_COIN_AUTHORITY_ADDRESS,
         ALLOWED_CALLER_STORAGE_KEY,
         gas_counter,
@@ -164,15 +166,15 @@ fn is_authorized(
 }
 
 fn is_blocklisted(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     address: Address,
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<bool, PrecompileErrorOrRevert> {
+) -> Result<bool, PrecompileError> {
     // Get address storage slot for blocklist
     let storage_slot = compute_is_blocklisted_storage_slot(address);
     let storage_output = read(
-        internals,
+        evm,
         NATIVE_COIN_CONTROL_ADDRESS,
         storage_slot,
         gas_counter,
@@ -182,382 +184,349 @@ fn is_blocklisted(
     Ok(!U256::from_be_slice(&storage_output).eq(&UNBLOCKLISTED_STATUS))
 }
 
-precompile!(run_native_coin_authority, precompile_input, hardfork_flags; {
+precompile!(run_native_coin_authority, evm, message, gas_counter, hardfork_flags; {
     INativeCoinAuthority::mintCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
-            // Check if static call is attempting to modify state
-            check_staticcall(
-                &precompile_input,
-                &mut gas_counter,
+        // Check if static call is attempting to modify state
+        check_staticcall(
+            message,
+            gas_counter,
+        )?;
+
+        // Decode arguments passed to mint function
+        let args = abi_decode_raw_with_zero6_validation::<INativeCoinAuthority::mintCall>(
+            input,
+            hardfork_flags,
+        )
+            .map_err(|_|
+                new_reverted_with_penalty(
+                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED)
             )?;
 
-            // Decode arguments passed to mint function
-            let args = abi_decode_raw_with_zero6_validation::<INativeCoinAuthority::mintCall>(
-                input,
-                hardfork_flags,
-            )
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED)
-                )?;
-
-            if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                // Zero5+: Skip early gas check - warm/cold pricing makes upfront calculation unreliable
-                // Check authorization
-                if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                    return Err(new_reverted_with_early_penalty(
-                        gas_counter,
-                        ERR_CANNOT_MINT,
-                        hardfork_flags,
-                    ));
-                }
-            } else {
-                // Early return if not enough gas
-                check_gas_remaining(&gas_counter, MINT_GAS_COST)?;
-
-                // Check authorization
-                if !is_authorized(
-                    &mut precompile_input.internals,
-                    precompile_input.caller,
-                    &mut gas_counter,
+        if hardfork_flags.is_active(ArcHardfork::Zero5) {
+            // Zero5+: Skip early gas check - warm/cold pricing makes upfront calculation unreliable
+            // Check authorization
+            if message.caller != ALLOWED_CALLER_ADDRESS {
+                return Err(new_reverted_with_early_penalty(
+                    gas_counter,
+                    ERR_CANNOT_MINT,
                     hardfork_flags,
-                )? {
-                    return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_MINT, hardfork_flags));
-                }
+                ));
             }
+        } else {
+            // Early return if not enough gas
+            check_gas_remaining(gas_counter, MINT_GAS_COST)?;
 
-            // Prevent delegate calls
-            check_delegatecall(
-                NATIVE_COIN_AUTHORITY_ADDRESS,
-                &precompile_input,
-                &gas_counter,
+            // Check authorization
+            if !is_authorized(
+                evm,
+                message.caller,
+                gas_counter,
                 hardfork_flags,
-            )?;
-
-            // Reject minting to zero address (Zero5+)
-            if hardfork_flags.is_active(ArcHardfork::Zero5) && args.to == Address::ZERO {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_ADDRESS, hardfork_flags));
+            )? {
+                return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_MINT, hardfork_flags));
             }
+        }
 
-            // Check blocklist
-            if is_blocklisted(&mut precompile_input.internals, args.to, &mut gas_counter, hardfork_flags)? {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_BLOCKED_ADDRESS, hardfork_flags));
-            }
+        // Prevent delegate calls
+        check_delegatecall(
+            NATIVE_COIN_AUTHORITY_ADDRESS,
+            message,
+            gas_counter,
+            hardfork_flags,
+        )?;
 
-            // Validate amount
-            if args.amount == U256::ZERO {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_AMOUNT, hardfork_flags));
-            }
+        // Reject minting to zero address (Zero5+)
+        if hardfork_flags.is_active(ArcHardfork::Zero5) && args.to == Address::ZERO {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_ADDRESS, hardfork_flags));
+        }
 
-            // Read current total supply
-            let total_supply_output = read(
-                &mut precompile_input.internals,
-                NATIVE_COIN_AUTHORITY_ADDRESS,
-                TOTAL_SUPPLY_STORAGE_KEY,
-                &mut gas_counter,
-                hardfork_flags,
-            )?;
-            let current_total_supply = U256::from_be_slice(&total_supply_output);
+        // Check blocklist
+        if is_blocklisted(evm, args.to, gas_counter, hardfork_flags)? {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_BLOCKED_ADDRESS, hardfork_flags));
+        }
 
-            // Check for overflow
-            let new_total_supply = match current_total_supply.checked_add(args.amount) {
-                Some(new_total_supply) => new_total_supply,
-                None => return Err(new_reverted_with_early_penalty(gas_counter, ERR_OVERFLOW, hardfork_flags)),
-            };
+        // Validate amount
+        if args.amount == U256::ZERO {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_AMOUNT, hardfork_flags));
+        }
 
-            // Write new total supply
-            write(
-                &mut precompile_input.internals,
-                NATIVE_COIN_AUTHORITY_ADDRESS,
-                TOTAL_SUPPLY_STORAGE_KEY,
-                &new_total_supply.to_be_bytes_vec(),
-                &mut gas_counter,
-                hardfork_flags,
-            )?;
+        // Read current total supply
+        let total_supply_output = read(
+            evm,
+            NATIVE_COIN_AUTHORITY_ADDRESS,
+            TOTAL_SUPPLY_STORAGE_KEY,
+            gas_counter,
+            hardfork_flags,
+        )?;
+        let current_total_supply = U256::from_be_slice(&total_supply_output);
 
-            // Update account balance
-            balance_incr(&mut precompile_input.internals, args.to, args.amount, &mut gas_counter, hardfork_flags)?;
+        // Check for overflow
+        let new_total_supply = match current_total_supply.checked_add(args.amount) {
+            Some(new_total_supply) => new_total_supply,
+            None => return Err(new_reverted_with_early_penalty(gas_counter, ERR_OVERFLOW, hardfork_flags)),
+        };
 
-            // Emit event: ERC-20 Transfer(0x0, to) under Zero5, NativeCoinMinted otherwise.
-            // Address::ZERO as `from` follows the ERC-20 convention for minting. This is
-            // intentionally allowed here even though CALL/CREATE value transfers reject
-            // Address::ZERO (see check_blocklist_and_create_log in evm.rs).
-            if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                emit_event(&mut precompile_input.internals, SYSTEM_ADDRESS, &Transfer {
-                    from: Address::ZERO,
-                    to: args.to,
-                    value: args.amount,
-                }, &mut gas_counter)?;
-            } else {
-                emit_event(&mut precompile_input.internals, NATIVE_COIN_AUTHORITY_ADDRESS, &NativeCoinMinted {
-                    recipient: args.to,
-                    amount: args.amount,
-                }, &mut gas_counter)?;
-            }
+        // Write new total supply
+        write(
+            evm,
+            NATIVE_COIN_AUTHORITY_ADDRESS,
+            TOTAL_SUPPLY_STORAGE_KEY,
+            &new_total_supply.to_be_bytes_vec(),
+            gas_counter,
+            hardfork_flags,
+        )?;
 
-            let output = true.abi_encode();
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        // Update account balance
+        balance_incr(evm, args.to, args.amount, gas_counter, hardfork_flags)?;
+
+        // Emit event: ERC-20 Transfer(0x0, to) under Zero5, NativeCoinMinted otherwise.
+        // Address::ZERO as `from` follows the ERC-20 convention for minting. This is
+        // intentionally allowed here even though CALL/CREATE value transfers reject
+        // Address::ZERO (see check_blocklist_and_create_log in evm.rs).
+        if hardfork_flags.is_active(ArcHardfork::Zero5) {
+            emit_event(evm, SYSTEM_ADDRESS, &Transfer {
+                from: Address::ZERO,
+                to: args.to,
+                value: args.amount,
+            }, gas_counter)?;
+        } else {
+            emit_event(evm, NATIVE_COIN_AUTHORITY_ADDRESS, &NativeCoinMinted {
+                recipient: args.to,
+                amount: args.amount,
+            }, gas_counter)?;
+        }
+
+        let output = true.abi_encode();
+        Ok(PrecompileOutput::new(output.into()))
     },
 
     INativeCoinAuthority::burnCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
-            // Check if static call is attempting to modify state
-            check_staticcall(
-                &precompile_input,
-                &mut gas_counter,
+        // Check if static call is attempting to modify state
+        check_staticcall(
+            message,
+            gas_counter,
+        )?;
+
+        // Decode arguments passed to burn function
+        let args = abi_decode_raw_with_zero6_validation::<INativeCoinAuthority::burnCall>(
+            input,
+            hardfork_flags,
+        )
+            .map_err(|_|
+                new_reverted_with_penalty(
+                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
+                )
             )?;
 
-            // Decode arguments passed to burn function
-            let args = abi_decode_raw_with_zero6_validation::<INativeCoinAuthority::burnCall>(
-                input,
-                hardfork_flags,
-            )
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
-
-            // Check authorization
-            if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                // Zero5+: Skip early gas check - warm/cold pricing makes upfront calculation unreliable
-                if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                    return Err(new_reverted_with_early_penalty(
-                        gas_counter,
-                        ERR_CANNOT_BURN,
-                        hardfork_flags,
-                    ));
-                }
-            } else {
-                // Early return if not enough gas
-                check_gas_remaining(&gas_counter, BURN_GAS_COST)?;
-
-                if !(is_authorized(&mut precompile_input.internals, precompile_input.caller, &mut gas_counter, hardfork_flags)?) {
-                    return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_BURN, hardfork_flags));
-                }
+        // Check authorization
+        if hardfork_flags.is_active(ArcHardfork::Zero5) {
+            // Zero5+: Skip early gas check - warm/cold pricing makes upfront calculation unreliable
+            if message.caller != ALLOWED_CALLER_ADDRESS {
+                return Err(new_reverted_with_early_penalty(
+                    gas_counter,
+                    ERR_CANNOT_BURN,
+                    hardfork_flags,
+                ));
             }
+        } else {
+            // Early return if not enough gas
+            check_gas_remaining(gas_counter, BURN_GAS_COST)?;
 
-            // Prevent delegate calls
-            check_delegatecall(
-                NATIVE_COIN_AUTHORITY_ADDRESS,
-                &precompile_input,
-                &gas_counter,
-                hardfork_flags,
-            )?;
-
-            // Reject burning from zero address (Zero5+)
-            if hardfork_flags.is_active(ArcHardfork::Zero5) && args.from == Address::ZERO {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_ADDRESS, hardfork_flags));
+            if !(is_authorized(evm, message.caller, gas_counter, hardfork_flags)?) {
+                return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_BURN, hardfork_flags));
             }
+        }
 
-            // Check blocklist
-            if is_blocklisted(&mut precompile_input.internals, args.from, &mut gas_counter, hardfork_flags)? {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_BLOCKED_ADDRESS, hardfork_flags));
-            }
+        // Prevent delegate calls
+        check_delegatecall(
+            NATIVE_COIN_AUTHORITY_ADDRESS,
+            message,
+            gas_counter,
+            hardfork_flags,
+        )?;
 
-            // Validate amount
-            if args.amount == U256::ZERO {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_AMOUNT, hardfork_flags));
-            }
+        // Reject burning from zero address (Zero5+)
+        if hardfork_flags.is_active(ArcHardfork::Zero5) && args.from == Address::ZERO {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_ADDRESS, hardfork_flags));
+        }
 
-            // Check balance and burn tokens
-            balance_decr(&mut precompile_input.internals, args.from, args.amount, &mut gas_counter, hardfork_flags)?;
+        // Check blocklist
+        if is_blocklisted(evm, args.from, gas_counter, hardfork_flags)? {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_BLOCKED_ADDRESS, hardfork_flags));
+        }
 
-            // Adjust total supply
-            let total_supply_output = read(
-                &mut precompile_input.internals,
-                NATIVE_COIN_AUTHORITY_ADDRESS,
-                TOTAL_SUPPLY_STORAGE_KEY,
-                &mut gas_counter,
-                hardfork_flags,
-            )?;
-            let current_total_supply = U256::from_be_slice(&total_supply_output);
+        // Validate amount
+        if args.amount == U256::ZERO {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_AMOUNT, hardfork_flags));
+        }
 
-            // Write new total supply
-            // Underflow cannot happen due to the balance check
-            write(
-                &mut precompile_input.internals,
-                NATIVE_COIN_AUTHORITY_ADDRESS,
-                TOTAL_SUPPLY_STORAGE_KEY,
-                &current_total_supply.saturating_sub(args.amount).to_be_bytes_vec(),
-                &mut gas_counter,
-                hardfork_flags,
-            )?;
+        // Check balance and burn tokens
+        balance_decr(evm, args.from, args.amount, gas_counter, hardfork_flags)?;
 
-            // Emit event: ERC-20 Transfer(from, 0x0) under Zero5, NativeCoinBurned otherwise.
-            // Address::ZERO as `to` follows the ERC-20 convention for burning. This is
-            // intentionally allowed here even though CALL/CREATE value transfers reject
-            // Address::ZERO (see check_blocklist_and_create_log in evm.rs).
-            if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                emit_event(&mut precompile_input.internals, SYSTEM_ADDRESS, &Transfer {
-                    from: args.from,
-                    to: Address::ZERO,
-                    value: args.amount,
-                }, &mut gas_counter)?;
-            } else {
-                emit_event(&mut precompile_input.internals, NATIVE_COIN_AUTHORITY_ADDRESS, &NativeCoinBurned {
-                    from: args.from,
-                    amount: args.amount,
-                }, &mut gas_counter)?;
-            }
+        // Adjust total supply
+        let total_supply_output = read(
+            evm,
+            NATIVE_COIN_AUTHORITY_ADDRESS,
+            TOTAL_SUPPLY_STORAGE_KEY,
+            gas_counter,
+            hardfork_flags,
+        )?;
+        let current_total_supply = U256::from_be_slice(&total_supply_output);
 
-            // Return response
-            let output = true.abi_encode();
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        // Write new total supply
+        // Underflow cannot happen due to the balance check
+        write(
+            evm,
+            NATIVE_COIN_AUTHORITY_ADDRESS,
+            TOTAL_SUPPLY_STORAGE_KEY,
+            &current_total_supply.saturating_sub(args.amount).to_be_bytes_vec(),
+            gas_counter,
+            hardfork_flags,
+        )?;
+
+        // Emit event: ERC-20 Transfer(from, 0x0) under Zero5, NativeCoinBurned otherwise.
+        // Address::ZERO as `to` follows the ERC-20 convention for burning. This is
+        // intentionally allowed here even though CALL/CREATE value transfers reject
+        // Address::ZERO (see check_blocklist_and_create_log in evm.rs).
+        if hardfork_flags.is_active(ArcHardfork::Zero5) {
+            emit_event(evm, SYSTEM_ADDRESS, &Transfer {
+                from: args.from,
+                to: Address::ZERO,
+                value: args.amount,
+            }, gas_counter)?;
+        } else {
+            emit_event(evm, NATIVE_COIN_AUTHORITY_ADDRESS, &NativeCoinBurned {
+                from: args.from,
+                amount: args.amount,
+            }, gas_counter)?;
+        }
+
+        // Return response
+        let output = true.abi_encode();
+        Ok(PrecompileOutput::new(output.into()))
     },
 
     INativeCoinAuthority::transferCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
-            // Check if static call is attempting to modify state
-            check_staticcall(
-                &precompile_input,
-                &mut gas_counter,
+        // Check if static call is attempting to modify state
+        check_staticcall(
+            message,
+            gas_counter,
+        )?;
+
+        // Decode arguments passed to transfer function
+        let args = abi_decode_raw_with_zero6_validation::<INativeCoinAuthority::transferCall>(
+            input,
+            hardfork_flags,
+        )
+            .map_err(|_|
+                new_reverted_with_penalty(
+                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
+                )
             )?;
 
-            // Decode arguments passed to transfer function
-            let args = abi_decode_raw_with_zero6_validation::<INativeCoinAuthority::transferCall>(
-                input,
-                hardfork_flags,
-            )
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
-
-            // Check authorization
-            if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                // Zero5+: Skip early gas check - warm/cold pricing makes upfront calculation unreliable
-                if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                    return Err(new_reverted_with_early_penalty(
-                        gas_counter,
-                        ERR_CANNOT_TRANSFER,
-                        hardfork_flags,
-                    ));
-                }
+        // Check authorization
+        if hardfork_flags.is_active(ArcHardfork::Zero5) {
+            // Zero5+: Skip early gas check - warm/cold pricing makes upfront calculation unreliable
+            if message.caller != ALLOWED_CALLER_ADDRESS {
+                return Err(new_reverted_with_early_penalty(
+                    gas_counter,
+                    ERR_CANNOT_TRANSFER,
+                    hardfork_flags,
+                ));
+            }
+        } else {
+            // The gas cost is different if the amount is zero or not
+            let expect_gas_cost = if args.amount != U256::ZERO {
+                TRANSFER_GAS_COST
             } else {
-                // The gas cost is different if the amount is zero or not
-                let expect_gas_cost = if args.amount != U256::ZERO {
-                    TRANSFER_GAS_COST
-                } else {
-                    TRANSFER_GAS_COST_WITH_ZERO_AMOUNT
-                };
-
-                // Early return if not enough gas
-                check_gas_remaining(&gas_counter, expect_gas_cost)?;
-
-                if !(is_authorized(&mut precompile_input.internals, precompile_input.caller, &mut gas_counter, hardfork_flags)?) {
-                    return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_TRANSFER, hardfork_flags));
-                }
-            }
-
-            // Prevent delegate calls
-            check_delegatecall(
-                NATIVE_COIN_AUTHORITY_ADDRESS,
-                &precompile_input,
-                &gas_counter,
-                hardfork_flags,
-            )?;
-
-            // Reject transfers involving zero address (Zero5+)
-            if hardfork_flags.is_active(ArcHardfork::Zero5)
-                && (args.from == Address::ZERO || args.to == Address::ZERO)
-            {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_ADDRESS, hardfork_flags));
-            }
-
-            // Check blocklist
-            if is_blocklisted(&mut precompile_input.internals, args.from, &mut gas_counter, hardfork_flags)? {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_BLOCKED_ADDRESS, hardfork_flags));
-            }
-            if is_blocklisted(&mut precompile_input.internals, args.to, &mut gas_counter, hardfork_flags)? {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_BLOCKED_ADDRESS, hardfork_flags));
-            }
-
-            // Zero amount transfers are allowed, but do not emit an event
-            if args.amount != U256::ZERO {
-                // Note on self-transfers (from == to): REVM's transfer_loaded() early-returns
-                // without touching balances for self-transfers. Here we still call transfer()
-                // which performs balance_decr + balance_incr (net zero change). This is
-                // functionally correct and intentionally kept to preserve identical gas costs
-                // across the Zero5 hardfork boundary — skipping the balance ops would reduce
-                // gas consumption and break the "gas cost unchanged" invariant.
-                transfer(&mut precompile_input.internals, args.from, args.to, args.amount, &mut gas_counter, hardfork_flags)?;
-
-                // Emit event: ERC-20 Transfer under Zero5, NativeCoinTransferred otherwise.
-                // EIP-7708: self-transfers (from == to) do not emit a log.
-                if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                    if args.from != args.to {
-                        emit_event(&mut precompile_input.internals, SYSTEM_ADDRESS, &Transfer {
-                            from: args.from,
-                            to: args.to,
-                            value: args.amount,
-                        }, &mut gas_counter)?;
-                    }
-                } else {
-                    emit_event(&mut precompile_input.internals, NATIVE_COIN_AUTHORITY_ADDRESS, &NativeCoinTransferred {
-                        from: args.from,
-                        to: args.to,
-                        amount: args.amount,
-                    }, &mut gas_counter)?;
-                }
-            }
-
-            // Return response
-            let output = true.abi_encode();
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
-    },
-    INativeCoinAuthority::totalSupplyCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
-
-            if !hardfork_flags.is_active(ArcHardfork::Zero6) && !input.is_empty() {
-                return Err(PrecompileErrorOrRevert::new_reverted_with_penalty(
-                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED));
-            }
+                TRANSFER_GAS_COST_WITH_ZERO_AMOUNT
+            };
 
             // Early return if not enough gas
-            check_gas_remaining(&gas_counter, TOTAL_SUPPLY_GAS_COST)?;
+            check_gas_remaining(gas_counter, expect_gas_cost)?;
 
-            // Read the total supply
-            let total_supply_output = read(
-                &mut precompile_input.internals,
-                NATIVE_COIN_AUTHORITY_ADDRESS,
-                TOTAL_SUPPLY_STORAGE_KEY,
-                &mut gas_counter,
-                hardfork_flags,
-            )?;
-            let total_supply = U256::from_be_slice(&total_supply_output);
+            if !(is_authorized(evm, message.caller, gas_counter, hardfork_flags)?) {
+                return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_TRANSFER, hardfork_flags));
+            }
+        }
 
-            // Return response
-            let output = total_supply.abi_encode();
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        // Prevent delegate calls
+        check_delegatecall(
+            NATIVE_COIN_AUTHORITY_ADDRESS,
+            message,
+            gas_counter,
+            hardfork_flags,
+        )?;
+
+        // Reject transfers involving zero address (Zero5+)
+        if hardfork_flags.is_active(ArcHardfork::Zero5)
+            && (args.from == Address::ZERO || args.to == Address::ZERO)
+        {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_ZERO_ADDRESS, hardfork_flags));
+        }
+
+        // Check blocklist
+        if is_blocklisted(evm, args.from, gas_counter, hardfork_flags)? {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_BLOCKED_ADDRESS, hardfork_flags));
+        }
+        if is_blocklisted(evm, args.to, gas_counter, hardfork_flags)? {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_BLOCKED_ADDRESS, hardfork_flags));
+        }
+
+        // Zero amount transfers are allowed, but do not emit an event
+        if args.amount != U256::ZERO {
+            // Note on self-transfers (from == to): REVM's transfer_loaded() early-returns
+            // without touching balances for self-transfers. Here we still call transfer()
+            // which performs balance_decr + balance_incr (net zero change). This is
+            // functionally correct and intentionally kept to preserve identical gas costs
+            // across the Zero5 hardfork boundary — skipping the balance ops would reduce
+            // gas consumption and break the "gas cost unchanged" invariant.
+            transfer(evm, args.from, args.to, args.amount, gas_counter, hardfork_flags)?;
+
+            // Emit event: ERC-20 Transfer under Zero5, NativeCoinTransferred otherwise.
+            // EIP-7708: self-transfers (from == to) do not emit a log.
+            if hardfork_flags.is_active(ArcHardfork::Zero5) {
+                if args.from != args.to {
+                    emit_event(evm, SYSTEM_ADDRESS, &Transfer {
+                        from: args.from,
+                        to: args.to,
+                        value: args.amount,
+                    }, gas_counter)?;
+                }
+            } else {
+                emit_event(evm, NATIVE_COIN_AUTHORITY_ADDRESS, &NativeCoinTransferred {
+                    from: args.from,
+                    to: args.to,
+                    amount: args.amount,
+                }, gas_counter)?;
+            }
+        }
+
+        // Return response
+        let output = true.abi_encode();
+        Ok(PrecompileOutput::new(output.into()))
+    },
+    INativeCoinAuthority::totalSupplyCall => |input| {
+        if !hardfork_flags.is_active(ArcHardfork::Zero6) && !input.is_empty() {
+            return Err(new_reverted_with_penalty(
+                gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED));
+        }
+
+        // Early return if not enough gas
+        check_gas_remaining(gas_counter, TOTAL_SUPPLY_GAS_COST)?;
+
+        // Read the total supply
+        let total_supply_output = read(
+            evm,
+            NATIVE_COIN_AUTHORITY_ADDRESS,
+            TOTAL_SUPPLY_STORAGE_KEY,
+            gas_counter,
+            hardfork_flags,
+        )?;
+        let total_supply = U256::from_be_slice(&total_supply_output);
+
+        // Return response
+        let output = total_supply.abi_encode();
+        Ok(PrecompileOutput::new(output.into()))
     },
 });

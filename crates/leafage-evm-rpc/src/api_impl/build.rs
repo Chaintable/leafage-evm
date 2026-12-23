@@ -1,5 +1,4 @@
 use super::api_impl::NoneEvmCustomConfig;
-use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
 use super::mainnet::trace::{ApertumPipeline, EthPipeline};
 use super::mainnet::APERTUM_CHAIN_ID;
@@ -19,7 +18,6 @@ use jsonrpsee::{
     http_client::{HttpClient, HttpClientBuilder},
     RpcModule,
 };
-use leafage_evm_chains::arc::ARC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::bsc::mainnet::BSC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
 use leafage_evm_storage::{ApeYieldStorage, BlockIndex, EvmStorageRead};
@@ -318,7 +316,6 @@ where
         // trace_debankBlock uses the selected chain's mainnet replay.
         let mut trace_block_client = self.trace_block_client.take();
         let traced_chain = match &self.cfg {
-            MultiChainCfgEnv::Arc((env, _)) => env.chain_id == ARC_MAINNET_CHAIN_ID,
             MultiChainCfgEnv::Bsc(env) => env.chain_id == BSC_MAINNET_CHAIN_ID,
             MultiChainCfgEnv::Mainnet(env) => {
                 matches!(env.chain_id, ETH_MAINNET_CHAIN_ID | APERTUM_CHAIN_ID)
@@ -363,17 +360,6 @@ where
             }
             MultiChainCfgEnv::Zksync(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
-            }
-            MultiChainCfgEnv::Arc((env, custom_evm_cfg)) => {
-                run_chain_setup!(env, Some(custom_evm_cfg), |api| {
-                    merge_trace(
-                        &mut rpc_module,
-                        api,
-                        ArcPipeline,
-                        trace_block_client.take(),
-                        self.trace_block_check_state,
-                    )?;
-                })
             }
             MultiChainCfgEnv::Arbitrum((env, custom_evm_cfg)) => {
                 if custom_evm_cfg.as_ref().is_some_and(|cfg| cfg.ape_yield) {
@@ -435,7 +421,7 @@ where
             }
             // Served by the evm2 entry, see `runs_on_evm2`.
             // [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
-            MultiChainCfgEnv::Tempo(_) => {
+            MultiChainCfgEnv::Tempo(_) | MultiChainCfgEnv::Arc(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
                     format!(
