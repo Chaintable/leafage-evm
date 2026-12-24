@@ -349,9 +349,9 @@ mod tests {
     #[test]
     fn block_env_matches_revm() {
         use crate::{block_env_from_block, block_env_from_block_evm2, Block, H256};
-        for (difficulty, base_fee, excess_blob_gas) in [
-            (U256::ZERO, Some(7), Some(0x100_0000)),
-            (U256::from(9), None, None),
+        for (difficulty, base_fee, excess_blob_gas, slot) in [
+            (U256::ZERO, Some(7), Some(0x100_0000), Some(16_179_200)),
+            (U256::from(9), None, None, None),
         ] {
             let mut block = Block::<H256>::default();
             let header = &mut block.header.inner;
@@ -363,6 +363,7 @@ mod tests {
             header.gas_limit = 30_000_000;
             header.mix_hash = B256::with_last_byte(0xab);
             header.excess_blob_gas = excess_blob_gas;
+            header.slot_number = slot;
 
             let revm = block_env_from_block(&block);
             let evm2 = block_env_from_block_evm2(&block);
@@ -380,6 +381,7 @@ mod tests {
                 evm2.blob_basefee,
                 U256::from(revm.blob_excess_gas_and_price.unwrap().blob_gasprice)
             );
+            assert_eq!(revm.slot_num, slot.unwrap_or_default());
             assert_eq!(evm2.slot_num, U256::from(revm.slot_num));
         }
     }

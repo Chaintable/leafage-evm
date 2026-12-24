@@ -18,7 +18,8 @@ use evm2::evm::{CacheDB, DatabaseRef, DbRef, DynDatabase};
 use evm2::interpreter::opcode::OpCode;
 use evm2::interpreter::InstrStop;
 use evm2::registry::HandlerError;
-use evm2::{OpcodeSet, TxResultExt};
+use evm2::version::GasId;
+use evm2::{EvmFeatures, OpcodeSet, TxResultExt};
 use evm2_inspectors::tracing::TracingInspectorConfig;
 use jsonrpsee::{core::RpcResult, http_client::HttpClient};
 use leafage_evm_storage::{BlockContext, BlockIndex, Evm2State, EvmStorageRead, EvmStorageWrapper};
@@ -57,8 +58,6 @@ fn buffered_gas_estimate(estimate: u64, buffer: u64, cap: u64) -> u64 {
         .min(cap)
         .max(estimate)
 }
-
-pub const MIN_TRANSACTION_GAS: u64 = 21_000u64;
 
 pub const CALL_STIPEND_GAS: u64 = 2_300;
 
@@ -1460,64 +1459,38 @@ where
             return Ok(U256::from(gas));
         }
 
-        // Keep a copy of gas related request values
-        let tx_request_gas_limit = request.gas;
-        // the gas limit of the corresponding block
         let block_env_gas_limit: u64 = block_env.gas_limit.saturating_to();
         let cfg = &self.inner.evm_cfg().cfg;
-        // Keep the configured RPC cap separate from the chain's consensus cap.
-        // Cfg::tx_gas_limit_cap() cannot be used here because it derives the
-        // Ethereum EIP-7825 cap from Osaka when the raw field is None; Arbitrum
-        // is explicitly exempt and enforces its state-derived limit in its handler.
-        let chain_spec = evm.config_spec_id();
-        let consensus_cap = self
-            .inner
-            .consensus_tx_gas_limit_cap(chain_spec, &block_env);
+        let consensus_cap = self.inner.consensus_tx_gas_limit_cap(&evm);
         let max_gas_limit =
             estimate_gas_limit_cap(cfg.tx_gas_limit_cap, consensus_cap, block_env_gas_limit);
-        let mut highest_gas_limit = tx_request_gas_limit
-            .map(|tx_gas_limit| tx_gas_limit.min(max_gas_limit))
-            .unwrap_or(max_gas_limit);
         let mut tx = self
             .inner
             .create_txn_env(&block, request.clone(), &mut evm)?;
         tx.inner_mut().set_gas_estimation();
-        // Skip no_code_callee early return for Tempo — TIP-1000 nonce==0 surcharge
-        // adds 250k gas that this optimization doesn't account for. The early return
-        // would incorrectly return MIN_TRANSACTION_GAS (21000) when the actual
-        // required gas is 271000+.
-        if self.inner.virtual_balance().is_none() && tx.input().is_empty() {
-            if let TxKind::Call(to) = tx.kind() {
-                if let Ok(account) = evm.read_account_info(&to) {
-                    let no_code_callee = account
-                        .map(|account| {
-                            account.code_hash == KECCAK256_EMPTY || account.code_hash.is_zero()
-                        })
-                        .unwrap_or(true);
-                    if no_code_callee {
-                        let mut tx = tx.clone();
-                        tx.inner_mut().set_gas_limit(MIN_TRANSACTION_GAS);
-                        if let Ok(exec_res) =
-                            self.inner.transact_for_estimation(&mut evm, tx.clone())
-                        {
-                            if exec_res.is_success() {
-                                let l1_overhead =
-                                    self.inner.estimate_l1_overhead(&block, tx, &mut evm);
-                                return Ok(U256::from(
-                                    MIN_TRANSACTION_GAS.saturating_add(l1_overhead),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Tempo's nonce surcharge and EIP-7702 authorizations require the full estimate.
+        let plain_call = tx.input().is_empty()
+            && request.authorization_list.is_none()
+            && self.inner.virtual_balance().is_none();
+        let no_code = match tx.kind() {
+            TxKind::Call(to) if plain_call => evm
+                .read_account_info(&to)
+                .map_err(|e| database_rpc_err(e.to_string()))?
+                .is_none_or(|a| a.is_empty_code_hash() || a.code_hash.is_zero()),
+            _ => false,
+        };
+        let mut highest_gas_limit = tx.gas_limit();
         if tx.max_fee_per_gas() > 0 {
-            let gas_limit = self.inner.gas_allowance(&request, &tx, &mut evm)?;
-            highest_gas_limit = highest_gas_limit.min(gas_limit);
+            let allowance = self.inner.gas_allowance(&request, &tx, &mut evm)?;
+            highest_gas_limit = highest_gas_limit.min(allowance);
         }
-        let gas_limit = tx.gas_limit().min(highest_gas_limit);
-        tx.inner_mut().set_gas_limit(gas_limit);
+        // Legacy transfers can be estimated at the base stipend even with a lower allowance.
+        if no_code && !evm.version().feature(EvmFeatures::EIP2780) {
+            let stipend = evm.version().gas_params.get(GasId::TxBaseStipend);
+            highest_gas_limit = highest_gas_limit.max(stipend);
+        }
+        highest_gas_limit = highest_gas_limit.min(max_gas_limit);
+        tx.inner_mut().set_gas_limit(highest_gas_limit);
 
         let res = self
             .inner
@@ -1541,8 +1514,13 @@ where
             ));
         };
 
-        highest_gas_limit = tx.gas_limit();
         let mut gas_used = res.tx_gas_used();
+        // Empty accounts stop immediately. Precompiles also have no code but return.
+        if no_code && res.stop == InstrStop::Stop {
+            tx.inner_mut().set_gas_limit(gas_used);
+            let overhead = self.inner.estimate_l1_overhead(&block, tx, &mut evm);
+            return Ok(U256::from(gas_used.saturating_add(overhead)));
+        }
         let mut lowest_gas_limit = gas_used.saturating_sub(1);
 
         let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;

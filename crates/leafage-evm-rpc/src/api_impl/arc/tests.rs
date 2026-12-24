@@ -1,6 +1,5 @@
 use crate::api::{DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::core::{Api, EvmExecutor, TxSetter};
-use crate::api_impl::debank::MIN_TRANSACTION_GAS;
 use crate::api_impl::{utils, ApiImpl};
 use alloy::eips::eip7702::Authorization;
 use alloy::primitives::{address, hex, keccak256, TxKind};
@@ -1645,6 +1644,7 @@ async fn arc_estimate_fee_mode_preserves_prices_and_discards_refund_state() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arc_estimate_uses_shared_transfer_and_validation_policy() {
+    const MIN_TRANSACTION_GAS: u64 = 21_000;
     let fixture = build_arc_fixture(100);
     let addresses = fixture.addresses;
 

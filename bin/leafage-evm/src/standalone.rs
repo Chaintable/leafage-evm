@@ -99,7 +99,8 @@ pub struct Command {
     ///
     /// Mainnet-derived evm-types use the legacy revm 36 `SpecId` numbering
     /// (e.g. 17 = Cancun, 18 = Prague, 19 = Osaka, 20 = Amsterdam).
-    /// if not specified, the default spec_id is u8::MAX
+    /// For evm-type mainnet, Ethereum mainnet and Sepolia follow the block's
+    /// fork schedule unless an explicit spec is supplied.
     #[arg(long, default_value = "255")]
     spec_id: u8,
 
@@ -1229,6 +1230,7 @@ impl Command {
         }
 
         let mut rpc_builder = <$builder>::new(tree.clone(), $cfg)
+            .with_ethereum_forks(self.spec_id == u8::MAX)
             .with_ovm_address(self.ovm_address)
             .with_rpc_block_zero(self.rpc_block_zero.clone())
             .with_historical_config(self.historical_rpc.clone(), self.historical_height)

@@ -151,7 +151,7 @@ where
                 .map(|w| Cow::Borrowed(w.as_slice())),
             extra_data: header.extra_data.clone(),
             tx_count_hint: Some(transactions.len()),
-            slot_number: None,
+            slot_number: header.slot_number,
         };
         let mut executor = EthBlockExecutor::new(evm, ctx, spec, AlloyReceiptBuilder::default());
         executor

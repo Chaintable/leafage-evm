@@ -639,8 +639,8 @@ mod tests {
 
     #[test]
     fn request_cache_db_eliminates_duplicate_caller_reads_across_call_setup_and_execution() {
-        use crate::api_impl::{api_impl::NoneEvmCustomConfig, core::EvmExecutor, ApiImpl};
-        use leafage_evm_types::{AccountInfo, BlockInfo, Bytecode, CfgEnv, MainnetSpecId};
+        use crate::api_impl::{core::EvmExecutor, mainnet::api::MainnetApiImpl};
+        use leafage_evm_types::{AccountInfo, BlockInfo, Bytecode, MainnetSpecId};
         use revm::database::InMemoryDB;
         use std::sync::{Arc, Mutex};
 
@@ -689,21 +689,7 @@ mod tests {
             inner,
             basic_reads: Arc::new(Mutex::new(Vec::new())),
         };
-        let api = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
-            (),
-            CfgEnv::new_with_spec(MainnetSpecId::OSAKA),
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            String::new(),
-            100,
-            None,
-            None,
-            None,
-        );
+        let api = MainnetApiImpl::for_test(MainnetSpecId::OSAKA, None);
         let mut block = BlockInfo::default();
         block.inner.header.inner.gas_limit = 15_000_000;
         let block_env = block_env_from_block(&block);
