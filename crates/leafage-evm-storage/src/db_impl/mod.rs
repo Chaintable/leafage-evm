@@ -44,12 +44,12 @@ impl MultiStorage {
         archive_zstd_compression: bool,
     ) -> Result<Self, StorageError> {
         if is_archive {
-            let db = ArchiveRocksDBStorage::open(
+            let db = ArchiveRocksDBStorage::try_open(
                 path,
                 cache_size,
                 disable_auto_compactions,
                 archive_zstd_compression,
-            );
+            )?;
             Ok(MultiStorage::RocksDBArchive(Arc::new(db)))
         } else {
             let db = RocksDBStorage::open(path, cache_size, disable_auto_compactions);

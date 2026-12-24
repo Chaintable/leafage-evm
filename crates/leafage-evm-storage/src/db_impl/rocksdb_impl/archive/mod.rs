@@ -1169,6 +1169,22 @@ impl DataBaseRef {
         disable_auto_compactions: bool,
         archive_zstd_compression: bool,
     ) -> Self {
+        Self::try_open(
+            path,
+            cache_size,
+            disable_auto_compactions,
+            archive_zstd_compression,
+        )
+        .expect("Failed to open archive RocksDB")
+    }
+
+    /// [`Self::open`], returning the error of an archive that cannot be opened.
+    pub fn try_open<P: AsRef<Path>>(
+        path: P,
+        cache_size: usize,
+        disable_auto_compactions: bool,
+        archive_zstd_compression: bool,
+    ) -> Result<Self, Error> {
         Self::open_inner(
             path,
             cache_size,
@@ -1177,7 +1193,6 @@ impl DataBaseRef {
             archive_zstd_compression,
             false,
         )
-        .expect("Failed to open archive RocksDB")
     }
 
     /// Open the archive RocksDB tuned for bulk ingest:

@@ -731,6 +731,19 @@ fn v4_restart_goes_back_to_the_last_flushed_block() {
 }
 
 #[test]
+fn an_archive_without_its_store_is_an_error() {
+    let _g = ARCHIVE_DB_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _env = small_store();
+    let dir = test_dir("no-store");
+    init_archive_schema(&dir, ArchiveSchema::V4).unwrap();
+    std::fs::remove_dir_all(dir.join(v4::STORE_DIR)).unwrap();
+    assert!(MultiStorage::open(&dir, 64, true, false, false).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn v4_hot_pages_snapshot_persists_on_state_tree_shutdown() {
     let _g = ARCHIVE_DB_TEST_LOCK
         .lock()
