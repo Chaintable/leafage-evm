@@ -12,5 +12,4 @@ mod eth;
 pub(crate) mod mainnet;
 mod pre;
 mod utils;
-mod warmup;
 mod zksync_era;

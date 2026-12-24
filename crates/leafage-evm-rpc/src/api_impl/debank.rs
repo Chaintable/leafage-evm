@@ -333,6 +333,13 @@ where
         index: H256,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<H256> {
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.collect_storage_read(
+                address,
+                index,
+                self.inner.evm_cfg().normalize_state_key,
+            );
+        }
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
         let state = self.inner.wrap_storage(state);
         let storage = state
@@ -367,6 +374,9 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<Bytes> {
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.collect_code_read(address);
+        }
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
         let state = self.inner.wrap_storage(state);
         let account = state.basic_ref(address.0.into()).map_err(|e| {
@@ -521,11 +531,8 @@ where
     ) -> RpcResult<DebankSingleCallResult> {
         let start = std::time::Instant::now();
 
-        // Collect ERC20 token address if token_collector is enabled
-        if let Some(collector) = self.inner.token_collector() {
-            let to = request.to.and_then(|txkind| txkind.to().copied());
-            let data = request.input.input().map(|d| d.as_ref()).unwrap_or(&[]);
-            collector.maybe_collect_call(to, data);
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.maybe_collect_call(request.to.and_then(|txkind| txkind.to().copied()));
         }
 
         if let Some(txkind) = request.to {
@@ -607,7 +614,7 @@ where
                 block.header.clone(),
             );
         }
-        let has_state_overrides = state_override.is_some();
+        let has_state_overrides = state_override.as_ref().is_some_and(|o| !o.is_empty());
         if let Some(state_override) = state_override {
             super::utils::apply_state_overrides(state_override, &mut cache_db)?;
         }
@@ -704,6 +711,12 @@ where
             }
             Ok(results)
         })?;
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.maybe_sample_execution(
+                || db.sample_touched_state(24, 48),
+                self.inner.evm_cfg().normalize_state_key,
+            );
+        }
         stats.success = results.iter().all(|res| res.code == 0);
         Ok(DebankMultiCallResp { stats, results })
     }
@@ -868,6 +881,11 @@ where
         const QUEUED: u8 = 0;
         const STARTED: u8 = 1;
         const SKIPPED: u8 = 2;
+        let want_sample = !has_state_overrides
+            && self
+                .inner
+                .hotspot_collector()
+                .is_some_and(|c| c.should_sample_next());
         let gates: Vec<Arc<AtomicU8>> = (1..workers)
             .map(|_| Arc::new(AtomicU8::new(QUEUED)))
             .collect();
@@ -890,7 +908,7 @@ where
                         .compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst)
                         .is_err()
                     {
-                        return;
+                        return None;
                     }
                     this.multicall_worker_loop(
                         &block,
@@ -904,7 +922,8 @@ where
                         can_prefetch,
                         observe_mask,
                         &cancel_token,
-                    )
+                    );
+                    want_sample.then(|| db.sample_touched_state(12, 24))
                 })
             })
             .collect();
@@ -944,10 +963,16 @@ where
                 }
             })
             .collect();
+        let mut worker_samples = Vec::new();
+        if want_sample {
+            worker_samples.push(parent_db.sample_touched_state(12, 24));
+        }
         handle.block_on(async {
             for join in started {
-                if let Err(err) = join.await {
-                    error!("multicall worker task failed: {err:?}");
+                match join.await {
+                    Ok(Some(sample)) => worker_samples.push(sample),
+                    Ok(None) => {}
+                    Err(err) => error!("multicall worker task failed: {err:?}"),
                 }
             }
         });
@@ -989,6 +1014,17 @@ where
                 fill = Some(res.clone());
             }
             results.push(res);
+        }
+        if want_sample {
+            if let Some(collector) = self.inner.hotspot_collector() {
+                let (contracts, sampled_slots) =
+                    utils::merge_execution_samples(worker_samples, 24, 48);
+                collector.record_sampled_execution(
+                    contracts,
+                    sampled_slots,
+                    self.inner.evm_cfg().normalize_state_key,
+                );
+            }
         }
         Ok(results)
     }

@@ -101,7 +101,8 @@ classification are preserved. Texts may differ from revm.
 
 Both engines read the same database. `StateTypes` (`RevmState` /
 `Evm2State`) only chooses the in-memory types. At startup, `runs_on_evm2`
-(`core.rs`) picks the evm2 or the revm `ApiBuilder`. `trace_debankBlock` is
+(`core.rs`) picks the evm2 or the revm `ApiBuilder`. `--use-evm2-engine`
+forces evm2 on one node. `trace_debankBlock` is
 not served on evm2 yet. A chain whose pipeline uses it must settle that before
 it switches.
 

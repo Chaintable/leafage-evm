@@ -102,7 +102,7 @@ async fn formal_t11_rpc_uses_requested_timestamp_for_strict_abi() {
                 upstream_client: None,
                 forward_simulate: false,
                 forward_estimategas: false,
-                token_collector: None,
+                hotspot_collector: None,
             };
             let api = Api::new(core);
             let mut module = crate::EthApiServer::into_rpc(api.clone());
@@ -255,7 +255,7 @@ async fn review_signed_sponsor_estimate_dispatch_uses_state_nonce_without_fallba
             upstream_client: None,
             forward_simulate: false,
             forward_estimategas: false,
-            token_collector: None,
+            hotspot_collector: None,
         };
         let module = DebankApiServer::into_rpc(Api::new(core));
         let raw = json!({"jsonrpc":"2.0","id":1,"method":"estimateGas", "params":[request,{"block_id":"0x64","type":"Equals"}]}).to_string();
@@ -359,7 +359,7 @@ async fn upstream_forwarding_simulate_and_estimate_gas() {
         upstream_client: Some(upstream_client),
         forward_simulate: true,
         forward_estimategas: true,
-        token_collector: None,
+        hotspot_collector: None,
     };
     let module = DebankApiServer::into_rpc(Api::new(core));
 
@@ -408,7 +408,7 @@ fn t14_rpc(
         upstream_client: None,
         forward_simulate: false,
         forward_estimategas: false,
-        token_collector: None,
+        hotspot_collector: None,
     });
     let mut module = crate::EthApiServer::into_rpc(api.clone());
     module.merge(DebankApiServer::into_rpc(api)).unwrap();

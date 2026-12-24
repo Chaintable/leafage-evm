@@ -331,6 +331,13 @@ where
         index: H256,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<H256> {
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.collect_storage_read(
+                address,
+                index,
+                self.inner.evm_cfg().normalize_state_key,
+            );
+        }
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
         let state = self.inner.wrap_storage(state);
         let storage = state
@@ -365,6 +372,9 @@ where
         address: Address,
         block_ctx: Option<DebankBlockContext>,
     ) -> RpcResult<Bytes> {
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.collect_code_read(address);
+        }
         let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
         let state = self.inner.wrap_storage(state);
         let account = state.get_account(&address).map_err(|e| {
@@ -518,11 +528,8 @@ where
     ) -> RpcResult<DebankSingleCallResult> {
         let start = std::time::Instant::now();
 
-        // Collect ERC20 token address if token_collector is enabled
-        if let Some(collector) = self.inner.token_collector() {
-            let to = request.to.and_then(|txkind| txkind.to().copied());
-            let data = request.input.input().map(|d| d.as_ref()).unwrap_or(&[]);
-            collector.maybe_collect_call(to, data);
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.maybe_collect_call(request.to.and_then(|txkind| txkind.to().copied()));
         }
 
         if let Some(txkind) = request.to {
@@ -667,6 +674,7 @@ where
                 block.header.clone(),
             );
         }
+        let has_state_overrides = state_override.as_ref().is_some_and(|o| !o.is_empty());
         if let Some(state_override) = state_override {
             super::utils::apply_state_overrides(state_override, &mut cache_db)?;
         }
@@ -684,6 +692,7 @@ where
                 &block,
                 &block_env,
                 cache_db,
+                has_state_overrides,
                 Arc::new(requests),
                 fast_fail,
                 workers,
@@ -692,9 +701,14 @@ where
             stats.success = results.iter().all(|res| res.code == 0);
             return Ok(DebankMultiCallResp { stats, results });
         }
+        let want_sample = !has_state_overrides
+            && self
+                .inner
+                .hotspot_collector()
+                .is_some_and(|c| c.should_sample_next());
         let db = cache_db;
         // run in sequence, on one executor for the whole multicall
-        let results = self.inner.with_call_executor(&block_env, db, |exec| {
+        let (results, sample) = self.inner.with_call_executor(&block_env, db, |exec| {
             let mut results: Vec<DebankSingleCallResult> = vec![];
             for request in requests {
                 if cancel_token.is_cancelled() {
@@ -711,8 +725,24 @@ where
                     self.debank_single_call_from_state_impl_inner(&state, &block, exec, request)?;
                 results.push(res);
             }
-            Ok(results)
+            let sample = if want_sample {
+                let erased: &(dyn evm2::evm::NonStaticAny + 'static) = exec.database();
+                erased
+                    .downcast_ref::<MulticallDb<C>>()
+                    .map(|cdb| utils::sample_evm2_cache_db(cdb, 24, 48))
+            } else {
+                None
+            };
+            Ok((results, sample))
         })?;
+        if let (Some(collector), Some((contracts, slots))) = (self.inner.hotspot_collector(), sample)
+        {
+            collector.record_sampled_execution(
+                contracts,
+                slots,
+                self.inner.evm_cfg().normalize_state_key,
+            );
+        }
         stats.success = results.iter().all(|res| res.code == 0);
         Ok(DebankMultiCallResp { stats, results })
     }
@@ -735,28 +765,43 @@ where
         next: &AtomicUsize,
         stop_after: &AtomicUsize,
         fast_fail: bool,
+        want_sample: bool,
         cancel_token: &CancellationToken,
-    ) {
+    ) -> Option<(Vec<Address>, Vec<(Address, U256, bool)>)> {
         // A caught panic stores an `Err` and lowers `stop_after` to its index,
         // so this worker skips every later index and never calls `exec` again,
         // as `with_call_executor` requires.
-        self.inner.with_call_executor(block_env, db, |exec| loop {
-            let index = next.fetch_add(1, Ordering::SeqCst);
-            if index >= requests.len() || cancel_token.is_cancelled() {
-                break;
+        self.inner.with_call_executor(block_env, db, |exec| {
+            loop {
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                if index >= requests.len() || cancel_token.is_cancelled() {
+                    break;
+                }
+                if stop_after.load(Ordering::SeqCst) < index {
+                    continue;
+                }
+                let res = self.multicall_run_call_catching_panic(
+                    state,
+                    block,
+                    exec,
+                    requests[index].clone(),
+                );
+                let stops = match &res {
+                    Err(_) => true,
+                    Ok(res) => fast_fail && res.code != 0,
+                };
+                let _ = slots[index].set(res);
+                if stops {
+                    stop_after.fetch_min(index, Ordering::SeqCst);
+                }
             }
-            if stop_after.load(Ordering::SeqCst) < index {
-                continue;
-            }
-            let res =
-                self.multicall_run_call_catching_panic(state, block, exec, requests[index].clone());
-            let stops = match &res {
-                Err(_) => true,
-                Ok(res) => fast_fail && res.code != 0,
-            };
-            let _ = slots[index].set(res);
-            if stops {
-                stop_after.fetch_min(index, Ordering::SeqCst);
+            if want_sample {
+                let erased: &(dyn evm2::evm::NonStaticAny + 'static) = exec.database();
+                erased
+                    .downcast_ref::<MulticallDb<C>>()
+                    .map(|cdb| utils::sample_evm2_cache_db(cdb, 12, 24))
+            } else {
+                None
             }
         })
     }
@@ -813,6 +858,7 @@ where
         block: &Arc<BlockInfo>,
         block_env: &BlockEnvExt,
         base_db: MulticallDb<C>,
+        has_state_overrides: bool,
         requests: Arc<Vec<CallRequest>>,
         fast_fail: bool,
         workers: usize,
@@ -822,6 +868,11 @@ where
             Arc::new((0..requests.len()).map(|_| OnceLock::new()).collect());
         let next = Arc::new(AtomicUsize::new(0));
         let stop_after = Arc::new(AtomicUsize::new(usize::MAX));
+        let want_sample = !has_state_overrides
+            && self
+                .inner
+                .hotspot_collector()
+                .is_some_and(|c| c.should_sample_next());
         // Per-worker gate: a pooled worker moves QUEUED -> STARTED when
         // it gets a thread, the parent moves QUEUED -> SKIPPED once it
         // has drained the work. Exactly one side wins, so the parent
@@ -842,7 +893,7 @@ where
                 let this = self.clone();
                 let state = state.clone();
                 let block = block.clone();
-                let block_env = block_env.clone();
+                let block_env = *block_env;
                 let db = base_db.clone();
                 let requests = requests.clone();
                 let slots = slots.clone();
@@ -854,7 +905,7 @@ where
                         .compare_exchange(QUEUED, STARTED, Ordering::SeqCst, Ordering::SeqCst)
                         .is_err()
                     {
-                        return;
+                        return None;
                     }
                     this.multicall_worker_loop(
                         &state,
@@ -866,13 +917,14 @@ where
                         &next,
                         &stop_after,
                         fast_fail,
+                        want_sample,
                         &cancel_token,
                     )
                 })
             })
             .collect();
         let parent_db = base_db.clone();
-        self.multicall_worker_loop(
+        let parent_sample = self.multicall_worker_loop(
             state,
             block.as_ref(),
             block_env,
@@ -882,15 +934,9 @@ where
             &next,
             &stop_after,
             fast_fail,
+            want_sample,
             cancel_token,
         );
-        // The parent has drained the index space (or stopped on
-        // cancel / a known failure), so a worker still QUEUED has
-        // nothing left to do: skip it and drop its handle rather than
-        // wait for a thread it may never get. `abort` additionally lets
-        // the pool discard it unrun; it is a no-op for a STARTED worker,
-        // which owns its thread and is joined so every slot write is
-        // complete before the scan below.
         let started: Vec<_> = joins
             .into_iter()
             .zip(&gates)
@@ -906,10 +952,16 @@ where
                 }
             })
             .collect();
+        let mut worker_samples = Vec::new();
+        if let Some(s) = parent_sample {
+            worker_samples.push(s);
+        }
         handle.block_on(async {
             for join in started {
-                if let Err(err) = join.await {
-                    error!("multicall worker task failed: {err:?}");
+                match join.await {
+                    Ok(Some(s)) => worker_samples.push(s),
+                    Ok(None) => {}
+                    Err(err) => error!("multicall worker task failed: {err:?}"),
                 }
             }
         });
@@ -951,6 +1003,17 @@ where
                 fill = Some(res.clone());
             }
             results.push(res);
+        }
+        if want_sample && !worker_samples.is_empty() {
+            if let Some(collector) = self.inner.hotspot_collector() {
+                let (contracts, sampled_slots) =
+                    utils::merge_execution_samples(worker_samples, 24, 48);
+                collector.record_sampled_execution(
+                    contracts,
+                    sampled_slots,
+                    self.inner.evm_cfg().normalize_state_key,
+                );
+            }
         }
         Ok(results)
     }

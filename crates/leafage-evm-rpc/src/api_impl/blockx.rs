@@ -149,6 +149,19 @@ where
             }
         }
 
+        if let Some(collector) = self.inner.hotspot_collector() {
+            let code_addrs: Vec<Address> = account_addresses
+                .iter()
+                .zip(account_needs_code.iter().copied())
+                .filter_map(|(a, need)| need.then_some(*a))
+                .collect();
+            collector.collect_storage_batch(
+                &code_addrs,
+                &storage_keys,
+                self.inner.evm_cfg().normalize_state_key,
+            );
+        }
+
         // Storage values, per unique (address, slot).
         let stage_start = Instant::now();
         let storage_index_keys: Vec<(Address, U256)> = storage_keys

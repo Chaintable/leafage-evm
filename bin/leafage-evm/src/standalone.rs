@@ -7,7 +7,7 @@ use crate::updater::updater_build;
 use crate::utils::{
     parse_kafka_s3_config, EtcdRegisterConfig, KafkaS3Config, NodeTypeArg, StateDiffKey,
 };
-use crate::warm::Warmup;
+use crate::warm::{build_deferred_warmup, DeferredWarmupJob, WarmupConfig, WarmupOutcome};
 use anyhow::{anyhow, bail, Result};
 use clap::Parser;
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
@@ -21,7 +21,7 @@ use leafage_evm_chains::conflux::ConfluxHardfork;
 use leafage_evm_chains::hemi::HemiHardfork;
 #[cfg(target_os = "linux")]
 use leafage_evm_rpc::InterceptorConfig;
-use leafage_evm_rpc::{build_op_custom_config, ApiBuilder, MultiChainCfgEnv, TokenCollector};
+use leafage_evm_rpc::{build_op_custom_config, ApiBuilder, HotspotCollector, MultiChainCfgEnv};
 use leafage_evm_storage::{
     ArchiveSchema, Evm2State, MultiStorage, RevmState, StateDBProvider, StateDBWrapper, StateTree,
     StateTreeConfig,
@@ -354,6 +354,13 @@ pub struct Command {
     #[arg(long, default_value_t = false)]
     forward_read_precompiles: bool,
 
+    /// Execute with the evm2 engine instead of revm. For Ethereum mainnet only;
+    /// trace_debankBlock is not served.
+    ///
+    /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+    #[arg(long, default_value_t = false)]
+    use_evm2_engine: bool,
+
     /// Upstream RPC of the chain serving full block bodies. Enables
     /// `trace_debankBlock` on BSC, Ethereum, Arc and Apertum mainnet archive nodes, which
     /// replays a block on the archive state to regenerate its pipeline traces
@@ -401,19 +408,10 @@ pub struct Command {
     #[arg(long, default_value = "")]
     readiness_addr: String,
 
-    /// Number of warmup blocks
-    /// Default: 0
-    ///
-    /// This is only used when `readiness_addr` is set.
-    #[arg(long, default_value = "0")]
-    warmup_blocks: usize,
-
-    /// Number of warmup tokens
-    /// Default: 0
-    ///
-    /// This is only used when `readiness_addr` is set.
-    #[arg(long, default_value = "0")]
-    warmup_tokens: usize,
+    /// Disable local hotspot collection and pre-registration working-set warmup.
+    /// Default: false
+    #[arg(long, default_value_t = false)]
+    disable_warmup: bool,
 
     /// The address for pprof server.
     /// Default: ""
@@ -474,13 +472,9 @@ pub struct Command {
     #[arg(long, default_value = "100")]
     estimate_gas_buffer: u64,
 
-    /// Path to the local JSON file for auto-collecting ERC20 token addresses.
-    /// Default: "" (disabled)
-    ///
-    /// When set, ERC20 contract addresses observed in eth_call / contractMultiCall
-    /// will be automatically saved to this file for future warmup use.
+    /// Path override for the local JSON hotspot profile (`<db-path>/hotspots.json` by default).
     #[arg(long, default_value = "")]
-    token_collector_path: String,
+    hotspot_profile_path: String,
 
     /// The node type to register to etcd.
     /// Default: auto (derive from --archive)
@@ -988,6 +982,9 @@ impl Command {
         tokio::sync::watch::Sender<()>,
         jsonrpsee::server::ServerHandle,
         tokio::sync::watch::Sender<()>,
+        tokio::task::JoinHandle<()>,
+        Box<dyn FnOnce() + Send>,
+        Option<HotspotCollector>,
         MultiStorage,
     )> {
         info!(target:"updater", "{:?}", self);
@@ -1183,6 +1180,26 @@ impl Command {
         .await?;
 
         let shutdown_db = db.clone();
+        let hotspot_collector = if self.disable_warmup {
+            None
+        } else {
+            let (profile_path, legacy_fallback) = if !self.hotspot_profile_path.is_empty() {
+                let custom_path = PathBuf::from(&self.hotspot_profile_path);
+                if let Some(parent) = custom_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                (custom_path, None)
+            } else {
+                (
+                    self.db_path.join("hotspots.json"),
+                    Some(self.db_path.join("tokens.json")),
+                )
+            };
+            Some(
+                HotspotCollector::new_with_legacy_fallback(profile_path, legacy_fallback).await?,
+            )
+        };
+
         // A chain's migration to evm2 moves it from the revm entry to the
         // evm2 entry; the two read the same database.
         macro_rules! serve {
@@ -1197,6 +1214,12 @@ impl Command {
                 true,
             ),
         )?);
+        if let Some(ref diff_collector) = hotspot_collector {
+            let diff_collector = diff_collector.clone();
+            tree.set_commit_observer(Arc::new(move |block_num, diff| {
+                diff_collector.collect_block_diff(block_num, diff);
+            }));
+        }
 
         if (self.forward_simulate || self.forward_estimategas || self.forward_read_precompiles)
             && self.upstream_url.is_none()
@@ -1224,44 +1247,16 @@ impl Command {
             .with_evm_exec_concurrency(self.evm_exec_concurrency)
             .with_state_read_concurrency(self.state_read_concurrency)
             .with_multicall_parallelism(self.multicall_parallelism);
+        if let Some(ref collector) = hotspot_collector {
+            rpc_builder = rpc_builder.with_hotspot_collector(collector.clone());
+        }
 
         #[cfg(target_os = "linux")]
         {
             rpc_builder = rpc_builder.with_interceptor_cfg(self.interceptor_config.clone());
         }
-        if !self.readiness_addr.is_empty() {
-            // Initialize token collector if path is configured (before warmup so it can be used)
-            let token_collector_path = if !self.token_collector_path.is_empty() {
-                let collector_path = PathBuf::from(&self.token_collector_path);
-                if let Some(parent) = collector_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                collector_path
-            } else {
-                self.db_path.join("tokens.json")
-            };
-            info!(target: "updater", "token collector enabled, saving to {:?}", token_collector_path);
-            let token_collector = TokenCollector::new(token_collector_path).await?;
-            let warmup = Warmup::new(
-                self.rpc_addr.clone(),
-                self.kafka_s3_config.clone().unwrap_or_default(),
-                tree.clone(),
-                self.warmup_blocks,
-                self.warmup_tokens,
-                self.init_task_queue_size,
-                token_collector.clone(),
-            )
-            .await?;
-            let (replay_blocks, erc20_addresses) = warmup.warmup_data().await;
-            if let Some(blocks) = replay_blocks {
-                rpc_builder = rpc_builder.with_replay_blocks(blocks);
-            }
-            if let Some((owner, tokens)) = erc20_addresses {
-                rpc_builder = rpc_builder.with_warmup_erc20_addresses(owner, tokens);
-            }
-            rpc_builder = rpc_builder.with_token_collector(token_collector);
-        }
 
+        let warm_db = shutdown_db.clone();
         let rpc_handle = rpc_builder
             .build_and_run(
                 &self.listen_addr,
@@ -1274,6 +1269,23 @@ impl Command {
                 self.listen_backlog,
             )
             .await?;
+
+        let warmup_job: Option<DeferredWarmupJob> =
+            hotspot_collector.as_ref().map(|collector| {
+                build_deferred_warmup(
+                    warm_db,
+                    tree.clone(),
+                    collector.clone(),
+                    WarmupConfig {
+                        normalize_state_key: self.normalize_state_key,
+                        zksync: chain_cfg.is_zksync(),
+                        ovm_address: self
+                            .ovm_address
+                            .map(|a| leafage_evm_rpc::hash_account_address(&a)),
+                        diff_depth_limit: self.diff_depth_limit,
+                    },
+                )
+            });
 
         let (updater_handle, caught_up) = updater_build(
             tree.clone(),
@@ -1288,11 +1300,15 @@ impl Command {
             std::time::Duration::from_secs(self.catchup_max_lag_secs),
         )
         .await?;
-        (rpc_handle, updater_handle, caught_up)
+        let detach_tree = tree.clone();
+        let detach_observer: Box<dyn FnOnce() + Send> = Box::new(move || {
+            detach_tree.clear_commit_observer();
+        });
+        (rpc_handle, updater_handle, caught_up, warmup_job, detach_observer)
             }};
         }
-        let (rpc_handle, updater_handle, mut caught_up) =
-            if leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
+        let (rpc_handle, updater_handle, mut caught_up, warmup_job, detach_observer) =
+            if self.use_evm2_engine || leafage_evm_rpc::evm2::runs_on_evm2(&chain_cfg) {
                 serve!(
                     Evm2State,
                     leafage_evm_rpc::evm2::ApiBuilder<_>,
@@ -1303,47 +1319,119 @@ impl Command {
             };
 
         // Register to etcd only once the updater has caught up with the chain
-        // head, so a backfilling replica is not counted by the consistency
-        // checker nor routed to by the gateway. The readiness probe is left
-        // alone on purpose: the rpc StatefulSets create pods in order, so
-        // gating readiness on catch-up would serialize scale-ups. The returned
-        // handle unregisters on shutdown, or cancels a registration that has
-        // not happened yet.
+        // head AND local working-set hydration has finished, so a backfilling or
+        // cold replica is neither counted by the consistency checker nor routed
+        // live traffic by the gateway. The readiness probe is left alone on
+        // purpose: the rpc StatefulSets create pods in order, so gating readiness
+        // on catch-up would serialize scale-ups.
         let (registry_handle, mut registry_stop) = tokio::sync::watch::channel(());
         let chain_id = chain_cfg.chain_id();
         let version = self.kafka_s3_config.clone().unwrap_or_default().version;
         let node_type = self.node_type.resolve(self.archive);
-        tokio::spawn(async move {
+        let has_etcd = etcd_config.is_some();
+        let registry_task = tokio::spawn(async move {
             tokio::select! {
+                biased;
+                _ = registry_stop.changed() => {
+                    info!(target:"register", "stopped before catching up, skip warmup and etcd registration");
+                    return;
+                }
                 res = caught_up.wait_for(|caught_up| *caught_up) => {
                     if res.is_err() {
-                        info!(target:"register", "updater stopped before catching up, skip etcd registration");
+                        info!(target:"register", "updater stopped before catching up, skip warmup and etcd registration");
                         return;
                     }
                 }
-                _ = registry_stop.changed() => {
-                    info!(target:"register", "stopped before catching up, skip etcd registration");
-                    return;
-                }
             }
-            let unregister = loop {
-                match register_build(chain_id, version.clone(), etcd_config.clone(), node_type)
-                    .await
-                {
-                    Ok(handle) => break handle,
-                    Err(e) => {
-                        error!(target:"register", "etcd registration failed, retrying in 5s: {e}");
-                        tokio::select! {
-                            _ = time::sleep(std::time::Duration::from_secs(5)) => {}
-                            _ = registry_stop.changed() => {
-                                info!(target:"register", "stopped while retrying etcd registration");
+
+            let warmup_note = if let Some(warmup_job) = warmup_job {
+                const WARMUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+                let warmup_cancel = Arc::new(AtomicBool::new(false));
+                let mut warmup_fut = warmup_job(warmup_cancel.clone());
+                tokio::select! {
+                    biased;
+                    _ = registry_stop.changed() => {
+                        warmup_cancel.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = time::timeout(std::time::Duration::from_secs(2), &mut warmup_fut).await;
+                        info!(target:"register", "stopped during startup warmup, skip etcd registration");
+                        return;
+                    }
+                    res = time::timeout(WARMUP_DEADLINE, &mut warmup_fut) => {
+                        match res {
+                            Ok(WarmupOutcome::Cancelled) => {
+                                info!(target:"register", "startup warmup cancelled, skip etcd registration");
                                 return;
+                            }
+                            Ok(WarmupOutcome::Degraded { ref reason, ref stats }) => {
+                                tracing::warn!(
+                                    target:"register",
+                                    elapsed_ms = stats.elapsed_ms,
+                                    "startup warmup degraded ({reason}), proceeding with degraded registration"
+                                );
+                                "warmup degraded"
+                            }
+                            Ok(WarmupOutcome::Completed(ref stats)) => {
+                                info!(
+                                    target:"register",
+                                    mode = stats.mode,
+                                    elapsed_ms = stats.elapsed_ms,
+                                    "startup warmup completed, proceeding to etcd registration"
+                                );
+                                "warmed up"
+                            }
+                            Err(_) => {
+                                warmup_cancel.store(true, std::sync::atomic::Ordering::Release);
+                                tokio::spawn(async move {
+                                    let _ = warmup_fut.await;
+                                });
+                                tracing::warn!(
+                                    target:"register",
+                                    deadline_secs = WARMUP_DEADLINE.as_secs(),
+                                    "startup warmup reached deadline, cancelling remaining batches and proceeding to etcd registration"
+                                );
+                                "warmup timed out"
                             }
                         }
                     }
                 }
+            } else {
+                info!(target:"register", "startup warmup disabled via --disable-warmup");
+                "warmup disabled"
             };
-            info!(target:"updater", "leafage server caught up with chain head and registered");
+
+            if registry_stop.has_changed().unwrap_or(true) {
+                info!(target:"register", "stopped before etcd registration, skip etcd registration");
+                return;
+            }
+
+            let unregister = loop {
+                match register_build(
+                    chain_id,
+                    version.clone(),
+                    etcd_config.clone(),
+                    node_type,
+                )
+                .await
+                {
+                    Ok(handle) => break handle,
+                    Err(e) => {
+                        error!(target:"register", "etcd registration failed, retrying in 5s: {e}");
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = registry_stop.changed() => {
+                        info!(target:"register", "stopped while retrying etcd registration");
+                        return;
+                    }
+                    _ = time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+            };
+            if has_etcd {
+                info!(target:"updater", "leafage server caught up ({warmup_note}) and registered to etcd");
+            } else {
+                info!(target:"updater", "leafage server caught up ({warmup_note}; etcd registration disabled)");
+            }
             let _ = registry_stop.changed().await;
             let _ = unregister.send(());
         });
@@ -1351,7 +1439,15 @@ impl Command {
         ready.store(true, std::sync::atomic::Ordering::SeqCst);
         info!(target:"updater", "leafage server started");
 
-        Ok((updater_handle, rpc_handle, registry_handle, shutdown_db))
+        Ok((
+            updater_handle,
+            rpc_handle,
+            registry_handle,
+            registry_task,
+            detach_observer,
+            hotspot_collector,
+            shutdown_db,
+        ))
     }
 
     pub async fn run(&mut self) -> Result<()> {
@@ -1361,12 +1457,25 @@ impl Command {
 
         // Fix the versioned-key encoding mode before any archive DB access.
         leafage_evm_storage::set_inverted_block_encoding(self.inverted_block_encoding);
-        let (updater_handle, rpc_handle, resgitry_handle, shutdown_db) =
-            self.start(self.build_chain_cfg_env()?).await?;
+        let (
+            updater_handle,
+            rpc_handle,
+            resgitry_handle,
+            registry_task,
+            detach_observer,
+            hotspot_collector,
+            shutdown_db,
+        ) = self.start(self.build_chain_cfg_env()?).await?;
         run_until_ctrl_c(async move {
             info!("stopping leafage server...");
             let _ = updater_handle.send(());
             let _ = resgitry_handle.send(());
+            if time::timeout(std::time::Duration::from_secs(5), registry_task)
+                .await
+                .is_err()
+            {
+                tracing::warn!(target: "register", "timed out waiting for registry task shutdown");
+            }
             // The registration has no lease: the key is deleted. Keep serving
             // while that happens and the callers that still know this node
             // finish.
@@ -1380,6 +1489,12 @@ impl Command {
             .await;
             let _ = rpc_handle.stop();
             let _ = time::timeout(std::time::Duration::from_secs(2), rpc_handle.stopped()).await;
+            detach_observer();
+            if let Some(hotspot_collector) = hotspot_collector {
+                if let Err(err) = hotspot_collector.shutdown().await {
+                    error!(target: "hotspot_collector", "hotspot collector shutdown error: {err:#}");
+                }
+            }
             shutdown_db.on_shutdown();
             Ok(())
         })
@@ -1399,6 +1514,45 @@ mod chain_config_tests {
                 .chain(args.iter().copied()),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn warmup_cli_flags_default_enabled_support_disable_and_reject_legacy_flags() {
+        let default_cmd = command(&[]);
+        assert!(!default_cmd.disable_warmup);
+        assert!(default_cmd.hotspot_profile_path.is_empty());
+
+        let disabled_cmd = command(&[
+            "--disable-warmup",
+            "--hotspot-profile-path=/tmp/custom_hotspots.json",
+        ]);
+        assert!(disabled_cmd.disable_warmup);
+        assert_eq!(
+            disabled_cmd.hotspot_profile_path,
+            "/tmp/custom_hotspots.json"
+        );
+
+        assert!(Command::try_parse_from([
+            "standalone",
+            "--db-path=/unused",
+            "--evm-type=op",
+            "--warmup-tokens=50000",
+        ])
+        .is_err());
+        assert!(Command::try_parse_from([
+            "standalone",
+            "--db-path=/unused",
+            "--evm-type=op",
+            "--warmup-blocks=16",
+        ])
+        .is_err());
+        assert!(Command::try_parse_from([
+            "standalone",
+            "--db-path=/unused",
+            "--evm-type=op",
+            "--token-collector-path=/tmp/tokens.json",
+        ])
+        .is_err());
     }
 
     fn config(args: &[&str]) -> CfgEnv<OpSpecId> {
@@ -1426,6 +1580,22 @@ mod chain_config_tests {
         assert_eq!(cfg.spec, MainnetSpecId::CANCUN);
         assert!(parse(&["--chain-cfg=1"]).is_err());
         assert!(parse(&["--chain-cfg=2786", "--spec-id=17"]).is_err());
+    }
+
+    #[test]
+    fn evm2_is_off_unless_requested() {
+        let parse = |args: &[&str]| {
+            Command::try_parse_from(
+                ["standalone", "--db-path=/unused", "--chain-cfg=1"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap()
+        };
+        assert!(!parse(&[]).use_evm2_engine);
+        assert!(parse(&["--use-evm2-engine"]).use_evm2_engine);
+        let cfg = parse(&[]).build_chain_cfg_env().unwrap();
+        assert!(!leafage_evm_rpc::evm2::runs_on_evm2(&cfg));
     }
 
     #[test]

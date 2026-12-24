@@ -5,6 +5,7 @@ mod eth;
 
 mod utils;
 mod prefetch;
+pub use prefetch::{classify_proxy_bytecode, lookup_proxy_profile, CodePrefetchProfile};
 
 mod build;
 pub use build::ApiBuilder;
@@ -40,7 +41,6 @@ pub use op::build_op_custom_config;
 mod hemi;
 mod hyper;
 mod mantle;
-mod warmup;
 mod cosmos;
 mod iotex;
 mod monad;
@@ -50,8 +50,10 @@ mod rsk;
 mod tempo;
 pub(crate) mod zksync_era;
 
-pub(crate) mod token_collector;
-pub use token_collector::TokenCollector;
+pub(crate) mod hotspot_collector;
+pub use hotspot_collector::{
+    hash_account_address, hash_storage_slot_u256, CollectorStats, HotspotCollector, WarmupPlan,
+};
 
 // No chain dispatches to the evm2 entry yet.
 #[allow(dead_code)]

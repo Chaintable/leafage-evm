@@ -566,10 +566,41 @@ struct Inner {
 /// The versions of one block: its number, accounts and slots.
 pub(crate) type BlockVersions<'a> = (u64, &'a [([u8; 32], Val)], &'a [([u8; 64], [u8; 32])]);
 
+/// Outcome of startup `LEAFAGE_V4_HOT_PAGES` restoration for a schema v4 archive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageCacheRestoreReport {
+    pub snapshot_present: bool,
+    pub declared_pages: usize,
+    pub valid_pages: usize,
+    pub stale_pages: usize,
+    pub downsampled_pages: usize,
+    pub warmed_pages: u64,
+    pub failed_spans: usize,
+    pub stored_bytes: u64,
+    pub cache_weight_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Ranked hashed contract account keys and `(addr_key, slot_key)` pairs
+/// discovered from recent Archive Schema v4 delta segments on local disk.
+#[derive(Clone, Debug, Default)]
+pub struct RecentHotKeys {
+    /// `(addr_key, distinct_block_touches)` sorted by descending touches.
+    pub accounts: Vec<(leafage_evm_types::H256, u32)>,
+    /// `((addr_key, slot_key), distinct_block_touches)` sorted by descending touches.
+    pub slots: Vec<((leafage_evm_types::H256, leafage_evm_types::H256), u32)>,
+    pub scanned_segments: usize,
+    pub scanned_pages: usize,
+    pub scanned_records: usize,
+    pub io_bytes: u64,
+    pub had_error: bool,
+}
+
 /// See the module documentation.
 pub(crate) struct Store {
     inner: Arc<Inner>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    restore_report: PageCacheRestoreReport,
 }
 
 impl std::fmt::Debug for Store {
@@ -2744,6 +2775,7 @@ impl Inner {
     }
 
     pub(crate) fn save_page_cache_snapshot(&self, reason: &str) {
+        M.page_cache_usage_bytes.set(self.cache.weight() as f64);
         let Some(path) = self.opts.page_cache_snapshot_path.as_deref() else {
             return;
         };
@@ -2758,7 +2790,7 @@ impl Inner {
                 return;
             }
             let online_reads = self.lookup_reads.load(Ordering::Relaxed);
-            if online_reads == 0 && existing_live_pages >= total_pages {
+            if (online_reads == 0 || reason == "warmup") && existing_live_pages >= total_pages {
                 return;
             }
             if existing_live_pages > 0
@@ -2808,23 +2840,25 @@ impl Inner {
         }
     }
 
-    fn warmup_page_cache(&self) {
+    fn warmup_page_cache(&self) -> PageCacheRestoreReport {
+        let mut report = PageCacheRestoreReport::default();
         let Some(path) = self.opts.page_cache_snapshot_path.as_deref() else {
-            return;
+            return report;
         };
         let _io_guard = self.snapshot_io_lock.lock().unwrap();
         let _ = std::fs::remove_file(snapshot_tmp_path(path));
         let bytes = match read_snapshot_bounded(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return report,
             Err(e) => {
                 warn!(
                     target: "archive_v4",
                     "could not read page-cache snapshot {path:?}, starting cold: {e}"
                 );
-                return;
+                return report;
             }
         };
+        report.snapshot_present = true;
         let started = Instant::now();
         let sections = match decode_hot_pages(&bytes) {
             Ok(sections) => sections,
@@ -2833,13 +2867,14 @@ impl Inner {
                     target: "archive_v4",
                     "ignoring invalid page-cache snapshot {path:?} ({reason}), starting cold"
                 );
-                return;
+                return report;
             }
         };
         if sections.is_empty() {
-            return;
+            return report;
         }
         let declared_total: usize = sections.iter().map(|s| s.pages.len()).sum();
+        report.declared_pages = declared_total;
 
         let v = self.view.load();
         let live: HashMap<u32, Arc<PageFile>> = v
@@ -2885,12 +2920,15 @@ impl Inner {
                 matched.push((file.clone(), valid));
             }
         }
+        report.valid_pages = valid_total;
+        report.stale_pages = stale_pages;
         if valid_total == 0 {
             info!(
                 target: "archive_v4",
                 "page-cache snapshot {path:?} had no live pages ({stale_pages} stale), starting cold"
             );
-            return;
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            return report;
         }
 
         // Downsample uniformly across all files when `--db-cache` is smaller
@@ -2901,6 +2939,7 @@ impl Inner {
         let max_pages = (self.cache_capacity_bytes / est_weight.max(1))
             .clamp(1, HOT_PAGES_MAX_ENTRIES) as usize;
         let downsampled = downsample_page_lists(&mut matched, valid_total, max_pages, |(_, p)| p);
+        report.downsampled_pages = downsampled;
 
         let mut spans: Vec<WarmupSpan> = Vec::new();
         for (file, pages) in matched {
@@ -2934,7 +2973,8 @@ impl Inner {
             }
         }
         if spans.is_empty() {
-            return;
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            return report;
         }
 
         let workers = std::thread::available_parallelism()
@@ -2988,19 +3028,27 @@ impl Inner {
 
         let warmed = warmed_pages.load(Ordering::Relaxed);
         let stored = warmed_bytes.load(Ordering::Relaxed);
+        let failed = failed_spans.load(Ordering::Relaxed);
         let cached_now = self.cache.len();
         let weight = self.cache.weight();
         M.page_cache_usage_bytes.set(weight as f64);
         M.page_cache_warmed_pages.increment(warmed);
         M.page_cache_warmed_bytes.increment(stored);
+        let elapsed = started.elapsed();
         info!(
             target: "archive_v4",
             "warmed page cache from {path:?}: {warmed}/{declared_total} pages ({cached_now} resident, {stale_pages} stale, {downsampled} downsampled, {:.1} MiB stored in {} coalesced reads, {:.1} MiB cache weight) in {:.1}ms",
             stored as f64 / (1u64 << 20) as f64,
             spans.len(),
             weight as f64 / (1u64 << 20) as f64,
-            started.elapsed().as_secs_f64() * 1e3
+            elapsed.as_secs_f64() * 1e3
         );
+        report.warmed_pages = warmed;
+        report.failed_spans = failed;
+        report.stored_bytes = stored;
+        report.cache_weight_bytes = weight;
+        report.elapsed_ms = elapsed.as_millis() as u64;
+        report
     }
 }
 
@@ -3638,7 +3686,7 @@ impl Store {
         });
         inner.set_gauges(&inner.view.load());
         M.page_cache_capacity_bytes.set(cache_bytes as f64);
-        inner.warmup_page_cache();
+        let restore_report = inner.warmup_page_cache();
         let mut threads = Vec::new();
         if inner.opts.background {
             let mut tasks: Vec<(&str, fn(&Inner))> = vec![
@@ -3671,6 +3719,7 @@ impl Store {
         Ok(Self {
             inner,
             threads: Mutex::new(threads),
+            restore_report,
         })
     }
 
@@ -4337,6 +4386,318 @@ impl Store {
     /// configured (graceful shutdown hook).
     pub(crate) fn save_page_cache_snapshot(&self) {
         self.inner.save_page_cache_snapshot("shutdown");
+    }
+
+    /// Persist the current page-cache hot-page coordinates with an explicit
+    /// reason (`"warmup"`, `"shutdown"`, etc.).
+    pub(crate) fn save_page_cache_snapshot_with_reason(&self, reason: &str) {
+        self.inner.save_page_cache_snapshot(reason);
+    }
+
+    /// Report from the startup `LEAFAGE_V4_HOT_PAGES` warmup pass at open.
+    pub(crate) fn page_cache_restore_report(&self) -> PageCacheRestoreReport {
+        self.restore_report
+    }
+
+    /// Bounded sequential scan over the newest delta segments on local disk,
+    /// extracting top hashed contract account keys (scored by distinct block
+    /// touches across both storage and account families) and `(addr_key, slot_key)`
+    /// pairs while strictly enforcing physical 4KiB-aligned I/O and record budgets.
+    pub(crate) fn scan_recent_hot_keys(
+        &self,
+        max_blocks: u64,
+        max_io_bytes: u64,
+        max_accounts: usize,
+        max_slots: usize,
+        cancel: &AtomicBool,
+    ) -> RecentHotKeys {
+        use leafage_evm_types::H256;
+        const ALIGN_U64: u64 = 4096;
+        const SEQ_WIN_U64: u64 = 4 << 20;
+        const MAX_SCANNED_RECORDS: u64 = 400_000;
+        const MAX_SLOTS_PER_CONTRACT_PER_SEG: usize = 24;
+
+        let mut out = RecentHotKeys::default();
+        if max_blocks == 0 || max_io_bytes == 0 || (max_accounts == 0 && max_slots == 0) {
+            return out;
+        }
+        let (storage_files, account_files, min_block) = {
+            let v = self.inner.view.load();
+            let Some(head) = v.durable() else {
+                return out;
+            };
+            let min_block = head.saturating_sub(max_blocks.saturating_sub(1));
+            let pick = |kind: usize| -> Vec<(Arc<PageFile>, u64)> {
+                v.segs[kind]
+                    .iter()
+                    .rev()
+                    .filter(|s| s.hi >= min_block)
+                    .map(|s| (s.file.clone(), s.records.max(1)))
+                    .collect()
+            };
+            (pick(1), pick(0), min_block)
+        };
+
+        let mut acct_blocks: HashMap<[u8; 32], Vec<u64>, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::default());
+        let mut slot_scores: HashMap<([u8; 32], [u8; 32]), u32, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::default());
+
+        // Reserve 25% of I/O and record budgets for account segments when both
+        // segment families are present so storage segments never starve account-only
+        // contracts.
+        let (storage_io_cap, storage_rec_cap) = if !account_files.is_empty() && !storage_files.is_empty() {
+            (
+                ((max_io_bytes / 4).saturating_mul(3)).max(ALIGN_U64.min(max_io_bytes)),
+                (MAX_SCANNED_RECORDS * 3 / 4).max(1),
+            )
+        } else {
+            (max_io_bytes, MAX_SCANNED_RECORDS)
+        };
+
+        let scan_family =
+            |files: Vec<(Arc<PageFile>, u64)>,
+             is_storage: bool,
+             io_cap: u64,
+             rec_cap: u64,
+             out: &mut RecentHotKeys,
+             acct_blocks: &mut HashMap<[u8; 32], Vec<u64>, ahash::RandomState>,
+             slot_scores: &mut HashMap<([u8; 32], [u8; 32]), u32, ahash::RandomState>| {
+                for (file, seg_records) in files {
+                    if cancel.load(Ordering::Relaxed)
+                        || out.io_bytes + ALIGN_U64 > io_cap
+                        || (out.scanned_records as u64) >= rec_cap
+                    {
+                        break;
+                    }
+                    let pages = file.index.pages();
+                    if pages == 0 {
+                        continue;
+                    }
+                    let rem_io = io_cap.saturating_sub(out.io_bytes);
+                    let rem_rec = rec_cap.saturating_sub(out.scanned_records as u64).max(1);
+                    let full_aligned = file.data_len().div_ceil(ALIGN_U64) * ALIGN_U64;
+                    let stride_rec = (seg_records.div_ceil(rem_rec)) as usize;
+                    let (stride, mut reader, sparse_mode) =
+                        if full_aligned <= rem_io && stride_rec <= 1 {
+                            (1usize, SeqReader::until(file.clone(), file.data_len()), false)
+                        } else {
+                            let avg_page_aligned = (((file.data_len() / (pages as u64))
+                                + ALIGN_U64 * 2)
+                                .div_ceil(ALIGN_U64)
+                                * ALIGN_U64)
+                                .max(ALIGN_U64);
+                            let max_pages_io = (rem_io / avg_page_aligned) as usize;
+                            if max_pages_io == 0 {
+                                break;
+                            }
+                            let stride = pages.div_ceil(max_pages_io).max(stride_rec).max(2);
+                            (stride, SeqReader::until(file.clone(), 0), true)
+                        };
+
+                    let prev_io = out.io_bytes;
+                    let mut seg_charged_io = 0u64;
+                    let mut last_win_end = 0u64;
+                    let mut cur_addr = [0u8; 32];
+                    let mut has_cur_addr = false;
+                    let mut addr_blocks: Vec<u64> = Vec::new();
+                    let mut cur_slot = [0u8; 32];
+                    let mut cur_slot_count: u32 = 0;
+                    let mut addr_slots: Vec<([u8; 32], u32)> = Vec::new();
+
+                    let flush_storage_addr =
+                        |acct_blocks: &mut HashMap<[u8; 32], Vec<u64>, ahash::RandomState>,
+                         slot_scores: &mut HashMap<([u8; 32], [u8; 32]), u32, ahash::RandomState>,
+                         cur_addr: &[u8; 32],
+                         addr_blocks: &mut Vec<u64>,
+                         cur_slot: &[u8; 32],
+                         cur_slot_count: &mut u32,
+                         addr_slots: &mut Vec<([u8; 32], u32)>| {
+                            if *cur_slot_count > 0 {
+                                addr_slots.push((*cur_slot, *cur_slot_count));
+                                *cur_slot_count = 0;
+                            }
+                            if !addr_blocks.is_empty() {
+                                addr_blocks.sort_unstable();
+                                addr_blocks.dedup();
+                                acct_blocks
+                                    .entry(*cur_addr)
+                                    .or_default()
+                                    .extend_from_slice(addr_blocks);
+                                addr_blocks.clear();
+                            }
+                            if !addr_slots.is_empty() {
+                                if addr_slots.len() > MAX_SLOTS_PER_CONTRACT_PER_SEG {
+                                    addr_slots.select_nth_unstable_by(
+                                        MAX_SLOTS_PER_CONTRACT_PER_SEG,
+                                        |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+                                    );
+                                    addr_slots.truncate(MAX_SLOTS_PER_CONTRACT_PER_SEG);
+                                }
+                                for (slot, cnt) in addr_slots.drain(..) {
+                                    let entry = slot_scores.entry((*cur_addr, slot)).or_insert(0);
+                                    *entry = entry.saturating_add(cnt);
+                                }
+                            }
+                        };
+
+                    let mut completed_any_page = false;
+                    for page_idx in (0..pages).step_by(stride) {
+                        if cancel.load(Ordering::Relaxed)
+                            || (out.scanned_records as u64) >= rec_cap
+                        {
+                            break;
+                        }
+                        let (off, end) = file.index.range(page_idx);
+                        if end > last_win_end || sparse_mode {
+                            let wstart = off & !(ALIGN_U64 - 1);
+                            let want = if sparse_mode {
+                                (end - wstart).div_ceil(ALIGN_U64) * ALIGN_U64
+                            } else {
+                                ((file.data_len() - wstart).min(SEQ_WIN_U64).max(end - wstart))
+                                    .div_ceil(ALIGN_U64)
+                                    * ALIGN_U64
+                            };
+                            if prev_io + seg_charged_io + want > io_cap {
+                                break;
+                            }
+                            seg_charged_io += want;
+                            last_win_end = wstart + want;
+                        }
+                        let Ok(raw_page) = reader.page(page_idx) else {
+                            out.had_error = true;
+                            break;
+                        };
+                        completed_any_page = true;
+                        out.scanned_pages += 1;
+                        let decode_res = codec::for_each(raw_page, is_storage, |key, block, val| {
+                            if (out.scanned_records as u64) >= rec_cap {
+                                return;
+                            }
+                            out.scanned_records += 1;
+                            if block < min_block {
+                                return;
+                            }
+                            if !is_storage {
+                                if let Val::Account { code_hash, .. } = val {
+                                    if code_hash != codec::KECCAK_EMPTY && code_hash != [0u8; 32] {
+                                        let mut addr = [0u8; 32];
+                                        addr.copy_from_slice(&key[..32]);
+                                        acct_blocks.entry(addr).or_default().push(block);
+                                    }
+                                }
+                                return;
+                            }
+                            let mut addr = [0u8; 32];
+                            addr.copy_from_slice(&key[..32]);
+                            if !has_cur_addr || addr != cur_addr {
+                                if has_cur_addr {
+                                    flush_storage_addr(
+                                        acct_blocks,
+                                        slot_scores,
+                                        &cur_addr,
+                                        &mut addr_blocks,
+                                        &cur_slot,
+                                        &mut cur_slot_count,
+                                        &mut addr_slots,
+                                    );
+                                }
+                                cur_addr = addr;
+                                has_cur_addr = true;
+                            }
+                            addr_blocks.push(block);
+                            if max_slots > 0 {
+                                let mut slot = [0u8; 32];
+                                slot.copy_from_slice(&key[32..64]);
+                                if cur_slot_count > 0 && slot == cur_slot {
+                                    cur_slot_count = cur_slot_count.saturating_add(1);
+                                } else {
+                                    if cur_slot_count > 0 {
+                                        addr_slots.push((cur_slot, cur_slot_count));
+                                    }
+                                    cur_slot = slot;
+                                    cur_slot_count = 1;
+                                }
+                            }
+                        });
+                        if decode_res.is_err() {
+                            out.had_error = true;
+                            break;
+                        }
+                    }
+                    if is_storage && has_cur_addr {
+                        flush_storage_addr(
+                            acct_blocks,
+                            slot_scores,
+                            &cur_addr,
+                            &mut addr_blocks,
+                            &cur_slot,
+                            &mut cur_slot_count,
+                            &mut addr_slots,
+                        );
+                    }
+                    out.io_bytes = prev_io + seg_charged_io.max(reader.io_bytes);
+                    if completed_any_page {
+                        out.scanned_segments += 1;
+                    }
+                }
+            };
+
+        scan_family(
+            storage_files,
+            true,
+            storage_io_cap,
+            storage_rec_cap,
+            &mut out,
+            &mut acct_blocks,
+            &mut slot_scores,
+        );
+        scan_family(
+            account_files,
+            false,
+            max_io_bytes,
+            MAX_SCANNED_RECORDS,
+            &mut out,
+            &mut acct_blocks,
+            &mut slot_scores,
+        );
+
+        if max_accounts > 0 && !acct_blocks.is_empty() {
+            let mut ranked: Vec<(H256, u32)> = acct_blocks
+                .into_iter()
+                .filter_map(|(k, mut blocks)| {
+                    blocks.sort_unstable();
+                    blocks.dedup();
+                    let touches = blocks.len() as u32;
+                    (touches > 0).then_some((H256::from(k), touches))
+                })
+                .collect();
+            let cmp = |a: &(H256, u32), b: &(H256, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+            if ranked.len() > max_accounts {
+                ranked.select_nth_unstable_by(max_accounts, cmp);
+                ranked.truncate(max_accounts);
+            }
+            ranked.sort_unstable_by(cmp);
+            out.accounts = ranked;
+        }
+
+        if max_slots > 0 && !slot_scores.is_empty() {
+            let mut ranked: Vec<((H256, H256), u32)> = slot_scores
+                .into_iter()
+                .map(|((a, s), c)| ((H256::from(a), H256::from(s)), c))
+                .collect();
+            let cmp = |a: &((H256, H256), u32), b: &((H256, H256), u32)| {
+                b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            };
+            if ranked.len() > max_slots {
+                ranked.select_nth_unstable_by(max_slots, cmp);
+                ranked.truncate(max_slots);
+            }
+            ranked.sort_unstable_by(cmp);
+            out.slots = ranked;
+        }
+
+        out
     }
 }
 
@@ -6108,7 +6469,7 @@ mod weight_tests {
 /// lookup_cost -- --ignored --nocapture`.
 #[cfg(test)]
 mod lookup_cost {
-    use super::tests::{slot_key, test_dir, Rng};
+    use super::tests::{slot_key, small_options, test_dir, Rng};
     use super::*;
 
     #[test]
@@ -6184,5 +6545,121 @@ mod lookup_cost {
         }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_recent_hot_keys_and_warmup_snapshot_protection() {
+        use leafage_evm_types::H256;
+
+        let dir = test_dir("scan-recent-hot-keys");
+        Store::create(&dir).unwrap();
+        let snap_path = dir.join("LEAFAGE_V4_HOT_PAGES");
+        let mut opts = small_options();
+        opts.page_cache_snapshot_path = Some(snap_path.clone());
+        let store = Store::open(&dir, opts.clone()).unwrap();
+        assert!(!store.page_cache_restore_report().snapshot_present);
+
+        let contract_a = [0x11u8; 32];
+        let contract_b = [0x22u8; 32];
+        let eoa = [0x33u8; 32];
+        let code_hash = [0xaau8; 32];
+
+        let mk_slot = |addr: [u8; 32], slot_byte: u8| -> [u8; 64] {
+            let mut k = [0u8; 64];
+            k[..32].copy_from_slice(&addr);
+            k[32..64].fill(slot_byte);
+            k
+        };
+
+        // Block 1..=3: contract_a touches 2 slots in the same block (distinct-block
+        // count for contract_a across blocks 1..=3 must be 3, not 6).
+        for blk in 1..=3u64 {
+            store
+                .apply(
+                    blk,
+                    &[
+                        (
+                            contract_a,
+                            Val::Account {
+                                nonce: 1,
+                                balance: [0; 32],
+                                code_hash,
+                            },
+                        ),
+                        (
+                            eoa,
+                            Val::Account {
+                                nonce: blk,
+                                balance: [1; 32],
+                                code_hash: codec::KECCAK_EMPTY,
+                            },
+                        ),
+                    ],
+                    &[
+                        (mk_slot(contract_a, 1), [blk as u8; 32]),
+                        (mk_slot(contract_a, 2), [blk as u8; 32]),
+                    ],
+                )
+                .unwrap();
+        }
+        // Block 4: contract_b deployed with code (no storage touch yet).
+        store
+            .apply(
+                4,
+                &[(
+                    contract_b,
+                    Val::Account {
+                        nonce: 1,
+                        balance: [0; 32],
+                        code_hash,
+                    },
+                )],
+                &[],
+            )
+            .unwrap();
+        store.flush().unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let hot = store.scan_recent_hot_keys(10, 8 << 20, 16, 16, &cancel);
+        assert!(hot.scanned_segments >= 2);
+        assert!(hot.accounts.iter().any(|(k, _)| *k == H256::from(contract_a)));
+        assert!(hot.accounts.iter().any(|(k, _)| *k == H256::from(contract_b)));
+        // EOAs (KECCAK_EMPTY) without storage must never be added from account segments.
+        assert!(!hot.accounts.iter().any(|(k, _)| *k == H256::from(eoa)));
+        assert_eq!(hot.slots.len(), 2);
+
+        // Cancellation stops scanning immediately.
+        let cancelled = AtomicBool::new(true);
+        let empty = store.scan_recent_hot_keys(10, 8 << 20, 16, 16, &cancelled);
+        assert_eq!(empty.scanned_pages, 0);
+
+        // Warm both pages into the page cache and save a full snapshot (2 pages: 1 acct + 1 storage).
+        let _ = store.get(false, &contract_a, 4).unwrap();
+        let _ = store.get(true, &mk_slot(contract_a, 1), 4).unwrap();
+        store.save_page_cache_snapshot_with_reason("warmup");
+        assert!(snap_path.exists());
+        let full_snap = std::fs::read(&snap_path).unwrap();
+        drop(store);
+
+        // Reopen without auto-warming by clearing snapshot temporarily, then restore
+        // the 2-page snapshot on disk while cache holds only 1 page: `"warmup"` MUST NOT
+        // overwrite the larger 2-page snapshot on disk.
+        std::fs::remove_file(&snap_path).unwrap();
+        let store2 = Store::open(&dir, opts.clone()).unwrap();
+        std::fs::write(&snap_path, &full_snap).unwrap();
+        let _ = store2.get(false, &contract_a, 4).unwrap(); // only 1 page in cache
+        store2.save_page_cache_snapshot_with_reason("warmup");
+        assert_eq!(std::fs::read(&snap_path).unwrap(), full_snap);
+
+        // Reopen with the 2-page snapshot intact and verify `PageCacheRestoreReport`.
+        drop(store2);
+        std::fs::write(&snap_path, &full_snap).unwrap();
+        let store3 = Store::open(&dir, opts).unwrap();
+        let rep = store3.page_cache_restore_report();
+        assert!(rep.snapshot_present);
+        assert_eq!(rep.warmed_pages, 2);
+        assert_eq!(rep.failed_spans, 0);
+        drop(store3);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

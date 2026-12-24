@@ -1,5 +1,5 @@
 use crate::api_impl::evm2::core::{ChainCfg, MultiChainCfgEnv as Evm2MultiChainCfgEnv};
-use crate::api_impl::token_collector::TokenCollector;
+use crate::api_impl::hotspot_collector::HotspotCollector;
 use alloy::consensus::BlockHeader;
 use evm2::EvmFeatures;
 use jsonrpsee::core::RpcResult;
@@ -100,7 +100,7 @@ pub(crate) trait ApiBase: Sync + Send + 'static {
 
     fn forward_estimategas(&self) -> bool;
 
-    fn token_collector(&self) -> Option<&TokenCollector>;
+    fn hotspot_collector(&self) -> Option<&HotspotCollector>;
 }
 
 pub(crate) trait GasFeeHandler: Sync + Send + 'static {

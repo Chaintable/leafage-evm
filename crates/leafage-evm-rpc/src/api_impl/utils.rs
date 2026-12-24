@@ -88,6 +88,85 @@ impl<DB: DatabaseRef> RequestCacheDB<DB> {
             .take()
             .map_or_else(Vec::new, |(_, slots)| slots)
     }
+
+    /// Sample up to `max_contracts` code-bearing contract addresses and
+    /// `max_slots` `(address, raw_slot, is_nonzero)` touches accumulated in the
+    /// request-local [`CacheDB`] after EVM execution completes, prioritizing
+    /// non-zero storage slots over absent zero-valued probes.
+    pub(crate) fn sample_touched_state(
+        &self,
+        max_contracts: usize,
+        max_slots: usize,
+    ) -> (Vec<Address>, Vec<(Address, U256, bool)>) {
+        if self.has_state_overrides {
+            return (Vec::new(), Vec::new());
+        }
+        let borrowed = self.inner.borrow();
+        let mut contracts = Vec::new();
+        let mut nonzero_slots = Vec::new();
+        let mut zero_slots = Vec::new();
+        for (addr, acc) in &borrowed.cache.accounts {
+            let has_code = !acc.info.code_hash.is_zero()
+                && acc.info.code_hash != revm::primitives::KECCAK_EMPTY;
+            if has_code && contracts.len() < max_contracts {
+                contracts.push(*addr);
+            }
+            if !acc.storage.is_empty() && nonzero_slots.len() < max_slots {
+                for (&slot, &val) in &acc.storage {
+                    if !val.is_zero() {
+                        nonzero_slots.push((*addr, slot, true));
+                        if nonzero_slots.len() >= max_slots {
+                            break;
+                        }
+                    } else if nonzero_slots.len() + zero_slots.len() < max_slots {
+                        zero_slots.push((*addr, slot, false));
+                    }
+                }
+            }
+        }
+        if nonzero_slots.len() < max_slots && !zero_slots.is_empty() {
+            let take = (max_slots - nonzero_slots.len()).min(zero_slots.len());
+            nonzero_slots.extend_from_slice(&zero_slots[..take]);
+        }
+        (contracts, nonzero_slots)
+    }
+}
+
+pub(crate) fn merge_execution_samples(
+    samples: impl IntoIterator<Item = (Vec<Address>, Vec<(Address, U256, bool)>)>,
+    max_contracts: usize,
+    max_slots: usize,
+) -> (Vec<Address>, Vec<(Address, U256, bool)>) {
+    use std::collections::HashSet;
+    let mut seen_c = HashSet::new();
+    let mut contracts = Vec::new();
+    let mut seen_s = HashSet::new();
+    let mut nonzero = Vec::new();
+    let mut zero = Vec::new();
+    for (cs, ss) in samples {
+        for c in cs {
+            if contracts.len() < max_contracts && seen_c.insert(c) {
+                contracts.push(c);
+            }
+        }
+        for (a, s, nz) in ss {
+            if !seen_s.insert((a, s)) {
+                continue;
+            }
+            if nz {
+                if nonzero.len() < max_slots {
+                    nonzero.push((a, s, true));
+                }
+            } else if nonzero.len() + zero.len() < max_slots * 2 {
+                zero.push((a, s, false));
+            }
+        }
+    }
+    if nonzero.len() < max_slots && !zero.is_empty() {
+        let rem = (max_slots - nonzero.len()).min(zero.len());
+        nonzero.extend_from_slice(&zero[..rem]);
+    }
+    (contracts, nonzero)
 }
 
 impl<DB: DatabaseRef> std::fmt::Debug for RequestCacheDB<DB> {

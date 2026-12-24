@@ -63,11 +63,8 @@ where
         state_override: Option<StateOverride>,
         block_overrides: Option<BlockOverrides>,
     ) -> RpcResult<Bytes> {
-        // Collect ERC20 token address if token_collector is enabled
-        if let Some(collector) = self.inner.token_collector() {
-            let to = request.to.and_then(|txkind| txkind.to().copied());
-            let data = request.input.input().map(|d| d.as_ref()).unwrap_or(&[]);
-            collector.maybe_collect_call(to, data);
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.maybe_collect_call(request.to.and_then(|txkind| txkind.to().copied()));
         }
 
         let state = self.resolve_state(block_id)?;
@@ -84,10 +81,11 @@ where
                 block.header.clone(),
             );
         }
+        let has_state_overrides = state_override.as_ref().is_some_and(|o| !o.is_empty());
         if let Some(state_override) = state_override {
             super::utils::apply_state_overrides(state_override, &mut db)?;
         }
-        let db = super::utils::RequestCacheDB::new(db);
+        let db = super::utils::RequestCacheDB::new_with_overrides(db, has_state_overrides);
         let tx = self.inner.create_txn_env(
             &block,
             &block_env,
@@ -100,6 +98,12 @@ where
             .transact(&block_env, &db, tx)
             .map_err(|e| e.to_rpc_error())?
             .into();
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.maybe_sample_execution(
+                || db.sample_touched_state(24, 48),
+                self.inner.evm_cfg().normalize_state_key,
+            );
+        }
         match res {
             ExecutionResult::Success { output, .. } => Ok(output.into_data().0.into()),
             ExecutionResult::Revert { output, .. } => Err(rpc_error_with_code(
@@ -284,13 +288,10 @@ where
         };
         // run in sequence
         let mut results: Vec<SingleCallResult> = vec![];
-        let token_collector = self.inner.token_collector();
+        let hotspot_collector = self.inner.hotspot_collector();
         for request in requests {
-            // Collect ERC20 token address if token_collector is enabled
-            if let Some(collector) = token_collector {
-                let to = request.to.and_then(|txkind| txkind.to().copied());
-                let data = request.input.input().map(|d| d.as_ref()).unwrap_or(&[]);
-                collector.maybe_collect_call(to, data);
+            if let Some(collector) = hotspot_collector {
+                collector.maybe_collect_call(request.to.and_then(|txkind| txkind.to().copied()));
             }
 
             if cancellation_token.is_cancelled() {
@@ -423,6 +424,9 @@ where
     }
 
     fn get_code_inner(&self, address: Address, block_number: BlockId) -> RpcResult<Bytes> {
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.collect_code_read(address);
+        }
         let state = self.resolve_state(block_number)?;
         let state = self.inner.wrap_storage(state);
         let account = state
@@ -458,6 +462,13 @@ where
         index: H256,
         block_number: BlockId,
     ) -> RpcResult<H256> {
+        if let Some(collector) = self.inner.hotspot_collector() {
+            collector.collect_storage_read(
+                address,
+                index,
+                self.inner.evm_cfg().normalize_state_key,
+            );
+        }
         let state = self.resolve_state(block_number)?;
         let state = self.inner.wrap_storage(state);
         let storage = state

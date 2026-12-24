@@ -3,15 +3,12 @@ use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
 use super::mainnet::trace::{ApertumPipeline, EthPipeline};
 use super::mainnet::{EthereumSpec, APERTUM_CHAIN_ID};
-use super::token_collector::TokenCollector;
+use super::hotspot_collector::HotspotCollector;
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
 use super::{InterceptorConfig, InterceptorLayer};
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
-use crate::api_impl::core::{
-    Api, ApiBase, ApiCore, EvmExecutor, GetHaltReason, GetTransactionError, MultiChainCfgEnv,
-    ToJsonRpcError,
-};
+use crate::api_impl::core::{Api, ApiBase, ApiCore, EvmExecutor, GetHaltReason, MultiChainCfgEnv};
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
 use crate::api_impl::hyper::HyperEvmConfig;
 use crate::metrics::{HttpMetricLayer, RpcMetric};
@@ -26,9 +23,9 @@ use leafage_evm_chains::arc::ARC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::bsc::mainnet::BSC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
 use leafage_evm_storage::{ApeYieldStorage, BlockIndex, EvmStorageRead};
-use leafage_evm_types::{Address, DebankBlock, DebankErrorCode, DebankTransaction, PreErrorCode};
+use leafage_evm_types::{Address, DebankBlock, DebankErrorCode, PreErrorCode};
 use std::time::Duration;
-use tracing::{error, warn};
+use tracing::warn;
 
 pub struct ApiBuilder<DB> {
     db: DB,
@@ -49,9 +46,7 @@ pub struct ApiBuilder<DB> {
     forward_read_precompiles: bool,
     trace_block_client: Option<HttpClient>,
     trace_block_check_state: bool,
-    replay_blocks: Option<Vec<Vec<DebankTransaction>>>,
-    warmup_erc20_addresses: Option<(Address, Vec<Address>)>,
-    token_collector: Option<TokenCollector>,
+    hotspot_collector: Option<HotspotCollector>,
     evm_exec_concurrency: usize,
     state_read_concurrency: usize,
     multicall_parallelism: usize,
@@ -79,9 +74,7 @@ where
             forward_read_precompiles: false,
             trace_block_client: None,
             trace_block_check_state: true,
-            replay_blocks: None,
-            warmup_erc20_addresses: None,
-            token_collector: None,
+            hotspot_collector: None,
             evm_exec_concurrency: 0,
             state_read_concurrency: 0,
             multicall_parallelism: 0,
@@ -179,18 +172,8 @@ where
         Ok(self)
     }
 
-    pub fn with_replay_blocks(mut self, blocks: Vec<Vec<DebankTransaction>>) -> Self {
-        self.replay_blocks = Some(blocks);
-        self
-    }
-
-    pub fn with_warmup_erc20_addresses(mut self, owner: Address, addresses: Vec<Address>) -> Self {
-        self.warmup_erc20_addresses = Some((owner, addresses));
-        self
-    }
-
-    pub fn with_token_collector(mut self, collector: TokenCollector) -> Self {
-        self.token_collector = Some(collector);
+    pub fn with_hotspot_collector(mut self, collector: HotspotCollector) -> Self {
+        self.hotspot_collector = Some(collector);
         self
     }
 
@@ -306,7 +289,7 @@ where
         let mut rpc_module = RpcModule::new(());
         macro_rules! run_chain_setup {
             ($cfg:expr, $custom_evm_cfg: expr) => {
-                run_chain_setup!($cfg, $custom_evm_cfg, |_api| {})
+                run_chain_setup!(self.db, $cfg, $custom_evm_cfg, |_api| {})
             };
             ($cfg:expr, $custom_evm_cfg: expr, |$api:ident| $extra:block) => {
                 run_chain_setup!(self.db, $cfg, $custom_evm_cfg, |$api| $extra)
@@ -323,7 +306,7 @@ where
                     normalize_state_key,
                     version.clone(),
                     estimate_gas_buffer,
-                    self.token_collector.clone(),
+                    self.hotspot_collector.clone(),
                     exec_limiter.clone(),
                     state_read_limiter.clone(),
                 );
@@ -334,15 +317,9 @@ where
                 api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
                 api_impl.rpc_block_zero = self.rpc_block_zero;
                 let api = Api::new(api_impl);
-                warmup_api(
-                    &api,
-                    self.replay_blocks.take(),
-                    self.warmup_erc20_addresses.take(),
-                )
-                .await;
-                let $api = api.clone();
+                register_api(&mut rpc_module, api.clone())?;
+                let $api = api;
                 $extra
-                register_api(&mut rpc_module, api)?;
             }};
         }
 
@@ -386,12 +363,12 @@ where
                 })
             }
             MultiChainCfgEnv::Hyper(env) => {
-                let custom_cfg = HyperEvmConfig::from_upstream(
+                let serve_cfg = HyperEvmConfig::from_upstream(
                     self.forward_read_precompiles,
                     self.upstream_url.as_deref(),
                     tokio::runtime::Handle::current(),
                 );
-                run_chain_setup!(env, Some(custom_cfg))
+                run_chain_setup!(env, Some(serve_cfg))
             }
             MultiChainCfgEnv::Zksync(env) => {
                 run_chain_setup!(env, None::<EthereumSpec>)
@@ -425,36 +402,13 @@ where
                 run_chain_setup!(env, Some(leafage_evm_chains::celo::CeloConfig))
             }
             MultiChainCfgEnv::Celo(leafage_evm_chains::celo::CeloCfgEnv::L1(env)) => {
-                let mut api_impl = ApiImpl::new(
-                    self.db,
+                run_chain_setup!(
                     env,
                     Some(leafage_evm_chains::celo::l1::CeloL1Config),
-                    self.ovm_address,
-                    self.historical_client.clone(),
-                    self.historical_height,
-                    is_archive,
-                    normalize_state_key,
-                    version.clone(),
-                    estimate_gas_buffer,
-                    self.token_collector.clone(),
-                    exec_limiter.clone(),
-                    state_read_limiter.clone(),
-                );
-                api_impl.evm_cfg.zksync = self.cfg.is_zksync();
-                api_impl.upstream_client = self.upstream_client.clone();
-                api_impl.forward_simulate = self.forward_simulate;
-                api_impl.forward_estimategas = self.forward_estimategas;
-                api_impl.evm_cfg.multicall_parallelism = multicall_parallelism;
-                api_impl.rpc_block_zero = self.rpc_block_zero;
-                let api = Api::new(api_impl);
-                warmup_api(
-                    &api,
-                    self.replay_blocks.take(),
-                    self.warmup_erc20_addresses.take(),
+                    |api| {
+                        super::celo::l1::rpc::register(&mut rpc_module, api)?;
+                    }
                 )
-                .await;
-                register_api(&mut rpc_module, api.clone())?;
-                super::celo::l1::rpc::register(&mut rpc_module, api)?;
             }
             MultiChainCfgEnv::Base(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
@@ -509,29 +463,6 @@ where
 
         let handle = server.start(rpc_module);
         Ok(handle)
-    }
-}
-
-async fn warmup_api<A>(
-    api: &Api<A>,
-    blocks: Option<Vec<Vec<DebankTransaction>>>,
-    erc20_addresses: Option<(Address, Vec<Address>)>,
-) where
-    A: ApiCore,
-    A::DB: EvmStorageRead + BlockIndex,
-    A::TransactionError: ToJsonRpcError + GetTransactionError,
-    A::EvmHaltReason: std::fmt::Debug + Clone + GetHaltReason,
-    DebankErrorCode: From<<A as EvmExecutor>::EvmHaltReason>,
-{
-    if let Some(blocks) = blocks {
-        if let Err(err) = api.replay_blocks(blocks).await {
-            error!("Error while replaying blocks: {}", err);
-        }
-    }
-    if let Some((owner, erc20_addresses)) = erc20_addresses {
-        if let Err(err) = api.warmup_erc20_address(&owner, &erc20_addresses).await {
-            error!("Error while warmup erc20 address: {}", err);
-        }
     }
 }
 
@@ -608,4 +539,72 @@ where
             )
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leafage_evm_chains::celo::CeloCfgEnv;
+    use leafage_evm_storage::{
+        EvmStorageWrite, MultiStorage, RevmState, StateDBProvider, StateTree, StateTreeConfig,
+    };
+    use leafage_evm_types::{Block, BlockId, BlockInfo, BlockStorageDiff, H256, MainnetSpecId};
+    use revm::context::CfgEnv;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn celo_l1_builder_registers_and_starts_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "leafage-celo-l1-builder-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = MultiStorage::open(&dir, 16, false, false, false).unwrap();
+        {
+            let writer = StateDBProvider::state_at(&db, BlockId::latest())
+                .unwrap()
+                .unwrap();
+            let mut b0 = BlockInfo {
+                inner: Block::empty(Default::default()),
+                other: Default::default(),
+            };
+            b0.inner.header.hash = H256::repeat_byte(0x01);
+            b0.inner.header.inner.number = 1;
+            EvmStorageWrite::update_block(
+                &writer,
+                b0,
+                BlockStorageDiff {
+                    hash: H256::repeat_byte(0x01),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let tree: Arc<StateTree<MultiStorage, RevmState>> =
+            Arc::new(StateTree::new(db, StateTreeConfig::default()).unwrap());
+
+        let mut env = CfgEnv::new_with_spec(MainnetSpecId::ISTANBUL);
+        env.chain_id = 42220;
+        let cfg = MultiChainCfgEnv::Celo(CeloCfgEnv::L1(env));
+
+        let handle = ApiBuilder::new(tree, cfg)
+            .build_and_run(
+                "127.0.0.1:0",
+                16,
+                Duration::from_secs(5),
+                false,
+                false,
+                String::new(),
+                100,
+                128,
+            )
+            .await
+            .expect("Celo L1 RPC server must register base API before Celo L1 overrides");
+
+        let _ = handle.stop();
+        handle.stopped().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
