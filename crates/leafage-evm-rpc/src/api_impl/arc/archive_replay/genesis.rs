@@ -1,16 +1,8 @@
 //! Arc mainnet genesis keys from arc-node 830ad37 assets/mainnet/genesis.json.
 //! Account values, code and storage are read by the shared genesis builder.
 
-use crate::pipeline::{
-    chain::{ReplayOptions, ReplayOutput},
-    genesis::{self, GenesisOptions},
-};
-use alloy::{
-    primitives::{Address, B256},
-    rpc::types::Block,
-};
-use anyhow::Result;
-use revm::DatabaseRef;
+use crate::pipeline::genesis::GenesisOptions;
+use alloy::primitives::{Address, B256};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 static ALLOC: LazyLock<BTreeMap<Address, Vec<B256>>> = LazyLock::new(|| {
@@ -18,40 +10,30 @@ static ALLOC: LazyLock<BTreeMap<Address, Vec<B256>>> = LazyLock::new(|| {
         .expect("valid pinned Arc genesis keys")
 });
 
-pub(crate) fn genesis_output<D>(
-    state: &D,
-    block: &Block,
-    options: ReplayOptions,
-) -> Result<ReplayOutput>
-where
-    D: DatabaseRef,
-    D::Error: Send + Sync + 'static,
-{
-    let addresses: Vec<_> = ALLOC.keys().copied().collect();
-    genesis::genesis_output(
-        &addresses,
-        state,
-        block,
-        options,
-        GenesisOptions {
-            storage_keys: Some(&ALLOC),
-            strict: true,
-            deduplicate_code: false,
-        },
-    )
+/// The accounts of the alloc, whose storage keys and code the Writer lists in full.
+pub(crate) fn alloc() -> (Vec<Address>, GenesisOptions<'static>) {
+    let options = GenesisOptions {
+        storage_keys: Some(&ALLOC),
+        strict: true,
+        deduplicate_code: false,
+    };
+    (ALLOC.keys().copied().collect(), options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::primitives::U256;
-    use revm::{database::InMemoryDB, state::AccountInfo};
+    use crate::pipeline::chain::ReplayOptions;
+    use crate::pipeline::genesis::{genesis_output, GenesisState};
+    use crate::pipeline::replay::tests::Accounts;
+    use alloy::{primitives::U256, rpc::types::Block};
+    use evm2::AccountInfo;
 
     #[test]
     fn no_traces_preserves_genesis_transactions_and_storage_diff() {
-        let mut db = InMemoryDB::default();
+        let mut db = Accounts::default();
         for address in ALLOC.keys() {
-            db.insert_account_info(
+            db.0.insert(
                 *address,
                 AccountInfo {
                     balance: U256::from(1),
@@ -66,9 +48,13 @@ mod tests {
             state_diff: true,
             traces: true,
         };
-        let traced = genesis_output(&db, &block, options).unwrap();
+        let output = |options| {
+            let (addresses, genesis) = alloc();
+            genesis_output(&addresses, &GenesisState(&db), &block, options, genesis).unwrap()
+        };
+        let traced = output(options);
         options.traces = false;
-        let plain = genesis_output(&db, &block, options).unwrap();
+        let plain = output(options);
         assert!(!traced.block_file.traces.is_empty());
         assert!(!traced.block_file.storage_contracts.is_empty());
         assert!(plain.block_file.traces.is_empty());

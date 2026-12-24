@@ -6,14 +6,47 @@ use alloy::consensus::{
     Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom, Transaction as _, TxEnvelope, TxType,
 };
 use alloy::eips::Typed2718;
-use alloy::primitives::{Address, U256, U64};
+use alloy::primitives::{Address, Log, U256, U64};
 use alloy::rpc::types::Block as RpcBlock;
+use evm2::evm::TxResultExt;
 use revm::context_interface::result::ExecutionResult;
+
+/// What the records read of an execution result, whichever engine ran the transaction.
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+pub(crate) trait TxOutcome {
+    fn is_success(&self) -> bool;
+    fn logs(&self) -> &[Log];
+    fn tx_gas_used(&self) -> u64;
+}
+
+impl TxOutcome for ExecutionResult {
+    fn is_success(&self) -> bool {
+        self.is_success()
+    }
+    fn logs(&self) -> &[Log] {
+        self.logs()
+    }
+    fn tx_gas_used(&self) -> u64 {
+        self.tx_gas_used()
+    }
+}
+
+impl<E> TxOutcome for TxResultExt<E> {
+    fn is_success(&self) -> bool {
+        self.status
+    }
+    fn logs(&self) -> &[Log] {
+        &self.logs
+    }
+    fn tx_gas_used(&self) -> u64 {
+        self.tx_gas_used()
+    }
+}
 
 /// The receipt of a transaction, `cumulative_gas_used` in its block.
 pub(crate) fn receipt_envelope(
     tx_type: TxType,
-    result: &ExecutionResult,
+    result: &impl TxOutcome,
     cumulative_gas_used: u64,
 ) -> ReceiptEnvelope {
     let receipt = ReceiptWithBloom::from(Receipt {
@@ -34,7 +67,7 @@ pub(crate) fn receipt_envelope(
 pub(crate) fn pipeline_transaction(
     envelope: &TxEnvelope,
     sender: Address,
-    result: &ExecutionResult,
+    result: &impl TxOutcome,
     gas_price: u128,
     index: usize,
 ) -> PipelineTransaction {

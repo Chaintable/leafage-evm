@@ -419,7 +419,7 @@ pub enum MultiChainCfgEnv {
     /// HyperEVM: mainnet execution rules with HyperCore-backed read precompiles.
     Hyper(ChainCfg<MainnetSpecId>),
     Zksync(ChainCfg<MainnetSpecId>),
-    Arc((ChainCfg<MainnetSpecId>, ArcChainConfig)),
+    Arc((ChainCfg<evm2::SpecId>, ArcChainConfig)),
     Arbitrum((ChainCfg<ArbitrumHardfork>, Option<ArbitrumEvmConfig>)),
     Op(ChainCfg<OpSpecId>),
     Base(ChainCfg<BaseHardfork>),

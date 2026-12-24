@@ -11,15 +11,15 @@
 use super::blocks::fetch_blocks;
 use super::chain::{PipelineChain, ReplayOptions};
 pub(crate) use super::types::DebankBlockOutput;
-use crate::api_impl::core::{Api, ApiBase};
 use crate::error::rpc_error_with_code;
 use jsonrpsee::core::{async_trait, RpcResult};
 use jsonrpsee::http_client::HttpClient;
 use jsonrpsee::proc_macros::rpc;
-use leafage_evm_storage::{BlockIndex, EvmStorageRead};
+use leafage_evm_storage::BlockIndex;
 use leafage_evm_types::{BlockId, DebankErrorCode};
 use serde::Deserialize;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 #[rpc(server, namespace = "trace")]
@@ -49,18 +49,26 @@ impl Default for TraceBlockOptions {
     }
 }
 
-pub(crate) struct TraceDebank<C, P> {
-    api: Api<C>,
+pub(crate) struct TraceDebank<DB, P> {
+    db: Arc<DB>,
+    exec_limiter: Option<Arc<Semaphore>>,
     chain: Arc<P>,
     block_client: HttpClient,
     /// Compare the replay's state changes with the archive.
     check_state: bool,
 }
 
-impl<C, P> TraceDebank<C, P> {
-    pub(crate) fn new(api: Api<C>, chain: P, block_client: HttpClient, check_state: bool) -> Self {
+impl<DB, P> TraceDebank<DB, P> {
+    pub(crate) fn new(
+        db: DB,
+        exec_limiter: Option<Arc<Semaphore>>,
+        chain: P,
+        block_client: HttpClient,
+        check_state: bool,
+    ) -> Self {
         Self {
-            api,
+            db: Arc::new(db),
+            exec_limiter,
             chain: Arc::new(chain),
             block_client,
             check_state,
@@ -81,11 +89,10 @@ fn internal_error(msg: impl std::fmt::Display) -> jsonrpsee::types::ErrorObjectO
 }
 
 #[async_trait]
-impl<C, P> TraceDebankApiServer for TraceDebank<C, P>
+impl<DB, P> TraceDebankApiServer for TraceDebank<DB, P>
 where
-    C: ApiBase,
-    C::DB: EvmStorageRead + BlockIndex + Clone + Sync + Send + 'static,
-    P: PipelineChain<C::DB>,
+    DB: BlockIndex + Sync + Send + 'static,
+    P: PipelineChain<DB>,
 {
     async fn debank_block(
         &self,
@@ -93,7 +100,7 @@ where
         options: Option<TraceBlockOptions>,
     ) -> RpcResult<DebankBlockOutput> {
         let started = std::time::Instant::now();
-        let db = Arc::new(self.api.inner.db().clone());
+        let db = self.db.clone();
         let info = db
             .get_block_by_id_arc(block_id)
             .map_err(db_error)?
@@ -120,7 +127,7 @@ where
             .expect("one block fetched");
         let fetched = started.elapsed();
 
-        let permit = match self.api.inner.evm_cfg().exec_limiter.as_ref() {
+        let permit = match self.exec_limiter.as_ref() {
             Some(limiter) => Some(
                 limiter
                     .clone()

@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Result};
 use leafage_evm_rpc::{
     bundle_range, export_bundles, Chain, ExportConfig, Resource, S3Target, BUNDLE_SIZE,
 };
-use leafage_evm_storage::{MultiStorage, StateTree, StateTreeConfig};
+use leafage_evm_storage::{is_archive_schema_v4, MultiStorage, StateTreeConfig};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -240,9 +240,9 @@ impl Command {
         let (from_bundle, to_bundle) = self.bundles()?;
         let resources: BTreeSet<Resource> = self.resources.iter().copied().collect();
         let s3 = self.s3_target(&resources).await?;
-        // A typo'd path would otherwise create an empty DB.
-        if !self.db_path.join("CURRENT").exists() {
-            bail!("no RocksDB database found at {:?}", self.db_path);
+        // A typo'd path would otherwise create an empty DB. A schema v4 archive has no RocksDB.
+        if !self.db_path.join("CURRENT").exists() && !is_archive_schema_v4(&self.db_path)? {
+            bail!("no archive database found at {:?}", self.db_path);
         }
         info!(
             target: "export",
@@ -261,12 +261,9 @@ impl Command {
             false,
             self.archive_zstd_compression,
         )?;
-        let tree = Arc::new(StateTree::new(
+        export_bundles(
             db,
             StateTreeConfig::new(128, 10_000, 100_000, 10_000, true),
-        )?);
-        export_bundles(
-            tree,
             self.chain,
             ExportConfig {
                 block_rpc: self.block_rpc.clone(),

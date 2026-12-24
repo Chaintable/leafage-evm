@@ -21,18 +21,19 @@
 
 use super::helpers::{
     abi_decode_raw_with_zero6_validation, check_delegatecall, check_gas_remaining,
-    check_staticcall, emit_event, new_reverted_with_early_penalty, read, write,
-    PrecompileErrorOrRevert, ERR_EXECUTION_REVERTED, LOG_BASE_COST, LOG_TOPIC_COST,
-    NATIVE_FIAT_TOKEN_ADDRESS, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, PRECOMPILE_SLOAD_GAS_COST,
-    PRECOMPILE_SSTORE_GAS_COST,
+    check_staticcall, emit_event, new_reverted_with_early_penalty, new_reverted_with_penalty, read,
+    write, ERR_EXECUTION_REVERTED, LOG_BASE_COST, LOG_TOPIC_COST, NATIVE_FIAT_TOKEN_ADDRESS,
+    PRECOMPILE_EARLY_REVERT_GAS_PENALTY, PRECOMPILE_SLOAD_GAS_COST, PRECOMPILE_SSTORE_GAS_COST,
 };
 use super::macros::precompile;
+use crate::arc::ArcEvmTypes;
 use crate::arc::{ArcHardfork, ArcHardforkFlags};
 use alloy::primitives::{address, Address, StorageKey, U256};
 use alloy::sol_types::{sol, SolCall, SolValue};
-use alloy_evm::EvmInternals;
-use revm::interpreter::Gas;
-use revm::precompile::PrecompileOutput;
+use evm2::evm::precompile::PrecompileOutput;
+use evm2::interpreter::GasTracker;
+use evm2::precompiles::PrecompileError;
+use evm2::Evm;
 
 // Native coin control precompile address
 pub const NATIVE_COIN_CONTROL_ADDRESS: Address =
@@ -101,14 +102,14 @@ sol! {
 
 /// Checks if the caller is authorized to call mutative native coin control functions
 fn is_authorized(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     caller: Address,
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<bool, PrecompileErrorOrRevert> {
+) -> Result<bool, PrecompileError> {
     // Get allowed caller
     let allowed_caller_output = read(
-        internals,
+        evm,
         NATIVE_COIN_CONTROL_ADDRESS,
         ALLOWED_CALLER_STORAGE_KEY,
         gas_counter,
@@ -128,327 +129,300 @@ pub fn compute_is_blocklisted_storage_slot(key: Address) -> StorageKey {
     StorageKey::from(crate::arc::native::blocklist_storage_slot(key).to_be_bytes::<32>())
 }
 
-precompile!(run_native_coin_control, precompile_input, hardfork_flags; {
+precompile!(run_native_coin_control, evm, message, gas_counter, hardfork_flags; {
     INativeCoinControl::blocklistCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
+        // Check if static call is attempting to modify state
+        check_staticcall(
+            message,
+            gas_counter,
+        )?;
 
-            // Check if static call is attempting to modify state
-            check_staticcall(
-                &precompile_input,
-                &mut gas_counter,
+        // Decode arguments passed to blocklist function
+        let args = abi_decode_raw_with_zero6_validation::<INativeCoinControl::blocklistCall>(
+            input,
+            hardfork_flags,
+        )
+            .map_err(|_|
+                new_reverted_with_penalty(
+                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
+                )
             )?;
 
-            // Decode arguments passed to blocklist function
-            let args = abi_decode_raw_with_zero6_validation::<INativeCoinControl::blocklistCall>(
-                input,
-                hardfork_flags,
-            )
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
-
-            if hardfork_flags.is_active(ArcHardfork::Zero8) {
-                let success_gas_floor = if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                    if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                        return Err(new_reverted_with_early_penalty(
-                            gas_counter,
-                            ERR_CANNOT_BLOCKLIST,
-                            hardfork_flags,
-                        ));
-                    }
-                    BLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST
-                } else {
-                    if !is_authorized(
-                        &mut precompile_input.internals,
-                        precompile_input.caller,
-                        &mut gas_counter,
+        if hardfork_flags.is_active(ArcHardfork::Zero8) {
+            let success_gas_floor = if hardfork_flags.is_active(ArcHardfork::Zero5) {
+                if message.caller != ALLOWED_CALLER_ADDRESS {
+                    return Err(new_reverted_with_early_penalty(
+                        gas_counter,
+                        ERR_CANNOT_BLOCKLIST,
                         hardfork_flags,
-                    )? {
-                        return Err(new_reverted_with_early_penalty(
-                            gas_counter,
-                            ERR_CANNOT_BLOCKLIST,
-                            hardfork_flags,
-                        ));
-                    }
-                    BLOCKLIST_GAS_COST
-                };
-
-                check_delegatecall(
-                    NATIVE_COIN_CONTROL_ADDRESS,
-                    &precompile_input,
-                    &gas_counter,
-                    hardfork_flags,
-                )?;
-                check_gas_remaining(&gas_counter, success_gas_floor)?;
-            } else if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                if hardfork_flags.is_active(ArcHardfork::Zero6) {
-                    // Auth first so the Zero6 early-revert penalty is reachable
-                    // regardless of remaining gas; otherwise the success-path
-                    // floor below OOGs callers in the 200..4024 gas window.
-                    if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                        return Err(new_reverted_with_early_penalty(
-                            gas_counter,
-                            ERR_CANNOT_BLOCKLIST,
-                            hardfork_flags,
-                        ));
-                    }
-                    check_gas_remaining(
-                        &gas_counter,
-                        BLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST,
-                    )?;
-                } else {
-                    // Zero5-only: keep the original order to preserve consensus
-                    // on networks already past the Zero5 activation block.
-                    check_gas_remaining(
-                        &gas_counter,
-                        BLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST,
-                    )?;
-                    if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                        return Err(new_reverted_with_early_penalty(
-                            gas_counter,
-                            ERR_CANNOT_BLOCKLIST,
-                            hardfork_flags,
-                        ));
-                    }
+                    ));
                 }
+                BLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST
             } else {
-                // Early return if not enough gas
-                check_gas_remaining(&gas_counter, BLOCKLIST_GAS_COST)?;
-
-                // Check authorization
-                if !(is_authorized(
-                    &mut precompile_input.internals,
-                    precompile_input.caller,
-                    &mut gas_counter,
+                if !is_authorized(
+                    evm,
+                    message.caller,
+                    gas_counter,
                     hardfork_flags,
-                )?) {
-                    return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_BLOCKLIST, hardfork_flags));
+                )? {
+                    return Err(new_reverted_with_early_penalty(
+                        gas_counter,
+                        ERR_CANNOT_BLOCKLIST,
+                        hardfork_flags,
+                    ));
                 }
-            }
+                BLOCKLIST_GAS_COST
+            };
 
-            if !hardfork_flags.is_active(ArcHardfork::Zero8) {
-                check_delegatecall(
-                    NATIVE_COIN_CONTROL_ADDRESS,
-                    &precompile_input,
-                    &gas_counter,
-                    hardfork_flags,
-                )?;
-            }
-
-            // Add to blocklist
-            let storage_slot = compute_is_blocklisted_storage_slot(args.account);
-            write(
-                &mut precompile_input.internals,
+            check_delegatecall(
                 NATIVE_COIN_CONTROL_ADDRESS,
-                storage_slot,
-                &BLOCKLISTED_STATUS.to_be_bytes_vec(),
-                &mut gas_counter,
+                message,
+                gas_counter,
                 hardfork_flags,
             )?;
+            check_gas_remaining(gas_counter, success_gas_floor)?;
+        } else if hardfork_flags.is_active(ArcHardfork::Zero5) {
+            if hardfork_flags.is_active(ArcHardfork::Zero6) {
+                // Auth first so the Zero6 early-revert penalty is reachable
+                // regardless of remaining gas; otherwise the success-path
+                // floor below OOGs callers in the 200..4024 gas window.
+                if message.caller != ALLOWED_CALLER_ADDRESS {
+                    return Err(new_reverted_with_early_penalty(
+                        gas_counter,
+                        ERR_CANNOT_BLOCKLIST,
+                        hardfork_flags,
+                    ));
+                }
+                check_gas_remaining(
+                    gas_counter,
+                    BLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST,
+                )?;
+            } else {
+                // Zero5-only: keep the original order to preserve consensus
+                // on networks already past the Zero5 activation block.
+                check_gas_remaining(
+                    gas_counter,
+                    BLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST,
+                )?;
+                if message.caller != ALLOWED_CALLER_ADDRESS {
+                    return Err(new_reverted_with_early_penalty(
+                        gas_counter,
+                        ERR_CANNOT_BLOCKLIST,
+                        hardfork_flags,
+                    ));
+                }
+            }
+        } else {
+            // Early return if not enough gas
+            check_gas_remaining(gas_counter, BLOCKLIST_GAS_COST)?;
 
-            // Emit event
-            emit_event(
-                &mut precompile_input.internals,
+            // Check authorization
+            if !(is_authorized(
+                evm,
+                message.caller,
+                gas_counter,
+                hardfork_flags,
+            )?) {
+                return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_BLOCKLIST, hardfork_flags));
+            }
+        }
+
+        if !hardfork_flags.is_active(ArcHardfork::Zero8) {
+            check_delegatecall(
                 NATIVE_COIN_CONTROL_ADDRESS,
-                &Blocklisted {
-                    account: args.account,
-                },
-                &mut gas_counter,
+                message,
+                gas_counter,
+                hardfork_flags,
             )?;
+        }
 
-            let output = true.abi_encode();
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        // Add to blocklist
+        let storage_slot = compute_is_blocklisted_storage_slot(args.account);
+        write(
+            evm,
+            NATIVE_COIN_CONTROL_ADDRESS,
+            storage_slot,
+            &BLOCKLISTED_STATUS.to_be_bytes_vec(),
+            gas_counter,
+            hardfork_flags,
+        )?;
+
+        // Emit event
+        emit_event(
+            evm,
+            NATIVE_COIN_CONTROL_ADDRESS,
+            &Blocklisted {
+                account: args.account,
+            },
+            gas_counter,
+        )?;
+
+        let output = true.abi_encode();
+        Ok(PrecompileOutput::new(output.into()))
     },
 
     INativeCoinControl::isBlocklistedCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
-
-            // Decode arguments passed to isBlocklisted function
-            let args =
-                abi_decode_raw_with_zero6_validation::<INativeCoinControl::isBlocklistedCall>(
-                    input,
-                    hardfork_flags,
-                )
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
-
-            // Early return if not enough gas
-            check_gas_remaining(&gas_counter, IS_BLOCKLISTED_GAS_COST)?;
-
-            // Check if address is blocklisted
-            let storage_slot = compute_is_blocklisted_storage_slot(args.account);
-            let storage_output = read(
-                &mut precompile_input.internals,
-                NATIVE_COIN_CONTROL_ADDRESS,
-                storage_slot,
-                &mut gas_counter,
-                hardfork_flags,
-            )?;
-
-            let status = U256::from_be_slice(&storage_output);
-            // Pessimistically assume blocklisted unless strictly matching unblocklisted status
-            let is_blocked = status != UNBLOCKLISTED_STATUS;
-
-            let output = is_blocked.abi_encode();
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
-    },
-
-    INativeCoinControl::unBlocklistCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
-
-            // Check if static call is attempting to modify state
-            check_staticcall(
-                &precompile_input,
-                &mut gas_counter,
-            )?;
-
-            // Decode arguments passed to unBlocklist function
-            let args = abi_decode_raw_with_zero6_validation::<INativeCoinControl::unBlocklistCall>(
+        // Decode arguments passed to isBlocklisted function
+        let args =
+            abi_decode_raw_with_zero6_validation::<INativeCoinControl::isBlocklistedCall>(
                 input,
                 hardfork_flags,
             )
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+            .map_err(|_|
+                new_reverted_with_penalty(
+                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
+                )
+            )?;
 
-            if hardfork_flags.is_active(ArcHardfork::Zero8) {
-                let success_gas_floor = if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                    if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                        return Err(new_reverted_with_early_penalty(
-                            gas_counter,
-                            ERR_CANNOT_UNBLOCKLIST,
-                            hardfork_flags,
-                        ));
-                    }
-                    UNBLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST
-                } else {
-                    if !is_authorized(
-                        &mut precompile_input.internals,
-                        precompile_input.caller,
-                        &mut gas_counter,
+        // Early return if not enough gas
+        check_gas_remaining(gas_counter, IS_BLOCKLISTED_GAS_COST)?;
+
+        // Check if address is blocklisted
+        let storage_slot = compute_is_blocklisted_storage_slot(args.account);
+        let storage_output = read(
+            evm,
+            NATIVE_COIN_CONTROL_ADDRESS,
+            storage_slot,
+            gas_counter,
+            hardfork_flags,
+        )?;
+
+        let status = U256::from_be_slice(&storage_output);
+        // Pessimistically assume blocklisted unless strictly matching unblocklisted status
+        let is_blocked = status != UNBLOCKLISTED_STATUS;
+
+        let output = is_blocked.abi_encode();
+        Ok(PrecompileOutput::new(output.into()))
+    },
+
+    INativeCoinControl::unBlocklistCall => |input| {
+        // Check if static call is attempting to modify state
+        check_staticcall(
+            message,
+            gas_counter,
+        )?;
+
+        // Decode arguments passed to unBlocklist function
+        let args = abi_decode_raw_with_zero6_validation::<INativeCoinControl::unBlocklistCall>(
+            input,
+            hardfork_flags,
+        )
+            .map_err(|_|
+                new_reverted_with_penalty(
+                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
+                )
+            )?;
+
+        if hardfork_flags.is_active(ArcHardfork::Zero8) {
+            let success_gas_floor = if hardfork_flags.is_active(ArcHardfork::Zero5) {
+                if message.caller != ALLOWED_CALLER_ADDRESS {
+                    return Err(new_reverted_with_early_penalty(
+                        gas_counter,
+                        ERR_CANNOT_UNBLOCKLIST,
                         hardfork_flags,
-                    )? {
-                        return Err(new_reverted_with_early_penalty(
-                            gas_counter,
-                            ERR_CANNOT_UNBLOCKLIST,
-                            hardfork_flags,
-                        ));
-                    }
-                    UNBLOCKLIST_GAS_COST
-                };
-
-                check_delegatecall(
-                    NATIVE_COIN_CONTROL_ADDRESS,
-                    &precompile_input,
-                    &gas_counter,
-                    hardfork_flags,
-                )?;
-                check_gas_remaining(&gas_counter, success_gas_floor)?;
-            } else if hardfork_flags.is_active(ArcHardfork::Zero5) {
-                if hardfork_flags.is_active(ArcHardfork::Zero6) {
-                    // Auth first so the Zero6 early-revert penalty is reachable
-                    // regardless of remaining gas; otherwise the success-path
-                    // floor below OOGs callers in the 200..4024 gas window.
-                    if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                        return Err(new_reverted_with_early_penalty(
-                            gas_counter,
-                            ERR_CANNOT_UNBLOCKLIST,
-                            hardfork_flags,
-                        ));
-                    }
-                    check_gas_remaining(
-                        &gas_counter,
-                        UNBLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST,
-                    )?;
-                } else {
-                    // Zero5-only: keep the original order to preserve consensus
-                    // on networks already past the Zero5 activation block.
-                    check_gas_remaining(
-                        &gas_counter,
-                        UNBLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST,
-                    )?;
-                    if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
-                        return Err(new_reverted_with_early_penalty(
-                            gas_counter,
-                            ERR_CANNOT_UNBLOCKLIST,
-                            hardfork_flags,
-                        ));
-                    }
+                    ));
                 }
+                UNBLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST
             } else {
-                // Early return if not enough gas
-                check_gas_remaining(&gas_counter, UNBLOCKLIST_GAS_COST)?;
-
-                // Check authorization
-                if !(is_authorized(
-                    &mut precompile_input.internals,
-                    precompile_input.caller,
-                    &mut gas_counter,
+                if !is_authorized(
+                    evm,
+                    message.caller,
+                    gas_counter,
                     hardfork_flags,
-                )?) {
-                    return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_UNBLOCKLIST, hardfork_flags));
+                )? {
+                    return Err(new_reverted_with_early_penalty(
+                        gas_counter,
+                        ERR_CANNOT_UNBLOCKLIST,
+                        hardfork_flags,
+                    ));
                 }
-            }
+                UNBLOCKLIST_GAS_COST
+            };
 
-            if !hardfork_flags.is_active(ArcHardfork::Zero8) {
-                check_delegatecall(
-                    NATIVE_COIN_CONTROL_ADDRESS,
-                    &precompile_input,
-                    &gas_counter,
-                    hardfork_flags,
-                )?;
-            }
-
-            // Remove from blocklist
-            let storage_slot = compute_is_blocklisted_storage_slot(args.account);
-            write(
-                &mut precompile_input.internals,
+            check_delegatecall(
                 NATIVE_COIN_CONTROL_ADDRESS,
-                storage_slot,
-                &UNBLOCKLISTED_STATUS.to_be_bytes_vec(),
-                &mut gas_counter,
+                message,
+                gas_counter,
                 hardfork_flags,
             )?;
+            check_gas_remaining(gas_counter, success_gas_floor)?;
+        } else if hardfork_flags.is_active(ArcHardfork::Zero5) {
+            if hardfork_flags.is_active(ArcHardfork::Zero6) {
+                // Auth first so the Zero6 early-revert penalty is reachable
+                // regardless of remaining gas; otherwise the success-path
+                // floor below OOGs callers in the 200..4024 gas window.
+                if message.caller != ALLOWED_CALLER_ADDRESS {
+                    return Err(new_reverted_with_early_penalty(
+                        gas_counter,
+                        ERR_CANNOT_UNBLOCKLIST,
+                        hardfork_flags,
+                    ));
+                }
+                check_gas_remaining(
+                    gas_counter,
+                    UNBLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST,
+                )?;
+            } else {
+                // Zero5-only: keep the original order to preserve consensus
+                // on networks already past the Zero5 activation block.
+                check_gas_remaining(
+                    gas_counter,
+                    UNBLOCKLIST_GAS_COST - PRECOMPILE_SLOAD_GAS_COST,
+                )?;
+                if message.caller != ALLOWED_CALLER_ADDRESS {
+                    return Err(new_reverted_with_early_penalty(
+                        gas_counter,
+                        ERR_CANNOT_UNBLOCKLIST,
+                        hardfork_flags,
+                    ));
+                }
+            }
+        } else {
+            // Early return if not enough gas
+            check_gas_remaining(gas_counter, UNBLOCKLIST_GAS_COST)?;
 
-            // Emit event
-            emit_event(
-                &mut precompile_input.internals,
+            // Check authorization
+            if !(is_authorized(
+                evm,
+                message.caller,
+                gas_counter,
+                hardfork_flags,
+            )?) {
+                return Err(new_reverted_with_early_penalty(gas_counter, ERR_CANNOT_UNBLOCKLIST, hardfork_flags));
+            }
+        }
+
+        if !hardfork_flags.is_active(ArcHardfork::Zero8) {
+            check_delegatecall(
                 NATIVE_COIN_CONTROL_ADDRESS,
-                &UnBlocklisted {
-                    account: args.account,
-                },
-                &mut gas_counter,
+                message,
+                gas_counter,
+                hardfork_flags,
             )?;
+        }
 
-            let output = true.abi_encode();
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        // Remove from blocklist
+        let storage_slot = compute_is_blocklisted_storage_slot(args.account);
+        write(
+            evm,
+            NATIVE_COIN_CONTROL_ADDRESS,
+            storage_slot,
+            &UNBLOCKLISTED_STATUS.to_be_bytes_vec(),
+            gas_counter,
+            hardfork_flags,
+        )?;
+
+        // Emit event
+        emit_event(
+            evm,
+            NATIVE_COIN_CONTROL_ADDRESS,
+            &UnBlocklisted {
+                account: args.account,
+            },
+            gas_counter,
+        )?;
+
+        let output = true.abi_encode();
+        Ok(PrecompileOutput::new(output.into()))
     },
 });

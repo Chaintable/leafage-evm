@@ -18,10 +18,8 @@
 use super::inspector::{CapturedEvents, CapturedMember};
 use crate::pipeline::types::{addr_hex, to_hash, BlockFile, PipelineEvent, PipelineTrace};
 use alloy::primitives::{Log, B256 as H256};
-use revm_inspectors::tracing::{
-    types::{CallKind, CallTraceNode},
-    CallTraceArena,
-};
+use evm2::interpreter::{opcode::OpCode, InstrStop};
+use evm2_inspectors::tracing::types::{CallKind, CallTraceNode};
 
 trait DebankID {
     fn debank_id(&self) -> String;
@@ -40,26 +38,23 @@ impl DebankID for PipelineTrace {
         ])
     }
 }
-pub(crate) fn fmt_error_msg(res: revm::interpreter::InstructionResult) -> Option<String> {
-    use revm::interpreter::InstructionResult;
-    if res.is_ok() {
+pub(crate) fn fmt_error_msg(res: InstrStop) -> Option<String> {
+    if res.is_success() {
         return None;
     }
     let msg = match res {
-        InstructionResult::Revert => "Reverted".to_string(),
-        InstructionResult::OutOfGas
-        | InstructionResult::PrecompileOOG
-        | InstructionResult::MemoryOOG
-        | InstructionResult::MemoryLimitOOG
-        | InstructionResult::InvalidOperandOOG
-        | InstructionResult::ReentrancySentryOOG => "Out of gas".to_string(),
-        InstructionResult::OutOfFunds => "Insufficient balance for transfer".to_string(),
-        InstructionResult::OpcodeNotFound | InstructionResult::InvalidFEOpcode => {
-            "Bad instruction".to_string()
-        }
-        InstructionResult::StackOverflow => "Out of stack".to_string(),
-        InstructionResult::InvalidJump => "Bad jump destination".to_string(),
-        InstructionResult::PrecompileError => "Built-in failed".to_string(),
+        InstrStop::Revert => "Reverted".to_string(),
+        InstrStop::OutOfGas
+        | InstrStop::PrecompileOOG
+        | InstrStop::MemoryOOG
+        | InstrStop::MemoryLimitOOG
+        | InstrStop::InvalidOperandOOG
+        | InstrStop::ReentrancySentryOOG => "Out of gas".to_string(),
+        InstrStop::OutOfFunds => "Insufficient balance for transfer".to_string(),
+        InstrStop::OpcodeNotFound | InstrStop::InvalidFEOpcode => "Bad instruction".to_string(),
+        InstrStop::StackOverflow => "Out of stack".to_string(),
+        InstrStop::InvalidJump => "Bad jump destination".to_string(),
+        InstrStop::PrecompileError => "Built-in failed".to_string(),
         status => format!("{status:?}"),
     };
     Some(msg)
@@ -89,7 +84,7 @@ impl From<&CallTraceNode> for PipelineTrace {
             ..Default::default()
         };
         for op in &trace.steps {
-            if op.op == revm::bytecode::opcode::OpCode::SSTORE {
+            if op.op == OpCode::SSTORE {
                 converted.self_storage_change = true;
                 converted.storage_change = true;
                 break;
@@ -181,16 +176,9 @@ fn build_trace_node(
     }
 
     let raw_frame_success = frame.raw_success();
-    let effective_frame_success = frame.effective_success();
+    let effective_frame_success = frame.success;
     let mut trace: PipelineTrace = node.into();
-    if let Some(completion) = frame.subcall_completion() {
-        trace.output = completion.child_output.clone();
-        trace.gas_used = completion.child_gas_used as i64;
-        trace.gas_limit = completion.child_gas_limit as i64;
-    }
-    if let Some(status) = frame.raw_failure_status() {
-        trace.error = fmt_error_msg(status).unwrap_or_default();
-    } else if frame.completion_rolled_back() {
+    if frame.rolled_back_by_completion {
         trace.error = PARENT_CALL_FAILED_ERROR.to_string();
     }
     if (!parent_success || !effective_frame_success) && trace.error.is_empty() {
@@ -235,13 +223,16 @@ fn build_trace_node(
         let mut selfdestruct_ta = trace_address;
         selfdestruct_ta.push(next_trace_index);
         trace_node.trace.subtraces += 1;
+        let selfdestruct = node
+            .trace
+            .selfdestruct
+            .as_deref()
+            .copied()
+            .unwrap_or_default();
         let mut selfdestruct_trace = PipelineTrace {
-            from_addr: addr_hex(&node.trace.selfdestruct_address.unwrap_or_default()),
-            to_addr: addr_hex(&node.trace.selfdestruct_refund_target.unwrap_or_default()),
-            value: node
-                .trace
-                .selfdestruct_transferred_value
-                .unwrap_or_default(),
+            from_addr: addr_hex(&selfdestruct.address.unwrap_or_default()),
+            to_addr: addr_hex(&selfdestruct.refund_target.unwrap_or_default()),
+            value: selfdestruct.transferred_value.unwrap_or_default(),
             trace_address: selfdestruct_ta
                 .into_iter()
                 .map(|index| index as i64)
@@ -287,7 +278,7 @@ fn append_captured_members(
         .frames
         .get(frame_id)
         .ok_or_else(|| format!("missing captured frame {frame_id}"))?;
-    let frame_success = parent_success && frame.effective_success();
+    let frame_success = parent_success && frame.success;
 
     for member in &frame.members {
         match member {
@@ -357,7 +348,6 @@ fn append_captured_members(
                     success: frame_success,
                 });
             }
-            CapturedMember::SubcallCompletion(_) => {}
         }
     }
     Ok(())
@@ -391,7 +381,7 @@ fn finish_build_traces(
     }
 }
 
-/// Build DeBank traces and events from a revm `CallTraceArena`.
+/// Build DeBank traces and events from the nodes of a `CallTraceArena`.
 ///
 /// Returns `(traces, error_traces, events, error_events)`.
 pub(crate) type PipelineTraceResult = (
@@ -403,11 +393,10 @@ pub(crate) type PipelineTraceResult = (
 
 pub(crate) fn build_debank_traces(
     tx_id: H256,
-    traces: CallTraceArena,
+    nodes: Vec<CallTraceNode>,
     captured: CapturedEvents,
     log_index: &mut usize,
 ) -> Result<PipelineTraceResult, String> {
-    let nodes = traces.into_nodes();
     captured.validate(nodes.len())?;
     if nodes.is_empty() {
         return Ok((vec![], vec![], vec![], vec![]));

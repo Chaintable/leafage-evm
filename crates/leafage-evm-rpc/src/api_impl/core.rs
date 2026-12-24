@@ -417,7 +417,7 @@ impl MultiChainCfgEnv {
 ///
 /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
 pub fn runs_on_evm2(cfg: &MultiChainCfgEnv) -> bool {
-    matches!(cfg, MultiChainCfgEnv::Tempo(_))
+    matches!(cfg, MultiChainCfgEnv::Tempo(_) | MultiChainCfgEnv::Arc(_))
 }
 
 // The node builds revm settings; the evm2 entry takes them converted.
@@ -491,7 +491,9 @@ impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
             Revm::Mainnet(cfg) => Self::Mainnet(ChainCfg::from(cfg).map_spec(evm2_spec)),
             Revm::Hyper(cfg) => Self::Hyper(cfg.into()),
             Revm::Zksync(cfg) => Self::Zksync(cfg.into()),
-            Revm::Arc((cfg, custom)) => Self::Arc((cfg.into(), custom)),
+            Revm::Arc((cfg, custom)) => {
+                Self::Arc((ChainCfg::from(cfg).map_spec(evm2_spec), custom))
+            }
             Revm::Arbitrum((cfg, custom)) => Self::Arbitrum((cfg.into(), custom)),
             Revm::Op(cfg) => Self::Op(cfg.into()),
             Revm::Celo(cfg) => {
@@ -925,7 +927,6 @@ mod tests {
         use crate::api_impl::{api_impl::NoneEvmCustomConfig, ApiImpl};
         use alloy::primitives::{Address, U256};
         use leafage_evm_chains::{
-            arc::{ArcChainConfig, ARC_MAINNET_CHAIN_ID},
             cosmos::{CosmosEvmConfig, CosmosHardfork},
             monad::MonadHardfork,
             rsk::RskHardfork,
@@ -983,36 +984,6 @@ mod tests {
             None,
         );
         call_executor_test::assert_matches_transact(&cosmos, &BlockEnv::default(), |tx| tx);
-
-        let arc = ApiImpl::<(), MainnetSpecId, ArcChainConfig>::new(
-            (),
-            CfgEnv::new_with_spec(MainnetSpecId::OSAKA).with_chain_id(ARC_MAINNET_CHAIN_ID),
-            Some(ArcChainConfig::mainnet()),
-            None,
-            None,
-            None,
-            false,
-            false,
-            String::new(),
-            100,
-            None,
-            None,
-            None,
-        );
-        call_executor_test::assert_matches_transact(
-            &arc,
-            &BlockEnv {
-                number: U256::ONE,
-                timestamp: U256::ONE,
-                gas_limit: 30_000_000,
-                basefee: 1,
-                ..Default::default()
-            },
-            |mut tx| {
-                tx.chain_id = Some(ARC_MAINNET_CHAIN_ID);
-                tx
-            },
-        );
 
         // Meanwhile `inspect_tx_commit` (used by simulateTransactions / pre_traceCall)
         // still credits `block.beneficiary`.

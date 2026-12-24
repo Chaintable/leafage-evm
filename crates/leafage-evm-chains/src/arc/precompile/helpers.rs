@@ -14,18 +14,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloy::primitives::{Address, Bytes, StorageKey, U256};
+use alloy::primitives::{address, Address, Bytes, Log, StorageKey, KECCAK256_EMPTY, U256};
 use alloy::sol_types::{SolCall, SolEvent, SolValue};
-use alloy_evm::precompiles::PrecompileInput;
-use alloy_evm::EvmInternals;
-use revm::context_interface::cfg::gas::CALL_STIPEND;
-use revm::context_interface::journaled_state::account::JournaledAccountTr;
-use revm::context_interface::journaled_state::TransferError;
-use revm::interpreter::Gas;
-use revm::precompile::{PrecompileError, PrecompileHalt, PrecompileOutput, PrecompileResult};
-use revm::primitives::{address, KECCAK_EMPTY};
-use revm::state::AccountInfo;
+use evm2::interpreter::{gas, GasTracker, Message};
+use evm2::precompiles::{PrecompileError, PrecompileHalt};
+use evm2::{AccountInfo, Evm, LoadError};
 
+use crate::arc::ArcEvmTypes;
 use crate::arc::{ArcHardfork, ArcHardforkFlags};
 
 // system addresses in genesis
@@ -86,50 +81,20 @@ pub fn revert_message_to_bytes(msg: &str) -> Bytes {
 ///
 pub(crate) const PRECOMPILE_EARLY_REVERT_GAS_PENALTY: u64 = 200;
 
-/// Enum to represent a reverted precompile output, an out-of-gas halt, or a fatal error
-pub(crate) enum PrecompileErrorOrRevert {
-    Revert(PrecompileOutput),
-    /// Non-fatal out-of-gas: the precompile call halts and consumes all its gas.
-    OutOfGas,
-    /// Fatal error (e.g. database failure) that aborts the whole execution.
-    Error(PrecompileError),
+/// A revert that keeps the gas not spent yet.
+pub(crate) fn new_reverted(msg: &str) -> PrecompileError {
+    PrecompileError::Revert(revert_message_to_bytes(msg))
 }
 
-impl PrecompileErrorOrRevert {
-    pub(crate) fn new_reverted(gas_counter: Gas, msg: &str) -> Self {
-        Self::Revert(PrecompileOutput::revert(
-            gas_counter.used(),
-            revert_message_to_bytes(msg),
-            gas_counter.reservoir(),
-        ))
+pub(crate) fn new_reverted_with_penalty(
+    gas_counter: &mut GasTracker,
+    gas_penalty: u64,
+    msg: &str,
+) -> PrecompileError {
+    if gas_counter.spend(gas_penalty).is_err() {
+        return PrecompileHalt::OutOfGas.into();
     }
-
-    pub(crate) fn new_reverted_with_penalty(gas_counter: Gas, gas_penalty: u64, msg: &str) -> Self {
-        let mut gas_with_penalty = gas_counter;
-        if !gas_with_penalty.record_regular_cost(gas_penalty) {
-            return Self::OutOfGas;
-        }
-        Self::Revert(PrecompileOutput::revert(
-            gas_with_penalty.used(),
-            revert_message_to_bytes(msg),
-            gas_with_penalty.reservoir(),
-        ))
-    }
-
-    /// Converts into the precompile result, handing `reservoir` back to the frame.
-    ///
-    /// Keeps the pre-revm-37 semantics: a revert keeps its unspent gas, out of gas halts
-    /// (consuming all gas), and a fatal error aborts execution.
-    pub(crate) fn into_result(self, reservoir: u64) -> PrecompileResult {
-        match self {
-            Self::Revert(mut output) => {
-                output.reservoir = reservoir;
-                Ok(output)
-            }
-            Self::OutOfGas => Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir)),
-            Self::Error(error) => Err(error),
-        }
-    }
+    new_reverted(msg)
 }
 
 /// Gas cost to load an account balance for stateful precompiles.
@@ -140,27 +105,25 @@ impl PrecompileErrorOrRevert {
 fn account_load_cost(is_cold: bool, hardfork_flags: ArcHardforkFlags) -> u64 {
     if hardfork_flags.is_active(ArcHardfork::Zero6) {
         if is_cold {
-            revm::interpreter::gas::COLD_ACCOUNT_ACCESS_COST
+            gas::COLD_ACCOUNT_ACCESS_COST as u64
         } else {
-            revm::interpreter::gas::WARM_STORAGE_READ_COST
+            gas::WARM_STORAGE_READ_COST as u64
         }
     } else {
         PRECOMPILE_SLOAD_GAS_COST
     }
 }
 
-fn storage_io_error(op: &str, e: impl core::fmt::Debug) -> PrecompileErrorOrRevert {
-    PrecompileErrorOrRevert::Error(PrecompileError::Fatal(format!(
-        "Storage {op} failed: {e:?}"
-    )))
+fn storage_io_error(op: &str, e: impl core::fmt::Debug) -> PrecompileError {
+    PrecompileError::from(format!("Storage {op} failed: {e:?}"))
 }
 
 fn record_zero6_empty_account_creation_cost(
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     account_info: &AccountInfo,
     amount: U256,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<(), PrecompileErrorOrRevert> {
+) -> Result<(), PrecompileError> {
     if hardfork_flags.is_active(ArcHardfork::Zero6) && !amount.is_zero() && account_info.is_empty()
     {
         record_cost_or_out_of_gas(gas_counter, PRECOMPILE_EMPTY_ACCOUNT_GAS_COST)?;
@@ -169,21 +132,21 @@ fn record_zero6_empty_account_creation_cost(
 }
 
 pub(crate) fn record_cost_or_out_of_gas(
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     cost: u64,
-) -> Result<(), PrecompileErrorOrRevert> {
-    if !gas_counter.record_regular_cost(cost) {
-        return Err(PrecompileErrorOrRevert::OutOfGas);
+) -> Result<(), PrecompileError> {
+    if gas_counter.spend(cost).is_err() {
+        return Err(PrecompileHalt::OutOfGas.into());
     }
     Ok(())
 }
 
 pub(crate) fn check_gas_remaining(
-    gas_counter: &Gas,
+    gas_counter: &GasTracker,
     cost: u64,
-) -> Result<(), PrecompileErrorOrRevert> {
+) -> Result<(), PrecompileError> {
     if gas_counter.remaining() < cost {
-        return Err(PrecompileErrorOrRevert::OutOfGas);
+        return Err(PrecompileHalt::OutOfGas.into());
     }
     Ok(())
 }
@@ -195,18 +158,14 @@ pub(crate) fn check_gas_remaining(
 /// zero amount, overflow) to give uniform gas accounting under Zero6 and
 /// prevent free probing of precompile revert paths.
 pub(crate) fn new_reverted_with_early_penalty(
-    gas_counter: Gas,
+    gas_counter: &mut GasTracker,
     msg: &str,
     hardfork_flags: ArcHardforkFlags,
-) -> PrecompileErrorOrRevert {
+) -> PrecompileError {
     if hardfork_flags.is_active(ArcHardfork::Zero6) {
-        PrecompileErrorOrRevert::new_reverted_with_penalty(
-            gas_counter,
-            PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
-            msg,
-        )
+        new_reverted_with_penalty(gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, msg)
     } else {
-        PrecompileErrorOrRevert::new_reverted(gas_counter, msg)
+        new_reverted(msg)
     }
 }
 
@@ -229,7 +188,7 @@ pub(crate) fn abi_decode_raw_with_zero6_validation<C: SolCall>(
 /// Reads a value from storage for stateful precompiles.
 ///
 /// # Parameters
-/// - `internals`: The execution context with journal access
+/// - `evm`: The execution context with state access
 /// - `address`: The address whose storage to read from
 /// - `storage_key`: The storage slot to read
 /// - `gas_counter`: Available gas for this operation
@@ -241,75 +200,133 @@ pub(crate) fn abi_decode_raw_with_zero6_validation<C: SolCall>(
 ///
 /// # Returns
 /// - `Ok(Bytes)`: The stored value as big-endian bytes
-/// - `Err(PrecompileErrorOrRevert)`: If out of gas or storage read fails
+/// - `Err(PrecompileError)`: If out of gas or storage read fails
 ///
 /// # Example
 /// ```rust,ignore
-/// let output = read(internals, precompile_address, StorageKey::ZERO, gas_counter, &hardfork)?;
+/// let output = read(evm, precompile_address, StorageKey::ZERO, gas_counter, &hardfork)?;
 /// let value = U256::from_be_slice(&output);
 /// ```
 pub(crate) fn read(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     address: Address,
     storage_key: StorageKey,
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<Bytes, PrecompileErrorOrRevert> {
+) -> Result<Bytes, PrecompileError> {
     if hardfork_flags.is_active(ArcHardfork::Zero5) {
-        let mut account = internals
-            .load_account_mut(address)
-            .map_err(|e| storage_io_error("read", e))?
-            .data;
+        load_account(evm, address, "read")?;
 
         // Probe slot warmth without DB I/O (skip_cold_load=true).
         // Warm → Ok with cached value. Cold → ColdLoadSkipped error, retry after charging.
-        match account.sload(storage_key.into(), true) {
+        match sload(evm, address, storage_key.into(), true) {
             Ok(slot_load) => {
-                record_cost_or_out_of_gas(
-                    gas_counter,
-                    revm::interpreter::gas::WARM_STORAGE_READ_COST,
-                )?;
-                Ok(slot_load.data.present_value().to_be_bytes_vec().into())
+                record_cost_or_out_of_gas(gas_counter, gas::WARM_STORAGE_READ_COST as u64)?;
+                Ok(slot_load.present_value.to_be_bytes_vec().into())
             }
-            Err(e) if e.is_cold_load_skipped() => {
-                record_cost_or_out_of_gas(gas_counter, revm::interpreter::gas::COLD_SLOAD_COST)?;
-                let slot_load = account
-                    .sload(storage_key.into(), false)
+            Err(LoadError::ColdLoadSkipped) => {
+                record_cost_or_out_of_gas(gas_counter, gas::COLD_SLOAD_COST as u64)?;
+                let slot_load = sload(evm, address, storage_key.into(), false)
                     .map_err(|e| storage_io_error("read", e))?;
-                Ok(slot_load.data.present_value().to_be_bytes_vec().into())
+                Ok(slot_load.present_value.to_be_bytes_vec().into())
             }
             Err(e) => Err(storage_io_error("read", e)),
         }
     } else {
         record_cost_or_out_of_gas(gas_counter, PRECOMPILE_SLOAD_GAS_COST)?;
-        let state_load = internals
-            .sload(address, storage_key.into())
+        load_account(evm, address, "read")?;
+        let slot_load = sload(evm, address, storage_key.into(), false)
             .map_err(|e| storage_io_error("read", e))?;
-        Ok(state_load.data.to_be_bytes_vec().into())
+        Ok(slot_load.present_value.to_be_bytes_vec().into())
     }
+}
+
+/// An account as loaded by [`load_account`].
+struct LoadedAccount {
+    info: AccountInfo,
+    /// Whether the account was cold before this load.
+    is_cold: bool,
+    is_selfdestructed: bool,
+}
+
+/// Loads an account and warms it: reading state through evm2 does not warm it by itself.
+fn load_account(
+    evm: &mut Evm<'_, ArcEvmTypes>,
+    address: Address,
+    op: &str,
+) -> Result<LoadedAccount, PrecompileError> {
+    let mut account = evm
+        .state_mut()
+        .account(&address)
+        .map_err(|e| storage_io_error(op, e))?;
+    let is_cold = account.warm();
+    Ok(LoadedAccount {
+        info: account.get().cloned().unwrap_or_default(),
+        is_cold,
+        is_selfdestructed: account.is_destructed(),
+    })
+}
+
+/// A storage slot as loaded by [`sload`].
+struct LoadedSlot {
+    original_value: U256,
+    present_value: U256,
+}
+
+/// Loads a storage slot and warms it, or skips the load when the slot is cold.
+fn sload(
+    evm: &mut Evm<'_, ArcEvmTypes>,
+    address: Address,
+    key: U256,
+    skip_cold_load: bool,
+) -> Result<LoadedSlot, LoadError> {
+    let (slot, _) = evm
+        .state_mut()
+        .storage(&address)?
+        .into_slot_with_skip_and_warm(key, skip_cold_load)?;
+    Ok(LoadedSlot {
+        original_value: slot.original(),
+        present_value: slot.current(),
+    })
+}
+
+/// Writes a storage slot.
+fn sstore(
+    evm: &mut Evm<'_, ArcEvmTypes>,
+    address: Address,
+    key: U256,
+    value: U256,
+) -> Result<(), PrecompileError> {
+    let mut slot = evm
+        .state_mut()
+        .storage_slot(&address, key)
+        .map_err(|e| storage_io_error("write", e))?;
+    slot.warm();
+    slot.set(value);
+    Ok(())
 }
 
 /// Value-change component of SSTORE gas, excluding the cold-load penalty.
 ///
-/// Mirrors revm v29 `istanbul_sstore_cost<WARM_STORAGE_READ_COST, WARM_SSTORE_RESET>`.
+/// Mirrors `istanbul_sstore_cost<WARM_STORAGE_READ_COST, WARM_SSTORE_RESET>`.
 fn sstore_base_cost(original: U256, present: U256, new: U256) -> u64 {
     if new == present {
-        revm::interpreter::gas::WARM_STORAGE_READ_COST
+        gas::WARM_STORAGE_READ_COST as u64
     } else if original == present {
         if original.is_zero() {
-            revm::interpreter::gas::SSTORE_SET
+            gas::SSTORE_SET as u64
         } else {
-            revm::interpreter::gas::WARM_SSTORE_RESET
+            gas::WARM_SSTORE_RESET as u64
         }
     } else {
-        revm::interpreter::gas::WARM_STORAGE_READ_COST
+        gas::WARM_STORAGE_READ_COST as u64
     }
 }
 
 /// Writes a value to storage for stateful precompiles.
 ///
 /// # Parameters
-/// - `internals`: The execution context with journal access
+/// - `evm`: The execution context with state access
 /// - `address`: The address whose storage to write to
 /// - `storage_key`: The storage slot to write
 /// - `input`: The value to store (as big-endian bytes)
@@ -321,19 +338,19 @@ fn sstore_base_cost(original: U256, present: U256, new: U256) -> u64 {
 /// - Zero5+: EIP-2929/EIP-2200 aware (varies based on warm/cold and value changes)
 ///
 /// # EIP-2200 Sentry (Zero6+)
-/// Mirrors revm's SSTORE opcode behavior: if the remaining gas is less than or
-/// equal to [`CALL_STIPEND`] (2,300), the call frame fails with `OutOfGas`
+/// Mirrors the SSTORE opcode behavior: if the remaining gas is less than or
+/// equal to [`gas::CALL_STIPEND`] (2,300), the call frame fails with `OutOfGas`
 /// before any storage mutation is journaled.
 ///
 /// # Returns
 /// - `Ok(())`: Success
-/// - `Err(PrecompileErrorOrRevert)`: If out of gas or storage write fails
+/// - `Err(PrecompileError)`: If out of gas or storage write fails
 ///
 /// # Example
 /// ```rust,ignore
 /// let new_value = U256::from(42);
 /// write(
-///     internals,
+///     evm,
 ///     precompile_address,
 ///     StorageKey::ZERO,
 ///     &new_value.to_be_bytes_vec(),
@@ -342,37 +359,34 @@ fn sstore_base_cost(original: U256, present: U256, new: U256) -> u64 {
 /// )?;
 /// ```
 pub(crate) fn write(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     address: Address,
     storage_key: StorageKey,
     input: &[u8],
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<(), PrecompileErrorOrRevert> {
+) -> Result<(), PrecompileError> {
     // EIP-2200 reentrancy sentry: refuse SSTORE when remaining gas does not
     // exceed the call stipend.
-    if hardfork_flags.is_active(ArcHardfork::Zero6) && gas_counter.remaining() <= CALL_STIPEND {
-        return Err(PrecompileErrorOrRevert::OutOfGas);
+    if hardfork_flags.is_active(ArcHardfork::Zero6)
+        && gas_counter.remaining() <= gas::CALL_STIPEND as u64
+    {
+        return Err(PrecompileHalt::OutOfGas.into());
     }
 
     let value = U256::from_be_slice(input);
 
     if hardfork_flags.is_active(ArcHardfork::Zero5) {
-        let mut account = internals
-            .load_account_mut(address)
-            .map_err(|e| storage_io_error("write", e))?
-            .data;
+        load_account(evm, address, "write")?;
 
         // Probe slot warmth via sload to get current values for gas calculation.
         // This lets us charge all gas before the actual sstore mutation.
-        let slot = match account.sload(storage_key.into(), true) {
-            Ok(slot_load) => slot_load.data,
-            Err(e) if e.is_cold_load_skipped() => {
-                record_cost_or_out_of_gas(gas_counter, revm::interpreter::gas::COLD_SLOAD_COST)?;
-                account
-                    .sload(storage_key.into(), false)
+        let slot = match sload(evm, address, storage_key.into(), true) {
+            Ok(slot_load) => slot_load,
+            Err(LoadError::ColdLoadSkipped) => {
+                record_cost_or_out_of_gas(gas_counter, gas::COLD_SLOAD_COST as u64)?;
+                sload(evm, address, storage_key.into(), false)
                     .map_err(|e| storage_io_error("write", e))?
-                    .data
             }
             Err(e) => return Err(storage_io_error("write", e)),
         };
@@ -383,35 +397,27 @@ pub(crate) fn write(
         )?;
 
         // All gas charged — safe to mutate. Slot is warm from the sload.
-        account
-            .sstore(storage_key.into(), value, false)
-            .map_err(|e| storage_io_error("write", e))?;
-        Ok(())
+        sstore(evm, address, storage_key.into(), value)
     } else {
         record_cost_or_out_of_gas(gas_counter, PRECOMPILE_SSTORE_GAS_COST)?;
-        internals
-            .sstore(address, storage_key.into(), value)
-            .map_err(|e| storage_io_error("write", e))?;
-        Ok(())
+        load_account(evm, address, "write")?;
+        sstore(evm, address, storage_key.into(), value)
     }
 }
 
 /// Helper to transfer funds between two accounts using the Journal
 ///
-/// Account gas is charged after the load because `load_account_mut_skip_cold_load`
-/// panics on cold accounts in revm ≤36. Storage slot helpers (`read`/`write`)
-/// use `skip_cold_load` to charge before I/O; accounts cannot until revm ≥37.
+/// Account gas is charged after the load. Storage slot helpers (`read`/`write`)
+/// use `skip_cold_load` to charge before I/O.
 pub(crate) fn transfer(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     from: Address,
     to: Address,
     amount: U256,
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<(), PrecompileErrorOrRevert> {
-    let loaded_from_account = internals
-        .load_account(from)
-        .map_err(|e| storage_io_error("account access", e))?;
+) -> Result<(), PrecompileError> {
+    let loaded_from_account = load_account(evm, from, "account access")?;
     record_cost_or_out_of_gas(
         gas_counter,
         account_load_cost(loaded_from_account.is_cold, hardfork_flags),
@@ -428,9 +434,7 @@ pub(crate) fn transfer(
     // Mirrors prior balance_decr + balance_incr; Zero6+ uses cold/warm via account_load_cost.
     record_cost_or_out_of_gas(gas_counter, PRECOMPILE_SSTORE_GAS_COST)?;
 
-    let to_load = internals
-        .load_account(to)
-        .map_err(|e| storage_io_error("account access", e))?;
+    let to_load = load_account(evm, to, "account access")?;
     record_cost_or_out_of_gas(
         gas_counter,
         account_load_cost(to_load.is_cold, hardfork_flags),
@@ -438,92 +442,73 @@ pub(crate) fn transfer(
 
     record_cost_or_out_of_gas(gas_counter, PRECOMPILE_SSTORE_GAS_COST)?;
 
-    if hardfork_flags.is_active(ArcHardfork::Zero5) && to_load.is_selfdestructed() {
-        return Err(PrecompileErrorOrRevert::new_reverted(
-            *gas_counter,
-            ERR_SELFDESTRUCTED_BALANCE_INCREASED,
-        ));
+    if hardfork_flags.is_active(ArcHardfork::Zero5) && to_load.is_selfdestructed {
+        return Err(new_reverted(ERR_SELFDESTRUCTED_BALANCE_INCREASED));
     }
 
     record_zero6_empty_account_creation_cost(gas_counter, &to_load.info, amount, hardfork_flags)?;
 
-    let transfer_result = internals
-        .transfer(from, to, amount)
+    // evm2 saturates the recipient's balance, so check for overflow first.
+    if from != to && to_load.info.balance.checked_add(amount).is_none() {
+        return Err(new_reverted(ERR_OVERFLOW));
+    }
+
+    let transferred = evm
+        .state_mut()
+        .transfer(&from, &to, &amount)
         .map_err(|e| storage_io_error("transfer", e))?;
 
-    match transfer_result {
-        None => Ok(()),
-        Some(error) => match error {
-            // This should never be hit, due to the check prior
-            TransferError::OutOfFunds => Err(PrecompileErrorOrRevert::new_reverted(
-                *gas_counter,
-                ERR_INSUFFICIENT_FUNDS,
-            )),
-            TransferError::OverflowPayment => Err(PrecompileErrorOrRevert::new_reverted(
-                *gas_counter,
-                ERR_OVERFLOW,
-            )),
-            TransferError::CreateCollision => Err(PrecompileErrorOrRevert::new_reverted(
-                *gas_counter,
-                ERR_EXECUTION_REVERTED,
-            )),
-        },
+    if !transferred {
+        // This should never be hit, due to the check prior
+        return Err(new_reverted(ERR_INSUFFICIENT_FUNDS));
     }
+    Ok(())
 }
 
 /// Helper to increment an account's balance by an amount using the Journal
 pub(crate) fn balance_incr(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     to: Address,
     amount: U256,
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<(), PrecompileErrorOrRevert> {
+) -> Result<(), PrecompileError> {
     // Balance check, but doesn't touch state
-    let account = internals
-        .load_account(to)
-        .map_err(|e| storage_io_error("account access", e))?;
+    let account = load_account(evm, to, "account access")?;
     record_cost_or_out_of_gas(
         gas_counter,
         account_load_cost(account.is_cold, hardfork_flags),
     )?;
 
-    if hardfork_flags.is_active(ArcHardfork::Zero5) && account.is_selfdestructed() {
-        return Err(PrecompileErrorOrRevert::new_reverted(
-            *gas_counter,
-            ERR_SELFDESTRUCTED_BALANCE_INCREASED,
-        ));
+    if hardfork_flags.is_active(ArcHardfork::Zero5) && account.is_selfdestructed {
+        return Err(new_reverted(ERR_SELFDESTRUCTED_BALANCE_INCREASED));
     }
 
     let account_balance = account.info.balance;
     account_balance
         .checked_add(amount)
-        .ok_or(PrecompileErrorOrRevert::new_reverted(
-            *gas_counter,
-            ERR_OVERFLOW,
-        ))?;
+        .ok_or(new_reverted(ERR_OVERFLOW))?;
 
     // Update state
     record_cost_or_out_of_gas(gas_counter, PRECOMPILE_SSTORE_GAS_COST)?;
     record_zero6_empty_account_creation_cost(gas_counter, &account.info, amount, hardfork_flags)?;
-    internals
-        .balance_incr(to, amount)
-        .map_err(|e| storage_io_error("account access", e))?;
+    evm.state_mut()
+        .account(&to)
+        .map_err(|e| storage_io_error("account access", e))?
+        .add_balance(amount);
 
     Ok(())
 }
 
 /// Helper to decrement an account's balance by an amount using the Journal
 pub(crate) fn balance_decr(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     from: Address,
     amount: U256,
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<(), PrecompileErrorOrRevert> {
-    let loaded_from_account = internals
-        .load_account(from)
-        .map_err(|e| storage_io_error("account access", e))?;
+) -> Result<(), PrecompileError> {
+    let loaded_from_account = load_account(evm, from, "account access")?;
     record_cost_or_out_of_gas(
         gas_counter,
         account_load_cost(loaded_from_account.is_cold, hardfork_flags),
@@ -539,33 +524,29 @@ pub(crate) fn balance_decr(
 
     // Perform the decrement
     record_cost_or_out_of_gas(gas_counter, PRECOMPILE_SSTORE_GAS_COST)?;
-    let mut account = internals
-        .load_account_mut(from)
+    let mut account = evm
+        .state_mut()
+        .account(&from)
         .map_err(|e| storage_io_error("account access", e))?;
 
     // False is only returned if insufficient funds, which should theoretically anyways never be reached due to the prior check
-    if !account.decr_balance(amount) {
-        return Err(PrecompileErrorOrRevert::new_reverted(
-            *gas_counter,
-            ERR_INSUFFICIENT_FUNDS,
-        ));
-    }
+    let Some(balance) = account.balance().checked_sub(amount) else {
+        return Err(new_reverted(ERR_INSUFFICIENT_FUNDS));
+    };
+    account.set_balance(balance);
 
     Ok(())
 }
 
 /// Helper to prevent state modifications during static calls
 pub(crate) fn check_staticcall(
-    precompile_input: &PrecompileInput,
-    gas_counter: &mut Gas,
-) -> Result<(), PrecompileErrorOrRevert> {
-    if precompile_input.is_static {
+    message: &Message<ArcEvmTypes>,
+    gas_counter: &mut GasTracker,
+) -> Result<(), PrecompileError> {
+    if message.is_static() {
         // Spend all remaining gas
         gas_counter.spend_all();
-        return Err(PrecompileErrorOrRevert::new_reverted(
-            *gas_counter,
-            ERR_STATE_CHANGE_DURING_STATIC_CALL,
-        ));
+        return Err(new_reverted(ERR_STATE_CHANGE_DURING_STATIC_CALL));
     }
     Ok(())
 }
@@ -573,21 +554,19 @@ pub(crate) fn check_staticcall(
 /// Helper to check delegatecall
 pub(crate) fn check_delegatecall(
     precompile_address: Address,
-    precompile_input: &PrecompileInput,
-    gas_counter: &Gas,
+    message: &Message<ArcEvmTypes>,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<(), PrecompileErrorOrRevert> {
-    if precompile_input.target_address != precompile_address
-        || precompile_input.bytecode_address != precompile_address
-    {
+) -> Result<(), PrecompileError> {
+    if message.destination != precompile_address || message.call_target != precompile_address {
         return Err(if hardfork_flags.is_active(ArcHardfork::Zero8) {
-            PrecompileErrorOrRevert::new_reverted_with_penalty(
-                *gas_counter,
+            new_reverted_with_penalty(
+                gas_counter,
                 PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
                 ERR_DELEGATE_CALL_NOT_ALLOWED,
             )
         } else {
-            PrecompileErrorOrRevert::new_reverted(*gas_counter, ERR_DELEGATE_CALL_NOT_ALLOWED)
+            new_reverted(ERR_DELEGATE_CALL_NOT_ALLOWED)
         });
     }
     Ok(())
@@ -598,13 +577,14 @@ pub(crate) fn check_delegatecall(
 pub(crate) fn check_can_decr_account(
     loaded_account_info: &AccountInfo,
     amount: U256,
-    gas_counter: &mut Gas,
+    gas_counter: &mut GasTracker,
     hardfork_flags: ArcHardforkFlags,
-) -> Result<(), PrecompileErrorOrRevert> {
+) -> Result<(), PrecompileError> {
     // Check that the account has sufficient balance
-    let from_account_balance = loaded_account_info.balance.checked_sub(amount).ok_or(
-        PrecompileErrorOrRevert::new_reverted(*gas_counter, ERR_INSUFFICIENT_FUNDS),
-    )?;
+    let from_account_balance = loaded_account_info
+        .balance
+        .checked_sub(amount)
+        .ok_or(new_reverted(ERR_INSUFFICIENT_FUNDS))?;
 
     if hardfork_flags.is_active(ArcHardfork::Zero8) {
         return Ok(());
@@ -613,15 +593,12 @@ pub(crate) fn check_can_decr_account(
     // Check that the account would not be emptied if this transfer goes through
     let from_account_is_empty = from_account_balance.is_zero()
         && loaded_account_info.nonce == 0
-        && (loaded_account_info.code_hash() == KECCAK_EMPTY
-            || loaded_account_info.code_hash().is_zero());
+        && (loaded_account_info.code_hash == KECCAK256_EMPTY
+            || loaded_account_info.code_hash.is_zero());
 
     if from_account_is_empty {
         record_cost_or_out_of_gas(gas_counter, PRECOMPILE_SSTORE_GAS_COST)?;
-        return Err(PrecompileErrorOrRevert::new_reverted(
-            *gas_counter,
-            ERR_CLEAR_EMPTY,
-        ));
+        return Err(new_reverted(ERR_CLEAR_EMPTY));
     }
 
     Ok(())
@@ -629,11 +606,11 @@ pub(crate) fn check_can_decr_account(
 
 /// Stores a log event in the journal
 pub(crate) fn emit_event<Event: SolEvent>(
-    internals: &mut EvmInternals,
+    evm: &mut Evm<'_, ArcEvmTypes>,
     address: Address,
     event: &Event,
-    gas_counter: &mut Gas,
-) -> Result<(), PrecompileErrorOrRevert> {
+    gas_counter: &mut GasTracker,
+) -> Result<(), PrecompileError> {
     let data = event.encode_log_data();
 
     let topic_gas = LOG_TOPIC_COST.saturating_mul(data.topics().len() as u64);
@@ -643,8 +620,8 @@ pub(crate) fn emit_event<Event: SolEvent>(
         .saturating_add(data_gas);
     record_cost_or_out_of_gas(gas_counter, log_gas)?;
 
-    let log = revm::primitives::Log { address, data };
+    let log = Log { address, data };
 
-    internals.log(log);
+    evm.log(log);
     Ok(())
 }

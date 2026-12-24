@@ -102,9 +102,13 @@ classification are preserved. Texts may differ from revm.
 Both engines read the same database. `StateTypes` (`RevmState` /
 `Evm2State`) only chooses the in-memory types. At startup, `runs_on_evm2`
 (`core.rs`) picks the evm2 or the revm `ApiBuilder`. `--use-evm2-engine`
-forces evm2 on one node. `trace_debankBlock` is
-not served on evm2 yet. A chain whose pipeline uses it must settle that before
-it switches.
+forces evm2 on one node. On evm2, `trace_debankBlock` is served for Ethereum
+mainnet and Arc. Another chain whose pipeline uses it must move its replay to
+evm2 before it switches: implement `ReplayChain` (its block rules) and
+`OutputFormat` (how its Writer writes traces and state diffs) from
+`crates/leafage-evm-rpc/src/pipeline/replay.rs`, which does the rest. A chain
+whose Writer is a go-ethereum takes `GethFormat` (`pipeline/evm2/`) for the
+latter. `pipeline-export` replays Arc on evm2 and the other chains on revm.
 
 ## Migrating a chain
 

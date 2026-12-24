@@ -1,845 +1,624 @@
 use super::{
-    evm::ArcContext,
+    evm::{Refusal, RefusalCost},
     native::{
-        blocklist_storage_slot, eip7708_transfer_log, is_blocklisted_status, revert_message,
+        eip7708_transfer_log, is_address_blocklisted, revert_message, transfer_refusal,
         ERR_BLOCKED_ADDRESS, ERR_SELFDESTRUCTED_BALANCE_INCREASED, ERR_ZERO_ADDRESS,
-        NATIVE_COIN_CONTROL_ADDRESS,
     },
-    ArcHardfork, ArcHardforkFlags,
+    precompile::call_from::{charge_refusal, is_call_from, prepare_call_from, CALL_FROM_ADDRESS},
+    ArcEvmTypes,
 };
-use alloy_evm::Database;
-use revm::{
-    context::{ContextTr, Host, JournalTr},
-    context_interface::host::LoadError,
+use crate::arc::{ArcHardfork, ArcHardforkFlags};
+use alloy::primitives::{Address, Bytes, U256};
+use evm2::{
+    bytecode::Bytecode,
+    evm::DbResult,
     interpreter::{
-        instructions::utility::IntoAddress,
-        interpreter::EthInterpreter,
-        interpreter_action::InterpreterAction,
-        interpreter_types::{InputsTr, LoopControl, RuntimeFlag, StackTr},
-        require_non_staticcall, state_gas, Instruction, InstructionContext, InstructionExecResult,
-        InstructionResult, StateLoad,
+        instructions::{call_with, create_with, selfdestruct},
+        private::{split_gas_state, Instruction, InstructionFlags},
+        Gas, InstrStop, InterpreterState, Message, MessageKind, Pc, Result, StackMut,
     },
-    primitives::{hardfork::SpecId, Address},
+    Evm, ExecutionError, LoadError,
 };
+use evm2_macros::instruction;
 
-#[derive(Clone, Copy)]
-enum BlocklistReadPolicy {
-    FailOpen,
-    FailClosed,
-}
-
-#[derive(Clone, Copy)]
-enum TargetWarmthPolicy {
-    AccessListOnly,
-    Transaction,
-}
-
-/// Static gas of Arc's SELFDESTRUCT, installed into the gas table with the instruction.
+/// Static gas of Arc's SELFDESTRUCT, installed into the opcode table with the instruction.
 pub(crate) const ARC_SELFDESTRUCT_STATIC_GAS: u16 = 5_000;
 
-pub(crate) fn arc_selfdestruct_instruction<DB: Database>(
-    hardfork_flags: ArcHardforkFlags,
-) -> Instruction<EthInterpreter, ArcContext<DB>> {
-    if hardfork_flags.is_active(ArcHardfork::Zero8) {
-        Instruction::new(arc_selfdestruct_zero8::<DB>)
-    } else if hardfork_flags.is_active(ArcHardfork::Zero7) {
-        Instruction::new(arc_selfdestruct_zero7::<DB>)
-    } else {
-        Instruction::new(arc_selfdestruct::<DB>)
+/// The only opcode in the code of a refused call. Unassigned on Ethereum, and it stays an
+/// unknown opcode in every other frame.
+pub(crate) const REFUSED_OPCODE: u8 = 0x0c;
+
+/// Not a precompile, so a message with this call target runs its code.
+const NOT_A_PRECOMPILE: Address = Address::ZERO;
+
+/// Makes `message` run its code even though a precompile is registered at its call target.
+pub(crate) fn bypass_precompile(message: &mut Message<ArcEvmTypes>) {
+    message.ext.requested_call_target = Some(core::mem::replace(
+        &mut message.call_target,
+        NOT_A_PRECOMPILE,
+    ));
+}
+
+/// Makes a call revert with `reason` instead of executing. Its caller keeps running.
+pub(crate) fn refuse_call(message: &mut Message<ArcEvmTypes>, reason: &str, cost: RefusalCost) {
+    message.ext.refusal = Some(Box::new(Refusal {
+        output: revert_message(reason),
+        cost,
+    }));
+    // The engine transfers value and looks for a precompile before it runs code.
+    message.ext.requested_value = Some(core::mem::take(&mut message.value));
+    bypass_precompile(message);
+    message.code = Bytecode::new_legacy(Bytes::from_static(&[REFUSED_OPCODE]));
+}
+
+/// Arc's checks of a CALL or STATICCALL message, also run on a transaction's first message.
+///
+/// This runs before the message, outside its checkpoint: what it warms stays warm.
+pub(crate) fn before_call(
+    evm: &mut Evm<'_, ArcEvmTypes>,
+    message: &mut Message<ArcEvmTypes>,
+) -> DbResult<()> {
+    if is_call_from(evm, message) {
+        return prepare_call_from(evm, message);
     }
+    if message.kind != MessageKind::Call {
+        return Ok(());
+    }
+    if let Some(reason) = transfer_refusal(evm, message.caller, message.destination, message.value)?
+    {
+        refuse_call(message, reason, RefusalCost::Nothing);
+    }
+    Ok(())
 }
 
-/// Pre-Zero7 SELFDESTRUCT with fail-open blocklist reads.
-pub(crate) fn arc_selfdestruct<DB: Database>(
-    context: InstructionContext<'_, ArcContext<DB>, EthInterpreter>,
-) -> InstructionExecResult {
-    arc_selfdestruct_impl(
-        context,
-        BlocklistReadPolicy::FailOpen,
-        TargetWarmthPolicy::AccessListOnly,
+fn call_inner(
+    stack: StackMut<'_>,
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, ArcEvmTypes>,
+    kind: MessageKind,
+) -> Result {
+    call_with(
+        stack,
+        gas,
+        state,
+        kind,
+        |_, state, message| {
+            before_call(state.host(), message)
+                .map_err(|error| state.fail(ExecutionError::from(error)))
+        },
+        |_, _, _, _| Ok(()),
     )
 }
 
-/// Zero7+ SELFDESTRUCT with fail-closed blocklist reads.
-pub(crate) fn arc_selfdestruct_zero7<DB: Database>(
-    context: InstructionContext<'_, ArcContext<DB>, EthInterpreter>,
-) -> InstructionExecResult {
-    arc_selfdestruct_impl(
-        context,
-        BlocklistReadPolicy::FailClosed,
-        TargetWarmthPolicy::AccessListOnly,
-    )
+#[instruction(EvmTypes = ArcEvmTypes, no_stack_preamble, hooked)]
+pub(crate) fn arc_call(cx: _) -> Result {
+    // The Arc node checks this before it looks for the four memory operands.
+    if cx.state.is_static()
+        && stack
+            .peekn::<3>()
+            .is_some_and(|[_, _, value]| !value.is_zero())
+    {
+        return Err(InstrStop::CallNotAllowedInsideStatic);
+    }
+    call_inner(stack, cx.gas, cx.state, MessageKind::Call)
 }
 
-/// Zero8+ SELFDESTRUCT with transaction-wide target warmth.
-pub(crate) fn arc_selfdestruct_zero8<DB: Database>(
-    context: InstructionContext<'_, ArcContext<DB>, EthInterpreter>,
-) -> InstructionExecResult {
-    arc_selfdestruct_impl(
-        context,
-        BlocklistReadPolicy::FailClosed,
-        TargetWarmthPolicy::Transaction,
-    )
+#[instruction(EvmTypes = ArcEvmTypes, no_stack_preamble, hooked)]
+pub(crate) fn arc_staticcall(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::StaticCall)
 }
 
-fn arc_selfdestruct_impl<DB: Database>(
-    mut context: InstructionContext<'_, ArcContext<DB>, EthInterpreter>,
-    blocklist_read_policy: BlocklistReadPolicy,
-    target_warmth_policy: TargetWarmthPolicy,
-) -> InstructionExecResult {
-    // revm 43's run loop only stops on `Err`: every halt/revert below sets the
-    // interpreter action first and then returns `Err` so the loop exits with it.
-    require_non_staticcall!(context.interpreter);
-    let Some([target]) = StackTr::popn(&mut context.interpreter.stack) else {
-        context.interpreter.halt_underflow();
-        return Err(InstructionResult::StackUnderflow);
-    };
-    let target = target.into_address();
-    let source = context.interpreter.input.target_address();
-    let spec = context.interpreter.runtime_flag.spec_id();
-    let cold_load_gas = context.host.gas_params().selfdestruct_cold_cost();
-    let skip_cold_load = context.interpreter.gas.remaining() < cold_load_gas;
-
-    let source_balance = context.host.balance(source);
-    let target_cold_override = match source_balance.as_ref() {
-        Some(balance) if !balance.is_zero() => {
-            if target.is_zero() {
-                return revert(&mut context, ERR_ZERO_ADDRESS);
+/// CALLCODE and DELEGATECALL do not reach CallFrom: they run the code stored at its address.
+/// Code that runs as CallFrom, as the child of CallFrom itself can, may not use them at all.
+fn delegated_call_inner(
+    stack: StackMut<'_>,
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, ArcEvmTypes>,
+    kind: MessageKind,
+) -> Result {
+    call_with(
+        stack,
+        gas,
+        state,
+        kind,
+        |_, state, message| {
+            if is_call_from(state.host(), message) {
+                return before_call(state.host(), message)
+                    .map_err(|error| state.fail(ExecutionError::from(error)));
             }
-            let is_target_cold = check_accounts(
-                &mut context,
-                source,
-                target,
-                skip_cold_load,
-                blocklist_read_policy,
-                target_warmth_policy,
-            )?;
-            Some(is_target_cold)
-        }
-        Some(_) => None,
-        None => {
-            context
-                .interpreter
-                .halt(InstructionResult::FatalExternalError);
-            return Err(InstructionResult::FatalExternalError);
-        }
-    };
-
-    let result = match context
-        .host
-        .selfdestruct(source, target, skip_cold_load)
-        .map(|result| StateLoad {
-            data: result.data,
-            is_cold: target_cold_override.unwrap_or(result.is_cold),
-        }) {
-        Ok(result) => result,
-        Err(LoadError::ColdLoadSkipped) => {
-            context.interpreter.halt_oog();
-            return Err(InstructionResult::OutOfGas);
-        }
-        Err(LoadError::DBError) => {
-            context.interpreter.halt_fatal();
-            return Err(InstructionResult::FatalExternalError);
-        }
-    };
-
-    if let Some(balance) = source_balance {
-        if !balance.is_zero() {
-            context
-                .host
-                .log(eip7708_transfer_log(source, target, balance.data));
-        }
-    }
-
-    let should_charge_topup = if spec.is_enabled_in(SpecId::SPURIOUS_DRAGON) {
-        result.had_value && !result.target_exists
-    } else {
-        !result.target_exists
-    };
-    let gas_cost = context
-        .host
-        .gas_params()
-        .selfdestruct_cost(should_charge_topup, result.is_cold);
-    if !context.interpreter.gas.record_regular_cost(gas_cost) {
-        context.interpreter.halt_oog();
-        return Err(InstructionResult::OutOfGas);
-    }
-
-    // State gas for new account creation (EIP-8037), as in revm's SELFDESTRUCT.
-    if context.host.is_amsterdam_eip8037_enabled() && should_charge_topup {
-        state_gas!(
-            context.interpreter,
-            context.host.gas_params().new_account_state_gas()
-        );
-    }
-
-    if !result.previously_destroyed {
-        context
-            .interpreter
-            .gas
-            .record_refund(context.host.gas_params().selfdestruct_refund());
-    }
-    context.interpreter.halt(InstructionResult::SelfDestruct);
-    Err(InstructionResult::SelfDestruct)
+            if message.call_target == CALL_FROM_ADDRESS {
+                bypass_precompile(message);
+            }
+            Ok(())
+        },
+        |_, _, _, _| Ok(()),
+    )
 }
 
-fn is_blocklisted<DB: Database>(
-    context: &mut InstructionContext<'_, ArcContext<DB>, EthInterpreter>,
-    address: Address,
-    policy: BlocklistReadPolicy,
-) -> Result<bool, LoadError> {
-    let slot = blocklist_storage_slot(address);
-    match policy {
-        BlocklistReadPolicy::FailOpen => Ok(context
-            .host
-            .sload(NATIVE_COIN_CONTROL_ADDRESS, slot)
-            .is_some_and(|value| is_blocklisted_status(value.data))),
-        BlocklistReadPolicy::FailClosed => {
-            let value =
-                match context
-                    .host
-                    .sload_skip_cold_load(NATIVE_COIN_CONTROL_ADDRESS, slot, false)
-                {
-                    Ok(value) => value,
-                    Err(LoadError::ColdLoadSkipped) => {
-                        let ncc_is_cold = context
-                            .host
-                            .load_account_info_skip_cold_load(
-                                NATIVE_COIN_CONTROL_ADDRESS,
-                                false,
-                                false,
-                            )?
-                            .is_cold;
-                        debug_assert!(!ncc_is_cold, "NativeCoinControl must be preloaded");
-                        context.host.sload_skip_cold_load(
-                            NATIVE_COIN_CONTROL_ADDRESS,
-                            slot,
-                            false,
-                        )?
-                    }
-                    Err(LoadError::DBError) => return Err(LoadError::DBError),
-                };
-            Ok(is_blocklisted_status(value.data))
+#[instruction(EvmTypes = ArcEvmTypes, no_stack_preamble, hooked)]
+pub(crate) fn arc_callcode(cx: _) -> Result {
+    delegated_call_inner(stack, cx.gas, cx.state, MessageKind::CallCode)
+}
+
+#[instruction(EvmTypes = ArcEvmTypes, no_stack_preamble, hooked)]
+pub(crate) fn arc_delegatecall(cx: _) -> Result {
+    delegated_call_inner(stack, cx.gas, cx.state, MessageKind::DelegateCall)
+}
+
+/// The body of a refused call.
+#[instruction(EvmTypes = ArcEvmTypes, no_stack_preamble, dynamic_gas)]
+pub(crate) fn refused(cx: _) -> Result {
+    let _ = &stack;
+    let Some(refusal) = &cx.state.message().ext.refusal else {
+        return Err(InstrStop::OpcodeNotFound);
+    };
+    charge_refusal(refusal, cx.gas);
+    revert_with(cx.state, &refusal.output)
+}
+
+/// CREATE2 without a salt on the stack.
+///
+/// The Arc node pays for the initcode before it looks for the salt. The gas this leaves decides
+/// whether CallFrom can still return the failure of its child.
+#[cold]
+fn create2_without_salt(
+    [_, offset, len]: [U256; 3],
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, ArcEvmTypes>,
+) -> Result {
+    let to_usize = |word: U256| usize::try_from(word).map_err(|_| InstrStop::InvalidOperandOOG);
+    let len = to_usize(len)?;
+    if len != 0 {
+        if len > state.version().max_initcode_size {
+            return Err(InstrStop::CreateInitCodeSizeLimit);
         }
+        gas.spend(state.gas_params().initcode_cost(len))?;
+        state.resize_memory(gas, to_usize(offset)?, len)?;
+    }
+    Err(InstrStop::StackUnderflow)
+}
+
+#[instruction(EvmTypes = ArcEvmTypes, no_stack_preamble, hooked)]
+pub(crate) fn arc_create<const IS_CREATE2: bool>(cx: _) -> Result {
+    if IS_CREATE2 && stack.len() == 3 && !cx.state.is_static() {
+        if let Some(operands) = stack.peekn::<3>() {
+            return create2_without_salt(operands, cx.gas, cx.state);
+        }
+    }
+    let mut refusal_output = None;
+    create_with(
+        stack,
+        cx.gas,
+        cx.state,
+        IS_CREATE2,
+        |_, state, message| {
+            let reason = transfer_refusal(
+                state.host(),
+                message.caller,
+                message.destination,
+                message.value,
+            )
+            .map_err(|error| state.fail(ExecutionError::from(error)))?;
+            if let Some(reason) = reason {
+                let output = revert_message(reason);
+                refusal_output = Some(output.clone());
+                message.ext.refusal = Some(Box::new(Refusal {
+                    output,
+                    cost: RefusalCost::Nothing,
+                }));
+                // The engine rejects a creation that is too deep with all its gas, before it
+                // increments the creator's nonce.
+                message.ext.requested_depth =
+                    Some(core::mem::replace(&mut message.depth, u16::MAX));
+            }
+            Ok(())
+        },
+        |_, _, _, _| Ok(()),
+    )?;
+    if let Some(output) = refusal_output {
+        *cx.state.return_data_mut() = output;
+    }
+    Ok(())
+}
+
+/// An opcode of a later Ethereum upgrade. The Arc node charges its static gas before it halts.
+#[instruction(EvmTypes = ArcEvmTypes, no_stack_preamble)]
+pub(crate) fn not_activated(cx: _) -> Result {
+    let _ = (&stack, &cx);
+    Err(InstrStop::NotActivated)
+}
+
+/// SELFDESTRUCT with Arc's transfer checks in front of the Ethereum instruction.
+#[allow(missing_debug_implementations)]
+pub(crate) struct ArcSelfdestruct;
+
+impl Instruction<ArcEvmTypes> for ArcSelfdestruct {
+    const FLAGS: InstructionFlags = InstructionFlags::DYNAMIC_GAS;
+
+    fn execute(
+        pc: &mut Pc,
+        stack: StackMut<'_>,
+        state: &mut InterpreterState<'_, '_, ArcEvmTypes>,
+    ) -> Result {
+        if state.is_static() {
+            return Err(InstrStop::StateChangeDuringStaticCall);
+        }
+        let Some([target]) = stack.peekn::<1>() else {
+            return Err(InstrStop::StackUnderflow);
+        };
+        let target = Address::from_word(target.into());
+        let source = state.message().destination;
+        let cold_load_gas = state.gas_params().selfdestruct_cold_cost();
+        // SAFETY: the reference to the gas ends with this statement.
+        let gas_remaining = unsafe { split_gas_state(state) }.0.remaining();
+        let skip_cold_load = gas_remaining < cold_load_gas;
+
+        match check_accounts(state.host(), source, target, skip_cold_load) {
+            Ok(None) => {}
+            Ok(Some(SelfdestructRefusal::WithoutReason)) => return Err(InstrStop::Revert),
+            Ok(Some(SelfdestructRefusal::Reason(reason))) => {
+                return revert_with(state, &revert_message(reason));
+            }
+            Err(LoadError::ColdLoadSkipped) => return Err(InstrStop::OutOfGas),
+            Err(LoadError::Database(error)) => {
+                return Err(state.fail(ExecutionError::from(error)));
+            }
+        }
+
+        // From Zero5 on the engine emits the EIP-7708 log. Arc logs this transfer before it too.
+        let flags: ArcHardforkFlags = state.host().config_spec_id();
+        let log = if flags.is_active(ArcHardfork::Zero5) {
+            None
+        } else {
+            let balance = state
+                .host()
+                .state_mut()
+                .account(&source)
+                .map(|account| account.balance());
+            match balance {
+                Ok(balance) if !balance.is_zero() => {
+                    Some(eip7708_transfer_log(source, target, balance))
+                }
+                Ok(_) => None,
+                Err(error) => return Err(state.fail(ExecutionError::from(error))),
+            }
+        };
+        let result =
+            <selfdestruct<ArcEvmTypes> as Instruction<ArcEvmTypes>>::execute(pc, stack, state);
+        if let (Err(InstrStop::SelfDestruct), Some(log)) = (result, log) {
+            state.host().log(log);
+        }
+        result
     }
 }
 
-fn check_accounts<DB: Database>(
-    context: &mut InstructionContext<'_, ArcContext<DB>, EthInterpreter>,
+enum SelfdestructRefusal {
+    WithoutReason,
+    Reason(&'static str),
+}
+
+/// Why Arc refuses a SELFDESTRUCT, or `None` if it may proceed.
+fn check_accounts(
+    evm: &mut Evm<'_, ArcEvmTypes>,
     source: Address,
     target: Address,
     skip_cold_load: bool,
-    blocklist_read_policy: BlocklistReadPolicy,
-    target_warmth_policy: TargetWarmthPolicy,
-) -> InstructionExecResult<bool> {
+) -> core::result::Result<Option<SelfdestructRefusal>, LoadError> {
+    let flags: ArcHardforkFlags = evm.config_spec_id();
+    if evm.state_mut().account(&source)?.balance().is_zero() {
+        return Ok(None);
+    }
+    if target.is_zero() {
+        return Ok(Some(SelfdestructRefusal::Reason(ERR_ZERO_ADDRESS)));
+    }
     if source == target {
-        context.interpreter.halt(InstructionResult::Revert);
-        return Err(InstructionResult::Revert);
+        return Ok(Some(SelfdestructRefusal::WithoutReason));
     }
-    let target_blocklisted = match is_blocklisted(context, target, blocklist_read_policy) {
-        Ok(is_blocklisted) => is_blocklisted,
-        Err(_) => {
-            context.interpreter.halt_fatal();
-            return Err(InstructionResult::FatalExternalError);
+    for address in [target, source] {
+        if is_address_blocklisted(evm, address)? {
+            return Ok(Some(SelfdestructRefusal::Reason(ERR_BLOCKED_ADDRESS)));
         }
-    };
-    if target_blocklisted {
-        return revert(context, ERR_BLOCKED_ADDRESS).map(|()| false);
-    }
-    let source_blocklisted = match is_blocklisted(context, source, blocklist_read_policy) {
-        Ok(is_blocklisted) => is_blocklisted,
-        Err(_) => {
-            context.interpreter.halt_fatal();
-            return Err(InstructionResult::FatalExternalError);
-        }
-    };
-    if source_blocklisted {
-        return revert(context, ERR_BLOCKED_ADDRESS).map(|()| false);
     }
 
-    let is_cold = match target_warmth_policy {
-        TargetWarmthPolicy::AccessListOnly => {
-            if context
-                .host
-                .journal_mut()
-                .warm_addresses
-                .check_is_cold::<DB::Error>(&target, skip_cold_load)
-                .is_err()
-            {
-                context.interpreter.halt_oog();
-                return Err(InstructionResult::OutOfGas);
-            }
-            match context.host.journal_mut().load_account(target) {
-                Ok(account) => account.is_cold,
-                Err(err) => {
-                    // Direct journal access bypasses Host error recording; REVM panics on a
-                    // FatalExternalError that has no context error.
-                    *context.host.error() = Err(err.into());
-                    context.interpreter.halt_fatal();
-                    return Err(InstructionResult::FatalExternalError);
-                }
-            }
-        }
-        TargetWarmthPolicy::Transaction => {
-            // revm 36's mutable helper cannot return ColdLoadSkipped without panicking. Load
-            // through Host first, then use the now-warm journal account for the status check.
-            match context
-                .host
-                .load_account_info_skip_cold_load(target, false, skip_cold_load)
-            {
-                Ok(account) => account.is_cold,
-                Err(LoadError::ColdLoadSkipped) => {
-                    context.interpreter.halt_oog();
-                    return Err(InstructionResult::OutOfGas);
-                }
-                Err(LoadError::DBError) => {
-                    context.interpreter.halt_fatal();
-                    return Err(InstructionResult::FatalExternalError);
-                }
-            }
-        }
-    };
-
-    match context.host.journal_mut().load_account(target) {
-        Ok(account) if account.is_selfdestructed() => {
-            revert(context, ERR_SELFDESTRUCTED_BALANCE_INCREASED).map(|()| false)
-        }
-        Ok(_) => Ok(is_cold),
-        Err(err) => {
-            *context.host.error() = Err(err.into());
-            context.interpreter.halt_fatal();
-            Err(InstructionResult::FatalExternalError)
-        }
+    // Only peek at the target: the Ethereum instruction charges for a cold one and warms it.
+    let transaction_warmth = flags.is_active(ArcHardfork::Zero8);
+    if !transaction_warmth
+        && skip_cold_load
+        && !evm.ext().selfdestruct_warm_addresses.is_warm(&target)
+    {
+        return Err(LoadError::ColdLoadSkipped);
     }
+    let target_account = evm
+        .state_mut()
+        .account_with_skip(&target, transaction_warmth && skip_cold_load)?;
+    if target_account.is_destructed() {
+        return Ok(Some(SelfdestructRefusal::Reason(
+            ERR_SELFDESTRUCTED_BALANCE_INCREASED,
+        )));
+    }
+    Ok(None)
 }
 
-/// Sets a revert action with an Arc error message; always returns `Err` so the
-/// interpreter loop stops on it.
-fn revert<DB: Database>(
-    context: &mut InstructionContext<'_, ArcContext<DB>, EthInterpreter>,
-    message: &str,
-) -> InstructionExecResult {
-    context
-        .interpreter
-        .bytecode
-        .set_action(InterpreterAction::new_return(
-            InstructionResult::Revert,
-            revert_message(message),
-            context.interpreter.gas,
-        ));
-    Err(InstructionResult::Revert)
+/// Reverts the frame with `output`.
+fn revert_with(state: &mut InterpreterState<'_, '_, ArcEvmTypes>, output: &[u8]) -> Result {
+    // Instructions return data through memory. The frame ends here, so the growth is free.
+    let len = state.memory().len().max(output.len().next_multiple_of(32));
+    state.memory().resize(0, len)?;
+    state.memory().set(0, output);
+    state.set_output(0..output.len() as u32);
+    Err(InstrStop::Revert)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::arc::{
-        handler::ArcHandler, ArcChainConfig, ArcEvm, ArcEvmFactory, ArcForkActivation,
-        ArcHardforkSchedule, ARC_MAINNET_CHAIN_ID,
-    };
-    use alloy::primitives::{address, B256, U256};
-    use alloy_evm::EvmEnv;
-    use leafage_evm_types::{BlockEnv, CfgEnv, MainnetSpecId};
-    use revm::{
-        bytecode::Bytecode,
-        context::{result::EVMError, ContextSetters, TxEnv},
-        context_interface::{
-            block::BlobExcessGasAndPrice, journaled_state::account::JournaledAccountTr,
+        native::blocklist_storage_slot,
+        precompile::NATIVE_COIN_CONTROL_ADDRESS,
+        test_utils::{
+            arc_evm_at, balance, block_env, call_tx, evm_with, execute, genesis_db, insert_balance,
+            insert_contract, is_slot_warm, message, only_flags, ArcEvm, PRE_ZERO7,
         },
-        database::InMemoryDB,
-        handler::{EthFrame, Handler, MainnetHandler},
-        inspector::NoOpInspector,
-        interpreter::{
-            interpreter::{InputsImpl, Interpreter, RuntimeFlags},
-            interpreter_action::InterpreterAction,
-            Gas, InterpreterResult,
-        },
-        primitives::TxKind,
-        state::AccountInfo,
-        Database as RevmDatabase, ExecuteEvm,
     };
-    use std::{convert::Infallible, error::Error, fmt};
+    use alloy::primitives::{address, B256};
+    use evm2::{
+        evm::{Database, Db, DynDatabase, InMemoryDB},
+        interpreter::{op, MessageResult},
+        registry::HandlerError,
+        AccountInfo, EvmFeatures,
+    };
+    use std::{cell::RefCell, error::Error, fmt, rc::Rc};
 
     const SOURCE: Address = address!("1000000000000000000000000000000000000001");
     const TARGET: Address = address!("2000000000000000000000000000000000000002");
     const STATIC_GAS_COST: u64 = ARC_SELFDESTRUCT_STATIC_GAS as u64;
+    /// PUSH20 of the target.
+    const PUSH_GAS: u64 = 3;
+    const PLENTY: u64 = 1_000_000;
 
-    struct HostTestEnv<DB: Database> {
-        host: ArcContext<DB>,
+    fn selfdestruct_code(target: Address) -> Bytes {
+        let mut code = vec![op::PUSH20];
+        code.extend_from_slice(target.as_slice());
+        code.push(op::SELFDESTRUCT);
+        code.into()
     }
 
-    impl<DB: Database> HostTestEnv<DB> {
-        fn new(db: DB) -> Self {
-            let mut host = ArcContext::new(db, MainnetSpecId::OSAKA);
-            host.cfg.amsterdam_eip7708_disabled = true;
-            host.cfg.amsterdam_eip8246_delayed_clear_disabled = true;
-            host.journaled_state.set_eip7708_config(true, true);
-            Self { host }
-        }
-
-        fn set_balance(&mut self, address: Address, balance: U256) {
-            self.host
-                .journal_mut()
-                .load_account_mut_optional_code(address, false)
-                .unwrap()
-                .data
-                .set_balance(balance);
-        }
-
-        fn balance(&mut self, address: Address) -> U256 {
-            self.host
-                .journal_mut()
-                .load_account(address)
-                .unwrap()
-                .info
-                .balance
-        }
-
-        fn simulate(
-            &mut self,
-            source: Address,
-            target: Address,
-            gas_limit: u64,
-        ) -> InterpreterResult {
-            self.simulate_with_ncc_preload(source, target, gas_limit, true)
-        }
-
-        fn simulate_with_ncc_preload(
-            &mut self,
-            source: Address,
-            target: Address,
-            gas_limit: u64,
-            preload_ncc: bool,
-        ) -> InterpreterResult {
-            self.simulate_instruction(
-                source,
-                target,
-                gas_limit,
-                preload_ncc,
-                Instruction::new(arc_selfdestruct::<DB>),
-            )
-        }
-
-        fn simulate_with_flags(
-            &mut self,
-            source: Address,
-            target: Address,
-            gas_limit: u64,
-            hardfork_flags: ArcHardforkFlags,
-        ) -> InterpreterResult {
-            self.simulate_instruction(
-                source,
-                target,
-                gas_limit,
-                true,
-                arc_selfdestruct_instruction::<DB>(hardfork_flags),
-            )
-        }
-
-        fn simulate_instruction(
-            &mut self,
-            source: Address,
-            target: Address,
-            gas_limit: u64,
-            preload_ncc: bool,
-            instruction: Instruction<EthInterpreter, ArcContext<DB>>,
-        ) -> InterpreterResult {
-            if preload_ncc {
-                self.host
-                    .journal_mut()
-                    .load_account(NATIVE_COIN_CONTROL_ADDRESS)
-                    .unwrap();
-            }
-
-            let mut interpreter = Interpreter::<EthInterpreter> {
-                gas: Gas::new(gas_limit),
-                input: InputsImpl {
-                    target_address: source,
-                    caller_address: source,
-                    ..Default::default()
-                },
-                runtime_flag: RuntimeFlags {
-                    spec_id: SpecId::OSAKA,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            assert!(interpreter
-                .stack
-                .push(U256::from_be_slice(target.into_word().as_ref())));
-            assert!(interpreter.gas.record_regular_cost(STATIC_GAS_COST));
-
-            // Mirror revm's run loop: an `Err` without an action halts with that result.
-            if let Err(result) = instruction.execute(InstructionContext {
-                interpreter: &mut interpreter,
-                host: &mut self.host,
-            }) {
-                if interpreter.bytecode.action().is_none() {
-                    interpreter.halt(result);
-                }
-            }
-            match interpreter.take_next_action() {
-                InterpreterAction::Return(result) => result,
-                _ => panic!("SELFDESTRUCT must halt the interpreter"),
-            }
-        }
-    }
-
-    fn db_with_source_balance(balance: U256) -> InMemoryDB {
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(
-            SOURCE,
-            AccountInfo {
-                balance,
-                ..Default::default()
-            },
+    /// Runs SELFDESTRUCT(target) in a call to `source` that has `gas_limit` for it.
+    fn simulate(
+        evm: &mut ArcEvm,
+        source: Address,
+        target: Address,
+        gas_limit: u64,
+    ) -> (MessageResult<ArcEvmTypes>, u64) {
+        let mut message = message(
+            source,
+            source,
+            Bytes::new(),
+            U256::ZERO,
+            gas_limit + PUSH_GAS,
         );
+        message.code = Bytecode::new_raw(selfdestruct_code(target));
+        let result = execute(evm, message);
+        let spent = result.gas.spent() - PUSH_GAS;
+        (result, spent)
+    }
+
+    /// No Arc hardfork is active, so SELFDESTRUCT logs its transfer itself.
+    fn evm_before_zero5(db: InMemoryDB) -> ArcEvm {
+        evm_with_flags(only_flags(false, false), db)
+    }
+
+    fn evm_with_flags(flags: ArcHardforkFlags, db: impl DynDatabase + 'static) -> ArcEvm {
+        evm_with(flags, block_env(1), EvmFeatures::empty(), db)
+    }
+
+    fn db_with_source_balance(balance: u64) -> InMemoryDB {
+        let mut db = genesis_db();
+        insert_balance(&mut db, SOURCE, balance);
         db
+    }
+
+    /// Sets the balance and warms the account, like a call to it would.
+    fn set_warm_balance(evm: &mut ArcEvm, address: Address, balance: U256) {
+        let mut account = evm.state_mut().account(&address).unwrap();
+        account.warm();
+        account.set_balance(balance);
     }
 
     fn blocklist_in_db(db: &mut InMemoryDB, address: Address) {
         db.insert_account_storage(
-            NATIVE_COIN_CONTROL_ADDRESS,
-            blocklist_storage_slot(address),
-            U256::ONE,
-        )
-        .unwrap();
-    }
-
-    fn hardfork_flags(zero7: bool, zero8: bool) -> ArcHardforkFlags {
-        let activation = |active| {
-            if active {
-                ArcForkActivation::Block(0)
-            } else {
-                ArcForkActivation::Never
-            }
-        };
-        ArcHardforkSchedule::new(
-            ArcForkActivation::Never,
-            ArcForkActivation::Never,
-            ArcForkActivation::Never,
-            ArcForkActivation::Never,
-            activation(zero7),
-            activation(zero8),
-            ArcForkActivation::Never,
-        )
-        .flags_at(0, 0)
-    }
-
-    fn evm_env() -> EvmEnv<MainnetSpecId> {
-        let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
-        cfg.chain_id = ARC_MAINNET_CHAIN_ID;
-        EvmEnv::new(
-            cfg,
-            BlockEnv {
-                number: U256::ONE,
-                timestamp: U256::ONE,
-                gas_limit: 30_000_000,
-                prevrandao: Some(B256::ZERO),
-                blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
-                    excess_blob_gas: 0,
-                    blob_gasprice: 1,
-                }),
-                ..Default::default()
-            },
-        )
-    }
-
-    fn selfdestruct_code(target: Address) -> (Bytecode, B256) {
-        let mut raw = vec![revm::bytecode::opcode::PUSH20];
-        raw.extend_from_slice(target.as_slice());
-        raw.push(revm::bytecode::opcode::SELFDESTRUCT);
-        let raw: alloy::primitives::Bytes = raw.into();
-        let hash = alloy::primitives::keccak256(&raw);
-        (Bytecode::new_raw(raw), hash)
-    }
-
-    fn value_call(caller: Address, target: Address, gas_limit: u64) -> TxEnv {
-        TxEnv {
-            caller,
-            kind: TxKind::Call(target),
-            gas_limit,
-            chain_id: Some(ARC_MAINNET_CHAIN_ID),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn selfdestruct_nonzero_value_has_arc_gas_and_one_manual_log() {
-        let amount = U256::from(42);
-        let mut env = HostTestEnv::new(db_with_source_balance(amount));
-
-        let result = env.simulate(SOURCE, TARGET, u64::MAX);
-
-        assert_eq!(result.result, InstructionResult::SelfDestruct);
-        assert_eq!(result.gas.total_gas_spent(), 32_600);
-        assert_eq!(result.gas.refunded(), 0);
-        assert_eq!(env.balance(SOURCE), U256::ZERO);
-        assert_eq!(env.balance(TARGET), amount);
-        assert_eq!(
-            env.host.journal_mut().take_logs(),
-            vec![eip7708_transfer_log(SOURCE, TARGET, amount)]
+            &NATIVE_COIN_CONTROL_ADDRESS,
+            &blocklist_storage_slot(address),
+            &U256::ONE,
         );
     }
 
     #[test]
-    fn selfdestruct_zero_balance_and_warm_target_preserve_mainnet_gas() {
-        let mut zero = HostTestEnv::new(InMemoryDB::default());
-        let zero_result = zero.simulate(SOURCE, TARGET, u64::MAX);
-        assert_eq!(zero_result.result, InstructionResult::SelfDestruct);
-        assert_eq!(zero_result.gas.total_gas_spent(), 7_600);
-        assert_eq!(zero_result.gas.refunded(), 0);
-        assert!(zero.host.journal_mut().take_logs().is_empty());
+    fn static_call_with_value_is_refused_before_its_memory_operands_are_read() {
+        for (value, stop) in [
+            (1, InstrStop::CallNotAllowedInsideStatic),
+            (0, InstrStop::StackUnderflow),
+        ] {
+            let mut message = message(SOURCE, TARGET, Bytes::new(), U256::ZERO, PLENTY);
+            message.kind = MessageKind::StaticCall;
+            let code = vec![op::PUSH1, value, op::PUSH0, op::PUSH0, op::CALL];
+            message.code = Bytecode::new_raw(code.into());
+            let mut evm = arc_evm_at(PRE_ZERO7, genesis_db());
+            assert_eq!(execute(&mut evm, message).stop, stop);
+        }
+    }
 
-        let mut warm = HostTestEnv::new(db_with_source_balance(U256::from(42)));
-        warm.set_balance(TARGET, U256::ONE);
-        let warm_result = warm.simulate(SOURCE, TARGET, u64::MAX);
-        assert_eq!(warm_result.result, InstructionResult::SelfDestruct);
-        assert_eq!(warm_result.gas.total_gas_spent(), STATIC_GAS_COST);
+    #[test]
+    fn selfdestruct_nonzero_value_has_arc_gas_and_one_transfer_log() {
+        for mut evm in [
+            evm_before_zero5(db_with_source_balance(42)),
+            arc_evm_at(PRE_ZERO7, db_with_source_balance(42)),
+        ] {
+            let (result, gas_spent) = simulate(&mut evm, SOURCE, TARGET, PLENTY);
+
+            assert_eq!(result.stop, InstrStop::SelfDestruct);
+            assert_eq!(gas_spent, 32_600);
+            assert_eq!(result.gas.refunded(), 0);
+            assert_eq!(balance(&mut evm, SOURCE), U256::ZERO);
+            assert_eq!(balance(&mut evm, TARGET), U256::from(42));
+            assert_eq!(
+                evm.logs(),
+                [eip7708_transfer_log(SOURCE, TARGET, U256::from(42))]
+            );
+        }
+    }
+
+    #[test]
+    fn selfdestruct_zero_balance_and_warm_target_preserve_mainnet_gas() {
+        let mut zero = evm_before_zero5(genesis_db());
+        let (zero_result, gas_spent) = simulate(&mut zero, SOURCE, TARGET, PLENTY);
+        assert_eq!(zero_result.stop, InstrStop::SelfDestruct);
+        assert_eq!(gas_spent, 7_600);
+        assert_eq!(zero_result.gas.refunded(), 0);
+        assert!(zero.logs().is_empty());
+
+        let mut warm = evm_before_zero5(db_with_source_balance(42));
+        set_warm_balance(&mut warm, TARGET, U256::ONE);
+        let (warm_result, gas_spent) = simulate(&mut warm, SOURCE, TARGET, PLENTY);
+        assert_eq!(warm_result.stop, InstrStop::SelfDestruct);
+        assert_eq!(gas_spent, STATIC_GAS_COST);
         assert_eq!(warm_result.gas.refunded(), 0);
     }
 
     #[test]
     fn selfdestruct_low_gas_cold_target_halts_out_of_gas() {
         let initial_gas = STATIC_GAS_COST + 100;
-        let mut env = HostTestEnv::new(db_with_source_balance(U256::ONE));
+        let mut evm = evm_before_zero5(db_with_source_balance(1));
 
-        let result = env.simulate(SOURCE, TARGET, initial_gas);
+        let (result, gas_spent) = simulate(&mut evm, SOURCE, TARGET, initial_gas);
 
-        assert_eq!(result.result, InstructionResult::OutOfGas);
-        assert_eq!(result.gas.total_gas_spent(), initial_gas);
-        assert_eq!(env.balance(SOURCE), U256::ONE);
-        assert!(env.host.journal_mut().take_logs().is_empty());
+        assert_eq!(result.stop, InstrStop::OutOfGas);
+        assert_eq!(gas_spent, initial_gas);
+        assert_eq!(balance(&mut evm, SOURCE), U256::ONE);
+        assert!(evm.logs().is_empty());
     }
 
     #[test]
     fn zero8_uses_transaction_warmth_for_selfdestruct_target() {
         let initial_gas = STATIC_GAS_COST + 100;
 
-        for flags in [hardfork_flags(false, false), hardfork_flags(true, false)] {
-            let mut env = HostTestEnv::new(db_with_source_balance(U256::ONE));
-            env.set_balance(TARGET, U256::ONE);
+        for flags in [only_flags(false, false), only_flags(true, false)] {
+            let mut evm = evm_with_flags(flags, db_with_source_balance(1));
+            set_warm_balance(&mut evm, TARGET, U256::ONE);
 
-            let result = env.simulate_with_flags(SOURCE, TARGET, initial_gas, flags);
+            let (result, _) = simulate(&mut evm, SOURCE, TARGET, initial_gas);
 
-            assert_eq!(result.result, InstructionResult::OutOfGas);
-            assert_eq!(env.balance(SOURCE), U256::ONE);
-            assert_eq!(env.balance(TARGET), U256::ONE);
+            assert_eq!(result.stop, InstrStop::OutOfGas);
+            assert_eq!(balance(&mut evm, SOURCE), U256::ONE);
+            assert_eq!(balance(&mut evm, TARGET), U256::ONE);
         }
 
-        for flags in [hardfork_flags(false, true), hardfork_flags(true, true)] {
-            let mut env = HostTestEnv::new(db_with_source_balance(U256::ONE));
-            env.set_balance(TARGET, U256::ONE);
+        for flags in [only_flags(false, true), only_flags(true, true)] {
+            let mut evm = evm_with_flags(flags, db_with_source_balance(1));
+            set_warm_balance(&mut evm, TARGET, U256::ONE);
 
-            let result = env.simulate_with_flags(SOURCE, TARGET, initial_gas, flags);
+            let (result, gas_spent) = simulate(&mut evm, SOURCE, TARGET, initial_gas);
 
-            assert_eq!(result.result, InstructionResult::SelfDestruct);
-            assert_eq!(result.gas.total_gas_spent(), STATIC_GAS_COST);
-            assert_eq!(env.balance(SOURCE), U256::ZERO);
-            assert_eq!(env.balance(TARGET), U256::from(2));
+            assert_eq!(result.stop, InstrStop::SelfDestruct);
+            assert_eq!(gas_spent, STATIC_GAS_COST);
+            assert_eq!(balance(&mut evm, SOURCE), U256::ZERO);
+            assert_eq!(balance(&mut evm, TARGET), U256::from(2));
         }
     }
 
     #[test]
     fn zero8_does_not_carry_target_warmth_across_transactions() {
         let initial_gas = STATIC_GAS_COST + 100;
-        let mut env = HostTestEnv::new(db_with_source_balance(U256::ONE));
-        env.set_balance(TARGET, U256::ONE);
-        env.host.journal_mut().commit_tx();
+        let mut evm = evm_with_flags(only_flags(false, true), db_with_source_balance(1));
+        set_warm_balance(&mut evm, TARGET, U256::ONE);
+        evm.state_mut().commit_transaction();
 
-        let result =
-            env.simulate_with_flags(SOURCE, TARGET, initial_gas, hardfork_flags(false, true));
+        let (result, _) = simulate(&mut evm, SOURCE, TARGET, initial_gas);
 
-        assert_eq!(result.result, InstructionResult::OutOfGas);
-        assert_eq!(env.balance(SOURCE), U256::ONE);
-        assert_eq!(env.balance(TARGET), U256::ONE);
+        assert_eq!(result.stop, InstrStop::OutOfGas);
+        assert_eq!(balance(&mut evm, SOURCE), U256::ONE);
+        assert_eq!(balance(&mut evm, TARGET), U256::ONE);
     }
 
     #[test]
     fn selfdestruct_rejection_order_is_zero_self_target_then_source() {
-        let amount = U256::from(42);
-        let mut zero_db = db_with_source_balance(amount);
-        blocklist_in_db(&mut zero_db, SOURCE);
-        let mut zero = HostTestEnv::new(zero_db);
-        let zero_result = zero.simulate(SOURCE, Address::ZERO, u64::MAX);
-        assert_eq!(zero_result.result, InstructionResult::Revert);
-        assert_eq!(zero_result.output, revert_message(ERR_ZERO_ADDRESS));
+        let mut blocked_source = db_with_source_balance(42);
+        blocklist_in_db(&mut blocked_source, SOURCE);
 
-        let mut self_db = db_with_source_balance(amount);
-        blocklist_in_db(&mut self_db, SOURCE);
-        let mut same = HostTestEnv::new(self_db);
-        let same_result = same.simulate(SOURCE, SOURCE, u64::MAX);
-        assert_eq!(same_result.result, InstructionResult::Revert);
-        assert!(same_result.output.is_empty());
+        let mut zero = evm_before_zero5(blocked_source.clone());
+        let (result, _) = simulate(&mut zero, SOURCE, Address::ZERO, PLENTY);
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert_eq!(result.output, revert_message(ERR_ZERO_ADDRESS));
 
-        let mut both_db = db_with_source_balance(amount);
-        blocklist_in_db(&mut both_db, SOURCE);
-        blocklist_in_db(&mut both_db, TARGET);
-        let mut both = HostTestEnv::new(both_db);
-        let blocked_result = both.simulate(SOURCE, TARGET, u64::MAX);
-        assert_eq!(blocked_result.result, InstructionResult::Revert);
-        assert_eq!(blocked_result.output, revert_message(ERR_BLOCKED_ADDRESS));
-        assert!(
-            !both
-                .host
-                .journal_mut()
-                .sload(NATIVE_COIN_CONTROL_ADDRESS, blocklist_storage_slot(TARGET))
-                .unwrap()
-                .is_cold
-        );
-        assert!(
-            both.host
-                .journal_mut()
-                .sload(NATIVE_COIN_CONTROL_ADDRESS, blocklist_storage_slot(SOURCE))
-                .unwrap()
-                .is_cold
-        );
+        let mut same = evm_before_zero5(blocked_source.clone());
+        let (result, _) = simulate(&mut same, SOURCE, SOURCE, PLENTY);
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert!(result.output.is_empty());
+
+        let mut blocked_both = blocked_source;
+        blocklist_in_db(&mut blocked_both, TARGET);
+        let mut both = evm_before_zero5(blocked_both);
+        // The reads stay warm in the calling contract's transaction, but a reverted frame
+        // rolls them back, so look at them from inside: check the accounts directly.
+        assert!(matches!(
+            check_accounts(&mut both, SOURCE, TARGET, false),
+            Ok(Some(SelfdestructRefusal::Reason(ERR_BLOCKED_ADDRESS)))
+        ));
+        let control = NATIVE_COIN_CONTROL_ADDRESS;
+        assert!(is_slot_warm(
+            &mut both,
+            control,
+            blocklist_storage_slot(TARGET)
+        ));
+        assert!(!is_slot_warm(
+            &mut both,
+            control,
+            blocklist_storage_slot(SOURCE)
+        ));
+        let (result, _) = simulate(&mut both, SOURCE, TARGET, PLENTY);
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert_eq!(result.output, revert_message(ERR_BLOCKED_ADDRESS));
     }
 
     #[test]
     fn selfdestruct_rejects_an_already_destroyed_target() {
-        let mut env = HostTestEnv::new(db_with_source_balance(U256::from(42)));
-        env.host.journal_mut().load_account(TARGET).unwrap();
-        env.host
-            .journaled_state
-            .state
-            .get_mut(&TARGET)
-            .unwrap()
-            .mark_selfdestruct();
+        let mut evm = evm_before_zero5(db_with_source_balance(42));
+        evm.state_mut().account(&TARGET).unwrap().mark_destructed();
 
-        let result = env.simulate(SOURCE, TARGET, u64::MAX);
+        let (result, _) = simulate(&mut evm, SOURCE, TARGET, PLENTY);
 
-        assert_eq!(result.result, InstructionResult::Revert);
+        assert_eq!(result.stop, InstrStop::Revert);
         assert_eq!(
             result.output,
             revert_message(ERR_SELFDESTRUCTED_BALANCE_INCREASED)
         );
-        assert_eq!(env.balance(SOURCE), U256::from(42));
-        assert!(env.host.journal_mut().take_logs().is_empty());
-    }
-
-    #[test]
-    fn selfdestruct_does_not_enable_revm_delayed_burn_tracking() {
-        let amount = U256::from(42);
-        let mut env = HostTestEnv::new(db_with_source_balance(amount));
-        env.host.journal_mut().load_account(SOURCE).unwrap();
-        env.host
-            .journaled_state
-            .state
-            .get_mut(&SOURCE)
-            .unwrap()
-            .mark_created_locally();
-
-        let result = env.simulate(SOURCE, TARGET, u64::MAX);
-
-        assert_eq!(result.result, InstructionResult::SelfDestruct);
-        assert!(env.host.journaled_state.selfdestructed_addresses.is_empty());
-        assert_eq!(env.host.journaled_state.logs.len(), 1);
+        assert_eq!(balance(&mut evm, SOURCE), U256::from(42));
+        assert!(evm.logs().is_empty());
     }
 
     #[test]
     fn selfdestruct_obeys_eip6780_created_local_deletion_boundary() {
-        let amount = U256::from(42);
-        let (code, code_hash) = selfdestruct_code(TARGET);
-        let mut old_db = db_with_source_balance(amount);
-        old_db.insert_account_info(
-            SOURCE,
-            AccountInfo {
-                balance: amount,
-                nonce: 1,
-                code_hash,
-                code: Some(code.clone()),
-                ..Default::default()
-            },
-        );
-        let mut old = HostTestEnv::new(old_db);
+        let mut db = genesis_db();
+        insert_contract(&mut db, SOURCE, 42, selfdestruct_code(TARGET));
 
-        let old_result = old.simulate(SOURCE, TARGET, u64::MAX);
+        for flags in [only_flags(false, false), only_flags(true, true)] {
+            for created in [false, true] {
+                let mut evm = evm_with_flags(flags, db.clone());
+                if created {
+                    evm.state_mut().account(&SOURCE).unwrap().mark_created();
+                }
 
-        assert_eq!(old_result.result, InstructionResult::SelfDestruct);
-        let old_account = old.host.journaled_state.state.get(&SOURCE).unwrap();
-        assert_eq!(old_account.info.balance, U256::ZERO);
-        assert_eq!(old_account.info.code_hash, code_hash);
-        assert_eq!(old_account.info.code.as_ref(), Some(&code));
-        assert!(!old_account.is_selfdestructed());
+                let (result, _) = simulate(&mut evm, SOURCE, TARGET, PLENTY);
 
-        let mut created_db = db_with_source_balance(amount);
-        created_db.insert_account_info(
-            SOURCE,
-            AccountInfo {
-                balance: amount,
-                nonce: 1,
-                code_hash,
-                code: Some(code),
-                ..Default::default()
-            },
-        );
-        let mut created = HostTestEnv::new(created_db);
-        created.host.journal_mut().load_account(SOURCE).unwrap();
-        created
-            .host
-            .journaled_state
-            .state
-            .get_mut(&SOURCE)
-            .unwrap()
-            .mark_created_locally();
-
-        let created_result = created.simulate(SOURCE, TARGET, u64::MAX);
-
-        assert_eq!(created_result.result, InstructionResult::SelfDestruct);
-        assert!(created
-            .host
-            .journaled_state
-            .state
-            .get(&SOURCE)
-            .unwrap()
-            .is_selfdestructed());
-    }
-
-    #[test]
-    fn selfdestruct_unpreheated_ncc_cold_load_skip_succeeds_in_a_full_frame() {
-        let sender = Address::with_last_byte(0x71);
-        let (code, code_hash) = selfdestruct_code(TARGET);
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(
-            sender,
-            AccountInfo {
-                balance: U256::from(1_000_000),
-                ..Default::default()
-            },
-        );
-        db.insert_account_info(
-            SOURCE,
-            AccountInfo {
-                balance: U256::from(42),
-                nonce: 1,
-                code_hash,
-                code: Some(code),
-                ..Default::default()
-            },
-        );
-        let mut evm = ArcEvmFactory::new(ArcChainConfig::mainnet())
-            .create(evm_env(), db, NoOpInspector {})
-            .unwrap();
-        assert!(!evm
-            .ctx()
-            .journaled_state
-            .state
-            .contains_key(&NATIVE_COIN_CONTROL_ADDRESS));
-        evm.ctx_mut().set_tx(value_call(sender, SOURCE, 100_000));
-        let mut handler: MainnetHandler<
-            ArcEvm<InMemoryDB, NoOpInspector>,
-            EVMError<Infallible>,
-            EthFrame,
-        > = MainnetHandler::default();
-
-        let result = handler.run(&mut evm).unwrap();
-        let state = evm.finalize();
-
-        assert!(result.is_success());
-        assert_eq!(result.logs().len(), 1);
-        assert_eq!(state.get(&SOURCE).unwrap().info.balance, U256::ZERO);
-        assert_eq!(state.get(&TARGET).unwrap().info.balance, U256::from(42));
+                assert_eq!(result.stop, InstrStop::SelfDestruct);
+                // Destroying the contract does not log a second time.
+                assert_eq!(evm.logs().len(), 1);
+                let source = evm.state_mut().account(&SOURCE).unwrap();
+                assert_eq!(source.is_destructed(), created);
+                assert_eq!(source.balance(), U256::ZERO);
+                assert!(!source.is_empty_code_hash());
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -853,256 +632,71 @@ mod tests {
 
     impl Error for InjectedStorageError {}
 
-    impl revm::database_interface::DBErrorMarker for InjectedStorageError {}
-
-    #[derive(Clone, Debug)]
-    struct SelectiveFailingStorageDb {
+    /// Fails to read the blocklist status of `TARGET` and `SOURCE`.
+    struct FailingBlocklistDb {
         inner: InMemoryDB,
-        failing_ncc_slots: [U256; 2],
-        ncc_reads: Vec<U256>,
+        ncc_reads: Rc<RefCell<Vec<U256>>>,
     }
 
-    impl SelectiveFailingStorageDb {
-        fn new(inner: InMemoryDB) -> Self {
-            Self {
-                inner,
-                failing_ncc_slots: [
-                    blocklist_storage_slot(TARGET),
-                    blocklist_storage_slot(SOURCE),
-                ],
-                ncc_reads: Vec::new(),
-            }
-        }
-    }
-
-    fn infallible<T>(result: Result<T, Infallible>) -> T {
-        match result {
-            Ok(value) => value,
-            Err(never) => match never {},
-        }
-    }
-
-    impl RevmDatabase for SelectiveFailingStorageDb {
+    impl Database for FailingBlocklistDb {
         type Error = InjectedStorageError;
 
-        fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-            Ok(infallible(self.inner.basic(address)))
+        fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+            Ok(DynDatabase::get_account(&mut self.inner, address).unwrap())
         }
 
-        fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-            Ok(infallible(self.inner.code_by_hash(code_hash)))
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
+            Ok(DynDatabase::get_code_by_hash(&mut self.inner, code_hash).unwrap())
         }
 
-        fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-            if address == NATIVE_COIN_CONTROL_ADDRESS {
-                self.ncc_reads.push(index);
-                if self.failing_ncc_slots.contains(&index) {
+        fn get_storage(&mut self, address: &Address, key: &U256) -> Result<U256, Self::Error> {
+            if *address == NATIVE_COIN_CONTROL_ADDRESS {
+                self.ncc_reads.borrow_mut().push(*key);
+                if [TARGET, SOURCE].map(blocklist_storage_slot).contains(key) {
                     return Err(InjectedStorageError);
                 }
             }
-            Ok(infallible(self.inner.storage(address, index)))
+            Ok(DynDatabase::get_storage(&mut self.inner, address, key).unwrap())
         }
 
-        fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-            Ok(infallible(self.inner.block_hash(number)))
-        }
-    }
-
-    #[test]
-    fn selfdestruct_db_error_continues_locally_but_records_error() {
-        let db = SelectiveFailingStorageDb::new(db_with_source_balance(U256::from(42)));
-        let mut env = HostTestEnv::new(db);
-
-        let result = env.simulate(SOURCE, TARGET, u64::MAX);
-
-        assert_eq!(result.result, InstructionResult::SelfDestruct);
-        assert_eq!(env.balance(SOURCE), U256::ZERO);
-        assert_eq!(env.balance(TARGET), U256::from(42));
-        assert_eq!(
-            env.host.journaled_state.logs,
-            vec![eip7708_transfer_log(SOURCE, TARGET, U256::from(42))]
-        );
-        assert!(
-            env.host.error.is_err(),
-            "Host::sload records the injected DB error"
-        );
-        assert_eq!(
-            env.host.journaled_state.db().ncc_reads,
-            [
-                blocklist_storage_slot(TARGET),
-                blocklist_storage_slot(SOURCE),
-            ]
-        );
-    }
-
-    #[test]
-    fn zero7_and_zero8_fail_closed_on_selfdestruct_blocklist_db_error() {
-        for flags in [hardfork_flags(true, false), hardfork_flags(false, true)] {
-            let amount = U256::from(42);
-            let db = SelectiveFailingStorageDb::new(db_with_source_balance(amount));
-            let mut env = HostTestEnv::new(db);
-
-            let result = env.simulate_with_flags(SOURCE, TARGET, u64::MAX, flags);
-
-            assert_eq!(result.result, InstructionResult::FatalExternalError);
-            assert_eq!(env.balance(SOURCE), amount);
-            assert_eq!(env.balance(TARGET), U256::ZERO);
-            assert!(env.host.journaled_state.logs.is_empty());
-            assert!(env.host.error.is_err());
-            assert_eq!(
-                env.host.journaled_state.db().ncc_reads,
-                [blocklist_storage_slot(TARGET)]
-            );
+        fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
+            Ok(DynDatabase::get_block_hash(&mut self.inner, number).unwrap())
         }
     }
 
     #[test]
-    fn native_coin_control_db_error_fails_the_full_handler_and_discards_state() {
+    fn selfdestruct_blocklist_db_error_aborts_the_transaction() {
         let sender = Address::with_last_byte(0x72);
-        let amount = U256::from(42);
-        let (code, code_hash) = selfdestruct_code(TARGET);
-        let mut inner = InMemoryDB::default();
-        inner.insert_account_info(
-            sender,
-            AccountInfo {
-                balance: U256::from(1_000_000),
-                ..Default::default()
-            },
-        );
-        inner.insert_account_info(
-            SOURCE,
-            AccountInfo {
-                balance: amount,
-                nonce: 1,
-                code_hash,
-                code: Some(code.clone()),
-                ..Default::default()
-            },
-        );
-        let db = SelectiveFailingStorageDb::new(inner);
-        let external_api_db = db.clone();
-        let mut evm = ArcEvmFactory::new(ArcChainConfig::mainnet())
-            .create(evm_env(), db, NoOpInspector {})
-            .unwrap();
-        evm.ctx_mut().set_tx(value_call(sender, SOURCE, 100_000));
-        let mut handler = ArcHandler::new(evm.execution_spec().arc_flags);
+        for flags in [
+            only_flags(false, false),
+            only_flags(true, false),
+            only_flags(false, true),
+        ] {
+            let mut inner = genesis_db();
+            insert_balance(&mut inner, sender, 1_000_000);
+            insert_contract(&mut inner, SOURCE, 42, selfdestruct_code(TARGET));
+            let ncc_reads = Rc::new(RefCell::new(Vec::new()));
+            let db = FailingBlocklistDb {
+                inner,
+                ncc_reads: ncc_reads.clone(),
+            };
+            let mut evm = evm_with_flags(flags, Db::new(db));
 
-        let init_and_floor_gas = handler.validate(&mut evm).unwrap();
-        let mut gas = handler.tx_gas(&mut evm, &init_and_floor_gas);
-        let pre_execution = handler
-            .pre_execution(&mut evm, &mut gas)
-            .unwrap()
-            .expect("no EIP-2780 runtime out-of-gas before Amsterdam");
-        let eip7702_refund = pre_execution.eip7702_refund as i64;
-        assert_eq!(
-            evm.ctx().journaled_state.db().ncc_reads,
-            [blocklist_storage_slot(sender)],
-            "the top-level sender blocklist read must succeed before execution"
-        );
+            let error = evm.transact(&call_tx(sender, SOURCE, 100_000)).unwrap_err();
 
-        let mut frame_result = handler
-            .execution(&mut evm, pre_execution.checkpoint, &mut gas)
-            .unwrap()
-            .expect("first frame must be created before Amsterdam");
-
-        assert_eq!(
-            evm.ctx().journaled_state.db().ncc_reads,
-            [
-                blocklist_storage_slot(sender),
-                blocklist_storage_slot(TARGET),
-                blocklist_storage_slot(SOURCE),
-            ],
-            "the injected errors must come from SELFDESTRUCT's target/source checks"
-        );
-        assert!(evm.ctx().error.is_err());
-        assert_eq!(
-            evm.ctx()
-                .journaled_state
-                .state
-                .get(&SOURCE)
-                .unwrap()
-                .info
-                .balance,
-            U256::ZERO
-        );
-        assert_eq!(
-            evm.ctx()
-                .journaled_state
-                .state
-                .get(&TARGET)
-                .unwrap()
-                .info
-                .balance,
-            amount
-        );
-        assert_eq!(
-            evm.ctx().journaled_state.logs,
-            vec![eip7708_transfer_log(SOURCE, TARGET, amount)]
-        );
-
-        let result_gas = handler
-            .post_execution(
-                &mut evm,
-                &mut frame_result,
-                init_and_floor_gas,
-                eip7702_refund,
-            )
-            .unwrap();
-        let error = handler
-            .execution_result(&mut evm, frame_result, result_gas)
-            .unwrap_err();
-        assert!(matches!(error, EVMError::Database(InjectedStorageError)));
-
-        let error = handler.catch_error(&mut evm, error).unwrap_err();
-
-        assert!(matches!(error, EVMError::Database(InjectedStorageError)));
-        assert!(evm.ctx().journaled_state.logs.is_empty());
-        assert!(
-            evm.ctx()
-                .journaled_state
-                .state
-                .values()
-                .all(|account| !account.is_touched() && !account.is_selfdestructed()),
-            "discard_tx may cache loaded accounts but must leave no dirty state"
-        );
-        let reverted_source = evm.ctx().journaled_state.state.get(&SOURCE).unwrap();
-        assert_eq!(reverted_source.info.balance, amount);
-        assert_eq!(reverted_source.info.code_hash, code_hash);
-        assert_eq!(reverted_source.info.code.as_ref(), Some(&code));
-        if let Some(reverted_target) = evm.ctx().journaled_state.state.get(&TARGET) {
-            assert_eq!(reverted_target.info.balance, U256::ZERO);
+            assert!(
+                matches!(&error, HandlerError::Database(error)
+                    if error.to_string().contains("injected native coin control storage error")),
+                "{error:?}"
+            );
+            assert_eq!(
+                *ncc_reads.borrow(),
+                [sender, TARGET].map(blocklist_storage_slot)
+            );
+            assert_eq!(evm.state().loaded_accounts().count(), 0);
+            assert!(evm.logs().is_empty());
+            assert_eq!(balance(&mut evm, SOURCE), U256::from(42));
+            assert_eq!(balance(&mut evm, TARGET), U256::ZERO);
         }
-
-        let db = evm.ctx_mut().journal_mut().db_mut();
-        let source = db.basic(SOURCE).unwrap().unwrap();
-        assert_eq!(source.balance, amount);
-        assert_eq!(source.code_hash, code_hash);
-        assert_eq!(source.code.as_ref(), Some(&code));
-        assert!(db.basic(TARGET).unwrap().is_none());
-
-        let discarded_state = evm.finalize();
-        assert!(discarded_state
-            .values()
-            .all(|account| !account.is_touched() && !account.is_selfdestructed()));
-        assert!(evm.ctx().journaled_state.state.is_empty());
-        assert!(evm.ctx().journaled_state.logs.is_empty());
-
-        let mut external_api_evm = ArcEvmFactory::new(ArcChainConfig::mainnet())
-            .create(evm_env(), external_api_db, NoOpInspector {})
-            .unwrap();
-        let error = external_api_evm
-            .transact(value_call(sender, SOURCE, 100_000))
-            .unwrap_err();
-        assert!(matches!(error, EVMError::Database(InjectedStorageError)));
-        assert_eq!(
-            external_api_evm.ctx().journaled_state.db().ncc_reads,
-            [
-                blocklist_storage_slot(sender),
-                blocklist_storage_slot(TARGET),
-                blocklist_storage_slot(SOURCE),
-            ]
-        );
-        assert!(external_api_evm.ctx().journaled_state.state.is_empty());
-        assert!(external_api_evm.ctx().journaled_state.logs.is_empty());
     }
 }

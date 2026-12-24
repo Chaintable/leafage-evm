@@ -6,6 +6,7 @@
 //! from the replay's [`CacheDB`]: the execution has just read it, so no
 //! extra archive read is needed.
 
+use super::chain::StorageSlots;
 use alloy::primitives::{keccak256, Address, B256, U256};
 use anyhow::{bail, Result};
 use leafage_evm_storage::{EvmStorageRead, EvmStorageWrapper, StateDB};
@@ -23,13 +24,6 @@ use std::sync::Arc;
 
 /// Mismatches listed in a verification error before it is cut short.
 const MAX_REPORTED_MISMATCHES: usize = 20;
-
-/// A state that can list an account's storage.
-pub(crate) trait StorageSlots {
-    /// The slots of `address` holding a non-zero value, hashed keys with
-    /// the value, or `None` if the state cannot list them.
-    fn storage_slots(&self, address: Address) -> Result<Option<Vec<(B256, U256)>>>;
-}
 
 impl<T> StorageSlots for EvmStorageWrapper<T>
 where
@@ -490,17 +484,6 @@ fn describe(info: Option<&AccountInfo>) -> String {
             "balance {} nonce {} code {}",
             info.balance, info.nonce, info.code_hash
         ),
-    }
-}
-
-/// Fail on a failed check, or only log it when not `strict`.
-pub(crate) fn check(strict: bool, result: Result<()>) -> Result<()> {
-    match result {
-        Err(err) if !strict => {
-            tracing::warn!("ignoring failed check: {err:#}");
-            Ok(())
-        }
-        result => result,
     }
 }
 

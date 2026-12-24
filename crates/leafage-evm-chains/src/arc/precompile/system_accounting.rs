@@ -16,18 +16,17 @@
 
 use super::helpers::{
     abi_decode_raw_with_zero6_validation, check_delegatecall, check_staticcall,
-    new_reverted_with_early_penalty, read, record_cost_or_out_of_gas, write,
-    PrecompileErrorOrRevert, ERR_EXECUTION_REVERTED, ERR_INVALID_CALLER,
-    PRECOMPILE_EARLY_REVERT_GAS_PENALTY, PRECOMPILE_SLOAD_GAS_COST,
+    new_reverted_with_early_penalty, new_reverted_with_penalty, read, record_cost_or_out_of_gas,
+    write, ERR_EXECUTION_REVERTED, ERR_INVALID_CALLER, PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+    PRECOMPILE_SLOAD_GAS_COST,
 };
 use super::macros::precompile;
 use crate::arc::ArcHardfork;
 use alloy::primitives::B256;
 use alloy::primitives::{address, keccak256, Address, StorageKey};
 use alloy::sol_types::{sol, SolCall, SolValue};
-use revm::handler::SYSTEM_ADDRESS;
-use revm::interpreter::Gas;
-use revm::precompile::PrecompileOutput;
+use evm2::evm::precompile::PrecompileOutput;
+use evm2::evm::SYSTEM_ADDRESS;
 
 // System Accounting precompile address
 pub const SYSTEM_ACCOUNTING_ADDRESS: Address =
@@ -118,102 +117,84 @@ pub fn compute_gas_values_storage_slot(block_number: u64) -> StorageKey {
     StorageKey::new(keccak256(data).0)
 }
 
-precompile!(run_system_accounting, precompile_input, hardfork_flags; {
+precompile!(run_system_accounting, evm, message, gas_counter, hardfork_flags; {
     ISystemAccounting::storeGasValuesCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
+        // Check if static call is attempting to modify state
+        check_staticcall(
+            message,
+            gas_counter,
+        )?;
 
-            // Check if static call is attempting to modify state
-            check_staticcall(
-                &precompile_input,
-                &mut gas_counter,
+        // Decode arguments passed to blocklist function
+        let args = abi_decode_raw_with_zero6_validation::<ISystemAccounting::storeGasValuesCall>(
+            input,
+            hardfork_flags,
+        )
+            .map_err(|_|
+                new_reverted_with_penalty(
+                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
+                )
             )?;
 
-            // Decode arguments passed to blocklist function
-            let args = abi_decode_raw_with_zero6_validation::<ISystemAccounting::storeGasValuesCall>(
-                input,
-                hardfork_flags,
-            )
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+        // Redundant 2100-gas charge — no SLOAD occurs here, but kept pre-Zero6 to
+        // preserve consensus on already-finalized blocks.
+        if !hardfork_flags.is_active(ArcHardfork::Zero6) {
+            record_cost_or_out_of_gas(gas_counter, PRECOMPILE_SLOAD_GAS_COST)?;
+        }
 
-            // Redundant 2100-gas charge — no SLOAD occurs here, but kept pre-Zero6 to
-            // preserve consensus on already-finalized blocks.
-            if !hardfork_flags.is_active(ArcHardfork::Zero6) {
-                record_cost_or_out_of_gas(&mut gas_counter, PRECOMPILE_SLOAD_GAS_COST)?;
-            }
+        // Check caller
+        if message.caller != ARC_SYSTEM_CALLER {
+            return Err(new_reverted_with_early_penalty(gas_counter, ERR_INVALID_CALLER, hardfork_flags));
+        }
 
-            // Check caller
-            if precompile_input.caller != ARC_SYSTEM_CALLER {
-                return Err(new_reverted_with_early_penalty(gas_counter, ERR_INVALID_CALLER, hardfork_flags));
-            }
+        // Check delegatecall
+        check_delegatecall(
+            SYSTEM_ACCOUNTING_ADDRESS,
+            message,
+            gas_counter,
+            hardfork_flags,
+        )?;
 
-            // Check delegatecall
-            check_delegatecall(
-                SYSTEM_ACCOUNTING_ADDRESS,
-                &precompile_input,
-                &gas_counter,
-                hardfork_flags,
-            )?;
+        // Update storage
+        let storage_slot = compute_gas_values_storage_slot(args.blockNumber);
+        let updated_value_bytes = pack_gas_values_for_storage(args.gasValues);
+        write(
+            evm,
+            SYSTEM_ACCOUNTING_ADDRESS,
+            storage_slot,
+            &updated_value_bytes,
+            gas_counter,
+            hardfork_flags,
+        )?;
 
-            // Update storage
-            let storage_slot = compute_gas_values_storage_slot(args.blockNumber);
-            let updated_value_bytes = pack_gas_values_for_storage(args.gasValues);
-            write(
-                &mut precompile_input.internals,
-                SYSTEM_ACCOUNTING_ADDRESS,
-                storage_slot,
-                &updated_value_bytes,
-                &mut gas_counter,
-                hardfork_flags,
-            )?;
-
-            let output = true.abi_encode();
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        let output = true.abi_encode();
+        Ok(PrecompileOutput::new(output.into()))
     },
     ISystemAccounting::getGasValuesCall => |input| {
-        (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-            let mut gas_counter = Gas::new(precompile_input.gas);
-            let mut precompile_input = precompile_input;
-
-            // Decode arguments passed to blocklist function
-            let args = abi_decode_raw_with_zero6_validation::<ISystemAccounting::getGasValuesCall>(
-                input,
-                hardfork_flags,
-            )
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
-
-            // Read stored value
-            let storage_slot = compute_gas_values_storage_slot(args.blockNumber);
-            let slot_value = read(
-                &mut precompile_input.internals,
-                SYSTEM_ACCOUNTING_ADDRESS,
-                storage_slot,
-                &mut gas_counter,
-                hardfork_flags,
+        // Decode arguments passed to blocklist function
+        let args = abi_decode_raw_with_zero6_validation::<ISystemAccounting::getGasValuesCall>(
+            input,
+            hardfork_flags,
+        )
+            .map_err(|_|
+                new_reverted_with_penalty(
+                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
+                )
             )?;
-            let gas_values = unpack_gas_values_from_storage(B256::from_slice(slot_value.as_ref()));
-            let output = gas_values.abi_encode();
 
-            Ok(PrecompileOutput::new(
-                gas_counter.used(),
-                output.into(),
-                precompile_input.reservoir,
-            ))
-        })()
+        // Read stored value
+        let storage_slot = compute_gas_values_storage_slot(args.blockNumber);
+        let slot_value = read(
+            evm,
+            SYSTEM_ACCOUNTING_ADDRESS,
+            storage_slot,
+            gas_counter,
+            hardfork_flags,
+        )?;
+        let gas_values = unpack_gas_values_from_storage(B256::from_slice(slot_value.as_ref()));
+        let output = gas_values.abi_encode();
+
+        Ok(PrecompileOutput::new(output.into()))
     },
 });
 

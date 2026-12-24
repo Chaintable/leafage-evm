@@ -2,8 +2,8 @@
 mod block;
 mod chain;
 mod convert;
+mod format;
 mod genesis;
 mod inspector;
-mod replay;
 mod state_diff;
 pub(crate) use chain::ArcPipeline;

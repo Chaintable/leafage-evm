@@ -16,7 +16,7 @@
 | **校验顺序。** 多项校验同时失败时，先报的错误可能不同。例：空授权列表加错误的 chain id，evm2 报空列表，revm 报 chain id。 | 只差错误。 |
 | **预编译错误原因。** 预编译以非 OOG 原因失败时，evm2 报 `PrecompileError`，revm 报 `PrecompileErrorWithContext("<原因>")`。 | 只差错误文字，错误码相同。reth 与 evm2 相同。 |
 | **modexp 输入长度极大。** evm2 先扣 gas 再查 EIP-7823 的长度上限，报 -39001 `OutOfGas(Precompile)`；revm 报 -39004 `PrecompileErrorWithContext("Modexp limit all input sizes.")`。 | 两边都耗尽全部 gas。geth、reth 的检查顺序与 evm2 相同。 |
-| **余额溢出。** 转账使收款方余额溢出时，evm2 截到最大值，revm halt `OverflowPayment`。 | 只有把余额覆盖到接近 `U256::MAX` 的 state override 能触发。 |
+| **余额溢出。** 转账使收款方余额溢出时，evm2 截到最大值，revm halt `OverflowPayment`。SELFDESTRUCT 转出余额时 revm 不报错，结果回绕成很小的值。 | 只有余额接近 `U256::MAX` 时能触发：state override 覆盖余额，或在 Arc 的模拟里以代币合约身份铸出这么多。 |
 | **创建者 nonce 为 `u64::MAX` 的嵌套创建。** evm2 是失败帧，revm 是没有地址的成功帧，debank trace 因此丢掉或保留这个节点。 | 只有 state override 能触发。 |
 | **code hash 为零。** 存储里 code hash 为零的账户，`EXTCODEHASH` 在 evm2 返回空代码哈希，在 revm 返回 0。 | 只在数据异常时。 |
 | **区块号覆盖超过 `u64` 后的 BLOCKHASH。** revm 把查询截断，能读到覆盖的哈希；evm2 返回 0。 | 只在极端覆盖时。 |
@@ -30,11 +30,16 @@
 
 | 差异 | 影响范围 |
 |---|---|
-| **异常终止帧的 `gas_used`。** 帧以 revert 以外的原因终止时，evm2 报该帧全部 gas，revm 报终止前已消耗的 gas。 | 失败交易的顶层 trace。交易层的 gas、错误码和错误相同。evm2 符合"异常终止的帧耗尽全部 gas"的 EVM 规则。 |
+| **异常终止帧的 `gas_used`。** 帧以 revert 以外的原因终止时，evm2 报该帧全部 gas，revm 报终止前已消耗的 gas。 | trace 里异常终止的帧，包括成功交易里的子调用。交易层的 gas、错误码和错误相同。evm2 符合"异常终止的帧耗尽全部 gas"的 EVM 规则。 |
+| **参数不足时的错误名。** 栈上参数不足的 `DUP`，revm 报 `StackOverflow`，evm2 报 `StackUnderflow`。静态上下文里参数不足的 `SSTORE`、`TSTORE`，revm 报 `StateChangeDuringStaticCall`，evm2 报 `StackUnderflow`。 | 只有手写的字节码能触发，gas 和执行结果相同。`DUP` 这种也包括顶层调用的错误文字（如 `eth_call`、estimateGas），错误码相同。 |
 | **code deposit 失败。** 创建合约在 code deposit 校验失败时，evm2 的 trace output 为空，revm 保留 initcode 返回的字节。 | trace output。 |
 | **`pre_traceCall` 的 struct log。** 按 evm2-inspectors（与当前 geth 一致）：Merge 后 `0x44` 叫 `PREVRANDAO`（revm 为 `DIFFICULTY`）；halt 的那一步 gas 为 0，其 SLOAD/SSTORE 不打印存储；未定义操作码写成 `opcode 0x.. not defined`。 | struct log。 |
-| **struct log 里的 `refund`。** 嵌套调用中，evm2 报整笔交易的累计退款（含父帧和 7702 授权的退款），与 geth 一致；revm 按帧从 0 计数。 | struct log。 |
-| **`pre_traceMany` 的 parity trace。** initcode 回滚的创建按调用报 `{gasUsed, output}`（revm 为 `{gasUsed, code, address}`）；部分帧错误是文字（`Stack underflow`、`Mutable Call In Static Context`、`Out of bounds`），revm 是变体名；当前 spec 未激活的操作码报 `Bad instruction`（revm 为 `NotActivated`）。 | parity trace。未激活操作码只在链运行旧 spec 时出现。 |
+| **struct log 里创建指令的 `gasCost`。** CREATE、CREATE2 在 evm2 只报指令自身的成本，与 geth 一致；revm 把转给 initcode 的 gas 也算进去。CALL 类指令两边相同。 | struct log。 |
+| **struct log 里已预热槽的 SLOAD。** 槽已经预热时（如在 access list 里，或同一交易读过），revm 不记这次读取，`storage` 可能缺这个槽；evm2 每次都记。 | struct log。 |
+| **struct log 里没有生效的写入。** 写入随子调用回滚，或因 gas 不足没有写成时，revm 之后仍显示那个值；evm2 显示槽的实际值，没读写成功过就不显示。 | struct log 的 `storage`。 |
+| **struct log 里空 initcode 的创建。** CREATE、CREATE2 或创建交易的 initcode 为空时，revm 多记一步没有执行的 `STOP`，evm2 不记。 | struct log 的步数。 |
+| **struct log 里的 `refund`。** 嵌套调用中，evm2 报整笔交易的累计退款（含父帧和 7702 授权的退款），与 geth 一致；revm 按帧从 0 计数，帧的退款为负时显示成接近 2^64 的数。Arc 的 evm2 不含 7702 授权的退款，交易的 gas 不受影响。 | struct log。 |
+| **`pre_traceMany` 的 parity trace。** initcode 回滚的创建按调用报 `{gasUsed, output}`（revm 为 `{gasUsed, code, address}`）；部分帧错误是文字（`Stack underflow`、`Mutable Call In Static Context`、`Out of bounds`、`Contract address collision` 等），revm 是变体名；当前 spec 未激活的操作码报 `Bad instruction`（revm 为 `NotActivated`）。 | parity trace。未激活操作码只在链运行旧 spec 时出现。 |
 
 ### revm 才有、evm2 没有的 bug
 
@@ -44,7 +49,16 @@
 |---|---|
 | state override 覆盖已有合约的 `code` 时保留旧 code hash。同一请求里 code hash 相同的账户（克隆、代理、交易对）都会执行覆盖后的代码，`EXTCODEHASH` 返回旧哈希。 | 按新代码重算哈希，只影响被覆盖的账户。 |
 | 关闭余额检查时，`gasPrice` 截到 `u128::MAX` 会让 `gas_limit * price` 溢出而 panic（"task panicked"）。 | 用 `U256` 计算，返回调用结果。 |
+| 同一批里前一笔碰过的空账户被缓存当成已存在，之后它签的 7702 授权多计 12,500 退款（实际少收多少受退款上限限制）。 | 按空账户计算，不多退。 |
 | 存储里以 `0xEF01` 开头、但不是合法 7702 委托的代码，读取时 panic（`RevmState::code` 用 `Bytecode::new_raw`）。只有没有 EIP-3541 的链或区块能部署这种代码。updater 上 panic 后停止更新，进程继续按旧高度服务。 | `Bytecode::from_stored` 按 legacy 代码读取。 |
+
+## Arc 特有的差异
+
+Arc 默认走 evm2 入口。
+
+| 差异 | 影响范围 |
+|---|---|
+| **CallFrom 自己 gas 不足时的错误文字不同。** revm 版是 `OutOfGas(Basic)`，evm2 是 `OutOfGas(Precompile)`。 | 只有直接以 Memo 或 Multicall3From 的身份调用 CallFrom 的请求能看到。错误码和 gas 相同。 |
 
 ## 共同 bug（main 上也有，在其他 PR 中修复）
 

@@ -19,68 +19,42 @@
 ///
 /// # Syntax
 /// ```rust,ignore
-/// precompile!(fn_name, precompile_input, hardfork_flags; {
+/// precompile!(fn_name, evm, message, gas_counter, hardfork_flags; {
 ///     Interface::functionCall => |calldata_bytes| {
-///         // Must evaluate to Result<PrecompileOutput, PrecompileErrorOrRevert>.
+///         // Must evaluate to Result<PrecompileOutput, PrecompileError>.
 ///         // `calldata_bytes` is the input after the 4-byte selector.
 ///     },
 ///     // Additional functions...
 /// });
 /// ```
 ///
-/// The generated function takes `(PrecompileInput, ArcHardforkFlags)` and returns
-/// `Result<PrecompileOutput, PrecompileError>`. Arms that return
-/// `PrecompileErrorOrRevert::Revert(...)` are converted into an `Ok(PrecompileOutput)`
-/// carrying the revert payload, `PrecompileErrorOrRevert::OutOfGas` into an out-of-gas
-/// halt, and `PrecompileErrorOrRevert::Error(...)` (fatal) becomes `Err`. Every output
-/// hands the input's EIP-8037 reservoir back unchanged.
+/// The generated function takes the EVM, the call's message and gas, and the
+/// `ArcHardforkFlags`, and returns `Result<PrecompileOutput, PrecompileError>`.
 /// If the calldata is shorter than 4 bytes or the selector is unknown, the macro
 /// charges `PRECOMPILE_EARLY_REVERT_GAS_PENALTY` and returns a revert.
 ///
 /// # Example
 /// ```rust,ignore
-/// precompile!(run_counter_precompile, precompile_input, hardfork_flags; {
+/// precompile!(run_counter_precompile, evm, message, gas_counter, hardfork_flags; {
 ///     ICounter::incrementCall => |_input| {
-///         (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-///             let mut gas_counter = Gas::new(precompile_input.gas);
-///             let mut precompile_input = precompile_input;
+///         let output = read(evm, ADDRESS, KEY, gas_counter, hardfork_flags)?;
+///         let new_value = U256::from_be_slice(&output) + U256::from(1);
 ///
-///             let output = read(
-///                 &mut precompile_input.internals,
-///                 ADDRESS,
-///                 KEY,
-///                 &mut gas_counter,
-///                 hardfork_flags,
-///             )?;
-///             let new_value = U256::from_be_slice(&output) + U256::from(1);
+///         write(
+///             evm,
+///             ADDRESS,
+///             KEY,
+///             &new_value.to_be_bytes_vec(),
+///             gas_counter,
+///             hardfork_flags,
+///         )?;
 ///
-///             write(
-///                 &mut precompile_input.internals,
-///                 ADDRESS,
-///                 KEY,
-///                 &new_value.to_be_bytes_vec(),
-///                 &mut gas_counter,
-///                 hardfork_flags,
-///             )?;
-///
-///             Ok(PrecompileOutput::new(gas_counter.used(), new_value.abi_encode().into(), 0))
-///         })()
+///         Ok(PrecompileOutput::new(new_value.abi_encode().into()))
 ///     },
 ///     ICounter::getCountCall => |_input| {
-///         (|| -> Result<PrecompileOutput, PrecompileErrorOrRevert> {
-///             let mut gas_counter = Gas::new(precompile_input.gas);
-///             let mut precompile_input = precompile_input;
+///         let output = read(evm, ADDRESS, KEY, gas_counter, hardfork_flags)?;
 ///
-///             let output = read(
-///                 &mut precompile_input.internals,
-///                 ADDRESS,
-///                 KEY,
-///                 &mut gas_counter,
-///                 hardfork_flags,
-///             )?;
-///
-///             Ok(PrecompileOutput::new(gas_counter.used(), output, 0))
-///         })()
+///         Ok(PrecompileOutput::new(output))
 ///     },
 /// });
 /// ```
@@ -88,51 +62,42 @@
 /// The macro handles:
 /// - Function selector matching
 /// - Fallback revert (with gas penalty) for unknown selectors or truncated input
-/// - Conversion of `PrecompileErrorOrRevert` into the final `Result`
 ///
 /// ABI decoding, gas accounting, and output encoding remain the arm body's job; use
 /// `helpers::abi_decode_raw_with_zero6_validation` on the supplied calldata bytes when
 /// you need the decoded arguments.
 macro_rules! precompile {
-    ($fn_name:ident, $precompile_input:ident, $hardfork_flags:ident; {
+    ($fn_name:ident, $evm:ident, $message:ident, $gas_counter:ident, $hardfork_flags:ident; {
         $(
             $fn_call:path => |$arg:ident| $body:expr
         ),* $(,)?
     }) => {
+        // The signature verifiers use neither state nor the message.
+        #[allow(unused_variables)]
         pub(crate) fn $fn_name(
-            $precompile_input: alloy_evm::precompiles::PrecompileInput<'_>,
-            $hardfork_flags: crate::arc::ArcHardforkFlags,
-        ) -> Result<revm::precompile::PrecompileOutput, revm::precompile::PrecompileError> {
-            let input_bytes = $precompile_input.data;
-            let reservoir = $precompile_input.reservoir;
-            let gas_counter = revm::interpreter::Gas::new($precompile_input.gas);
+            $evm: &mut evm2::Evm<'_, $crate::arc::ArcEvmTypes>,
+            $message: &evm2::interpreter::Message<$crate::arc::ArcEvmTypes>,
+            $gas_counter: &mut evm2::interpreter::GasTracker,
+            $hardfork_flags: $crate::arc::ArcHardforkFlags,
+        ) -> evm2::precompiles::PrecompileResult {
+            let input_bytes = $evm.message_input($message);
 
             if input_bytes.len() < 4 {
-                return $crate::arc::precompile::helpers::PrecompileErrorOrRevert::new_reverted_with_penalty(
-                    gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, "Input too short").into_result(reservoir);
+                return Err($crate::arc::precompile::helpers::new_reverted_with_penalty(
+                    $gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, "Input too short"));
             }
 
             let selector: [u8; 4] = input_bytes[0..4].try_into().unwrap();
 
-            let result: Result<revm::precompile::PrecompileOutput, $crate::arc::precompile::helpers::PrecompileErrorOrRevert> = match selector {
+            match selector {
                 $(
                     sel if sel == <$fn_call>::SELECTOR => {
                         let $arg = input_bytes.get(4..).unwrap_or_default();
                         $body
                     }
                 ),*
-                _ => {
-                    return $crate::arc::precompile::helpers::PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, "Invalid selector").into_result(reservoir);
-                },
-            };
-
-            match result {
-                Ok(mut output) => {
-                    output.reservoir = reservoir;
-                    Ok(output)
-                }
-                Err(err_or_revert) => err_or_revert.into_result(reservoir),
+                _ => Err($crate::arc::precompile::helpers::new_reverted_with_penalty(
+                    $gas_counter, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, "Invalid selector")),
             }
         }
     };

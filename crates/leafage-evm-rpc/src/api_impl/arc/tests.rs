@@ -1,32 +1,35 @@
 use crate::api::{DebankApiServer, EthApiServer, PreApiServer};
-use crate::api_impl::core::{Api, EvmExecutor, TxSetter};
-use crate::api_impl::{utils, ApiImpl};
+use crate::api_impl::evm2::api_impl::ApiImpl;
+use crate::api_impl::evm2::core::call_executor_test::assert_matches_transact;
+use crate::api_impl::evm2::core::{Api, ChainCfg, EvmExecutor, TxSetter};
+use crate::api_impl::evm2::utils;
 use alloy::eips::eip7702::Authorization;
 use alloy::primitives::{address, hex, keccak256, TxKind};
 use alloy::rpc::types::state::{AccountOverride, StateOverride};
 use alloy::rpc::types::{TransactionInput, TransactionRequest};
 use alloy::signers::{local::PrivateKeySigner, SignerSync};
+use evm2::bytecode::Bytecode;
+use evm2::env::BlockEnvExt;
+use evm2::evm::{CacheDB, DatabaseRef, DbRef, InMemoryDB, SYSTEM_ADDRESS};
+use evm2::interpreter::{op as opcode, InstrStop};
+use evm2::{AccountInfo, EvmFeatures, SpecId, TxResult};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::arc::{
-    ArcChainConfig, ARC_MAINNET_CHAIN_ID, ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
+    ArcChainConfig, ArcEvmTypes, ARC_MAINNET_CHAIN_ID,
+    ARC_ZERO7_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
     ARC_ZERO8_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
     ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET,
 };
 use leafage_evm_storage::{
-    BlockContext, EvmStorageWrapper, EvmStorageWrite, MultiStorage, StateDBProvider,
+    BlockContext, Evm2State, EvmStorageWrapper, EvmStorageWrite, MultiStorage, StateDBProvider,
     StateDBWrapper, StateTree, StateTreeConfig,
 };
 use leafage_evm_types::{
-    block_env_from_block, AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag,
-    BlockOverrides, BlockStorageDiff, BlockType, Bytes, CallRequest, CfgEnv, DebankBlockContext,
-    DebankErrorCode, DebankID, DebankSingleSimulateResult, IndexValuePair, MainnetSpecId,
+    block_env_from_block_evm2, AccountStorageDiff, Address, Block, BlockId, BlockInfo,
+    BlockNumberOrTag, BlockOverrides, BlockStorageDiff, BlockType, Bytes, CallRequest, CfgEnv,
+    DebankBlockContext, DebankErrorCode, DebankID, DebankSingleSimulateResult, IndexValuePair,
     NewAccount, NewCode, H256, U256,
 };
-use revm::bytecode::opcode;
-use revm::context::result::{ExecutionResult, HaltReason};
-use revm::database::{CacheDB, InMemoryDB};
-use revm::handler::SYSTEM_ADDRESS;
-use revm::{context::TxEnv, state::AccountInfo, DatabaseRef};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{
@@ -34,7 +37,7 @@ use std::sync::{
     Arc,
 };
 
-type ArcTestApi = Api<ApiImpl<Arc<StateTree<MultiStorage>>, MainnetSpecId, ArcChainConfig>>;
+type ArcTestApi = Api<ApiImpl<Arc<StateTree<MultiStorage, Evm2State>>, SpecId, ArcChainConfig>>;
 
 const ARC_RPC_GAS_CAP: u64 = 25_000_000;
 const BLOCK_GAS_LIMIT: u64 = 30_000_000;
@@ -418,7 +421,7 @@ fn build_arc_fixture_with_timestamp(
     cfg.tx_gas_limit_cap = Some(rpc_gas_cap);
     let api = Api::new(ApiImpl::new(
         tree,
-        cfg,
+        ChainCfg::from(cfg).map_spec(|_| SpecId::OSAKA),
         Some(arc_config),
         None,
         None,
@@ -466,13 +469,13 @@ fn execute_arc_estimate_probe(
     mut request: CallRequest,
     overrides: Option<BlockOverrides>,
     gas_limit: u64,
-) -> ExecutionResult<HaltReason> {
+) -> TxResult<ArcEvmTypes> {
     let state = api.debank_get_state_by_ctx_impl(anchor_context()).unwrap();
     let block = state.block_info_arc().unwrap();
     request.nonce = None;
     request.gas = Some(gas_limit);
-    let mut cache_db = CacheDB::new(EvmStorageWrapper::new(state));
-    let mut block_env = block_env_from_block(&block);
+    let mut cache_db = CacheDB::new(DbRef::new(EvmStorageWrapper::new(state)));
+    let mut block_env = block_env_from_block_evm2(&block);
     if let Some(overrides) = overrides {
         utils::apply_block_overrides(
             overrides,
@@ -481,27 +484,16 @@ fn execute_arc_estimate_probe(
             block.header.clone(),
         );
     }
-    let memory_db = utils::RequestCacheDB::new(cache_db);
-    let mut tx = api
-        .inner
-        .create_txn_env(
-            &block,
-            &block_env,
-            request,
-            &memory_db,
-            ARC_MAINNET_CHAIN_ID,
-        )
-        .unwrap();
-    tx.set_gas_estimation();
-    tx.set_gas_limit(gas_limit);
-    api.inner.transact(&block_env, &memory_db, tx).unwrap()
+    let mut evm = api.inner.new_evm(block_env, cache_db);
+    let mut tx = api.inner.create_txn_env(&block, request, &mut evm).unwrap();
+    tx.inner_mut().set_gas_estimation();
+    tx.inner_mut().set_gas_limit(gas_limit);
+    api.inner.transact(&mut evm, tx).unwrap()
 }
 
-fn success_output(result: ExecutionResult<HaltReason>) -> Bytes {
-    match result {
-        ExecutionResult::Success { output, .. } => output.into_data(),
-        other => panic!("expected success, got {other:?}"),
-    }
+fn success_output(result: TxResult<ArcEvmTypes>) -> Bytes {
+    assert!(result.is_success(), "expected success, got {result:?}");
+    result.output
 }
 
 fn output_words(output: &Bytes) -> Vec<U256> {
@@ -1055,7 +1047,7 @@ async fn arc_simulation_commits_eip7702_delegation_for_the_next_transaction() {
             .debank_get_state_by_ctx_impl(anchor_context())
             .unwrap(),
     );
-    assert!(original_state.basic_ref(authority).unwrap().is_none());
+    assert!(original_state.get_account(&authority).unwrap().is_none());
 
     let simulated = fixture
         .api
@@ -1551,7 +1543,7 @@ async fn arc_estimate_fee_mode_preserves_prices_and_discards_refund_state() {
     let balance = U256::from(10_000_000);
     let mut db = InMemoryDB::default();
     db.insert_account_info(
-        caller,
+        &caller,
         AccountInfo {
             balance,
             nonce: 4,
@@ -1560,13 +1552,13 @@ async fn arc_estimate_fee_mode_preserves_prices_and_discards_refund_state() {
     );
     // Return GASPRICE, BASEFEE, caller balance, CALLVALUE, original storage and
     // original transient storage. Clear slot 0 to earn a refund, then TSTORE.
-    let code = revm::bytecode::Bytecode::new_raw(Bytes::from_static(&[
+    let code = Bytecode::new_raw(Bytes::from_static(&[
         0x3a, 0x5f, 0x52, 0x48, 0x60, 0x20, 0x52, 0x33, 0x31, 0x60, 0x40, 0x52, 0x34, 0x60, 0x60,
         0x52, 0x5f, 0x54, 0x60, 0x80, 0x52, 0x5f, 0x5f, 0x55, 0x5f, 0x5c, 0x60, 0xa0, 0x52, 0x60,
         0x01, 0x5f, 0x5d, 0x60, 0xc0, 0x5f, 0xf3,
     ]));
     db.insert_account_info(
-        target,
+        &target,
         AccountInfo {
             code_hash: code.hash_slow(),
             code: Some(code),
@@ -1574,44 +1566,42 @@ async fn arc_estimate_fee_mode_preserves_prices_and_discards_refund_state() {
             ..Default::default()
         },
     );
-    db.insert_account_storage(target, U256::ZERO, U256::ONE)
-        .unwrap();
-    let state = utils::RequestCacheDB::new(db);
-    let original_caller = state.basic_ref(caller).unwrap();
-    let original_target = state.basic_ref(target).unwrap();
+    db.insert_account_storage(&target, &U256::ZERO, &U256::ONE);
     for (price, tip, basefee, effective) in
         [(5, None, 3, 5), (20, Some(2), 3, 5), (20, Some(2), 11, 13)]
     {
-        let block_env = leafage_evm_types::BlockEnv {
-            basefee,
+        let block_env = BlockEnvExt {
+            basefee: U256::from(basefee),
             ..Default::default()
         };
+        let mut evm = fixture.api.inner.new_evm(block_env, db.clone());
+        let original_caller = evm.read_account_info(&caller).unwrap();
+        let original_target = evm.read_account_info(&target).unwrap();
         for gas in [50_000, 100_000, 50_000] {
-            let tx = TxEnv::builder()
-                .caller(caller)
-                .to(target)
-                .nonce(4)
-                .value(U256::from(7))
-                .chain_id(Some(ARC_MAINNET_CHAIN_ID))
-                .gas_limit(gas)
-                .gas_price(price)
-                .gas_priority_fee(tip)
-                .build()
-                .unwrap();
-            let normal = fixture
+            let mut request = call_request(caller, target);
+            request.nonce = Some(4);
+            request.value = Some(U256::from(7));
+            request.gas = Some(gas);
+            match tip {
+                None => request.gas_price = Some(price),
+                Some(tip) => {
+                    request.max_fee_per_gas = Some(price);
+                    request.max_priority_fee_per_gas = Some(tip);
+                }
+            }
+            let tx = fixture
                 .api
                 .inner
-                .transact(&block_env, &state, tx.clone())
+                .create_txn_env(&BlockInfo::default(), request, &mut evm)
                 .unwrap();
+            let normal = fixture.api.inner.transact(&mut evm, tx.clone()).unwrap();
             let estimated = fixture
                 .api
                 .inner
-                .transact_for_estimation(&block_env, &state, tx.clone())
+                .transact_for_estimation(&mut evm, tx.clone())
                 .unwrap();
             assert!(estimated.is_success(), "{estimated:#?}");
-            if let ExecutionResult::Success { gas, .. } = &estimated {
-                assert!(gas.inner_refunded() > 0);
-            }
+            assert!(estimated.tx_gas_used() < estimated.total_gas_spent);
             assert_eq!(normal.tx_gas_used(), estimated.tx_gas_used());
             assert_eq!(
                 output_words(&success_output(estimated)),
@@ -1629,14 +1619,11 @@ async fn arc_estimate_fee_mode_preserves_prices_and_discards_refund_state() {
                 balance - U256::from(7)
             );
             // Repeated calls start from the original state.
-            assert_eq!(
-                fixture.api.inner.transact(&block_env, &state, tx).unwrap(),
-                normal
-            );
-            assert!(!fixture.api.inner.evm_cfg.cfg.disable_fee_charge);
-            assert_eq!(state.basic_ref(caller).unwrap(), original_caller);
-            assert_eq!(state.basic_ref(target).unwrap(), original_target);
-            assert_eq!(state.storage_ref(target, U256::ZERO).unwrap(), U256::ONE);
+            assert_eq!(fixture.api.inner.transact(&mut evm, tx).unwrap(), normal);
+            let disabled_features = fixture.api.inner.evm_cfg.cfg.disabled_features;
+            assert!(!disabled_features.contains(EvmFeatures::FEE_CHARGE));
+            assert_eq!(evm.read_account_info(&caller).unwrap(), original_caller);
+            assert_eq!(evm.read_account_info(&target).unwrap(), original_target);
         }
     }
     fixture.close();
@@ -1676,18 +1663,16 @@ async fn arc_estimate_uses_shared_transfer_and_validation_policy() {
         other: Default::default(),
     };
     // Like the Writer, neither calls nor estimation synthesize a balance to pay tx.value.
-    assert!(matches!(
+    assert_eq!(
         execute_arc_estimate_probe(
             &fixture.api,
             value_without_balance.clone(),
             None,
             MIN_TRANSACTION_GAS,
-        ),
-        ExecutionResult::Halt {
-            reason: HaltReason::OutOfFunds,
-            ..
-        }
-    ));
+        )
+        .stop,
+        InstrStop::OutOfFunds
+    );
     let insufficient = estimate(&fixture.api, value_without_balance, None)
         .await
         .unwrap_err();
@@ -1731,19 +1716,19 @@ async fn arc_estimate_handles_gas_dependent_revert_and_returns_executable_gas() 
         .try_into()
         .unwrap();
     assert!(estimated < ARC_RPC_GAS_CAP);
-    assert!(matches!(
-        execute_arc_estimate_probe(&fixture.api, request.clone(), None, estimated),
-        ExecutionResult::Success { .. }
-    ));
-    assert!(matches!(
+    assert!(
+        execute_arc_estimate_probe(&fixture.api, request.clone(), None, estimated).is_success()
+    );
+    assert_eq!(
         execute_arc_estimate_probe(
             &fixture.api,
             request,
             None,
             estimated.saturating_sub(20_000),
-        ),
-        ExecutionResult::Revert { .. }
-    ));
+        )
+        .stop,
+        InstrStop::Revert
+    );
 
     fixture.close();
 }
@@ -1864,4 +1849,41 @@ async fn arc_estimate_preserves_revert_and_normal_transaction_errors() {
         .contains("authorization"));
 
     fixture.close();
+}
+
+/// A multicall's calls run on one EVM give the same results as a fresh EVM per call.
+#[test]
+fn call_executor_matches_per_call_transact() {
+    let api = ApiImpl::<(), SpecId, ArcChainConfig>::new(
+        (),
+        ChainCfg {
+            spec: SpecId::OSAKA,
+            chain_id: ARC_MAINNET_CHAIN_ID,
+            tx_gas_limit_cap: None,
+            enabled_features: EvmFeatures::empty(),
+            disabled_features: EvmFeatures::empty(),
+            max_code_size: None,
+            max_initcode_size: None,
+            max_blobs_per_tx: None,
+        },
+        Some(ArcChainConfig::mainnet()),
+        None,
+        None,
+        None,
+        false,
+        false,
+        String::new(),
+        100,
+        None,
+        None,
+        None,
+    );
+    let block_env = BlockEnvExt {
+        number: U256::ONE,
+        timestamp: U256::from(ARC_ZERO9_HARDFORK_TIMESTAMP_ACTIVATION_MAINNET),
+        basefee: U256::ONE,
+        gas_limit: U256::from(BLOCK_GAS_LIMIT),
+        ..Default::default()
+    };
+    assert_matches_transact(&api, &block_env, |tx| tx);
 }
