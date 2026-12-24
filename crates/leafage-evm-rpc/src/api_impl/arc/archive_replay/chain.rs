@@ -69,6 +69,12 @@ impl ReplayChain for ArcPipeline {
             "Arc blocks cannot contain ommers"
         );
         let header = run.header();
+        // `evm` took a missing one as zero.
+        ensure!(
+            header.excess_blob_gas.is_some(),
+            "block {} has no excessBlobGas",
+            header.number
+        );
         block::before(&mut run.evm, &mut run.state, header)
     }
 
@@ -90,10 +96,13 @@ mod tests {
         blocks::FetchedBlock,
         chain::{ChainReplay, PipelineChain, ReplayOptions},
         replay::{tests::Accounts, ArchiveState, ReplayBlock, Replayer},
+        types::addr_hex,
     };
+    use alloy::rlp::Decodable;
     use alloy::{
-        primitives::{Bytes, B256},
-        rpc::types::{Block as RpcBlock, BlockTransactions},
+        consensus::{Signed, TxLegacy},
+        primitives::{bytes, Bytes, Signature, TxKind, B256},
+        rpc::types::{Block as RpcBlock, BlockTransactions, TransactionInfo},
     };
     use evm2::{bytecode::Bytecode, AccountInfo};
     use leafage_evm_storage::{BlockContext, Evm2State, EvmStorageRead, StateDB};
@@ -131,6 +140,7 @@ mod tests {
         block.header.gas_limit = 30_000_000;
         block.header.base_fee_per_gas = Some(1);
         block.header.extra_data = 1u64.to_be_bytes().to_vec().into();
+        block.header.excess_blob_gas = Some(0);
         block.header.receipts_root = alloy::consensus::constants::EMPTY_ROOT_HASH;
         block.header.state_root = B256::repeat_byte(1);
         block.transactions = BlockTransactions::Full(vec![]);
@@ -167,6 +177,86 @@ mod tests {
                 "{message}"
             );
             assert!(!message.contains("extraData"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_header_must_have_excess_blob_gas() {
+        let mut block = empty_block();
+        block.block.block.header.excess_blob_gas = None;
+        let mut replay = Replayer::new(ArcPipeline, state(), options(true));
+        let message = replay.replay(block).err().unwrap().to_string();
+        assert!(message.contains("no excessBlobGas"), "{message}");
+    }
+
+    /// The Writer lists no slot that was zero before the block and is zero after it, also of a
+    /// contract that was destroyed in the block and created again.
+    #[test]
+    fn a_recreated_contract_lists_only_slots_that_changed() {
+        const SENDER: Address = Address::repeat_byte(1);
+        const FACTORY: Address = Address::repeat_byte(2);
+        // The contract destroys itself when called without data, and otherwise stores the data in
+        // slot 0.
+        let initcode = bytes!("6b3660065733ff5b5f355f55005f52600c6014f3");
+        // Creates it with CREATE2, and calls it without data if there is calldata.
+        let factory = [
+            &[0x73][..],
+            initcode.as_ref(),
+            &bytes!("5f525f6014600c5ff536602357005b5f5f5f5f5f855af100"),
+        ]
+        .concat();
+        let contract = FACTORY.create2_from_code(B256::ZERO, &initcode);
+        let one = B256::with_last_byte(1);
+        for (last, listed) in [(B256::ZERO, false), (one, true)] {
+            let mut accounts = state();
+            let code = Bytecode::new_raw(factory.clone().into());
+            accounts.0.extend([
+                (
+                    SENDER,
+                    AccountInfo::default().with_balance(U256::from(10).pow(U256::from(18))),
+                ),
+                (
+                    FACTORY,
+                    AccountInfo::default().with_nonce(1).with_code(code),
+                ),
+            ]);
+            let calls: [(Address, Bytes); 4] = [
+                (FACTORY, Bytes::from([1])),
+                (FACTORY, Bytes::new()),
+                (contract, one.into()),
+                (contract, last.into()),
+            ];
+            let mut block = empty_block();
+            let txs = calls.into_iter().zip(0..).map(|((to, input), nonce)| {
+                let tx = TxLegacy {
+                    nonce,
+                    gas_price: 1,
+                    gas_limit: 1_000_000,
+                    to: TxKind::Call(to),
+                    input,
+                    ..Default::default()
+                };
+                let tx = Signed::new_unhashed(tx, Signature::test_signature());
+                Transaction::from_transaction(
+                    Recovered::new_unchecked(tx.into(), SENDER),
+                    TransactionInfo::default(),
+                )
+            });
+            block.block.block.transactions = BlockTransactions::Full(txs.collect());
+            // The header has no transactions.
+            let mut options = options(true);
+            options.strict = false;
+            let output = Replayer::new(ArcPipeline, accounts, options)
+                .replay(block)
+                .unwrap();
+            assert!(output.block_file.txs.iter().all(|tx| tx.status));
+            let diff = BlockStorageDiff::decode(&mut output.state_diff.unwrap().as_ref()).unwrap();
+            let address = alloy::primitives::keccak256(contract);
+            assert!(diff.new_accounts.iter().any(|new| new.address == address));
+            let slots = diff.storage_diffs.iter().any(|new| new.address == address);
+            assert_eq!(slots, listed);
+            let contracts = &output.block_file.storage_contracts;
+            assert_eq!(contracts.contains(&addr_hex(&contract)), listed);
         }
     }
 
@@ -272,6 +362,7 @@ mod tests {
             block.header.gas_limit = 30_000_000;
             block.header.base_fee_per_gas = Some(1);
             block.header.extra_data = 1u64.to_be_bytes().to_vec().into();
+            block.header.excess_blob_gas = Some(0);
             block.header.receipts_root = alloy::consensus::constants::EMPTY_ROOT_HASH;
             block.transactions = alloy::rpc::types::BlockTransactions::Full(vec![]);
             let mut info = BlockInfo::default();

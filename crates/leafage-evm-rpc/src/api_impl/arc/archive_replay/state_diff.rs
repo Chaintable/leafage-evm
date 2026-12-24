@@ -15,18 +15,25 @@
 // limitations under the License.
 
 //! Writer BundleState extraction, ported from arc-node 830ad37 debank_trace.rs.
-use alloy::primitives::{keccak256, Address, Bytes, B256 as H256, KECCAK256_EMPTY};
+use alloy::primitives::{keccak256, Address, Bytes, B256 as H256, KECCAK256_EMPTY, U256};
 use anyhow::Context;
-use evm2::block::bundle_state::BundleState;
+use evm2::block::bundle_state::{BundleAccount, BundleState, StorageSlot};
 use leafage_evm_types::{
     AccountStorageDiff, BlockStorageDiff, IndexValuePair, NewAccount, NewCode,
 };
+
+/// The slots of `account` that the Writer lists. Once an account was destroyed in the block, evm2
+/// keeps a slot that was zero before the block and is zero again; the Writer drops it.
+fn written_slots(account: &BundleAccount) -> impl Iterator<Item = (&U256, &StorageSlot)> {
+    (account.storage.iter())
+        .filter(|(_, slot)| !(slot.original_value().is_zero() && slot.present_value().is_zero()))
+}
 
 pub fn get_storage_contracts_from_bundle(bundle: &BundleState) -> Vec<Address> {
     let mut storage_contracts: Vec<_> = bundle
         .state
         .iter()
-        .filter(|(_, account)| !account.storage.is_empty())
+        .filter(|(_, account)| written_slots(account).next().is_some())
         .map(|(address, _)| *address)
         .collect();
     storage_contracts.sort_unstable();
@@ -41,7 +48,7 @@ pub fn get_storage_diffs_from_bundle(bundle: BundleState) -> anyhow::Result<Bloc
     let contracts = bundle.contracts;
 
     for (address, account) in bundle.state {
-        let Some(info) = account.info else {
+        let Some(info) = &account.info else {
             deleted_accounts.push(keccak256(address.0));
             continue;
         };
@@ -53,21 +60,17 @@ pub fn get_storage_diffs_from_bundle(bundle: BundleState) -> anyhow::Result<Bloc
             code_hash: info.code_hash,
         });
 
-        if !account.storage.is_empty() {
-            let diffs: Vec<IndexValuePair> = account
-                .storage
-                .into_iter()
-                .map(|(key, slot)| IndexValuePair {
-                    index: keccak256::<[u8; 32]>(key.to_be_bytes()),
-                    value: slot.present_value(),
-                })
-                .collect();
-            if !diffs.is_empty() {
-                storage_diffs.push(AccountStorageDiff {
-                    address: keccak256(address.0),
-                    diffs,
-                });
-            }
+        let diffs: Vec<IndexValuePair> = written_slots(&account)
+            .map(|(key, slot)| IndexValuePair {
+                index: keccak256::<[u8; 32]>(key.to_be_bytes()),
+                value: slot.present_value(),
+            })
+            .collect();
+        if !diffs.is_empty() {
+            storage_diffs.push(AccountStorageDiff {
+                address: keccak256(address.0),
+                diffs,
+            });
         }
 
         let code_hash = info.code_hash;

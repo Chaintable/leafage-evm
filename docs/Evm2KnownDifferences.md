@@ -38,7 +38,7 @@
 | **struct log 里已预热槽的 SLOAD。** 槽已经预热时（如在 access list 里，或同一交易读过），revm 不记这次读取，`storage` 可能缺这个槽；evm2 每次都记。 | struct log。 |
 | **struct log 里没有生效的写入。** 写入随子调用回滚，或因 gas 不足没有写成时，revm 之后仍显示那个值；evm2 显示槽的实际值，没读写成功过就不显示。 | struct log 的 `storage`。 |
 | **struct log 里空 initcode 的创建。** CREATE、CREATE2 或创建交易的 initcode 为空时，revm 多记一步没有执行的 `STOP`，evm2 不记。 | struct log 的步数。 |
-| **struct log 里的 `refund`。** 嵌套调用中，evm2 报整笔交易的累计退款（含父帧和 7702 授权的退款），与 geth 一致；revm 按帧从 0 计数，帧的退款为负时显示成接近 2^64 的数。 | struct log。 |
+| **struct log 里的 `refund`。** 嵌套调用中，evm2 报整笔交易的累计退款（含父帧和 7702 授权的退款），与 geth 一致；revm 按帧从 0 计数，帧的退款为负时显示成接近 2^64 的数。Arc 的 evm2 不含 7702 授权的退款，交易的 gas 不受影响。 | struct log。 |
 | **`pre_traceMany` 的 parity trace。** initcode 回滚的创建按调用报 `{gasUsed, output}`（revm 为 `{gasUsed, code, address}`）；部分帧错误是文字（`Stack underflow`、`Mutable Call In Static Context`、`Out of bounds`、`Contract address collision` 等），revm 是变体名；当前 spec 未激活的操作码报 `Bad instruction`（revm 为 `NotActivated`）。 | parity trace。未激活操作码只在链运行旧 spec 时出现。 |
 
 ### revm 才有、evm2 没有的 bug
