@@ -73,6 +73,9 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
+    fn block_cfg(&self, _block: &BlockEnv) -> CfgEnv<Self::SpecId> {
+        self.evm_cfg().cfg.clone()
+    }
 }
 
 pub(crate) trait ApiBase: Sync + Send + 'static {
@@ -419,7 +422,7 @@ pub fn runs_on_evm2(cfg: &MultiChainCfgEnv) -> bool {
 
 // The node builds revm settings; the evm2 entry takes them converted.
 // [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
-impl<SpecId> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
+impl<SpecId: Clone + Into<EthSpecId>> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
     fn from(cfg: CfgEnv<SpecId>) -> Self {
         let mut disabled_features = EvmFeatures::empty();
         // With the balance check off, evm2 tops the caller up to the most the
@@ -448,14 +451,17 @@ impl<SpecId> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
             EvmFeatures::EIP8246,
             cfg.amsterdam_eip8246_delayed_clear_disabled,
         );
-        // revm switches these two on or off by setting, not only by spec.
+        // Only explicit overrides should follow the node across fork boundaries.
+        let amsterdam = cfg.spec.clone().into().is_enabled_in(EthSpecId::AMSTERDAM);
         let mut enabled_features = EvmFeatures::empty();
         for (feature, enabled) in [
             (EvmFeatures::EIP8037, cfg.enable_amsterdam_eip8037),
             (EvmFeatures::EIP2780, cfg.enable_amsterdam_eip2780),
         ] {
-            enabled_features.set(feature, enabled);
-            disabled_features.set(feature, !enabled);
+            if enabled != amsterdam {
+                enabled_features.set(feature, enabled);
+                disabled_features.set(feature, !enabled);
+            }
         }
         Self {
             spec: cfg.spec,
@@ -521,7 +527,7 @@ impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
 /// revm and evm2 name the same Ethereum forks.
 ///
 /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
-fn evm2_spec(spec: MainnetSpecId) -> evm2::SpecId {
+pub(super) fn evm2_spec(spec: MainnetSpecId) -> evm2::SpecId {
     use evm2::SpecId as Evm2;
     use MainnetSpecId as Revm;
     match spec {
@@ -693,6 +699,7 @@ pub(crate) mod call_executor_test {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_impl::mainnet::api::MainnetApiImpl;
     use revm::context::TxEnv;
 
     struct DefaultGasFeeHandler;
@@ -778,10 +785,12 @@ mod tests {
             assert!(!version.features.contains(feature), "{feature:?}");
         }
 
-        // Default settings keep the spec's features.
+        // Startup defaults must leave the execution block's features intact.
         for (revm, evm2) in [
             (MainnetSpecId::OSAKA, evm2::SpecId::OSAKA),
             (MainnetSpecId::AMSTERDAM, evm2::SpecId::AMSTERDAM),
+            (MainnetSpecId::OSAKA, evm2::SpecId::AMSTERDAM),
+            (MainnetSpecId::AMSTERDAM, evm2::SpecId::OSAKA),
         ] {
             let mut version = evm2::Version::new(evm2);
             ChainCfg::from(CfgEnv::new_with_spec(revm)).apply(&mut version);
@@ -831,25 +840,10 @@ mod tests {
 
     #[test]
     fn default_estimation_execution_keeps_mainnet_fee_charging() {
-        use crate::api_impl::{api_impl::NoneEvmCustomConfig, ApiImpl};
         use alloy::primitives::{Address, Bytes, U256};
         use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
 
-        let api = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
-            (),
-            CfgEnv::new_with_spec(EthSpecId::OSAKA),
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            String::new(),
-            100,
-            None,
-            None,
-            None,
-        );
+        let api = MainnetApiImpl::for_test(EthSpecId::OSAKA, None);
         let caller = Address::repeat_byte(0x11);
         let target = Address::repeat_byte(0x22);
         let mut state = InMemoryDB::default();
@@ -940,12 +934,6 @@ mod tests {
         use revm::{database::InMemoryDB, state::AccountInfo};
         use revm_inspectors::tracing::TracingInspectorConfig;
 
-        let mk_api = |chain_id| {
-            let mut cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
-            cfg.chain_id = chain_id;
-            cfg
-        };
-
         let monad = ApiImpl::<(), MonadHardfork, NoneEvmCustomConfig>::new(
             (),
             CfgEnv::<MonadHardfork>::default(),
@@ -999,21 +987,7 @@ mod tests {
 
         // Meanwhile `inspect_tx_commit` (used by simulateTransactions / pre_traceCall)
         // still credits `block.beneficiary`.
-        let mainnet = ApiImpl::<(), MainnetSpecId, NoneEvmCustomConfig>::new(
-            (),
-            mk_api(1),
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            String::new(),
-            100,
-            None,
-            None,
-            None,
-        );
+        let mainnet = MainnetApiImpl::for_test(MainnetSpecId::OSAKA, None);
         let caller = Address::repeat_byte(0x11);
         let beneficiary = Address::repeat_byte(0xbe);
         let mut state = InMemoryDB::default();

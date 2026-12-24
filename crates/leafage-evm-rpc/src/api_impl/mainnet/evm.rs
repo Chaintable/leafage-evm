@@ -1,4 +1,4 @@
-use super::{APERTUM_CHAIN_ID, APERTUM_GRANITE_TIMESTAMP};
+use super::{APERTUM_CHAIN_ID, APERTUM_GRANITE_TIMESTAMP, TX_MAX_TOTAL_GAS_LIMIT};
 use crate::error::{database_rpc_err, invalid_params_rpc_err};
 use alloy::consensus::TxType;
 use alloy::rpc::types::TransactionRequest;
@@ -137,10 +137,13 @@ pub(crate) fn create_mainnet_txn_env<ODB: DatabaseRef, SpecId>(
     )
     .ok_or_else(|| invalid_params_rpc_err("Invalid fee parameters"))?;
 
-    let max_gas_limit = cfg_env
+    let mut max_gas_limit = cfg_env
         .tx_gas_limit_cap
         .filter(|&cap| cap != 0)
         .unwrap_or(block_env.gas_limit);
+    if cfg_env.enable_amsterdam_eip8037 {
+        max_gas_limit = max_gas_limit.min(TX_MAX_TOTAL_GAS_LIMIT);
+    }
 
     let gas_limit = gas.map_or(max_gas_limit, |g| g.min(max_gas_limit));
 

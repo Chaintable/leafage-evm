@@ -31,7 +31,7 @@ pub fn block_env_from_block<T>(block: &Block<T>) -> BlockEnv {
                 blob_gasprice,
             }
         }),
-        slot_num: Default::default(),
+        slot_num: block.header.slot_number.unwrap_or_default(),
     }
 }
 
@@ -55,6 +55,7 @@ pub fn block_env_from_block_evm2<T>(block: &Block<T>) -> evm2::env::BlockEnvExt 
                 alloy::eips::eip7840::BlobParams::cancun().calc_blob_fee(excess_gas);
             U256::from(blob_gasprice)
         },
+        slot_num: U256::from(block.header.slot_number.unwrap_or_default()),
         ..Default::default()
     }
 }

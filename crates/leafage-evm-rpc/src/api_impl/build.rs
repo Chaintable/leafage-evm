@@ -1,8 +1,8 @@
 use super::api_impl::NoneEvmCustomConfig;
 use super::bsc::trace::BscPipeline;
-use super::mainnet::trace::{ApertumPipeline, EthPipeline};
-use super::mainnet::APERTUM_CHAIN_ID;
 use super::hotspot_collector::HotspotCollector;
+use super::mainnet::trace::{ApertumPipeline, EthPipeline};
+use super::mainnet::{ethereum_forks, APERTUM_CHAIN_ID};
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
 use super::{InterceptorConfig, InterceptorLayer};
@@ -13,6 +13,7 @@ use crate::api_impl::hyper::HyperEvmConfig;
 use crate::metrics::{HttpMetricLayer, RpcMetric};
 use crate::pipeline::chain::PipelineChain;
 use crate::pipeline::rpc::{TraceDebank, TraceDebankApiServer};
+use alloy_evm::eth::spec::EthSpec;
 use jsonrpsee::server::{RpcServiceBuilder, ServerBuilder, ServerHandle};
 use jsonrpsee::{
     http_client::{HttpClient, HttpClientBuilder},
@@ -28,6 +29,7 @@ use tracing::warn;
 pub struct ApiBuilder<DB> {
     db: DB,
     cfg: MultiChainCfgEnv,
+    use_ethereum_forks: bool,
     ovm_address: Option<Address>,
     #[cfg(target_os = "linux")]
     interceptor_cfg: Option<InterceptorConfig>,
@@ -57,6 +59,7 @@ where
         Self {
             db,
             cfg,
+            use_ethereum_forks: false,
             ovm_address: None,
             #[cfg(target_os = "linux")]
             interceptor_cfg: None,
@@ -75,6 +78,12 @@ where
             state_read_concurrency: 0,
             multicall_parallelism: 0,
         }
+    }
+
+    /// Select the fork by block number and timestamp on Ethereum mainnet and Sepolia.
+    pub fn with_ethereum_forks(mut self, enabled: bool) -> Self {
+        self.use_ethereum_forks = enabled;
+        self
     }
 
     pub fn with_ovm_address(mut self, ovm_address: Option<Address>) -> Self {
@@ -329,8 +338,9 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
+                let forks = ethereum_forks(env.chain_id, self.use_ethereum_forks);
                 let is_apertum = env.chain_id == APERTUM_CHAIN_ID;
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
+                run_chain_setup!(env, forks, |api| {
                     if is_apertum {
                         merge_trace(
                             &mut rpc_module,
@@ -359,7 +369,7 @@ where
                 run_chain_setup!(env, Some(serve_cfg))
             }
             MultiChainCfgEnv::Zksync(env) => {
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+                run_chain_setup!(env, None::<EthSpec>)
             }
             MultiChainCfgEnv::Arbitrum((env, custom_evm_cfg)) => {
                 if custom_evm_cfg.as_ref().is_some_and(|cfg| cfg.ape_yield) {

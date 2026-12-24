@@ -1,13 +1,15 @@
-use crate::api_impl::evm2::api_impl::{ApiImpl, NoneEvmCustomConfig};
+use crate::api_impl::core::evm2_spec;
+use crate::api_impl::evm2::api_impl::ApiImpl;
 use crate::api_impl::evm2::core::{
-    ApiCore, CallExecutor, ChainCfg, Evm, EvmExecutor, GasFeeHandler, Spec, ToJsonRpcError, Tx,
-    TxSetter,
+    ApiCore, CallExecutor, Evm, EvmExecutor, GasFeeHandler, Spec, ToJsonRpcError, Tx, TxSetter,
 };
 use crate::api_impl::evm2::mainnet::evm::create_mainnet_txn_env;
+use crate::api_impl::mainnet::spec_at;
 use crate::error::rpc_error_with_code;
 use alloy::consensus::transaction::Recovered;
 use alloy::consensus::{BlockHeader, Transaction as _};
 use alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS;
+use alloy_evm::eth::spec::EthSpec;
 use evm2::config::ExecutionConfig;
 use evm2::env::BlockEnvExt;
 use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
@@ -20,17 +22,16 @@ use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, H256};
 use std::convert::Infallible;
 
-type MainnetApiImpl<DB> = ApiImpl<DB, SpecId, NoneEvmCustomConfig>;
+type MainnetApiImpl<DB> = ApiImpl<DB, SpecId, EthSpec>;
 
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
 ///
 /// Shared with the HyperEVM executor, whose execution rules match mainnet's.
 pub(crate) fn apply_blockhashes_contract_call<T: EvmTypes>(
-    cfg: &ChainCfg<SpecId>,
     parent_block_hash: H256,
     evm: &mut evm2::Evm<'_, T>,
 ) -> RpcResult<()> {
-    if !cfg.spec.enables(SpecId::PRAGUE) {
+    if !evm.config_spec_id().into().enables(SpecId::PRAGUE) {
         return Ok(());
     }
 
@@ -58,7 +59,7 @@ pub(crate) fn apply_blockhashes_contract_call<T: EvmTypes>(
     Ok(())
 }
 
-impl<DB> GasFeeHandler for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
+impl<DB: Sync + Send + 'static> GasFeeHandler for MainnetApiImpl<DB> {}
 
 impl<DB> EvmExecutor for MainnetApiImpl<DB>
 where
@@ -67,14 +68,14 @@ where
     type Types = BaseEvmTypes;
     type TransactionError = Infallible;
 
-    fn evm_config(&self, _block_env: &BlockEnvExt) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
+    fn evm_config(&self, block: &BlockEnvExt) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
         let cfg = &self.evm_cfg.cfg;
-        let mut version = Version::new(cfg.spec);
+        let spec = self.evm_cfg.custom_cfg.as_ref().map_or(cfg.spec, |forks| {
+            evm2_spec(spec_at(forks, block.timestamp, block.number))
+        });
+        let mut version = Version::new(spec);
         cfg.apply(&mut version);
-        (
-            cfg.spec,
-            ExecutionConfig::for_spec_and_version(cfg.spec, version),
-        )
+        (spec, ExecutionConfig::for_spec_and_version(spec, version))
     }
 
     fn tx_registry(&self, spec: Spec<Self>) -> TxRegistry<Self::Types, TxResult<Self::Types>> {
@@ -91,7 +92,8 @@ where
         request: CallRequest,
         evm: &mut Evm<Self>,
     ) -> RpcResult<Recovered<Tx<Self>>> {
-        create_mainnet_txn_env(&self.evm_cfg.cfg, request, evm, self.evm_cfg.cfg.chain_id)
+        let cfg = &self.evm_cfg.cfg;
+        create_mainnet_txn_env(cfg, request, evm, cfg.chain_id)
     }
 
     fn transact(
@@ -136,7 +138,7 @@ where
         header: impl BlockHeader,
         evm: &mut Evm<Self>,
     ) -> RpcResult<()> {
-        apply_blockhashes_contract_call(&self.evm_cfg.cfg, header.parent_hash(), evm)
+        apply_blockhashes_contract_call(header.parent_hash(), evm)
     }
 
     fn inspect_tx_commit<R, F>(
@@ -181,7 +183,7 @@ impl<DB> ApiCore for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_impl::evm2::core::call_executor_test::assert_matches_transact;
+    use crate::api_impl::evm2::core::{call_executor_test::assert_matches_transact, ChainCfg};
     use alloy::primitives::{Address, U256};
     use evm2::EvmFeatures;
 
@@ -189,7 +191,7 @@ mod tests {
     /// EVM per call.
     #[test]
     fn call_executor_matches_per_call_transact() {
-        let api = ApiImpl::<(), SpecId, NoneEvmCustomConfig>::new(
+        let api = MainnetApiImpl::new(
             (),
             ChainCfg {
                 spec: SpecId::OSAKA,

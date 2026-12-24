@@ -950,14 +950,11 @@ impl<DB> GasFeeHandler for TempoApiImpl<DB>
 where
     DB: Sync + Send + 'static,
 {
-    fn consensus_tx_gas_limit_cap(&self, _spec: Spec<Self>, block_env: &BlockEnvExt) -> u64 {
-        TempoHardfork::for_chain(
-            self.evm_cfg.cfg.chain_id,
-            block_env.timestamp.saturating_to(),
-        )
-        .as_official()
-        .tx_gas_limit_cap()
-        .unwrap_or(u64::MAX)
+    fn consensus_tx_gas_limit_cap(&self, evm: &Evm<Self>) -> u64 {
+        evm.config_spec_id()
+            .as_official()
+            .tx_gas_limit_cap()
+            .unwrap_or(u64::MAX)
     }
 
     /// The sponsor access reserved by a T14 estimate, added to the final result.
