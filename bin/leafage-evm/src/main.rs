@@ -43,6 +43,7 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .worker_threads(core_num)
         .max_blocking_threads(1024)
+        .thread_stack_size(leafage_evm_rpc::evm2::THREAD_STACK_SIZE)
         .build()
         .unwrap()
         .block_on(async {

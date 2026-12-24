@@ -7,3 +7,5 @@ mod format;
 mod inspector;
 
 pub(crate) use format::GethFormat;
+#[cfg(test)]
+pub(crate) use inspector::PipelineInspector;

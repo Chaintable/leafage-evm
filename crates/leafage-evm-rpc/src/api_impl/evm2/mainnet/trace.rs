@@ -125,8 +125,6 @@ impl ReplayChain for EthPipeline {
         let spec = spec_at(header.number, header.timestamp);
         let mut version = Version::new(spec);
         version.chain_id = ETH_MAINNET_CHAIN_ID;
-        // The block was valid, and its limit is not evm2's default of Cancun.
-        version.max_blobs_per_tx = usize::MAX;
         let blob_params = eth_mainnet_blob_params_at(&*FORKS, &BLOBS, header.timestamp);
         let mut block_env = BlockEnvExt {
             number: U256::from(header.number),
@@ -251,7 +249,77 @@ impl ReplayChain for EthPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evm2::THREAD_STACK_SIZE;
+    use crate::pipeline::evm2::PipelineInspector;
+    use crate::pipeline::replay::tests::Accounts;
+    use alloy::consensus::TxLegacy;
+    use alloy::primitives::{bytes, TxKind};
     use alloy::rpc::types::Block;
+    use evm2::{bytecode::Bytecode, evm::DbRef, AccountInfo};
+
+    /// Before EIP-150 a call passes on nearly all of its gas, so a contract that calls itself
+    /// reaches the call depth limit within the gas of an old block.
+    #[test]
+    fn calls_nested_to_the_depth_limit_fit_the_thread_stack() {
+        const CALLER: Address = Address::repeat_byte(1);
+        const CONTRACT: Address = Address::repeat_byte(2);
+        // CALL(gas - 1000, address(this), 0, 0, 0, 0, 0)
+        let code = Bytecode::new_raw(bytes!("60006000600060006000306103e85a03f100"));
+        let db = Accounts(
+            [
+                (CALLER, AccountInfo::default()),
+                (CONTRACT, AccountInfo::default().with_code(code)),
+            ]
+            .into(),
+        );
+        let run = move |traces: bool| {
+            let mut header: Header = Header::default();
+            header.inner.number = 2_000_000;
+            header.inner.gas_limit = 10_000_000;
+            let mut evm = EthPipeline.evm(&header, DbRef::new(db.clone()));
+            assert_eq!(evm.spec_id(), SpecId::HOMESTEAD);
+            let tx = TxLegacy {
+                gas_limit: 10_000_000,
+                to: TxKind::Call(CONTRACT),
+                ..Default::default()
+            };
+            let tx = Recovered::new_unchecked(TxEnvelope::Legacy(tx), CALLER);
+            if !traces {
+                assert!(evm.transact(&tx).unwrap().result().status);
+                return;
+            }
+            let mut inspector = PipelineInspector::new();
+            let outcome = evm.transact_with_inspector(&tx, &mut inspector);
+            assert!(outcome.unwrap().result().status);
+            let (traces, _) = inspector.into_traces();
+            let depth = traces.nodes().iter().map(|node| node.trace.depth).max();
+            assert!(depth >= Some(1024), "{depth:?}");
+        };
+        for traces in [false, true] {
+            let run = run.clone();
+            std::thread::Builder::new()
+                .stack_size(THREAD_STACK_SIZE)
+                .spawn(move || run(traces))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_transaction_has_the_blob_limit_of_its_fork() {
+        for (timestamp, limit) in [
+            (1_710_338_135, 6), // Cancun
+            (1_746_612_311, 9), // Prague
+            (1_764_798_551, 6), // Osaka
+        ] {
+            let mut header: Header = Header::default();
+            header.inner.number = 23_000_000;
+            header.inner.timestamp = timestamp;
+            let evm = EthPipeline.evm(&header, DbRef::new(Accounts::default()));
+            assert_eq!(evm.version().max_blobs_per_tx, limit);
+        }
+    }
 
     #[test]
     fn a_header_must_have_the_hash_it_claims() {
