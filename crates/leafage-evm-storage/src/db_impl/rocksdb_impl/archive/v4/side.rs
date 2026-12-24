@@ -30,13 +30,18 @@
 //!
 //! - `code.dat`: `hash 32 | zstd frame` per code.
 //! - `code.idx`: `hash 32 | offset u64 LE | length u32 LE` per code, in the
-//!   order written. An open reads all of it into a table sorted by the
-//!   first 8 bytes of the hash, 16 bytes per code.
+//!   order written.
+//! - `code.map`: the table lookups go by, sorted by the first 8 bytes of
+//!   the hash and read through a mapping; see [`codemap`]. It is derived
+//!   from `code.idx`, has its first records, and is written again by a
+//!   merge in the background as codes are added. The codes after those
+//!   records are in memory; an open reads only them from `code.idx`.
 //! - `code.dict`: the zstd dictionary of the codes, as `blocks.dict`.
 //!   Contracts repeat each other: with it a code takes two thirds of what
 //!   it takes alone.
 
-use super::super::mmap::Mmap;
+use super::super::mmap::{fadvise_dontneed, Mmap};
+use super::codemap::{self, Entry, Map, Runs};
 use super::corrupt;
 use super::file::{
     decompress_frame, decompress_frame_dctx, sync_dir, with_thread_dctx, write_file_synced, Dict,
@@ -49,7 +54,11 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::Instant;
+use tracing::{info, warn};
 use zstd::zstd_safe;
 
 /// Blocks per chunk of `blocks.dat`: about 16 KiB of bsc block infos.
@@ -664,15 +673,76 @@ pub(crate) struct CodesMeta {
     pub(crate) dict: bool,
 }
 
+const _: () = assert!(CODE_ENTRY as usize == codemap::RECORD);
+
+/// Where the codes are, by the first 8 bytes of their hash: what a lookup
+/// reads. It is never changed, but replaced as a whole, so that a lookup
+/// takes it under the lock and reads it without: the mapped file may have
+/// to be read from the device. The first `map.count()` records of
+/// `code.idx` are in `map`, the `merging.len()` after them in `merging`,
+/// the rest in `recent`.
+struct CodeTables {
+    /// The table saved in `code.map`.
+    map: Arc<Map>,
+    /// What a merge in the background is adding to it: still looked up
+    /// here until the table that has it takes the place of `map`.
+    merging: Arc<Runs>,
+    /// Those added since.
+    recent: Runs,
+}
+
+impl CodeTables {
+    /// Where the codes whose hash begins with `p` are, oldest first.
+    #[inline]
+    fn candidates(&self, p: u64) -> Option<CodeCandidates> {
+        let mut found = None;
+        let mut add = |place: u64| {
+            found = Some(match found.take() {
+                None => CodeCandidates::One(place),
+                Some(CodeCandidates::One(first)) => CodeCandidates::Many(vec![first, place]),
+                Some(CodeCandidates::Many(mut many)) => {
+                    many.push(place);
+                    CodeCandidates::Many(many)
+                }
+            });
+        };
+        self.map.find(p, &mut add);
+        self.merging.find(p, &mut add);
+        self.recent.find(p, &mut add);
+        found
+    }
+
+    /// These with the codes of `batch`, which is sorted, after them.
+    fn with(&self, batch: Arc<Vec<Entry>>) -> Self {
+        let mut recent = self.recent.clone();
+        recent.push(batch);
+        Self {
+            map: self.map.clone(),
+            merging: self.merging.clone(),
+            recent,
+        }
+    }
+}
+
 struct CodesState {
     meta: CodesMeta,
-    /// First 8 bytes of the hash and where the code is, sorted.
-    sorted: Vec<(u64, u64)>,
-    /// Those added since the table was sorted last.
-    recent: HashMap<u64, Vec<u64>>,
-    recent_len: usize,
+    tables: Arc<CodeTables>,
+    /// After a merge failed: the codes `recent` must have before the next.
+    retry_at: usize,
     /// Empty while the files have none.
     dict: Arc<Dict>,
+}
+
+impl CodesState {
+    /// Codes that are not in the saved table before a merge adds them.
+    fn merge_at(&self) -> usize {
+        codemap::MERGE_MIN.max((self.tables.map.count() / codemap::MERGE_SHARE) as usize)
+    }
+
+    fn merge_due(&self) -> bool {
+        self.tables.merging.is_empty()
+            && self.tables.recent.len() >= self.merge_at().max(self.retry_at)
+    }
 }
 
 /// An append to the code files, as [`BlocksAppend`].
@@ -686,8 +756,165 @@ pub(crate) struct CodesAppend {
 pub(crate) struct Codes {
     dir: PathBuf,
     dat: Arc<File>,
-    idx: File,
-    state: RwLock<CodesState>,
+    idx: Arc<File>,
+    state: Arc<RwLock<CodesState>>,
+    /// The merge running in the background, or the last one.
+    merge: Mutex<Option<JoinHandle<()>>>,
+    /// Set when the files are closed: a merge gives up.
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Codes {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// What the thread of a merge has of [`Codes`].
+struct CodeMerge {
+    dir: PathBuf,
+    idx: Arc<File>,
+    state: Arc<RwLock<CodesState>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl CodeMerge {
+    /// Write the table of `old` and `batch`, the next `batch.len()` records
+    /// of `code.idx`, and put it in the place of `old`. When that fails
+    /// the codes of `batch` stay in memory, and are looked up there.
+    fn run(self, old: Arc<Map>, batch: Arc<Runs>) {
+        let started = Instant::now();
+        let count = old.count() + batch.len() as u64;
+        let merge = || -> Result<Map, Error> {
+            let mut last = [0u8; codemap::RECORD];
+            self.idx
+                .read_exact_at(&mut last, (count - 1) * CODE_ENTRY)?;
+            codemap::merge(
+                &self.dir,
+                &old,
+                batch.sorted(),
+                batch.len() as u64,
+                last,
+                codemap::MERGE_BYTES_PER_SEC,
+                &self.stop,
+            )
+        };
+        // One that panics must not leave its codes in `merging` for good:
+        // no other merge would start.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(merge))
+            .unwrap_or_else(|_| Err(corrupt("the merge of the archive v4 code table panicked")));
+        match result {
+            Ok(map) => {
+                info!(
+                    target: "archive_v4",
+                    "code table saved in {:.1}s: {count} codes, {} of them new, {:.1} MiB",
+                    started.elapsed().as_secs_f64(),
+                    batch.len(),
+                    map.file_bytes() as f64 / (1u64 << 20) as f64,
+                );
+                let mut st = self.state.write().unwrap();
+                st.tables = Arc::new(CodeTables {
+                    map: Arc::new(map),
+                    merging: Arc::default(),
+                    recent: st.tables.recent.clone(),
+                });
+                st.retry_at = 0;
+            }
+            Err(e) => {
+                if !self.stop.load(Ordering::Relaxed) {
+                    warn!(
+                        target: "archive_v4",
+                        "saving the code table failed, {} codes stay in memory: {e}",
+                        batch.len(),
+                    );
+                }
+                Self::give_up(&self.state, &batch);
+            }
+        }
+    }
+
+    /// The codes of `batch` were not saved: they are in `recent` again,
+    /// before those added since, and the next merge waits for more.
+    fn give_up(state: &RwLock<CodesState>, batch: &Runs) {
+        let mut st = state.write().unwrap();
+        let mut recent = batch.clone();
+        for run in st.tables.recent.clone().into_runs() {
+            recent.push(run);
+        }
+        st.retry_at = recent.len() + st.merge_at();
+        st.tables = Arc::new(CodeTables {
+            map: st.tables.map.clone(),
+            merging: Arc::default(),
+            recent,
+        });
+    }
+}
+
+/// Give `each` the records `from..to` of `code.idx` as entries of the
+/// table, in the order written.
+fn idx_entries(
+    idx: &File,
+    from: u64,
+    to: u64,
+    mut each: impl FnMut(Entry) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut at = from * CODE_ENTRY;
+    let end = to * CODE_ENTRY;
+    let mut buf = vec![0u8; (end.saturating_sub(at)).min(CODE_ENTRY << 14) as usize];
+    while at < end {
+        let n = (end - at).min(buf.len() as u64) as usize;
+        idx.read_exact_at(&mut buf[..n], at)?;
+        for e in buf[..n].chunks_exact(CODE_ENTRY as usize) {
+            each((prefix(e[..32].try_into().unwrap()), packed_of(e)?))?;
+        }
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// Where the code of a record of `code.idx` is in `code.dat`.
+fn packed_of(record: &[u8]) -> Result<u64, Error> {
+    let offset = u64::from_le_bytes(record[32..40].try_into().unwrap());
+    let len = u32::from_le_bytes(record[40..44].try_into().unwrap());
+    pack(offset, len as u64)
+}
+
+/// The table saved in `dir`, when it is of the first records of `idx` and
+/// of no more than the `count` the manifest has. One that is not is
+/// removed, and the table is empty.
+fn saved_map(dir: &Path, idx: &File, count: u64) -> Map {
+    let path = dir.join(codemap::FILE);
+    let why = match Map::open(&path) {
+        Ok(None) => return Map::empty(),
+        Ok(Some(map)) if map.count() == 0 => return map,
+        Ok(Some(map)) if map.count() > count => {
+            format!("it has {} codes, the manifest {count}", map.count())
+        }
+        Ok(Some(map)) => {
+            let mut last = [0u8; codemap::RECORD];
+            match idx.read_exact_at(&mut last, (map.count() - 1) * CODE_ENTRY) {
+                Ok(()) if last == *map.last() => return map,
+                Ok(()) => "it ends at another code than code.idx has there".to_string(),
+                Err(e) => e.to_string(),
+            }
+        }
+        Err(e) => e.to_string(),
+    };
+    warn!(target: "archive_v4", "code table {path:?} is not used: {why}");
+    let _ = std::fs::remove_file(&path);
+    Map::empty()
+}
+
+/// The table of the first `count` records of `idx`, built and saved.
+fn build_map(dir: &Path, idx: &File, count: u64) -> Result<Map, Error> {
+    let mut last = [0u8; codemap::RECORD];
+    idx.read_exact_at(&mut last, (count - 1) * CODE_ENTRY)?;
+    let mut builder = codemap::Builder::new(dir, count, last)?;
+    idx_entries(idx, 0, count, |e| builder.add(e))?;
+    let map = builder.finish()?;
+    // All of it was read, once: the lookups read none of it.
+    fadvise_dontneed(idx);
+    Ok(map)
 }
 
 thread_local! {
@@ -937,23 +1164,49 @@ impl Codes {
         let dat = open_rw(&dir.join(CODE_DAT), meta.dat_len)?;
         // Kernel readahead stays on, as for `blocks.dat`.
         let idx = open_rw(&dir.join(CODE_IDX), meta.count * CODE_ENTRY)?;
-        let mut sorted = Vec::with_capacity(meta.count as usize);
-        let mut buf = vec![0u8; (CODE_ENTRY as usize) << 14];
-        let mut at = 0u64;
-        while at < meta.count * CODE_ENTRY {
-            let n = (meta.count * CODE_ENTRY - at).min(buf.len() as u64) as usize;
-            idx.read_exact_at(&mut buf[..n], at)?;
-            for e in buf[..n].chunks_exact(CODE_ENTRY as usize) {
-                let offset = u64::from_le_bytes(e[32..40].try_into().unwrap());
-                let len = u32::from_le_bytes(e[40..44].try_into().unwrap());
-                sorted.push((
-                    prefix(e[..32].try_into().unwrap()),
-                    pack(offset, len as u64)?,
-                ));
+        let started = Instant::now();
+        let mut map = saved_map(dir, &idx, meta.count);
+        // More codes after the saved table than a few merges add: one that
+        // is missing, of an archive written before there was one, or long
+        // not saved. They are not all read into memory.
+        let after = meta.count - map.count();
+        let limit = 4 * codemap::MERGE_MIN.max((map.count() / codemap::MERGE_SHARE) as usize);
+        let mut built = false;
+        if after > limit as u64 {
+            match build_map(dir, &idx, meta.count) {
+                Ok(new) => {
+                    map = new;
+                    built = true;
+                }
+                // The table is as it was, and the codes after it are few
+                // enough to hold or not: they are held.
+                Err(e) => warn!(
+                    target: "archive_v4",
+                    "building the code table failed, {after} codes are held in memory: {e}",
+                ),
             }
-            at += n as u64;
         }
-        sorted.sort_unstable();
+        let mut tail = Vec::with_capacity((meta.count - map.count()) as usize);
+        idx_entries(&idx, map.count(), meta.count, |e| {
+            tail.push(e);
+            Ok(())
+        })?;
+        tail.sort_unstable();
+        if meta.count > 0 {
+            info!(
+                target: "archive_v4",
+                "code table of {} codes in {:.1}s: {} in {} ({:.1} MiB{}), {} read from {CODE_IDX}",
+                meta.count,
+                started.elapsed().as_secs_f64(),
+                map.count(),
+                codemap::FILE,
+                map.file_bytes() as f64 / (1u64 << 20) as f64,
+                if built { ", built now" } else { "" },
+                tail.len(),
+            );
+        }
+        let mut recent = Runs::default();
+        recent.push(Arc::new(tail));
         let dict = if meta.dict {
             std::fs::read(dir.join(CODE_DICT))?
         } else {
@@ -962,14 +1215,19 @@ impl Codes {
         Ok(Self {
             dir: dir.to_path_buf(),
             dat: Arc::new(dat),
-            idx,
-            state: RwLock::new(CodesState {
+            idx: Arc::new(idx),
+            state: Arc::new(RwLock::new(CodesState {
                 meta,
-                sorted,
-                recent: HashMap::new(),
-                recent_len: 0,
+                tables: Arc::new(CodeTables {
+                    map: Arc::new(map),
+                    merging: Arc::default(),
+                    recent,
+                }),
+                retry_at: 0,
                 dict: Arc::new(Dict::new(0, dict)),
-            }),
+            })),
+            merge: Mutex::new(None),
+            stop: Arc::default(),
         })
     }
 
@@ -977,25 +1235,22 @@ impl Codes {
         self.state.read().unwrap().meta
     }
 
-    /// Bytes of the table.
+    /// Bytes of memory the table takes: the codes that are not in the
+    /// saved table, and of that the part every lookup reads. Its entries
+    /// are the kernel's to keep or drop.
     pub(crate) fn mem_bytes(&self) -> u64 {
         let st = self.state.read().unwrap();
-        (st.sorted.len() + 2 * st.recent_len) as u64 * 16 + st.dict.raw.len() as u64
+        let tables = &st.tables;
+        (tables.recent.len() + tables.merging.len()) as u64 * 16
+            + tables.map.hot_bytes()
+            + st.dict.raw.len() as u64
     }
 
-    fn candidates(&self, hash: &[u8; 32]) -> (Vec<u64>, Arc<Dict>) {
-        let p = prefix(hash);
+    /// What a lookup reads, and decompresses with: taken under the lock,
+    /// read without it.
+    fn tables(&self) -> (Arc<CodeTables>, Arc<Dict>) {
         let st = self.state.read().unwrap();
-        let from = st.sorted.partition_point(|e| e.0 < p);
-        let mut out: Vec<u64> = st.sorted[from..]
-            .iter()
-            .take_while(|e| e.0 == p)
-            .map(|e| e.1)
-            .collect();
-        if let Some(recent) = st.recent.get(&p) {
-            out.extend_from_slice(recent);
-        }
-        (out, st.dict.clone())
+        (st.tables.clone(), st.dict.clone())
     }
 
     fn read_record(&self, packed: u64, dict: &Dict) -> Result<Code, Error> {
@@ -1035,48 +1290,16 @@ impl Codes {
 
     /// The code with hash `hash`.
     pub(crate) fn get(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
-        let (candidates, dict) = {
-            let p = prefix(hash);
-            let st = self.state.read().unwrap();
-            let mut cursor = 0usize;
-            let Some(cands) = Self::lookup_candidates(&st, &mut cursor, p) else {
-                return Ok(None);
-            };
-            (cands, st.dict.clone())
+        let (tables, dict) = self.tables();
+        let Some(candidates) = tables.candidates(prefix(hash)) else {
+            return Ok(None);
         };
         read_code_candidates(&self.dat, &dict, hash, candidates.as_slice())
     }
 
-    #[inline]
-    fn lookup_candidates(st: &CodesState, cursor: &mut usize, p: u64) -> Option<CodeCandidates> {
-        let rel = st.sorted[*cursor..].partition_point(|e| e.0 < p);
-        *cursor += rel;
-        let sorted_matches = st.sorted[*cursor..]
-            .iter()
-            .take_while(|e| e.0 == p)
-            .map(|e| e.1);
-        let recent_matches = if st.recent_len > 0 {
-            st.recent.get(&p).map(Vec::as_slice).unwrap_or(&[])
-        } else {
-            &[]
-        };
-        let mut iter = sorted_matches.chain(recent_matches.iter().copied());
-        let first = iter.next()?;
-        match iter.next() {
-            None => Some(CodeCandidates::One(first)),
-            Some(second) => {
-                let mut many = Vec::with_capacity(4);
-                many.push(first);
-                many.push(second);
-                many.extend(iter);
-                Some(CodeCandidates::Many(many))
-            }
-        }
-    }
-
     /// Batched [`Self::get`]: deduplicates input hashes on stack buffers (for
-    /// `N <= 64`), resolves all 64-bit prefixes in a single monotonic pass
-    /// under one read lock, sorts and coalesces nearby `code.dat` records into
+    /// `N <= 64`), resolves all 64-bit prefixes in the tables as they are
+    /// when it begins, sorts and coalesces nearby `code.dat` records into
     /// shared `pread` spans, issues Linux `POSIX_FADV_WILLNEED` readahead
     /// across spans, and decompresses under a single thread-local Zstd `DCtx`
     /// borrow.
@@ -1099,9 +1322,7 @@ impl Codes {
             order_heap.extend(0..n as u32);
             order_heap.as_mut_slice()
         };
-        // Lexicographical `[u8; 32]` order also sorts `prefix(hash)` (first 8
-        // bytes big-endian) monotonically, enabling a single narrowing scan
-        // over `st.sorted`.
+        // Equal hashes are next to each other, and are looked up once.
         order.sort_unstable_by(|&a, &b| hashes[a as usize].cmp(hashes[b as usize]));
 
         let mut tasks_stack = [CodeTask::EMPTY; STACK_CODE_BATCH];
@@ -1109,9 +1330,8 @@ impl Codes {
         let mut task_len = 0usize;
         let mut collision_lists: Vec<Vec<u64>> = Vec::new();
 
-        let dict = {
-            let st = self.state.read().unwrap();
-            let mut sorted_cursor = 0usize;
+        let (tables, dict) = self.tables();
+        {
             let mut s = 0usize;
             while s < n {
                 let h = hashes[order[s] as usize];
@@ -1119,7 +1339,7 @@ impl Codes {
                 while e < n && hashes[order[e] as usize] == h {
                     e += 1;
                 }
-                if let Some(cands) = Self::lookup_candidates(&st, &mut sorted_cursor, prefix(h)) {
+                if let Some(cands) = tables.candidates(prefix(h)) {
                     let (packed_first, extra_idx) = match cands {
                         CodeCandidates::One(p) => (p, u32::MAX),
                         CodeCandidates::Many(v) => {
@@ -1144,8 +1364,7 @@ impl Codes {
                 }
                 s = e;
             }
-            st.dict.clone()
-        };
+        }
 
         let mut out: Vec<Option<Vec<u8>>> = vec![None; n];
         if task_len == 0 {
@@ -1277,7 +1496,10 @@ impl Codes {
 
     /// Whether the files hold the code with hash `hash`.
     pub(crate) fn contains(&self, hash: &[u8; 32]) -> Result<bool, Error> {
-        for packed in self.candidates(hash).0 {
+        let Some(candidates) = self.tables().0.candidates(prefix(hash)) else {
+            return Ok(false);
+        };
+        for &packed in candidates.as_slice() {
             let (offset, _) = unpack(packed);
             let mut stored = [0u8; 32];
             self.dat.read_exact_at(&mut stored, offset)?;
@@ -1312,27 +1534,21 @@ impl Codes {
     /// [`Self::train`] on codes the files hold, once they hold enough: for
     /// an archive that began without code to learn from.
     pub(crate) fn train_from_stored(&self) -> Result<Option<CodesAppend>, Error> {
-        let (picked, dict) = {
+        let (count, dict) = {
             let st = self.state.read().unwrap();
             if st.meta.dict || st.meta.count < CODE_DICT_AFTER {
                 return Ok(None);
             }
-            // Of every code held, in the order written: those added since
-            // the table was sorted last are most of a young archive.
-            let mut all: Vec<u64> = st
-                .sorted
-                .iter()
-                .map(|e| e.1)
-                .chain(st.recent.values().flatten().copied())
-                .collect();
-            all.sort_unstable();
-            let stride = (all.len() / CODE_DICT_SAMPLES).max(1);
-            let picked: Vec<u64> = all.into_iter().step_by(stride).collect();
-            (picked, st.dict.clone())
+            (st.meta.count, st.dict.clone())
         };
-        let mut codes = Vec::with_capacity(picked.len());
-        for packed in picked {
-            codes.push(self.read_record(packed, &dict)?.1);
+        // Of every code held, in the order written, which is the order of
+        // `code.idx`.
+        let stride = (count as usize / CODE_DICT_SAMPLES).max(1);
+        let mut codes = Vec::with_capacity(count as usize / stride + 1);
+        let mut record = [0u8; CODE_ENTRY as usize];
+        for i in (0..count).step_by(stride) {
+            self.idx.read_exact_at(&mut record, i * CODE_ENTRY)?;
+            codes.push(self.read_record(packed_of(&record)?, &dict)?.1);
         }
         let codes: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
         self.train(&codes)
@@ -1401,25 +1617,79 @@ impl Codes {
 
     /// Make an append that the manifest now records part of the files.
     pub(crate) fn publish(&self, append: CodesAppend) {
-        let mut st = self.state.write().unwrap();
-        st.meta = append.meta;
-        if let Some(dict) = append.dict {
-            st.dict = dict;
+        let mut entries = append.entries;
+        entries.sort_unstable();
+        let batch = Arc::new(entries);
+        let due = {
+            let mut st = self.state.write().unwrap();
+            st.meta = append.meta;
+            if let Some(dict) = append.dict {
+                st.dict = dict;
+            }
+            st.tables = Arc::new(st.tables.with(batch));
+            st.merge_due()
+        };
+        if due {
+            self.merge_background();
         }
-        st.recent_len += append.entries.len();
-        for (p, packed) in append.entries {
-            st.recent.entry(p).or_default().push(packed);
+    }
+
+    /// Start a merge of the codes added since the saved table into it, on
+    /// a thread of its own, when they are enough and none is running.
+    fn merge_background(&self) {
+        let mut running = self.merge.lock().unwrap();
+        let (old, batch) = {
+            let mut st = self.state.write().unwrap();
+            if !st.merge_due() {
+                return;
+            }
+            let old = st.tables.map.clone();
+            let batch = Arc::new(st.tables.recent.clone());
+            st.tables = Arc::new(CodeTables {
+                map: old.clone(),
+                merging: batch.clone(),
+                recent: Runs::default(),
+            });
+            (old, batch)
+        };
+        // The one before it left `merging` empty as the last thing it did.
+        if let Some(done) = running.take() {
+            let _ = done.join();
         }
-        if st.recent_len >= 1 << 16 {
-            let recent = std::mem::take(&mut st.recent);
-            st.sorted.extend(
-                recent
-                    .into_iter()
-                    .flat_map(|(p, v)| v.into_iter().map(move |e| (p, e))),
-            );
-            st.sorted.sort_unstable();
-            st.recent_len = 0;
+        let job = CodeMerge {
+            dir: self.dir.clone(),
+            idx: self.idx.clone(),
+            state: self.state.clone(),
+            stop: self.stop.clone(),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("v4-code-table".into())
+            .spawn({
+                let batch = batch.clone();
+                move || job.run(old, batch)
+            });
+        match spawned {
+            Ok(handle) => *running = Some(handle),
+            Err(e) => {
+                warn!(target: "archive_v4", "no thread to save the code table on: {e}");
+                CodeMerge::give_up(&self.state, &batch);
+            }
         }
+    }
+
+    /// Wait for the merge running in the background, if any.
+    fn wait_merged(&self) {
+        if let Some(merge) = self.merge.lock().unwrap().take() {
+            let _ = merge.join();
+        }
+    }
+
+    /// Have the merge running in the background give up, and wait for it:
+    /// nothing writes in the directory after this. The codes it was adding
+    /// are read from `code.idx` at the next open.
+    pub(crate) fn close(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.wait_merged();
     }
 }
 
@@ -1427,6 +1697,11 @@ impl Codes {
 pub(crate) fn create(dir: &Path) -> Result<(), Error> {
     for name in [BLOCKS_DAT, BLOCKS_OFF, BLOCKS_PFX, CODE_DAT, CODE_IDX] {
         File::create(dir.join(name))?.sync_all()?;
+    }
+    // Of the files that were here before, if any.
+    match std::fs::remove_file(dir.join(codemap::FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
     }
     sync_dir(dir)
 }
@@ -1652,6 +1927,7 @@ mod tests {
         written += 700;
         check(&codes, written);
         check(&Codes::open(&dir, meta).unwrap(), written);
+        drop(codes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1662,6 +1938,286 @@ mod tests {
             .map(|b| (b.wrapping_mul(i % 37 * 2 + 1) >> 2) as u8)
             .collect();
         (hash, bytes)
+    }
+
+    /// Write the codes `from..to` of [`sample_code`] and publish them.
+    fn add_codes(codes: &Codes, from: u64, to: u64) -> CodesMeta {
+        let batch: Vec<_> = (from..to).map(sample_code).collect();
+        let append = codes
+            .append(batch.iter().map(|(h, c)| (h, c.as_slice())), LEVEL)
+            .unwrap();
+        assert_eq!(append.meta.count, to);
+        let meta = append.meta;
+        codes.publish(append);
+        meta
+    }
+
+    /// Codes in the saved table, being merged into it, and after those.
+    fn table(codes: &Codes) -> (u64, usize, usize) {
+        let tables = codes.tables().0;
+        (
+            tables.map.count(),
+            tables.merging.len(),
+            tables.recent.len(),
+        )
+    }
+
+    /// The codes `0..held` of [`sample_code`] are found, and no other.
+    fn check_codes(codes: &Codes, held: u64) {
+        for i in 0..held {
+            let (hash, bytes) = sample_code(i);
+            assert_eq!(codes.get(&hash).unwrap(), Some(bytes), "code {i}");
+            assert!(codes.contains(&hash).unwrap(), "code {i}");
+        }
+        for i in held..held + 50 {
+            let hash = sample_code(i).0;
+            assert_eq!(codes.get(&hash).unwrap(), None, "code {i}");
+            assert!(!codes.contains(&hash).unwrap(), "code {i}");
+        }
+        let hashes: Vec<[u8; 32]> = (0..held + 5).map(|i| sample_code(i).0).collect();
+        let many = codes.get_many(&hashes.iter().collect::<Vec<_>>()).unwrap();
+        for (i, code) in many.into_iter().enumerate() {
+            let want = (i as u64) < held;
+            assert_eq!(code, want.then(|| sample_code(i as u64).1), "code {i}");
+        }
+    }
+
+    /// The table is saved by a merge in the background once enough codes
+    /// were added, and an open reads only the codes after it.
+    #[test]
+    fn the_code_table_is_saved_and_an_open_reads_the_codes_after_it() {
+        let dir = dir("codes-saved");
+        let file = dir.join(codemap::FILE);
+        let codes = Codes::open(&dir, CodesMeta::default()).unwrap();
+        assert_eq!(table(&codes), (0, 0, 0));
+        assert_eq!(codes.mem_bytes(), 0);
+        // Too few to save.
+        add_codes(&codes, 0, 3);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (0, 0, 3));
+        assert!(!file.exists());
+        assert_eq!(codes.mem_bytes(), 3 * 16);
+        add_codes(&codes, 3, 40);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (40, 0, 0));
+        assert!(file.exists());
+        check_codes(&codes, 40);
+        // Of the file, the part every lookup reads is counted.
+        let hot = codes.mem_bytes();
+        assert!(hot > 0 && hot < std::fs::metadata(&file).unwrap().len());
+        // Fewer than a merge waits for stay in memory...
+        let meta = add_codes(&codes, 40, 43);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (40, 0, 3));
+        assert_eq!(codes.mem_bytes(), hot + 3 * 16);
+        check_codes(&codes, 43);
+        drop(codes);
+        // ...and are what an open reads of `code.idx`.
+        let codes = Codes::open(&dir, meta).unwrap();
+        assert_eq!(table(&codes), (40, 0, 3));
+        check_codes(&codes, 43);
+        let meta = add_codes(&codes, 43, 44);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (44, 0, 0));
+        check_codes(&codes, 44);
+        drop(codes);
+        let codes = Codes::open(&dir, meta).unwrap();
+        assert_eq!(table(&codes), (44, 0, 0));
+        check_codes(&codes, 44);
+        // Nothing but the files is left.
+        drop(codes);
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                BLOCKS_DAT,
+                BLOCKS_OFF,
+                BLOCKS_PFX,
+                CODE_DAT,
+                CODE_IDX,
+                codemap::FILE
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The saved table is derived: one that is missing, damaged, of more
+    /// codes than the manifest has or of other codes is built again from
+    /// `code.idx`.
+    #[test]
+    fn a_code_table_that_cannot_be_used_is_built_again() {
+        let dir = dir("codes-rebuilt");
+        let file = dir.join(codemap::FILE);
+        let codes = Codes::open(&dir, CodesMeta::default()).unwrap();
+        let meta50 = add_codes(&codes, 0, 50);
+        codes.wait_merged();
+        let meta60 = add_codes(&codes, 50, 60);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (60, 0, 0));
+        drop(codes);
+        let good = std::fs::read(&file).unwrap();
+
+        // Missing: as in an archive written before there was one.
+        std::fs::remove_file(&file).unwrap();
+        let codes = Codes::open(&dir, meta60).unwrap();
+        assert_eq!(table(&codes), (60, 0, 0));
+        check_codes(&codes, 60);
+        drop(codes);
+        assert_eq!(std::fs::read(&file).unwrap(), good);
+
+        // Damaged.
+        let mut bad = good.clone();
+        let at = bad.len() - 5;
+        bad[at] ^= 0x04;
+        std::fs::write(&file, &bad).unwrap();
+        let codes = Codes::open(&dir, meta60).unwrap();
+        assert_eq!(table(&codes), (60, 0, 0));
+        check_codes(&codes, 60);
+        drop(codes);
+        assert_eq!(std::fs::read(&file).unwrap(), good);
+
+        // Of other codes: the record it ends at is not the one `code.idx`
+        // has there (past the 8 bytes of the hash the table has).
+        let idx = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(CODE_IDX))
+            .unwrap();
+        let at = 59 * CODE_ENTRY + 20;
+        let mut b = [0u8; 1];
+        idx.read_exact_at(&mut b, at).unwrap();
+        idx.write_all_at(&[b[0] ^ 0x01], at).unwrap();
+        let codes = Codes::open(&dir, meta60).unwrap();
+        assert_eq!(table(&codes), (60, 0, 0));
+        assert_eq!(codes.tables().0.map.last()[20], b[0] ^ 0x01);
+        check_codes(&codes, 60);
+        drop(codes);
+        assert_ne!(std::fs::read(&file).unwrap(), good);
+        idx.write_all_at(&b, at).unwrap();
+
+        // Of more codes than the manifest has: the files are cut to it.
+        std::fs::write(&file, &good).unwrap();
+        let codes = Codes::open(&dir, meta50).unwrap();
+        assert_eq!(table(&codes), (50, 0, 0));
+        check_codes(&codes, 50);
+        add_codes(&codes, 50, 60);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (60, 0, 0));
+        check_codes(&codes, 60);
+        drop(codes);
+
+        // Few codes with no table are held in memory until a merge saves
+        // them; a new store directory has no table of an old one.
+        create(&dir).unwrap();
+        assert!(!file.exists());
+        let codes = Codes::open(&dir, CodesMeta::default()).unwrap();
+        let meta = add_codes(&codes, 0, 3);
+        drop(codes);
+        let codes = Codes::open(&dir, meta).unwrap();
+        assert_eq!(table(&codes), (0, 0, 3));
+        check_codes(&codes, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A merge that cannot write its file leaves its codes in memory, where
+    /// they are found, and the next one waits for more codes.
+    #[test]
+    fn a_code_table_merge_that_fails_keeps_its_codes_in_memory() {
+        let dir = dir("codes-merge-fails");
+        let codes = Codes::open(&dir, CodesMeta::default()).unwrap();
+        // The files stay open; nothing new can be made beside them.
+        std::fs::remove_dir_all(&dir).unwrap();
+        add_codes(&codes, 0, 10);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (0, 0, 10));
+        assert_eq!(
+            codes.state.read().unwrap().retry_at,
+            10 + codemap::MERGE_MIN
+        );
+        check_codes(&codes, 10);
+        // Not tried again at once.
+        add_codes(&codes, 10, 13);
+        assert!(codes.merge.lock().unwrap().is_none());
+        assert_eq!(table(&codes), (0, 0, 13));
+        // Tried again with more codes: it fails again, and they are all
+        // kept, the older runs before the newer.
+        add_codes(&codes, 13, 14);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (0, 0, 14));
+        assert_eq!(
+            codes.state.read().unwrap().retry_at,
+            14 + codemap::MERGE_MIN
+        );
+        check_codes(&codes, 14);
+        // And saved once it can be.
+        std::fs::create_dir_all(&dir).unwrap();
+        add_codes(&codes, 14, 18);
+        codes.wait_merged();
+        assert_eq!(table(&codes), (18, 0, 0));
+        assert_eq!(codes.state.read().unwrap().retry_at, 0);
+        check_codes(&codes, 18);
+        assert!(dir.join(codemap::FILE).exists());
+        drop(codes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lookups go on while codes are added and the table is merged: a code
+    /// that was published is found at every moment.
+    #[test]
+    fn codes_are_found_while_the_table_is_merged() {
+        use std::sync::atomic::AtomicU64;
+        let dir = dir("codes-merging");
+        let codes = Codes::open(&dir, CodesMeta::default()).unwrap();
+        let published = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        let mut written = 0u64;
+        std::thread::scope(|scope| {
+            for reader in 0..3u64 {
+                let (codes, published, done) = (&codes, &published, &done);
+                scope.spawn(move || {
+                    let mut r = reader + 1;
+                    while !done.load(Ordering::Relaxed) {
+                        let held = published.load(Ordering::Relaxed);
+                        r = r
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        if held == 0 {
+                            continue;
+                        }
+                        let i = (r >> 33) % held;
+                        let (hash, bytes) = sample_code(i);
+                        assert_eq!(codes.get(&hash).unwrap(), Some(bytes), "code {i}");
+                        assert!(codes.contains(&hash).unwrap(), "code {i}");
+                        // One that is never written.
+                        let absent = sample_code((1 << 40) + i).0;
+                        assert!(!codes.contains(&absent).unwrap());
+                    }
+                });
+            }
+            for round in 0..60u64 {
+                let n = 1 + round * 7 % 23;
+                add_codes(&codes, written, written + n);
+                written += n;
+                published.store(written, Ordering::Relaxed);
+            }
+            codes.wait_merged();
+            done.store(true, Ordering::Relaxed);
+        });
+        let (saved, merging, recent) = table(&codes);
+        assert_eq!(saved + (merging + recent) as u64, written);
+        assert!(saved > 0 && merging == 0);
+        check_codes(&codes, written);
+        let meta = codes.meta();
+        drop(codes);
+        let codes = Codes::open(&dir, meta).unwrap();
+        assert_eq!(table(&codes).0 + table(&codes).2 as u64, written);
+        check_codes(&codes, written);
+        drop(codes);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An archive that was never reopened has its codes in the part of the
@@ -1680,6 +2236,7 @@ mod tests {
             .unwrap()
             .expect("the codes written are enough to learn from");
         assert!(dict.meta.dict);
+        drop(codes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1706,12 +2263,16 @@ mod tests {
         let mut b = [0u8; 1];
         f.read_exact_at(&mut b, at).unwrap();
         f.write_all_at(&[b[0] ^ 0x10], at).unwrap();
+        // The table lookups go by is built from the index again.
+        let _ = std::fs::remove_file(dir.join(codemap::FILE));
         let codes = Codes::open(&dir, meta).unwrap();
+        assert_eq!(table(&codes), (50, 0, 0));
         assert!(codes.get(&sample_code(3).0).is_err());
         assert_eq!(
             codes.get(&sample_code(4).0).unwrap(),
             Some(sample_code(4).1)
         );
+        drop(codes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1803,7 +2364,8 @@ mod tests {
             })
             .collect();
 
-        // First half persisted before reopen (in `sorted`), second half in `recent`.
+        // First half in the files before the reopen (in the saved table or
+        // read from `code.idx`), second half added after it.
         let first_refs: Vec<(&[u8; 32], &[u8])> = stored[..12]
             .iter()
             .map(|(h, b)| (h, b.as_slice()))
@@ -1861,6 +2423,8 @@ mod tests {
             assert_eq!(got, expected);
         }
 
+        drop(reopened);
+        drop(codes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
