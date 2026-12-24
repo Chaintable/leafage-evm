@@ -7,6 +7,7 @@
 use alloy::primitives::keccak256;
 use alloy::rpc::types::state::{AccountOverride, StateOverride};
 use alloy::rpc::types::{TransactionInput, TransactionRequest};
+use alloy_hardforks::mainnet::MAINNET_AMSTERDAM_TIMESTAMP;
 use jsonrpsee::http_client::HttpClientBuilder;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
@@ -99,9 +100,8 @@ async fn rpc_smoke_over_layered_state() {
         Arc::new(StateTree::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, true)).unwrap());
     tree.update_block(block_info(1, h(0xbb), h(0xaa)), BlockStorageDiff::default())
         .unwrap();
-    const AMSTERDAM: u64 = 1_800_974_423;
     let mut head = block_info(2, h(0xcc), h(0xbb));
-    head.inner.header.inner.timestamp = AMSTERDAM - 1;
+    head.inner.header.inner.timestamp = MAINNET_AMSTERDAM_TIMESTAMP - 1;
     tree.update_block(head, BlockStorageDiff::default())
         .unwrap();
 
@@ -207,7 +207,7 @@ async fn rpc_smoke_over_layered_state() {
 
     // Reuse the same post-state across the fork. Only the first transfer creates Bob.
     let amsterdam = Some(leafage_evm_types::BlockOverrides {
-        time: Some(AMSTERDAM),
+        time: Some(MAINNET_AMSTERDAM_TIMESTAMP),
         ..Default::default()
     });
     let estimate = |tx| DebankApiClient::estimate_gas(&client, tx, None, amsterdam.clone());

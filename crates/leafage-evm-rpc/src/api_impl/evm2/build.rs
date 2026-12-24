@@ -2,9 +2,9 @@ use super::api_impl::ApiImpl;
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::historical_overload::{HistoricalOverloadHttpLayer, HistoricalOverloadRpc};
-use crate::api_impl::mainnet::EthereumSpec;
-use crate::api_impl::tempo::api::TempoEvmCustomConfig;
 use crate::api_impl::hotspot_collector::HotspotCollector;
+use crate::api_impl::mainnet::ethereum_forks;
+use crate::api_impl::tempo::api::TempoEvmCustomConfig;
 #[cfg(target_os = "linux")]
 use crate::api_impl::{InterceptorConfig, InterceptorLayer};
 use crate::metrics::{HttpMetricLayer, RpcMetric};
@@ -320,7 +320,7 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(mut env) => {
-                let forks = EthereumSpec::for_chain(env.chain_id, self.fixed_mainnet_spec);
+                let forks = ethereum_forks(env.chain_id, self.fixed_mainnet_spec);
                 if forks.is_some() {
                     // Leave these switches to the block's version, not the startup spec.
                     let flags = evm2::EvmFeatures::EIP2780 | evm2::EvmFeatures::EIP8037;
@@ -1029,7 +1029,7 @@ mod tests {
         }
         // Cross the fork on the same state: self-transfer, new account and large code deposit.
         let amsterdam = leafage_evm_types::BlockOverrides {
-            time: Some(crate::api_impl::mainnet::MAINNET_AMSTERDAM_TIMESTAMP + 1),
+            time: Some(alloy_hardforks::mainnet::MAINNET_AMSTERDAM_TIMESTAMP + 1),
             ..Default::default()
         };
         for tx in [
@@ -1040,6 +1040,11 @@ mod tests {
             pair.expect_ok("estimateGas", rpc_params![tx, Value::Null, &amsterdam])
                 .await;
         }
+        pair.expect_ok(
+            "simulateTransactions",
+            rpc_params![[&transfer, &transfer], Value::Null, amsterdam],
+        )
+        .await;
         // Batches with a reverting item: each item's code, the others succeeding.
         let mixed = [
             (

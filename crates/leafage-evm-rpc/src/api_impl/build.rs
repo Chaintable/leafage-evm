@@ -1,9 +1,9 @@
 use super::api_impl::NoneEvmCustomConfig;
 use super::arc::archive_replay::ArcPipeline;
 use super::bsc::trace::BscPipeline;
-use super::mainnet::trace::{ApertumPipeline, EthPipeline};
-use super::mainnet::{EthereumSpec, APERTUM_CHAIN_ID};
 use super::hotspot_collector::HotspotCollector;
+use super::mainnet::trace::{ApertumPipeline, EthPipeline};
+use super::mainnet::{ethereum_forks, APERTUM_CHAIN_ID};
 use super::ApiImpl;
 #[cfg(target_os = "linux")]
 use super::{InterceptorConfig, InterceptorLayer};
@@ -14,6 +14,7 @@ use crate::api_impl::hyper::HyperEvmConfig;
 use crate::metrics::{HttpMetricLayer, RpcMetric};
 use crate::pipeline::chain::PipelineChain;
 use crate::pipeline::rpc::{TraceDebank, TraceDebankApiServer};
+use alloy_evm::eth::spec::EthSpec;
 use jsonrpsee::server::{RpcServiceBuilder, ServerBuilder, ServerHandle};
 use jsonrpsee::{
     http_client::{HttpClient, HttpClientBuilder},
@@ -340,7 +341,7 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
-                let forks = EthereumSpec::for_chain(env.chain_id, self.fixed_mainnet_spec);
+                let forks = ethereum_forks(env.chain_id, self.fixed_mainnet_spec);
                 let is_apertum = env.chain_id == APERTUM_CHAIN_ID;
                 run_chain_setup!(env, forks, |api| {
                     if is_apertum {
@@ -371,7 +372,7 @@ where
                 run_chain_setup!(env, Some(serve_cfg))
             }
             MultiChainCfgEnv::Zksync(env) => {
-                run_chain_setup!(env, None::<EthereumSpec>)
+                run_chain_setup!(env, None::<EthSpec>)
             }
             MultiChainCfgEnv::Arc((env, custom_evm_cfg)) => {
                 run_chain_setup!(env, Some(custom_evm_cfg), |api| {

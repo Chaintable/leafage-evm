@@ -4,11 +4,12 @@ use crate::api_impl::evm2::core::{
     ApiCore, CallExecutor, Evm, EvmExecutor, GasFeeHandler, Spec, ToJsonRpcError, Tx, TxSetter,
 };
 use crate::api_impl::evm2::mainnet::evm::create_mainnet_txn_env;
-use crate::api_impl::mainnet::EthereumSpec;
+use crate::api_impl::mainnet::spec_at;
 use crate::error::rpc_error_with_code;
 use alloy::consensus::transaction::Recovered;
 use alloy::consensus::{BlockHeader, Transaction as _};
 use alloy::eips::eip2935::HISTORY_STORAGE_ADDRESS;
+use alloy_evm::eth::spec::EthSpec;
 use evm2::config::ExecutionConfig;
 use evm2::env::BlockEnvExt;
 use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
@@ -21,7 +22,7 @@ use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, H256};
 use std::convert::Infallible;
 
-type MainnetApiImpl<DB> = ApiImpl<DB, SpecId, EthereumSpec>;
+type MainnetApiImpl<DB> = ApiImpl<DB, SpecId, EthSpec>;
 
 /// Applies EIP-2935's parent-hash write before executing a block's transactions.
 ///
@@ -74,7 +75,7 @@ where
     fn evm_config(&self, block: &BlockEnvExt) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
         let cfg = &self.evm_cfg.cfg;
         let spec = self.evm_cfg.custom_cfg.as_ref().map_or(cfg.spec, |forks| {
-            evm2_spec(forks.spec_at(block.timestamp, block.number))
+            evm2_spec(spec_at(forks, block.timestamp, block.number))
         });
         let mut version = Version::new(spec);
         cfg.apply(&mut version);

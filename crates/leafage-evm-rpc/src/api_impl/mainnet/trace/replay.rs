@@ -19,7 +19,6 @@
 //! must match the header; optionally every account and slot the replay
 //! changed must equal the archive state of the block.
 
-use crate::api_impl::mainnet::EthereumSpec;
 use crate::pipeline::blocks::FetchedBlock;
 use crate::pipeline::build::{pipeline_block, pipeline_header, pipeline_transaction};
 use crate::pipeline::chain::{ReplayOptions, ReplayOutput, ReplayTimings};
@@ -36,6 +35,7 @@ use alloy::rpc::types::BlockTransactions;
 use alloy_evm::block::BlockExecutor;
 use alloy_evm::eth::dao_fork;
 use alloy_evm::eth::receipt_builder::AlloyReceiptBuilder;
+use alloy_evm::eth::spec::EthSpec;
 use alloy_evm::eth::{EthBlockExecutionCtx, EthBlockExecutor, EthEvmFactory};
 use alloy_evm::{Evm, EvmEnv, EvmFactory};
 use alloy_hardforks::{EthereumHardfork, EthereumHardforks};
@@ -69,7 +69,7 @@ pub(crate) struct EthReplayer<D: DatabaseRef> {
     /// `None` only while a block is being replayed.
     db: Option<CacheDB<D>>,
     options: ReplayOptions,
-    spec: EthereumSpec,
+    spec: EthSpec,
     blobs: BlobScheduleBlobParams,
 }
 
@@ -83,7 +83,7 @@ where
         Self {
             db: Some(CacheDB::new(parent_state)),
             options,
-            spec: EthereumSpec::mainnet(),
+            spec: EthSpec::mainnet(),
             blobs: eth_mainnet_blob_schedule(),
         }
     }
