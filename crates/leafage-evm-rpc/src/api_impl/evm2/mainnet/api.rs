@@ -16,7 +16,7 @@ use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
 use evm2::evm::{DynDatabase, SystemTx};
 use evm2::precompile::PrecompileProvider;
 use evm2::registry::{HandlerError, HandlerResult, TxRegistry};
-use evm2::{BaseEvmTypes, EvmFeatures, EvmTypes, Precompiles, SpecId, TxResult, Version};
+use evm2::{BaseEvmTypes, EvmTypes, Precompiles, SpecId, TxResult, Version};
 use evm2_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{BlockInfo, CallRequest, DebankErrorCode, H256};
@@ -59,11 +59,7 @@ pub(crate) fn apply_blockhashes_contract_call<T: EvmTypes>(
     Ok(())
 }
 
-impl<DB: Sync + Send + 'static> GasFeeHandler for MainnetApiImpl<DB> {
-    fn consensus_tx_gas_limit_cap(&self, spec: SpecId, _block_env: &BlockEnvExt) -> u64 {
-        Version::base(spec).tx_gas_caps().0
-    }
-}
+impl<DB: Sync + Send + 'static> GasFeeHandler for MainnetApiImpl<DB> {}
 
 impl<DB> EvmExecutor for MainnetApiImpl<DB>
 where
@@ -79,10 +75,6 @@ where
         });
         let mut version = Version::new(spec);
         cfg.apply(&mut version);
-        if version.feature(EvmFeatures::EIP8037) {
-            // The RPC cap limits total gas. Keep the fork's execution budget.
-            version.tx_gas_limit_cap = Version::base(spec).tx_gas_limit_cap;
-        }
         (spec, ExecutionConfig::for_spec_and_version(spec, version))
     }
 
@@ -101,12 +93,7 @@ where
         evm: &mut Evm<Self>,
     ) -> RpcResult<Recovered<Tx<Self>>> {
         let cfg = &self.evm_cfg.cfg;
-        let mut tx = create_mainnet_txn_env(cfg, request, evm, cfg.chain_id)?;
-        if evm.version().feature(EvmFeatures::EIP8037) {
-            let limit = tx.gas_limit().min(evm.version().tx_total_gas_cap);
-            tx.inner_mut().set_gas_limit(limit);
-        }
-        Ok(tx)
+        create_mainnet_txn_env(cfg, request, evm, cfg.chain_id)
     }
 
     fn transact(
@@ -198,6 +185,7 @@ mod tests {
     use super::*;
     use crate::api_impl::evm2::core::{call_executor_test::assert_matches_transact, ChainCfg};
     use alloy::primitives::{Address, U256};
+    use evm2::EvmFeatures;
 
     /// A multicall's calls run on one EVM give the same results as a fresh
     /// EVM per call.

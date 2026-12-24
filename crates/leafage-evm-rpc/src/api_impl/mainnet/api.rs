@@ -1,4 +1,4 @@
-use super::{spec_at, APERTUM_CHAIN_ID};
+use super::{spec_at, APERTUM_CHAIN_ID, TX_MAX_TOTAL_GAS_LIMIT};
 use crate::api_impl::core::{
     ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, GetHaltReason, GetTransactionError,
     ToJsonRpcError, TxSetter,
@@ -24,9 +24,6 @@ use std::fmt::Debug;
 
 pub(crate) type MainnetApiImpl<DB> = ApiImpl<DB, MainnetSpecId, EthSpec>;
 
-// EIP-8037 caps total gas separately from the EIP-7825 execution budget.
-const TX_MAX_TOTAL_GAS_LIMIT: u64 = u32::MAX as u64;
-
 const APERTUM_SHANGHAI_TIMESTAMP: u64 = 1_709_740_800;
 const APERTUM_CANCUN_TIMESTAMP: u64 = 1_734_368_400;
 
@@ -48,19 +45,23 @@ pub(super) fn cfg_for_block(
     };
     let mut cfg = cfg.clone();
     if spec != cfg.spec {
+        // revm enables these on upgrade but leaves them set on downgrade.
+        if cfg.spec >= SpecId::AMSTERDAM && spec < SpecId::AMSTERDAM {
+            cfg.enable_amsterdam_eip2780 = false;
+            cfg.enable_amsterdam_eip8037 = false;
+        }
         cfg.set_spec_and_mainnet_gas_params(spec);
-        // revm's setter enables these flags on upgrade but leaves them set on downgrade.
-        cfg.enable_amsterdam_eip2780 = spec.is_enabled_in(SpecId::AMSTERDAM);
-        cfg.enable_amsterdam_eip8037 = cfg.enable_amsterdam_eip2780;
     }
     cfg
 }
 
-impl<DB> MainnetApiImpl<DB> {
+impl<DB: Sync + Send + 'static> ApiCore for MainnetApiImpl<DB> {
     fn block_cfg(&self, block: &BlockEnv) -> CfgEnv<SpecId> {
         cfg_for_block(&self.evm_cfg.cfg, block, self.evm_cfg.custom_cfg.as_ref())
     }
+}
 
+impl<DB: Sync + Send + 'static> MainnetApiImpl<DB> {
     fn execution_env(&self, block: &BlockEnv) -> (CfgEnv<SpecId>, BlockEnv) {
         let mut cfg = self.block_cfg(block);
         if cfg.enable_amsterdam_eip8037 {
@@ -138,10 +139,13 @@ impl<DB: Sync + Send + 'static> GasFeeHandler for MainnetApiImpl<DB> {
     type Tx = TxEnv;
 
     fn consensus_tx_gas_limit_cap(&self, _spec: SpecId, block: &BlockEnv) -> u64 {
-        match self.block_cfg(block).spec {
-            SpecId::AMSTERDAM => TX_MAX_TOTAL_GAS_LIMIT,
-            SpecId::OSAKA => eip7825::TX_GAS_LIMIT_CAP,
-            _ => u64::MAX,
+        let cfg = self.block_cfg(block);
+        if cfg.enable_amsterdam_eip8037 {
+            TX_MAX_TOTAL_GAS_LIMIT
+        } else if cfg.spec.is_enabled_in(SpecId::OSAKA) {
+            eip7825::TX_GAS_LIMIT_CAP
+        } else {
+            u64::MAX
         }
     }
 }
@@ -162,14 +166,7 @@ where
         db: StateDB,
         chain_id: u64,
     ) -> RpcResult<Self::Tx> {
-        let cfg = self.block_cfg(block_env);
-        let block_env = block_env_for_execution(&cfg, block_env);
-        let amsterdam = cfg.enable_amsterdam_eip8037;
-        let mut tx = create_mainnet_txn_env(&block_env, cfg, request, db, chain_id)?;
-        if amsterdam {
-            tx.gas_limit = tx.gas_limit.min(TX_MAX_TOTAL_GAS_LIMIT);
-        }
-        Ok(tx)
+        create_mainnet_txn_env(block_env, self.block_cfg(block_env), request, db, chain_id)
     }
 
     fn transact<StateDB: DatabaseRef>(
@@ -360,8 +357,6 @@ impl GetHaltReason for HaltReason {
     }
 }
 
-impl<DB> ApiCore for MainnetApiImpl<DB> where DB: Sync + Send + 'static {}
-
 #[cfg(test)]
 impl MainnetApiImpl<()> {
     pub(crate) fn for_test(spec: SpecId, forks: Option<EthSpec>) -> Self {
@@ -390,10 +385,10 @@ mod tests {
 
     #[test]
     fn mainnet_follows_height_and_time_unless_pinned() {
-        use crate::api_impl::mainnet::ethereum_forks;
+        use crate::api_impl::mainnet::{ethereum_forks, ETH_SEPOLIA_CHAIN_ID};
         use alloy_hardforks::ethereum::mainnet::{MAINNET_LONDON_BLOCK, MAINNET_OSAKA_TIMESTAMP};
 
-        let scheduled = MainnetApiImpl::for_test(SpecId::AMSTERDAM, ethereum_forks(1, false));
+        let scheduled = MainnetApiImpl::for_test(SpecId::AMSTERDAM, ethereum_forks(1, true));
         let mut block = BlockEnv {
             number: U256::from(MAINNET_LONDON_BLOCK - 1),
             timestamp: U256::ZERO,
@@ -408,10 +403,11 @@ mod tests {
         assert_eq!(scheduled.block_cfg(&block).spec, SpecId::PRAGUE);
         block.timestamp = U256::from(MAINNET_OSAKA_TIMESTAMP);
         assert_eq!(scheduled.block_cfg(&block).spec, SpecId::OSAKA);
-        let pinned = MainnetApiImpl::for_test(SpecId::AMSTERDAM, ethereum_forks(1, true));
+        let pinned = MainnetApiImpl::for_test(SpecId::AMSTERDAM, ethereum_forks(1, false));
         assert_eq!(pinned.block_cfg(&block).spec, SpecId::AMSTERDAM);
         block.timestamp = U256::from(alloy_hardforks::sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP);
-        let sepolia = MainnetApiImpl::for_test(SpecId::OSAKA, ethereum_forks(11_155_111, false));
+        let sepolia =
+            MainnetApiImpl::for_test(SpecId::OSAKA, ethereum_forks(ETH_SEPOLIA_CHAIN_ID, true));
         assert_eq!(sepolia.block_cfg(&block).spec, SpecId::AMSTERDAM);
         assert_eq!(scheduled.block_cfg(&block).spec, SpecId::OSAKA);
     }

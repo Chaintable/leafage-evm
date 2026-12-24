@@ -21,7 +21,7 @@ use tracing::warn;
 pub struct ApiBuilder<DB> {
     db: DB,
     cfg: MultiChainCfgEnv,
-    fixed_mainnet_spec: bool,
+    use_ethereum_forks: bool,
     ovm_address: Option<Address>,
     #[cfg(target_os = "linux")]
     interceptor_cfg: Option<InterceptorConfig>,
@@ -51,7 +51,7 @@ where
         Self {
             db,
             cfg,
-            fixed_mainnet_spec: false,
+            use_ethereum_forks: false,
             ovm_address: None,
             #[cfg(target_os = "linux")]
             interceptor_cfg: None,
@@ -72,8 +72,9 @@ where
         }
     }
 
-    pub fn with_fixed_mainnet_spec(mut self, fixed: bool) -> Self {
-        self.fixed_mainnet_spec = fixed;
+    /// Select the fork by block number and timestamp on Ethereum mainnet and Sepolia.
+    pub fn with_ethereum_forks(mut self, enabled: bool) -> Self {
+        self.use_ethereum_forks = enabled;
         self
     }
 
@@ -319,14 +320,8 @@ where
         }
 
         match self.cfg.clone() {
-            MultiChainCfgEnv::Mainnet(mut env) => {
-                let forks = ethereum_forks(env.chain_id, self.fixed_mainnet_spec);
-                if forks.is_some() {
-                    // Leave these switches to the block's version, not the startup spec.
-                    let flags = evm2::EvmFeatures::EIP2780 | evm2::EvmFeatures::EIP8037;
-                    env.enabled_features.remove(flags);
-                    env.disabled_features.remove(flags);
-                }
+            MultiChainCfgEnv::Mainnet(env) => {
+                let forks = ethereum_forks(env.chain_id, self.use_ethereum_forks);
                 run_chain_setup!(env, forks)
             }
             MultiChainCfgEnv::Tempo(env) => {
@@ -697,11 +692,13 @@ mod tests {
             };
             let (evm2_addr, timeout, version) = serve(&free_addr());
             let evm2 = ApiBuilder::new(evm2_tree, revm_cfg.clone().try_into().unwrap())
+                .with_ethereum_forks(true)
                 .build_and_run(&evm2_addr, 100, timeout, false, false, version, 100, 1024)
                 .await
                 .unwrap();
             let (revm_addr, timeout, version) = serve(&free_addr());
             let revm = crate::api_impl::ApiBuilder::new(revm_tree, revm_cfg)
+                .with_ethereum_forks(true)
                 .build_and_run(&revm_addr, 100, timeout, false, false, version, 100, 1024)
                 .await
                 .unwrap();
@@ -1027,7 +1024,7 @@ mod tests {
         for (method, params) in requests {
             pair.expect_ok(method, params).await;
         }
-        // Cross the fork on the same state: self-transfer, new account and large code deposit.
+        // Cross the fork on the same state, including a precompile with no account code.
         let amsterdam = leafage_evm_types::BlockOverrides {
             time: Some(alloy_hardforks::mainnet::MAINNET_AMSTERDAM_TIMESTAMP + 1),
             ..Default::default()
@@ -1035,6 +1032,8 @@ mod tests {
         for tx in [
             with(&transfer, &json!({"to": ALICE})),
             transfer.clone(),
+            with(&transfer, &access_list),
+            json!({"from": ALICE, "to": Address::with_last_byte(4)}),
             json!({"from": ALICE, "data": "0x612af85ff3"}),
         ] {
             pair.expect_ok("estimateGas", rpc_params![tx, Value::Null, &amsterdam])

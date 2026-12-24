@@ -143,7 +143,7 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--rpc-addr` | - | Geth RPC 地址（用于 HTTP 模式状态更新） |
 | `--evm-type` | mainnet | EVM 类型：mainnet/apertum/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | 链 ID |
-| `--spec-id` | 自动 | ETH 主网和 Sepolia 的 RPC 调用按区块高度和时间戳选择分叉。主网从时间戳 `1800974423` 起启用 Amsterdam。显式指定 ID 会让所有高度的调用固定使用该分叉（19 为 Osaka，20 为 Amsterdam）。 |
+| `--spec-id` | `255`（自动） | ETH 主网和 Sepolia 的 RPC 调用按区块高度和时间戳选择分叉。主网从时间戳 `1800974423` 起启用 Amsterdam。显式指定分叉 ID 会让所有高度的调用固定使用该分叉（19 为 Osaka，20 为 Amsterdam）。 |
 | `--db-cache` | 2048 | 数据库缓存大小（MB） |
 | `--diff-depth-limit` | 64 | 内存中保留的区块差异深度 |
 | `--catchup-safe-depth` | 0 | S3 catch-up 的 reorg 缓冲深度：靠近 Kafka 链头的这些区块改为沿精确的 parent-hash 链回补，而非按块号索引，避免 reorg 时选错分叉支。0 表示禁用（与旧逻辑完全一致）；应设为大于该链的最大 reorg 深度（如 Moonriver 设 64） |

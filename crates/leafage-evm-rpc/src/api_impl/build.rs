@@ -31,7 +31,7 @@ use tracing::warn;
 pub struct ApiBuilder<DB> {
     db: DB,
     cfg: MultiChainCfgEnv,
-    fixed_mainnet_spec: bool,
+    use_ethereum_forks: bool,
     ovm_address: Option<Address>,
     #[cfg(target_os = "linux")]
     interceptor_cfg: Option<InterceptorConfig>,
@@ -61,7 +61,7 @@ where
         Self {
             db,
             cfg,
-            fixed_mainnet_spec: false,
+            use_ethereum_forks: false,
             ovm_address: None,
             #[cfg(target_os = "linux")]
             interceptor_cfg: None,
@@ -82,9 +82,9 @@ where
         }
     }
 
-    /// Keep an explicitly selected spec even on Ethereum networks with a fork schedule.
-    pub fn with_fixed_mainnet_spec(mut self, fixed: bool) -> Self {
-        self.fixed_mainnet_spec = fixed;
+    /// Select the fork by block number and timestamp on Ethereum mainnet and Sepolia.
+    pub fn with_ethereum_forks(mut self, enabled: bool) -> Self {
+        self.use_ethereum_forks = enabled;
         self
     }
 
@@ -341,7 +341,7 @@ where
 
         match self.cfg.clone() {
             MultiChainCfgEnv::Mainnet(env) => {
-                let forks = ethereum_forks(env.chain_id, self.fixed_mainnet_spec);
+                let forks = ethereum_forks(env.chain_id, self.use_ethereum_forks);
                 let is_apertum = env.chain_id == APERTUM_CHAIN_ID;
                 run_chain_setup!(env, forks, |api| {
                     if is_apertum {

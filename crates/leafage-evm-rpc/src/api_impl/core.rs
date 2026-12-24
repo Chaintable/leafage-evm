@@ -73,6 +73,9 @@ impl<SpecId, CustomCfg> EvmCfg<SpecId, CustomCfg> {
 pub(crate) trait ApiCore:
     ApiBase + EvmExecutor + GasFeeHandler<Tx = <Self as EvmExecutor>::Tx>
 {
+    fn block_cfg(&self, _block: &BlockEnv) -> CfgEnv<Self::SpecId> {
+        self.evm_cfg().cfg.clone()
+    }
 }
 
 pub(crate) trait ApiBase: Sync + Send + 'static {
@@ -419,7 +422,7 @@ pub fn runs_on_evm2(cfg: &MultiChainCfgEnv) -> bool {
 
 // The node builds revm settings; the evm2 entry takes them converted.
 // [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
-impl<SpecId> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
+impl<SpecId: Clone + Into<EthSpecId>> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
     fn from(cfg: CfgEnv<SpecId>) -> Self {
         let mut disabled_features = EvmFeatures::empty();
         // With the balance check off, evm2 tops the caller up to the most the
@@ -448,14 +451,17 @@ impl<SpecId> From<CfgEnv<SpecId>> for ChainCfg<SpecId> {
             EvmFeatures::EIP8246,
             cfg.amsterdam_eip8246_delayed_clear_disabled,
         );
-        // revm switches these two on or off by setting, not only by spec.
+        // Only explicit overrides should follow the node across fork boundaries.
+        let amsterdam = cfg.spec.clone().into().is_enabled_in(EthSpecId::AMSTERDAM);
         let mut enabled_features = EvmFeatures::empty();
         for (feature, enabled) in [
             (EvmFeatures::EIP8037, cfg.enable_amsterdam_eip8037),
             (EvmFeatures::EIP2780, cfg.enable_amsterdam_eip2780),
         ] {
-            enabled_features.set(feature, enabled);
-            disabled_features.set(feature, !enabled);
+            if enabled != amsterdam {
+                enabled_features.set(feature, enabled);
+                disabled_features.set(feature, !enabled);
+            }
         }
         Self {
             spec: cfg.spec,
@@ -777,10 +783,12 @@ mod tests {
             assert!(!version.features.contains(feature), "{feature:?}");
         }
 
-        // Default settings keep the spec's features.
+        // Startup defaults must leave the execution block's features intact.
         for (revm, evm2) in [
             (MainnetSpecId::OSAKA, evm2::SpecId::OSAKA),
             (MainnetSpecId::AMSTERDAM, evm2::SpecId::AMSTERDAM),
+            (MainnetSpecId::OSAKA, evm2::SpecId::AMSTERDAM),
+            (MainnetSpecId::AMSTERDAM, evm2::SpecId::OSAKA),
         ] {
             let mut version = evm2::Version::new(evm2);
             ChainCfg::from(CfgEnv::new_with_spec(revm)).apply(&mut version);

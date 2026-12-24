@@ -144,7 +144,7 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--rpc-addr` | - | Geth RPC address (for HTTP mode state updates) |
 | `--evm-type` | mainnet | EVM type: mainnet/apertum/hyper/op/celo/bsc/cosmos |
 | `--chain-cfg` | 1 | Chain ID |
-| `--spec-id` | automatic | For Ethereum mainnet and Sepolia, RPC calls follow the block number and timestamp. Mainnet Amsterdam activates at timestamp `1800974423`. An explicit ID pins calls at every height to one fork (19 for Osaka, 20 for Amsterdam). |
+| `--spec-id` | `255` (automatic) | For Ethereum mainnet and Sepolia, RPC calls follow the block number and timestamp. Mainnet Amsterdam activates at timestamp `1800974423`. An explicit fork ID pins calls at every height to one fork (19 for Osaka, 20 for Amsterdam). |
 | `--db-cache` | 2048 | Database cache size (MB) |
 | `--diff-depth-limit` | 64 | Block diff depth retained in memory |
 | `--catchup-safe-depth` | 0 | S3 catch-up reorg buffer: blocks below the Kafka head backfilled via the exact parent-hash chain instead of the by-number index. 0 disables it (legacy behavior); set above the chain's max reorg depth (e.g. 64 for Moonriver) |

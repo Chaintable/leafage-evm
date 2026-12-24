@@ -7,7 +7,7 @@ use alloy::consensus::{
 use alloy::primitives::TxKind;
 use alloy::rpc::types::TransactionRequest;
 use evm2::ethereum::TxEnvelope;
-use evm2::{Evm, EvmTypes};
+use evm2::{Evm, EvmFeatures, EvmTypes};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_types::{CallRequest, H256, U256};
 
@@ -133,10 +133,13 @@ pub(crate) fn create_mainnet_txn_env<T: EvmTypes, SpecId>(
     )
     .ok_or_else(|| invalid_params_rpc_err("Invalid fee parameters"))?;
 
-    let max_gas_limit = cfg_env
+    let mut max_gas_limit = cfg_env
         .tx_gas_limit_cap
         .filter(|&cap| cap != 0)
         .unwrap_or(block_env.gas_limit.saturating_to());
+    if evm.version().feature(EvmFeatures::EIP8037) {
+        max_gas_limit = max_gas_limit.min(evm.version().tx_total_gas_cap);
+    }
 
     let gas_limit = gas.map_or(max_gas_limit, |g| g.min(max_gas_limit));
 

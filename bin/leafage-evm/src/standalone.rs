@@ -1230,7 +1230,7 @@ impl Command {
         }
 
         let mut rpc_builder = <$builder>::new(tree.clone(), $cfg)
-            .with_fixed_mainnet_spec(self.spec_id != u8::MAX)
+            .with_ethereum_forks(self.spec_id == u8::MAX)
             .with_ovm_address(self.ovm_address)
             .with_rpc_block_zero(self.rpc_block_zero.clone())
             .with_historical_config(self.historical_rpc.clone(), self.historical_height)

@@ -116,6 +116,7 @@ async fn rpc_smoke_over_layered_state() {
     let addr = "127.0.0.1:18549";
     // Cap EVM execution at 2 so requests exercise the limiter path.
     let handle = ApiBuilder::new(tree.clone(), MultiChainCfgEnv::Mainnet(cfg))
+        .with_ethereum_forks(true)
         .with_evm_exec_concurrency(2)
         .build_and_run(
             addr,
@@ -193,6 +194,14 @@ async fn rpc_smoke_over_layered_state() {
         .unwrap();
     assert_eq!(gas, U256::from(21_000u64));
 
+    // The identity precompile has no account code but needs gas beyond the stipend.
+    let mut identity = transfer_req.clone();
+    identity.inner.to = Some(Address::with_last_byte(4).into());
+    identity.inner.gas = Some(21_000);
+    assert!(DebankApiClient::estimate_gas(&client, identity, None, None)
+        .await
+        .is_err());
+
     // A request gas above the estimate cap is clamped to the cap, so a
     // call that needs 20M gas fails instead of estimating past 2^24.
     let gas_gate_req = CallRequest {
@@ -231,7 +240,13 @@ async fn rpc_smoke_over_layered_state() {
         batch.results[2].code,
         leafage_evm_types::DebankErrorCode::EvmRevert as i32
     );
-    assert!(estimate(transfer_req).await.unwrap() >= U256::from(204_600));
+    assert_eq!(
+        estimate(transfer_req.clone()).await.unwrap(),
+        U256::from(204_600)
+    );
+    let mut capped = transfer_req;
+    capped.inner.gas = Some(21_000);
+    assert!(estimate(capped).await.is_err());
 
     // Return 11,000 zero bytes as code. State gas alone exceeds the execution cap.
     let deploy = CallRequest {
@@ -393,7 +408,6 @@ async fn multicall_prefetch_matches_scalar_semantics() {
 
     let addr = "127.0.0.1:18551";
     let handle = ApiBuilder::new(tree.clone(), MultiChainCfgEnv::Mainnet(cfg))
-        .with_fixed_mainnet_spec(true)
         .build_and_run(
             addr,
             100,
@@ -633,7 +647,6 @@ async fn proxy_and_erc20_mapping_prefetch_matches_scalar_eth_call_over_archive_v
 
     let addr = "127.0.0.1:18559";
     let handle = ApiBuilder::new(tree, MultiChainCfgEnv::Mainnet(cfg))
-        .with_fixed_mainnet_spec(true)
         .build_and_run(
             addr,
             100,

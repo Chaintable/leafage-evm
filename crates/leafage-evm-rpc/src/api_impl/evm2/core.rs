@@ -59,8 +59,9 @@ impl<SpecId> ChainCfg<SpecId> {
         version.features.insert(self.enabled_features);
         version.features.remove(self.disabled_features);
         version.chain_id = self.chain_id;
-        if let Some(cap) = self.tx_gas_limit_cap {
-            version.tx_gas_limit_cap = cap;
+        // With EIP-8037 this field caps execution gas. The RPC cap applies to the transaction.
+        if !version.feature(EvmFeatures::EIP8037) {
+            version.tx_gas_limit_cap = self.tx_gas_limit_cap.unwrap_or(version.tx_gas_limit_cap);
         }
         if let Some(size) = self.max_code_size {
             version.max_code_size = size;
@@ -161,11 +162,11 @@ pub(crate) trait ApiBase: Sync + Send + 'static {
 }
 
 pub(crate) trait GasFeeHandler: EvmExecutor {
-    /// Resolve the chain's per-transaction gas cap at the requested execution
-    /// block. Chains whose forks map to the same Ethereum spec can select their
-    /// own schedule from `block_env`.
-    fn consensus_tx_gas_limit_cap(&self, spec: Spec<Self>, _block_env: &BlockEnvExt) -> u64 {
-        if spec.into() >= evm2::SpecId::OSAKA {
+    /// Consensus limit for the active block, separate from the configured RPC cap.
+    fn consensus_tx_gas_limit_cap(&self, evm: &Evm<Self>) -> u64 {
+        if evm.version().feature(EvmFeatures::EIP8037) {
+            evm.version().tx_total_gas_cap
+        } else if evm.config_spec_id().into() >= evm2::SpecId::OSAKA {
             eip7825::MAX_TX_GAS_LIMIT_OSAKA
         } else {
             u64::MAX
@@ -597,16 +598,15 @@ mod tests {
     }
 
     #[test]
-    fn default_consensus_cap_keeps_mainnet_eip7825_boundary() {
-        let handler = EthExecutor::default();
-        assert_eq!(
-            handler.consensus_tx_gas_limit_cap(SpecId::PRAGUE, &BlockEnvExt::default()),
-            u64::MAX
-        );
-        assert_eq!(
-            handler.consensus_tx_gas_limit_cap(SpecId::OSAKA, &BlockEnvExt::default()),
-            eip7825::MAX_TX_GAS_LIMIT_OSAKA
-        );
+    fn default_consensus_cap_follows_the_execution_fork() {
+        for spec in [SpecId::PRAGUE, SpecId::OSAKA, SpecId::AMSTERDAM] {
+            let handler = EthExecutor { spec };
+            let evm = handler.new_evm(block_env(), InMemoryDB::default());
+            assert_eq!(
+                handler.consensus_tx_gas_limit_cap(&evm),
+                Version::base(spec).tx_gas_caps().0
+            );
+        }
     }
 
     #[test]

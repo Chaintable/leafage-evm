@@ -175,7 +175,6 @@ async fn run_differential(serial_addr: &'static str, parallel_addr: &'static str
     };
     let run_args = |builder: ApiBuilder<Arc<StateTree<MultiStorage>>>, addr: &'static str| async move {
         builder
-            .with_fixed_mainnet_spec(true)
             .build_and_run(
                 addr,
                 100,
