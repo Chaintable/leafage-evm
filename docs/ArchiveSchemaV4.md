@@ -74,6 +74,7 @@ Differences in representation only:
 <db>/v4/dict-<id>.dict               zstd dictionaries
 <db>/v4/blocks.dat  .off  .pfx  .dict    block infos by number
 <db>/v4/code.dat    .idx  .dict          contract code by hash
+<db>/v4/code.map                     saved table from code hash to its place in `code.dat` (derived from `code.idx`; only with `ARCHIVE_V4_CODE_MAP_MIN_CODES`)
 <db>/v4/LOCK                         held (flock) by the process that has the store open
 <db>/LEAFAGE_BLOCK_INDEX             saved index from block hash to number (as on v3)
 <db>/LEAFAGE_V4_HOT_PAGES            saved hot `(fid, page_idx)` coordinates of the page cache (serving nodes)
@@ -86,7 +87,9 @@ much of the block and code files is valid; it is written aside, synced and
 renamed over the old one. **It is the only commit point of the archive.** A
 file not in the manifest is a leftover of an interrupted write and is
 removed at open; bytes of the block and code files past their valid length
-are cut off.
+are cut off. `code.map` is not in the manifest either, but it is derived:
+an open checks it against `code.idx` and builds it again when it does not
+fit (see "Block infos and code").
 
 ### Page
 
@@ -284,9 +287,68 @@ page cache while cold pages remain reclaimable instead of occupying permanent
 process RSS.
 
 `code.dat` holds `hash ‖ zstd frame` per code in the order written;
-`code.idx` has hash, offset and length of each. An open reads the index
-into a table sorted by the first 8 bytes of the hash (16 bytes per code:
-90 MB for the 5.6 M codes of bsc). Code is never removed.
+`code.idx` has hash, offset and length of each. Code is never removed.
+
+Lookups go by hash, through a table sorted by the first 8 bytes of the
+hash: 16 bytes per code. An open reads it from `code.idx`, and it is in
+memory, in sorted runs each at least twice as long as the next: the codes
+of a flush are a run of their own, merged with the runs before it that are
+not much longer, so the codes held are seldom gone through again, and no
+lookup waits while they are. That is 90 MB for the 5.6 M codes of bsc, but
+gigabytes on a chain that makes contracts by the hundred million (6.2 GiB
+for the 419 M codes of opbnb in December 2026), more while a long run is
+merged, and none of it memory the kernel can take back.
+
+`ARCHIVE_V4_CODE_MAP_MIN_CODES` is for such a chain: from that many codes
+on, the table is saved in `code.map` and mapped read-only, as
+`LEAFAGE_BLOCK_INDEX` is. It is off by default. A lookup may have to read
+its page of the table from the device then, so a chain whose table fits in
+memory is better off without. A serving node that holds 20 M codes in
+memory with the variable not set warns of it, and again for every 20 M
+more. With it:
+
+- `code.map` is written once, front to back, and never changed: a header,
+  the first entry of each bucket (a bucket is the entries that share their
+  first bits, about 128 of them), a filter of 10 bits per code in 64-byte
+  blocks, and the entries. A lookup reads one block of the filter and,
+  when the filter does not rule the hash out, one bucket slot and the page
+  of entries it names. A flush asks for every code it is about to write
+  whether the files hold it; nearly all are new, and the filter answers
+  those without touching the entries, which stay cold and reclaimable.
+- The codes written since the file was saved are in memory, in the runs,
+  and are looked up beside the file. Once they are 1/32 of the table, and
+  2^20 at least, a background thread writes the next file from the old one
+  and the runs in one pass, renames it over the old one and swaps the
+  mapping. A table that grows is so read and written about 32 times over
+  while it doubles: 1.1 KB of device IO per code added. That is background
+  IO as a base rewrite is ("Base rewrite"): out of the same
+  `ARCHIVE_V4_REWRITE_MBPS`, on a thread as low in priority, and waiting
+  while lookups are busy, but no longer once the codes in memory are twice
+  as many as start a merge. A merge that fails leaves its codes in memory
+  and is tried again after as many more.
+- The file is derived from `code.idx`. It records how many records of
+  `code.idx` it has and the last of them. An open checks its CRCs and that
+  this record is still there, at or before the count of the manifest,
+  and reads only the records after it from `code.idx`. A file that is
+  missing (the variable was not set before), damaged, ahead of the
+  manifest or of other codes is built again from `code.idx`, in bounded
+  memory: the entries are split into files by their first bits, and each
+  is sorted.
+- A merge checks the entries it copies against the CRC of the old file,
+  and saves nothing when they fail it, or cannot be read: the file is built
+  again from `code.idx` then, at the pace of background IO but without
+  waiting for the lookups. Lookups read the mapping unchecked, so a file
+  that is damaged while it is in use can make a code not found, until that
+  build or the next open.
+- The number is that of the first save: a file that is there is used and
+  added to also with fewer codes. With the variable not set any more the
+  file is left as it is and not read; it may be removed, and is completed
+  from `code.idx`, or built again, when the variable is set again.
+
+In memory that leaves the filter and the buckets (1.3 bytes per code) and
+the runs (about 1/32 of the codes at most, plus those added while a merge
+runs). On disk the file takes 17.3 bytes per code, and as much again while
+a merge or a build writes the next one.
 
 Both are append-only, and their valid lengths are in the manifest: a flush
 appends, syncs, and the manifest that lists its segments records the new
@@ -363,8 +425,9 @@ week on a chain that adds 4 % of its base a month), the same moment on
 every start of a node.
 
 Background IO is paced by the node, since the device has no IO scheduler
-to do it: segment merges and base rewrites together read and write at
-most `ARCHIVE_V4_REWRITE_MBPS` (32) of device IO. Flushes are not paced: a
+to do it: segment merges, base rewrites and merges of the code table
+("Block infos and code") together read and write at most
+`ARCHIVE_V4_REWRITE_MBPS` (32) of device IO. Flushes are not paced: a
 memtable must get out. Time in which less was done than the rate allows
 is not made up for afterwards at the speed of the device.
 
@@ -472,14 +535,26 @@ The index from block hash to number is loaded from its file and completed
 from `blocks.pfx`; it is rebuilt from `blocks.pfx` (1 GiB on bsc) when the
 file is missing or ends at a block the archive no longer has.
 
+The table of the code is read from `code.idx`. Where it is saved it is
+taken from `code.map` and completed from `code.idx`: the records after the
+one the file ends at, which are those of the flushes since the last merge.
+The file is built again from all of `code.idx` when it is missing, fails
+its CRCs, has more codes than the manifest or ends at a record `code.idx`
+does not have there. A merge that was
+running when the node stopped left a `.tmp` file, removed at open, and the
+old `code.map`.
+
 A page or a block chunk that fails its checksum, an index or filter that
 fails its CRC, and a file shorter than the manifest or its index says are
 errors, not wrong answers: the read fails, or the open does. The tables of
 the block and code files (`blocks.off`, `blocks.pfx`, `code.idx`) have no
-checksum of their own. What they point at tells: a chunk is a zstd frame
-with a checksum, a code is not taken from a place that holds another hash
-(an error), and a lookup by hash compares the whole hash of the block it
-finds (a damaged prefix makes a block not found, never another returned).
+checksum of their own (`code.map`, made from `code.idx`, has CRCs, checked
+at an open and by a merge, and one that fails them is not an error: it is
+built again). What they point at
+tells: a chunk is a zstd frame with a checksum, a code is not taken from a
+place that holds another hash (an error), and a lookup by hash compares
+the whole hash of the block it finds (a damaged prefix makes a block not
+found, never another returned).
 
 ## Rewind
 
@@ -560,18 +635,19 @@ replicas from the snapshot, as for v2 → v3. `--db-cache` stays as it is.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `--db-cache` | | memory of the store: page index, filters, the code index table (`blocks.off` is `mmap`ped), block chunk cache, and its cache of decompressed pages with the rest. As for v3 (8192 on bsc). The memtable and the one being flushed (up to `ARCHIVE_V4_FLUSH_MB` each), the state and code caches and the `mmap`ped `LEAFAGE_BLOCK_INDEX` (in the kernel's reclaimable page cache, plus at most `2^20` recent blocks in RAM) are beside it |
+| `--db-cache` | | memory of the store: page index, filters, the code table (with a `code.map` its filter and buckets and the codes not saved in it yet; its entries are `mmap`ped, as `blocks.off` is), block chunk cache, and its cache of decompressed pages with the rest. As for v3 (8192 on bsc). The memtable and the one being flushed (up to `ARCHIVE_V4_FLUSH_MB` each), the state and code caches and the `mmap`ped `LEAFAGE_BLOCK_INDEX` (in the kernel's reclaimable page cache, plus at most `2^20` recent blocks in RAM) are beside it |
 | `ARCHIVE_V4_FLUSH_MB` / `ARCHIVE_V4_FLUSH_BLOCKS` | 512 / 4800 | memtable size and age at which it becomes a segment |
 | `ARCHIVE_V4_TIERS` | 8 | segments of a level merged into one |
 | `ARCHIVE_V4_DELTA_PERCENT` / `ARCHIVE_V4_DELTA_MIN_MB` | 4 / 4096 | delta size, relative to the base and absolute, that starts a base rewrite |
 | `ARCHIVE_V4_DELTA_FILTER_MB` | 1024 | segment filter memory that starts one (divided by the jitter's factor); reserved from `--db-cache`, and a pass whose filters reach it no longer waits for lookups |
-| `ARCHIVE_V4_REWRITE_MBPS` | 32 | device IO of segment merges and base rewrites together, read plus written (0: no limit); about 1.2 for even writes on bsc ("Base rewrite") |
+| `ARCHIVE_V4_REWRITE_MBPS` | 32 | device IO of segment merges, base rewrites and merges of the code table together, read plus written (0: no limit); about 1.2 for even writes on bsc ("Base rewrite") |
 | `ARCHIVE_V4_PAUSE_READS` / `ARCHIVE_V4_RESUME_SECS` | 2000 / 300 | merges and rewrites wait while lookups read this many pages a second from outside the store's page cache (0: never), until they have read fewer for that long ("Base rewrite") |
 | `ARCHIVE_V4_REWRITE_JITTER_PERCENT` | 25 | the delta size that starts a base rewrite is multiplied, and the filter memory divided, by a factor of up to 1 + this share, by a hash of the host name, so that replicas of one snapshot do not all rewrite at once |
-| `ARCHIVE_V4_BACKGROUND_NICE` | 19 | nice value of the merge and rewrite threads (0: as the process) |
+| `ARCHIVE_V4_BACKGROUND_NICE` | 19 | nice value of the merge and rewrite threads, that of the code table included (0: as the process) |
 | `ARCHIVE_V4_PAGE_KB` | 12 | raw size at which a page is closed (4 to 32): applies to the pages a process writes (conversion, flushes, merges, rewrites); readers take any page size |
 | `ARCHIVE_V4_BASE_FILE_MB` | 2048 | size at which a base file is closed: what a rewrite that is interrupted loses, and the free space a pass needs beside the delta. A larger file of an older archive is cut when a pass rewrites it |
 | `ARCHIVE_V4_BASE_ZSTD_LEVEL` | 3 | zstd level of base files (15 – 19: about 3 % smaller, 5 – 10 times slower to write) |
+| `ARCHIVE_V4_CODE_MAP_MIN_CODES` | 0 | number of codes from which the table from code hash to code is saved in `code.map` and mapped (0: never, it is in memory, 16 bytes per code). For a chain with codes by the ten million or more, e.g. 20000000 on opbnb ("Block infos and code") |
 | `ARCHIVE_V4_BLOCK_CACHE_MB` | 64 | memory for decoded chunks of block infos |
 
 `ARCHIVE_STATE_CACHE_MB` and `ARCHIVE_CODE_CACHE_MB` work as on v3. The
@@ -586,8 +662,8 @@ block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the
 `page_cache_warmed_pages`, `page_cache_warmed_bytes`, `page_cache_snapshots` (counters;
 `page_read_latency` is a histogram);
 `memtable_versions`, `segments`, `delta_bytes`, `base_files`, `base_bytes`,
-`index_bytes`, `segment_filter_bytes`, `page_cache_capacity_bytes`, `page_cache_usage_bytes`, `durable_block`
-(gauges). The read latencies, state cache counters and
+`index_bytes`, `segment_filter_bytes`, `codes`, `code_index_bytes`, `page_cache_capacity_bytes`,
+`page_cache_usage_bytes`, `durable_block` (gauges). The read latencies, state cache counters and
 `archive_{account,storage}_gets_{found,missing}` of `leafage_storage_*`
 count v4 reads too. There are no `leafage_rocksdb_*` metrics on a v4
 archive.

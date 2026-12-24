@@ -741,7 +741,7 @@ impl DataBaseRef {
         let stop = AtomicBool::new(false);
         let bases: Mutex<Vec<NewBase>> = Mutex::new(Vec::new());
         let blocks = Blocks::open(&store_dir, BlocksMeta::default(), 1 << 20)?;
-        let codes = Codes::open(&store_dir, CodesMeta::default())?;
+        let codes = Codes::open(&store_dir, CodesMeta::default(), 0)?;
         {
             let samples = sample_blocks(&src, head)?;
             let infos: Vec<&[u8]> = samples.iter().map(|info| &info[..]).collect();

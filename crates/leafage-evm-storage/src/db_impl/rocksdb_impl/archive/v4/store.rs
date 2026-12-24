@@ -69,8 +69,8 @@ pub(crate) struct Options {
     pub(crate) base_file_bytes: u64,
     /// zstd level of base files.
     pub(crate) base_level: i32,
-    /// Device bytes per second segment merges and base rewrites may read
-    /// and write, together; 0: no cap.
+    /// Device bytes per second segment merges, base rewrites and merges of
+    /// the code table may read and write, together; 0: no cap.
     pub(crate) rewrite_bytes_per_sec: f64,
     /// A base rewrite starts when the delta exceeds this share of the base...
     pub(crate) delta_ratio: f64,
@@ -78,12 +78,15 @@ pub(crate) struct Options {
     pub(crate) delta_min_bytes: u64,
     /// ...or when the segment filters take this much memory.
     pub(crate) delta_filter_bytes: u64,
+    /// The table from code hash to code is saved in `code.map`, and mapped,
+    /// from this many codes on; below, and with 0 always, it is in memory.
+    pub(crate) code_map_min_codes: u64,
     /// Memory for decoded chunks of block infos.
     pub(crate) block_cache_bytes: u64,
     /// How often the background looks whether a base rewrite is due.
     pub(crate) rewrite_check: Duration,
-    /// Segment merges and base rewrites wait while lookups read this many
-    /// pages a second or more from outside the store's page cache (0: they
+    /// Segment merges, base rewrites and merges of the code table wait while
+    /// lookups read this many pages a second or more from outside the store's page cache (0: they
     /// never wait), see [`LoadGate`]...
     pub(crate) pause_reads_per_sec: f64,
     /// ...and go on once the lookups have read fewer for this long.
@@ -92,7 +95,7 @@ pub(crate) struct Options {
     /// to this share, by a hash of the host name: replicas restored from one
     /// snapshot hold the same delta and would otherwise all start together.
     pub(crate) rewrite_jitter: f64,
-    /// Nice value of the merge and rewrite threads (0: as the process).
+    /// Nice value of the threads of that work (0: as the process).
     pub(crate) background_nice: i32,
     /// Run flushes, merges and base rewrites on background threads. Without
     /// it a flush runs inside the write that fills the memtable, and the
@@ -118,6 +121,7 @@ impl Options {
             delta_ratio: env_f64("ARCHIVE_V4_DELTA_PERCENT", 4.0) / 100.0,
             delta_min_bytes: env_u64("ARCHIVE_V4_DELTA_MIN_MB", 4096) << 20,
             delta_filter_bytes: env_u64("ARCHIVE_V4_DELTA_FILTER_MB", 1024) << 20,
+            code_map_min_codes: env_u64(side::SAVE_FROM_VAR, 0),
             block_cache_bytes: env_u64("ARCHIVE_V4_BLOCK_CACHE_MB", 64) << 20,
             rewrite_check: Duration::from_secs_f64(
                 env_f64("ARCHIVE_V4_REWRITE_CHECK_SECS", 30.0).max(0.01),
@@ -536,6 +540,9 @@ struct Inner {
     /// The merger sleeps here until a flush adds a segment.
     merge_lock: Mutex<bool>,
     merge_cv: Condvar,
+    /// Wakes the thread that saves the code table after a flush.
+    code_lock: Mutex<bool>,
+    code_cv: Condvar,
     /// Serializes startup warmup, periodic saves and shutdown page-cache
     /// snapshot writes within this store instance.
     snapshot_io_lock: Mutex<()>,
@@ -802,14 +809,17 @@ fn dict_file(id: u32) -> String {
     format!("dict-{id:06}.dict")
 }
 
-/// Paces background IO (segment merges and base rewrites) to a byte rate,
-/// one budget for all of it. Time in which less was done than the rate
+/// Paces background IO (segment merges, base rewrites and merges of the
+/// code table) to a byte rate, one budget for all of it. Time in which less was done than the rate
 /// allows (the work was slower, or there was none) gives no credit beyond
 /// [`THROTTLE_BURST`]: it is not made up for at the device's speed
 /// afterwards. While lookups keep the device busy it waits altogether: see
 /// [`LoadGate`].
 struct Throttle<'a> {
     inner: &'a Inner,
+    /// Whether this work no longer waits for the lookups, beside that none
+    /// does while the delta is [`OVERDUE`].
+    overdue: fn(&Inner) -> bool,
 }
 
 /// The IO a throttle lets through at once, as time at its rate.
@@ -817,7 +827,19 @@ const THROTTLE_BURST: Duration = Duration::from_millis(200);
 
 impl<'a> Throttle<'a> {
     fn new(inner: &'a Inner) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            overdue: |_| false,
+        }
+    }
+
+    /// For merges of the code table: on a node that is never quiet the
+    /// codes not in it yet would otherwise take ever more memory.
+    fn of_codes(inner: &'a Inner) -> Self {
+        Self {
+            inner,
+            overdue: |inner| inner.codes.save_overdue(),
+        }
     }
 
     /// Account `bytes` of device IO, then wait as the pace requires.
@@ -844,7 +866,7 @@ impl<'a> Throttle<'a> {
             }
             std::thread::sleep(wait.min(Duration::from_millis(200)));
         }
-        self.inner.wait_for_quiet()
+        self.inner.wait_for_quiet(self.overdue)
     }
 }
 
@@ -1250,6 +1272,7 @@ impl Inner {
             self.blocks.publish(blocks)?;
             self.codes.publish(codes);
         }
+        warn_codes_held(&self.opts, self.view.load().codes.count, v.codes.count);
         self.set_gauges(&v);
         self.view.store(Arc::new(v));
         for id in dropped {
@@ -1278,6 +1301,8 @@ impl Inner {
         M.index_bytes.set(index_bytes(v) as f64);
         M.segment_filter_bytes
             .set(segs.map(|s| s.bloom.mem_bytes()).sum::<u64>() as f64);
+        M.codes.set(v.codes.count as f64);
+        M.code_index_bytes.set(self.codes.mem_bytes() as f64);
         if let Some(d) = v.durable() {
             M.durable_block.set(d as f64);
         }
@@ -1930,6 +1955,8 @@ impl Inner {
         }
         *self.merge_lock.lock().unwrap() = true;
         self.merge_cv.notify_all();
+        *self.code_lock.lock().unwrap() = true;
+        self.code_cv.notify_all();
         M.flushes.increment(1);
         info!(
             target: "archive_v4",
@@ -2517,8 +2544,9 @@ impl Inner {
     }
 
     /// Wait while lookups keep the device busy ([`LoadGate`]), unless the
-    /// delta is [`OVERDUE`]. Returns an error once the store is closing.
-    fn wait_for_quiet(&self) -> Result<(), Error> {
+    /// delta is [`OVERDUE`] or the work itself is, by `overdue`. Returns an
+    /// error once the store is closing.
+    fn wait_for_quiet(&self, overdue: fn(&Inner) -> bool) -> Result<(), Error> {
         let mut waiting = false;
         let result = loop {
             if self.stop.load(Ordering::Relaxed) {
@@ -2546,7 +2574,7 @@ impl Inner {
                     );
                 }
             }
-            if !busy {
+            if !busy || overdue(self) {
                 break Ok(());
             }
             let now = Instant::now();
@@ -2639,6 +2667,41 @@ impl Inner {
             }
             *woken = false;
         }
+    }
+
+    /// Saves the table of the codes. Not on the thread of the segment
+    /// merges: either may take long, and wait for the lookups.
+    fn code_saver(&self) {
+        while !self.stop.load(Ordering::Relaxed) {
+            match self.save_codes() {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    if !self.stop.load(Ordering::Relaxed) {
+                        warn!(
+                            target: "archive_v4",
+                            "saving the code table failed, its new codes stay in memory: {e}"
+                        );
+                    }
+                }
+            }
+            let mut woken = self.code_lock.lock().unwrap();
+            if !*woken && !self.stop.load(Ordering::Relaxed) {
+                woken = self
+                    .code_cv
+                    .wait_timeout(woken, Duration::from_secs(5))
+                    .unwrap()
+                    .0;
+            }
+            *woken = false;
+        }
+    }
+
+    /// Add the codes after the saved table to it when they are enough, at
+    /// the pace of the background IO; whether it was done.
+    fn save_codes(&self) -> Result<bool, Error> {
+        self.codes
+            .save(&|bytes| Throttle::of_codes(self).spend(bytes))
     }
 
     /// Rewrites the base.
@@ -3049,6 +3112,29 @@ impl Inner {
         report.cache_weight_bytes = weight;
         report.elapsed_ms = elapsed.as_millis() as u64;
         report
+    }
+}
+
+/// Codes a serving node holds the table of in memory that are worth a
+/// warning, and another for each as many more: 305 MiB.
+const CODES_HELD_WARN: u64 = 20_000_000;
+
+/// Whether to warn that the table of `count` codes, `before` until now, is
+/// in memory and not to be saved.
+fn codes_held_warning(opts: &Options, before: u64, count: u64) -> bool {
+    opts.background
+        && opts.code_map_min_codes == 0
+        && count / CODES_HELD_WARN > before / CODES_HELD_WARN
+}
+
+fn warn_codes_held(opts: &Options, before: u64, count: u64) {
+    if codes_held_warning(opts, before, count) {
+        warn!(
+            target: "archive_v4",
+            "the table of {count} codes takes {:.0} MiB of memory: set {} to have it in a file",
+            (count * 16) as f64 / (1u64 << 20) as f64,
+            side::SAVE_FROM_VAR,
+        );
     }
 }
 
@@ -3569,7 +3655,7 @@ impl Store {
             codes: m.codes,
         };
         let blocks = Blocks::open(dir, m.blocks, opts.block_cache_bytes)?;
-        let codes = Codes::open(dir, m.codes)?;
+        let codes = Codes::open(dir, m.codes, opts.code_map_min_codes)?;
         for (slot, entry) in base_slots.into_iter().zip(&m.base) {
             let b = slot.into_inner().unwrap().expect("opened");
             view.base[entry.0].push(Arc::new(b));
@@ -3611,6 +3697,7 @@ impl Store {
             });
         let cache_bytes = opts.budget_bytes.saturating_sub(reserved).max(64 << 20);
         let next_block = view.durable().map_or(0, |d| d + 1);
+        warn_codes_held(&opts, 0, view.codes.count);
         let host = host_name();
         let rewrite_factor = rewrite_factor(opts.rewrite_jitter, &host);
         if opts.background {
@@ -3663,6 +3750,8 @@ impl Store {
             rewrite_lock: Mutex::new(false),
             merge_lock: Mutex::new(false),
             merge_cv: Condvar::new(),
+            code_lock: Mutex::new(false),
+            code_cv: Condvar::new(),
             snapshot_io_lock: Mutex::new(()),
             snapshot_wake_lock: Mutex::new(false),
             snapshot_wake_cv: Condvar::new(),
@@ -3696,6 +3785,9 @@ impl Store {
             ];
             if inner.opts.page_cache_snapshot_path.is_some() {
                 tasks.push(("v4-hotpages", Inner::snapshotter));
+            }
+            if inner.opts.code_map_min_codes > 0 {
+                tasks.push(("v4-codes", Inner::code_saver));
             }
             for (name, run) in tasks {
                 let inner = inner.clone();
@@ -4713,6 +4805,11 @@ impl Drop for Store {
             self.inner.merge_cv.notify_all();
         }
         {
+            let mut woken = self.inner.code_lock.lock().unwrap();
+            *woken = true;
+            self.inner.code_cv.notify_all();
+        }
+        {
             let mut woken = self.inner.rewrite_lock.lock().unwrap();
             *woken = true;
             self.inner.rewrite_cv.notify_all();
@@ -4771,6 +4868,7 @@ pub(crate) mod tests {
             delta_ratio: 0.3,
             delta_min_bytes: 0,
             delta_filter_bytes: u64::MAX,
+            code_map_min_codes: 0,
             block_cache_bytes: 1 << 20,
             rewrite_check: Duration::from_millis(20),
             pause_reads_per_sec: 0.0,
@@ -5406,6 +5504,148 @@ pub(crate) mod tests {
         check(&store, &model, 220);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The table of the codes is saved from the number set on, and not at
+    /// all by default; a store answers alike.
+    #[test]
+    fn the_code_table_is_saved_when_it_is_set() {
+        let dir = test_dir("code-map");
+        let file = dir.join("code.map");
+        Store::create(&dir).unwrap();
+        let code = |i: u64| -> ([u8; 32], Arc<[u8]>) {
+            let mut hash = [0xc0u8; 32];
+            hash[..8].copy_from_slice(&i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
+            (hash, Arc::from(vec![i as u8; i as usize % 90 + 1]))
+        };
+        let mut n = 0u64;
+        let mut open = |min_codes: u64, blocks: u64| {
+            let store = Store::open(
+                &dir,
+                Options {
+                    code_map_min_codes: min_codes,
+                    ..small_options()
+                },
+            )
+            .unwrap();
+            for _ in 0..blocks {
+                n += 1;
+                store.commit(&[(n, &[], &[])], &[], &[code(n)]).unwrap();
+            }
+            store.flush().unwrap();
+            for i in 1..=n {
+                assert_eq!(store.code(&code(i).0).unwrap(), Some(code(i).1.to_vec()));
+            }
+            assert_eq!(store.code(&code(n + 1).0).unwrap(), None);
+            drop(store);
+            file.exists()
+        };
+        assert!(!open(0, 40));
+        assert!(!open(41, 0));
+        assert!(open(40, 0));
+        let saved = std::fs::read(&file).unwrap();
+        assert!(open(0, 20));
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        assert!(open(40, 20));
+        assert_ne!(std::fs::read(&file).unwrap(), saved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The table is saved on a thread of the store, which waits as the
+    /// other background work while lookups are busy, but not until ever
+    /// more codes are in memory.
+    #[test]
+    fn the_code_table_is_saved_when_the_lookups_are_quiet_or_it_is_overdue() {
+        let dir = test_dir("code-map-gate");
+        let file = dir.join("code.map");
+        Store::create(&dir).unwrap();
+        let mut opts = small_options();
+        opts.background = true;
+        opts.flush_blocks = 1000;
+        opts.delta_min_bytes = 1 << 40;
+        opts.pause_reads_per_sec = 100.0;
+        opts.resume_after = Duration::from_secs(3600);
+        opts.code_map_min_codes = 20;
+        let store = Store::open(&dir, opts).unwrap();
+        let inner = &store.inner;
+        let code = |i: u64| -> ([u8; 32], Arc<[u8]>) {
+            let mut hash = [0xc0u8; 32];
+            hash[..8].copy_from_slice(&i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
+            (hash, Arc::from(vec![i as u8; i as usize % 90 + 1]))
+        };
+        let add = |from: u64, to: u64| {
+            for n in from..=to {
+                store.commit(&[(n, &[], &[])], &[], &[code(n)]).unwrap();
+            }
+            store.flush().unwrap();
+        };
+        let saved_within = |limit: Duration| {
+            let started = Instant::now();
+            while !file.exists() && started.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            file.exists()
+        };
+        // Busy for a second, and to be quiet for an hour before it goes on.
+        std::thread::sleep(GATE_SAMPLE);
+        inner.lookup_reads.fetch_add(1000, Ordering::Relaxed);
+        add(1, 20);
+        assert!(!saved_within(Duration::from_millis(2500)));
+        assert!(!rewrite_overdue(inner.delta_load()));
+        // As many codes again came while it waited: it goes on.
+        add(21, 39);
+        assert!(!inner.codes.save_overdue());
+        add(40, 40);
+        assert!(saved_within(Duration::from_secs(5)));
+        for i in 1..=40 {
+            assert_eq!(store.code(&code(i).0).unwrap(), Some(code(i).1.to_vec()));
+        }
+        drop(store);
+        // Closing the store ends a merge that waits.
+        std::fs::remove_file(&file).unwrap();
+        let mut opts = small_options();
+        opts.background = true;
+        opts.pause_reads_per_sec = 100.0;
+        opts.resume_after = Duration::from_secs(3600);
+        opts.delta_min_bytes = 1 << 40;
+        opts.code_map_min_codes = 41;
+        let store = Store::open(&dir, opts).unwrap();
+        std::thread::sleep(GATE_SAMPLE);
+        store.inner.lookup_reads.fetch_add(1000, Ordering::Relaxed);
+        store.commit(&[(41, &[], &[])], &[], &[code(41)]).unwrap();
+        store.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let started = Instant::now();
+        drop(store);
+        assert!(started.elapsed() <= GATE_SAMPLE + Duration::from_millis(1000));
+        assert!(!file.exists());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_large_code_table_in_memory_is_warned_of() {
+        let step = CODES_HELD_WARN;
+        let serving = Options {
+            background: true,
+            ..small_options()
+        };
+        assert!(!codes_held_warning(&serving, 0, step - 1));
+        assert!(codes_held_warning(&serving, step - 1, step));
+        assert!(!codes_held_warning(&serving, step, 2 * step - 1));
+        assert!(codes_held_warning(&serving, 0, 5 * step));
+        // To be saved, or nobody is served.
+        let saved = Options {
+            code_map_min_codes: 1,
+            ..serving
+        };
+        assert!(!codes_held_warning(&saved, 0, step));
+        assert!(!codes_held_warning(&small_options(), 0, step));
     }
 
     /// Block infos and code go through the memtable into their files with
