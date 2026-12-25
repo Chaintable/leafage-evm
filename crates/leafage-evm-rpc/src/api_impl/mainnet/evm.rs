@@ -263,7 +263,7 @@ where
 
 /// Preserve Ethereum execution while signalling Apertum's stateful precompiles
 /// to the proxy. EVM storage alone is insufficient to reproduce Warp predicates
-/// and chain context. Follow the existing Base/IoTeX -39008 fallback contract.
+/// and chain context. Follow the existing Base -39008 fallback contract.
 /// Reject in the provider, not just at the transaction target: nested calls must
 /// abort the whole RPC rather than letting a contract swallow an empty result.
 #[derive(Clone, Debug)]

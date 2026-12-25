@@ -12,10 +12,8 @@ use leafage_evm_chains::citrea::CitreaHardfork;
 use leafage_evm_chains::conflux::ConfluxHardfork;
 use leafage_evm_chains::cosmos::{CosmosEvmConfig, CosmosHardfork};
 use leafage_evm_chains::hemi::HemiHardfork;
-use leafage_evm_chains::iotex::IotexHardfork;
 use leafage_evm_chains::mantle::MantleHardfork;
 use leafage_evm_chains::monad::MonadHardfork;
-use leafage_evm_chains::moonbeam::MoonbeamHardfork;
 use leafage_evm_chains::polygon::PolygonHardfork;
 use leafage_evm_chains::rsk::RskHardfork;
 use leafage_evm_chains::tempo::hardfork::TempoHardfork;
@@ -369,10 +367,8 @@ pub enum MultiChainCfgEnv {
     Base(CfgEnv<BaseHardfork>),
     Bsc(CfgEnv<BscHardfork>),
     Cosmos((CfgEnv<CosmosHardfork>, Option<CosmosEvmConfig>)),
-    Iotex(CfgEnv<IotexHardfork>),
     Mantle(CfgEnv<MantleHardfork>),
     Monad(CfgEnv<MonadHardfork>),
-    Moonbeam(CfgEnv<MoonbeamHardfork>),
     Polygon(CfgEnv<PolygonHardfork>),
     Rsk(CfgEnv<RskHardfork>),
     Hemi(CfgEnv<HemiHardfork>),
@@ -394,10 +390,8 @@ impl MultiChainCfgEnv {
             MultiChainCfgEnv::Base(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Bsc(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Cosmos(cfg) => cfg.0.chain_id,
-            MultiChainCfgEnv::Iotex(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Mantle(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Monad(cfg) => cfg.chain_id,
-            MultiChainCfgEnv::Moonbeam(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Polygon(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Rsk(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Hemi(cfg) => cfg.chain_id,
@@ -505,10 +499,8 @@ impl TryFrom<MultiChainCfgEnv> for Evm2MultiChainCfgEnv {
             Revm::Base(cfg) => Self::Base(cfg.into()),
             Revm::Bsc(cfg) => Self::Bsc(cfg.into()),
             Revm::Cosmos((cfg, custom)) => Self::Cosmos((cfg.into(), custom)),
-            Revm::Iotex(cfg) => Self::Iotex(cfg.into()),
             Revm::Mantle(cfg) => Self::Mantle(cfg.into()),
             Revm::Monad(cfg) => Self::Monad(cfg.into()),
-            Revm::Moonbeam(cfg) => Self::Moonbeam(cfg.into()),
             Revm::Polygon(cfg) => Self::Polygon(cfg.into()),
             Revm::Rsk(cfg) => Self::Rsk(cfg.into()),
             Revm::Hemi(cfg) => Self::Hemi(cfg.into()),

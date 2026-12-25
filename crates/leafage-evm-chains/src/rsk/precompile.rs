@@ -19,8 +19,7 @@
 //!   runs a precompile where a real RSK node sees an empty account, whatever
 //!   `--spec-id` is configured.
 //!
-//! Like cosmos (`0x800..=0x806`), IoTeX (the 4 protocol addresses) and
-//! moonbeam, we treat all of them as "unsupported precompiles":
+//! Like cosmos (`0x800..=0x806`), we treat all of them as "unsupported precompiles":
 //! [`crate::rsk::RskEvm::frame_init`] short-circuits with
 //! `ContextError::Custom("unsupported precompile address: 0x...")`, which the
 //! `ToJsonRpcError for EVMError` arm in
