@@ -29,7 +29,6 @@ Any EVM-compatible chain can potentially be supported. The following chains are 
 | Bitlayer                                      | [Chaintable/bitlayer-l2](https://github.com/Chaintable/bitlayer-l2)                              |
 | Oasys                                         | [Chaintable/oasys-validator](https://github.com/Chaintable/oasys-validator)                      |
 | Kava                                          | [Chaintable/kava](https://github.com/Chaintable/kava)                                            |
-| IoTeX                                         | [Chaintable/iotex-core-x](https://github.com/Chaintable/iotex-core-x)                            |
 | RSK (Rootstock)                               | [Chaintable/rskj](https://github.com/Chaintable/rskj)                                            |
 | Conflux eSpace                                | [Chaintable/conflux-rust-x](https://github.com/Chaintable/conflux-rust-x)                        |
 | Scrl                                          | [Chaintable/go-ethereum-scrl](https://github.com/Chaintable/go-ethereum-scrl)                    |
@@ -56,7 +55,6 @@ Any EVM-compatible chain can potentially be supported. The following chains are 
 | Kite                                          | [Chaintable/subnet-evm-kite](https://github.com/Chaintable/subnet-evm-kite)                      |
 | Merlin                                        | [Chaintable/cdk-erigon](https://github.com/Chaintable/cdk-erigon)                                |
 | Flare                                         | [Chaintable/go-flare-x](https://github.com/Chaintable/go-flare-x)                                |
-| Moonbeam / Moonriver                          | [Chaintable/moonbeam-x](https://github.com/Chaintable/moonbeam-x)                                |
 | Conflux                                       | [Chaintable/conflux-rust-x](https://github.com/Chaintable/conflux-rust-x)                        |
 | Kaia (Klaytn)                                 | [Chaintable/kaia](https://github.com/Chaintable/kaia)                                            |
 | WEMIX                                         | [Chaintable/go-wemix](https://github.com/Chaintable/go-wemix)                                    |
@@ -147,7 +145,7 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--spec-id` | `255` (automatic) | For Ethereum mainnet and Sepolia, RPC calls follow the block number and timestamp. Mainnet Amsterdam activates at timestamp `1800974423`. An explicit fork ID pins calls at every height to one fork (19 for Osaka, 20 for Amsterdam). |
 | `--db-cache` | 2048 | Database cache size (MB) |
 | `--diff-depth-limit` | 64 | Block diff depth retained in memory |
-| `--catchup-safe-depth` | 0 | S3 catch-up reorg buffer: blocks below the Kafka head backfilled via the exact parent-hash chain instead of the by-number index. 0 disables it (legacy behavior); set above the chain's max reorg depth (e.g. 64 for Moonriver) |
+| `--catchup-safe-depth` | 0 | S3 catch-up reorg buffer: blocks below the Kafka head backfilled via the exact parent-hash chain instead of the by-number index. 0 disables it (legacy behavior); set above the chain's max reorg depth |
 | `--bundle-range-size` | 32 MiB | Target size for combining multiple StateDiff entries into one S3 Range request. A larger single entry is still read alone. Also available on `archive-init` |
 | `--archive` | false | Enable archive mode |
 | `--prometheus-addr` | - | Prometheus metrics address |

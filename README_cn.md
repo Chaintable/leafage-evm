@@ -29,7 +29,6 @@ leafage-evm 是一个基于 [alloy](https://github.com/alloy-rs/alloy) 和 [revm
 | Bitlayer                                      | [Chaintable/bitlayer-l2](https://github.com/Chaintable/bitlayer-l2)                              |
 | Oasys                                         | [Chaintable/oasys-validator](https://github.com/Chaintable/oasys-validator)                      |
 | Kava                                          | [Chaintable/kava](https://github.com/Chaintable/kava)                                            |
-| IoTeX                                         | [Chaintable/iotex-core-x](https://github.com/Chaintable/iotex-core-x)                            |
 | RSK (Rootstock)                               | [Chaintable/rskj](https://github.com/Chaintable/rskj)                                            |
 | Conflux eSpace                                | [Chaintable/conflux-rust-x](https://github.com/Chaintable/conflux-rust-x)                        |
 | Scrl                                          | [Chaintable/go-ethereum-scrl](https://github.com/Chaintable/go-ethereum-scrl)                    |
@@ -56,7 +55,6 @@ leafage-evm 是一个基于 [alloy](https://github.com/alloy-rs/alloy) 和 [revm
 | Kite                                          | [Chaintable/subnet-evm-kite](https://github.com/Chaintable/subnet-evm-kite)                      |
 | Merlin                                        | [Chaintable/cdk-erigon](https://github.com/Chaintable/cdk-erigon)                                |
 | Flare                                         | [Chaintable/go-flare-x](https://github.com/Chaintable/go-flare-x)                                |
-| Moonbeam / Moonriver                          | [Chaintable/moonbeam-x](https://github.com/Chaintable/moonbeam-x)                                |
 | Conflux                                       | [Chaintable/conflux-rust-x](https://github.com/Chaintable/conflux-rust-x)                        |
 | Kaia (Klaytn)                                 | [Chaintable/kaia](https://github.com/Chaintable/kaia)                                            |
 | WEMIX                                         | [Chaintable/go-wemix](https://github.com/Chaintable/go-wemix)                                    |
@@ -146,7 +144,7 @@ RUST_LOG=info ./target/release/leafage-evm standalone \
 | `--spec-id` | `255`（自动） | ETH 主网和 Sepolia 的 RPC 调用按区块高度和时间戳选择分叉。主网从时间戳 `1800974423` 起启用 Amsterdam。显式指定分叉 ID 会让所有高度的调用固定使用该分叉（19 为 Osaka，20 为 Amsterdam）。 |
 | `--db-cache` | 2048 | 数据库缓存大小（MB） |
 | `--diff-depth-limit` | 64 | 内存中保留的区块差异深度 |
-| `--catchup-safe-depth` | 0 | S3 catch-up 的 reorg 缓冲深度：靠近 Kafka 链头的这些区块改为沿精确的 parent-hash 链回补，而非按块号索引，避免 reorg 时选错分叉支。0 表示禁用（与旧逻辑完全一致）；应设为大于该链的最大 reorg 深度（如 Moonriver 设 64） |
+| `--catchup-safe-depth` | 0 | S3 catch-up 的 reorg 缓冲深度：靠近 Kafka 链头的这些区块改为沿精确的 parent-hash 链回补，而非按块号索引，避免 reorg 时选错分叉支。0 表示禁用（与旧逻辑完全一致）；应设为大于该链的最大 reorg 深度 |
 | `--bundle-range-size` | 32 MiB | 多个 StateDiff entry 合并为一次 S3 Range 请求时的目标大小。单个 entry 超过该值时仍会单独读取；`archive-init` 也支持此参数 |
 | `--archive` | false | 启用归档模式 |
 | `--prometheus-addr` | - | Prometheus 监控地址 |

@@ -20,10 +20,8 @@ use leafage_evm_chains::bsc::BscHardfork;
 use leafage_evm_chains::citrea::CitreaHardfork;
 use leafage_evm_chains::cosmos::{CosmosEvmConfig, CosmosHardfork};
 use leafage_evm_chains::hemi::HemiHardfork;
-use leafage_evm_chains::iotex::IotexHardfork;
 use leafage_evm_chains::mantle::MantleHardfork;
 use leafage_evm_chains::monad::MonadHardfork;
-use leafage_evm_chains::moonbeam::MoonbeamHardfork;
 use leafage_evm_chains::polygon::PolygonHardfork;
 use leafage_evm_chains::rsk::RskHardfork;
 use leafage_evm_chains::tempo::hardfork::TempoHardfork;
@@ -425,10 +423,8 @@ pub enum MultiChainCfgEnv {
     Base(ChainCfg<BaseHardfork>),
     Bsc(ChainCfg<BscHardfork>),
     Cosmos((ChainCfg<CosmosHardfork>, Option<CosmosEvmConfig>)),
-    Iotex(ChainCfg<IotexHardfork>),
     Mantle(ChainCfg<MantleHardfork>),
     Monad(ChainCfg<MonadHardfork>),
-    Moonbeam(ChainCfg<MoonbeamHardfork>),
     Polygon(ChainCfg<PolygonHardfork>),
     Rsk(ChainCfg<RskHardfork>),
     Hemi(ChainCfg<HemiHardfork>),
@@ -448,10 +444,8 @@ impl MultiChainCfgEnv {
             MultiChainCfgEnv::Base(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Bsc(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Cosmos(cfg) => cfg.0.chain_id,
-            MultiChainCfgEnv::Iotex(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Mantle(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Monad(cfg) => cfg.chain_id,
-            MultiChainCfgEnv::Moonbeam(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Polygon(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Rsk(cfg) => cfg.chain_id,
             MultiChainCfgEnv::Hemi(cfg) => cfg.chain_id,

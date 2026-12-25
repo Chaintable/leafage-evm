@@ -1,7 +1,7 @@
 //! RSK hardfork newtype wrapper around [`MainnetSpecId`]. The newtype exists so
 //! that `ApiImpl<DB, RskHardfork, _>` is a distinct type from
 //! `ApiImpl<DB, MainnetSpecId, _>` for the purposes of trait dispatch — same
-//! pattern as `IotexHardfork` and `CosmosHardfork`.
+//! pattern as `CosmosHardfork`.
 //!
 //! RSK activates opcodes through RSKIPs rather than Ethereum hardforks. Its
 //! instruction set matches Cancun minus the blob opcodes (PUSH0, MCOPY,

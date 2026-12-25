@@ -66,9 +66,6 @@ pub struct Command {
             "tempo",
             "citrea",
             "celo",
-            "iotex",
-            "moonbeam",
-            "moonriver",
             "polygon",
             "rsk",
             "hemi",
@@ -205,7 +202,7 @@ pub struct Command {
     /// block disconnected from the Kafka stream. With a non-zero value, the
     /// last `catchup_safe_depth` blocks below the Kafka head are backfilled by
     /// following the exact parent-hash chain instead of the by-number index.
-    /// Set it above the chain's maximum reorg depth (e.g. 64 for Moonriver).
+    /// Set it above the chain's maximum reorg depth.
     ///
     /// Default: 0 (disabled; identical to the legacy by-number-only behavior).
     #[arg(long, default_value = "0")]
@@ -845,17 +842,6 @@ impl Command {
                     .transpose()?;
                 Ok(MultiChainCfgEnv::Cosmos((chain_cfg, custom_evm_cfg)))
             }
-            "iotex" => {
-                let spec = resolve_mainnet_spec(self.spec_id, MainnetSpecId::OSAKA, "iotex")?;
-                let mut chain_cfg = CfgEnv::new_with_spec(spec.into());
-                chain_cfg.disable_balance_check = true;
-                chain_cfg.disable_eip3607 = true;
-                chain_cfg.disable_block_gas_limit = true;
-                chain_cfg.disable_base_fee = true;
-                chain_cfg.chain_id = chain_id;
-                chain_cfg.tx_gas_limit_cap = Some(gas_cap);
-                Ok(MultiChainCfgEnv::Iotex(chain_cfg))
-            }
             "rsk" => {
                 // RSK's instruction set is Cancun minus the blob opcodes, see `RskHardfork`.
                 let spec = resolve_mainnet_spec(self.spec_id, MainnetSpecId::CANCUN, "rsk")?;
@@ -897,21 +883,6 @@ impl Command {
                 chain_cfg.chain_id = chain_id;
                 chain_cfg.tx_gas_limit_cap = Some(gas_cap);
                 Ok(MultiChainCfgEnv::Monad(chain_cfg))
-            }
-            // Moonbeam and Moonriver share an identical EVM and precompile set;
-            // they differ only by chain id (passed via --chain-cfg) and native
-            // token metadata, which leafage does not need. Both map to the same
-            // MoonbeamHardfork executor.
-            "moonbeam" | "moonriver" => {
-                let spec = resolve_mainnet_spec(self.spec_id, MainnetSpecId::OSAKA, &evm_type)?;
-                let mut chain_cfg = CfgEnv::new_with_spec(spec.into());
-                chain_cfg.disable_balance_check = true;
-                chain_cfg.disable_eip3607 = true;
-                chain_cfg.disable_block_gas_limit = true;
-                chain_cfg.disable_base_fee = true;
-                chain_cfg.chain_id = chain_id;
-                chain_cfg.tx_gas_limit_cap = Some(gas_cap);
-                Ok(MultiChainCfgEnv::Moonbeam(chain_cfg))
             }
             "mantlev2" => {
                 let mut chain_cfg = CfgEnv::new_with_spec(OpSpecId::KARST.into());

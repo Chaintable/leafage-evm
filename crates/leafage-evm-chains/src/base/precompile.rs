@@ -22,7 +22,7 @@
 //!   prefix lookup so `eth_call` serves them locally against state.
 //! * Stage 3 — the registries/factory/policy/activation are forwarded as
 //!   `-39008 UnsupportedPrecompile` (admin/write-heavy, rarely read), matching
-//!   the moonbeam/cosmos pattern.
+//!   the cosmos pattern.
 
 use revm::primitives::{address, Address};
 
