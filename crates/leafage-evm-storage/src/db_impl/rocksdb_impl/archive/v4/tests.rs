@@ -250,6 +250,21 @@ fn small_store() -> Env {
     ])
 }
 
+/// The table of the codes stays in memory unless a number is set.
+#[test]
+fn the_code_table_is_not_saved_by_default() {
+    let _g = ARCHIVE_DB_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let options = || super::store::Options::serving(1 << 30).code_map_min_codes;
+    {
+        let _env = Env::set(&[("ARCHIVE_V4_CODE_MAP_MIN_CODES", "")]);
+        assert_eq!(options(), 0);
+    }
+    let _env = Env::set(&[("ARCHIVE_V4_CODE_MAP_MIN_CODES", "20000000")]);
+    assert_eq!(options(), 20_000_000);
+}
+
 #[test]
 fn v4_answers_as_v3_across_restarts_and_rewrites() {
     let _g = ARCHIVE_DB_TEST_LOCK

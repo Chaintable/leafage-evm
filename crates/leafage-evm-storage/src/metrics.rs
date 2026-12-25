@@ -201,6 +201,11 @@ pub struct ArchiveV4Metrics {
     pub index_bytes: Gauge,
     /// Memory of the segment filters.
     pub segment_filter_bytes: Gauge,
+    /// Contract codes.
+    pub codes: Gauge,
+    /// Memory of the table from code hash to code: all of it, or with a
+    /// saved one its filter and buckets and the codes it has not yet.
+    pub code_index_bytes: Gauge,
     /// Capacity of the page cache.
     pub page_cache_capacity_bytes: Gauge,
     /// Bytes held in the page cache.
