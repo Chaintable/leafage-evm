@@ -87,6 +87,27 @@ async fn cpu_profile(Query(req): Query<CpuProfileReq>) -> Result<axum::body::Byt
     Ok(axum::body::Bytes::from(content))
 }
 
+/// Enables jemalloc's asynchronous background purge threads at runtime on Linux.
+///
+/// Setting `background_thread:true` via static `MALLOC_CONF` is discouraged
+/// because spawning threads during early `malloc_init` can deadlock with
+/// pthread initialization; enabling it after `main` starts avoids that hazard.
+#[cfg(target_os = "linux")]
+pub fn enable_jemalloc_background_threads() {
+    if std::env::var("MALLOC_CONF").is_ok_and(|v| v.contains("background_thread:false")) {
+        info!("jemalloc background_thread explicitly disabled via MALLOC_CONF");
+        return;
+    }
+    match tikv_jemalloc_ctl::background_thread::write(true) {
+        Ok(()) => info!("jemalloc background_thread enabled"),
+        Err(err) => tracing::warn!("could not enable jemalloc background_thread: {err}"),
+    }
+}
+
+/// No-op on non-Linux targets where jemalloc background threads are unsupported.
+#[cfg(not(target_os = "linux"))]
+pub fn enable_jemalloc_background_threads() {}
+
 /// Switches jemalloc heap-profile sampling on or off and returns whether it is
 /// now on, or `None` when the process was started without `prof:true` in
 /// `MALLOC_CONF` (sampling cannot be switched on then). Switching it off

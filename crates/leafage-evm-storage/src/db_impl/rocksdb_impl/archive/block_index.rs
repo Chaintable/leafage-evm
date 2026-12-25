@@ -40,7 +40,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
@@ -69,6 +69,131 @@ const MAGIC: &[u8; 8] = b"LFBIDX01";
 
 /// Threads that scan CF `3` / `blocks.pfx` when the index is rebuilt.
 const SCAN_THREADS: usize = 8;
+
+/// Minimum block count to use the bounded-memory partitioned spill rebuild
+/// instead of keeping every `(code, number)` pair in RAM at once.
+const PARTITIONED_REBUILD_MIN_BLOCKS: u64 = 4_000_000;
+
+/// Entries buffered per shard per scan thread before spilling (`1024 * 8 B = 8 KiB`,
+/// so `8 threads * 256 shards * 8 KiB = 16 MiB` total scan buffers).
+const SPILL_FLUSH_ENTRIES: usize = 1024;
+
+/// Shards loaded and sorted concurrently in phase 2 of partitioned rebuild
+/// (`4/256` shards ≈ 67 MiB at 535M blocks).
+const PARTITIONED_SORT_BATCH: usize = 4;
+
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn cleanup_stale_spill_files(dir: &Path) {
+    let prefix = format!("{FILE}.runs.tmp.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> Result<(), Error> {
+    while !buf.is_empty() {
+        match file.write_at(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short write to block index spill file",
+                )
+                .into());
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<(), Error> {
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading block index spill file",
+                )
+                .into());
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_shard_buf(
+    shard_idx: usize,
+    entries: &mut Vec<(u32, u32)>,
+    raw_buf: &mut Vec<u8>,
+    runs_file: &File,
+    write_offset: &AtomicU64,
+    synced_offset: &AtomicU64,
+    shard_chunks: &[Mutex<Vec<(u64, u32, u32)>>],
+    total_spilled: &AtomicU64,
+) -> Result<(), Error> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let count = entries.len();
+    raw_buf.clear();
+    raw_buf.reserve(count * 8);
+    for &(c, number) in entries.iter() {
+        raw_buf.extend_from_slice(&c.to_le_bytes());
+        raw_buf.extend_from_slice(&number.to_le_bytes());
+    }
+    let crc = crc32fast::hash(raw_buf);
+    let byte_len = raw_buf.len() as u64;
+    let off = write_offset.fetch_add(byte_len, Ordering::Relaxed);
+    write_all_at(runs_file, raw_buf, off)?;
+    shard_chunks[shard_idx]
+        .lock()
+        .unwrap()
+        .push((off, count as u32, crc));
+    total_spilled.fetch_add(count as u64, Ordering::Relaxed);
+    entries.clear();
+
+    let end = off + byte_len;
+    let prev_synced = synced_offset.load(Ordering::Relaxed);
+    if end.saturating_sub(prev_synced) >= WRITE_SYNC_BYTES as u64
+        && synced_offset
+            .compare_exchange(prev_synced, end, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        runs_file.sync_data()?;
+        fadvise_dontneed(runs_file);
+    }
+    Ok(())
+}
 
 // The file holds the arrays in little-endian memory order.
 const _: () = assert!(cfg!(target_endian = "little"));
@@ -565,6 +690,7 @@ impl BlockIndex {
     /// The index of the archive in `dir`: mapped from its file and completed
     /// from CF `3` / `blocks.pfx`, or rebuilt and mapped.
     pub(super) fn open(db: &(impl BlockHashes + ?Sized), dir: &Path) -> Result<Self, Error> {
+        cleanup_stale_spill_files(dir);
         let start = Instant::now();
         let file = dir.join(FILE);
         let blocks = db.last()?.map_or(0, |(number, _)| number + 1);
@@ -602,6 +728,7 @@ impl BlockIndex {
     /// read-only. The move from CF `2` uses this too: a file left by a failed
     /// move is not kept up to date while the archive runs on CF `2`.
     pub(super) fn rebuild(db: &(impl BlockHashes + ?Sized), dir: &Path) -> Result<Self, Error> {
+        cleanup_stale_spill_files(dir);
         let start = Instant::now();
         let file = dir.join(FILE);
         let index = Self::build_inner(db, Some(&file))?;
@@ -629,6 +756,11 @@ impl BlockIndex {
         };
         let (last_hash, last_u32) = entry(&last_hash, last_number)?;
         let last = (last_u32, last_hash);
+        if let Some(path) = file {
+            if blocks >= PARTITIONED_REBUILD_MIN_BLOCKS {
+                return Self::build_inner_partitioned(db, path, blocks, k, last);
+            }
+        }
         let per = blocks.div_ceil(SCAN_THREADS as u64).max(1);
         // Entries by scanning thread, then by shard.
         let mut scanned = std::thread::scope(|s| {
@@ -694,6 +826,225 @@ impl BlockIndex {
         }
         let shards = sink.finish(last)?;
         Ok(Self::new(shards, Some(last), file.map(Path::to_path_buf)))
+    }
+
+    /// Bounded-memory rebuild that spills fixed-size per-shard chunks to a
+    /// single temporary file during the scan pass, then loads, sorts, deduplicates,
+    /// and streams shards in small batches of [`PARTITIONED_SORT_BATCH`].
+    fn build_inner_partitioned(
+        db: &(impl BlockHashes + ?Sized),
+        path: &Path,
+        blocks: u64,
+        k: u32,
+        last: (u32, H256),
+    ) -> Result<Self, Error> {
+        Self::build_inner_partitioned_with_flush(db, path, blocks, k, last, SPILL_FLUSH_ENTRIES)
+    }
+
+    fn build_inner_partitioned_with_flush(
+        db: &(impl BlockHashes + ?Sized),
+        path: &Path,
+        blocks: u64,
+        k: u32,
+        last: (u32, H256),
+        spill_flush_entries: usize,
+    ) -> Result<Self, Error> {
+        let spill_flush_entries = spill_flush_entries.max(1);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(FILE);
+        let (runs_file, tmp_runs_path) = loop {
+            let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_file_name(format!("{file_name}.runs.tmp.{pid}.{seq}"));
+            match OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (file, candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let runs_guard = TempFileGuard(tmp_runs_path);
+
+        let write_offset = AtomicU64::new(0);
+        let synced_offset = AtomicU64::new(0);
+        let total_spilled = AtomicU64::new(0);
+        let shard_chunks: Vec<Mutex<Vec<(u64, u32, u32)>>> =
+            (0..SHARDS).map(|_| Mutex::new(Vec::new())).collect();
+
+        let per = blocks.div_ceil(SCAN_THREADS as u64).max(1);
+        std::thread::scope(|s| -> Result<(), Error> {
+            let scans: Vec<_> = (0..SCAN_THREADS as u64)
+                .map(|i| {
+                    let runs_file = &runs_file;
+                    let write_offset = &write_offset;
+                    let synced_offset = &synced_offset;
+                    let shard_chunks = &shard_chunks;
+                    let total_spilled = &total_spilled;
+                    s.spawn(move || -> Result<(), Error> {
+                        let mut local: Vec<Vec<(u32, u32)>> = (0..SHARDS)
+                            .map(|_| Vec::with_capacity(spill_flush_entries))
+                            .collect();
+                        let mut raw_buf = Vec::with_capacity(spill_flush_entries * 8);
+                        db.scan(i * per, (i + 1) * per, &mut |number, hash| {
+                            let (hash, number) = entry(&hash, number)?;
+                            let p = prefix(&hash);
+                            let shard_idx = shard_of(p);
+                            local[shard_idx].push((code(p, k), number));
+                            if local[shard_idx].len() == spill_flush_entries {
+                                flush_shard_buf(
+                                    shard_idx,
+                                    &mut local[shard_idx],
+                                    &mut raw_buf,
+                                    runs_file,
+                                    write_offset,
+                                    synced_offset,
+                                    shard_chunks,
+                                    total_spilled,
+                                )?;
+                            }
+                            Ok(())
+                        })?;
+                        for (shard_idx, entries) in local.iter_mut().enumerate() {
+                            flush_shard_buf(
+                                shard_idx,
+                                entries,
+                                &mut raw_buf,
+                                runs_file,
+                                write_offset,
+                                synced_offset,
+                                shard_chunks,
+                                total_spilled,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            let mut first_err = None;
+            for scan in scans {
+                if let Err(e) = scan.join().unwrap() {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            Ok(())
+        })?;
+
+        runs_file.sync_data()?;
+        fadvise_dontneed(&runs_file);
+
+        let mut sink = IndexSink::new_file(path, k)?;
+        let build_res: Result<u64, Error> = (|| {
+            let mut total_read = 0u64;
+            for base_shard in (0..SHARDS).step_by(PARTITIONED_SORT_BATCH) {
+                let end_shard = (base_shard + PARTITIONED_SORT_BATCH).min(SHARDS);
+                let sorted_batch: Vec<(Vec<(u32, u32)>, usize)> = std::thread::scope(
+                    |scope| -> Result<Vec<(Vec<(u32, u32)>, usize)>, Error> {
+                    let workers: Vec<_> = (base_shard..end_shard)
+                        .map(|s| {
+                            let runs_file = &runs_file;
+                            let chunks = std::mem::take(&mut *shard_chunks[s].lock().unwrap());
+                            scope.spawn(move || -> Result<(Vec<(u32, u32)>, usize), Error> {
+                                let total_entries: usize = chunks
+                                    .iter()
+                                    .try_fold(0usize, |acc, &(_, cnt, _)| {
+                                        acc.checked_add(cnt as usize)
+                                    })
+                                    .ok_or_else(|| {
+                                        Error::UnSupported(
+                                            "archive block index shard count overflows usize"
+                                                .into(),
+                                        )
+                                    })?;
+                                let mut entries = Vec::with_capacity(total_entries);
+                                let mut byte_buf = Vec::new();
+                                for (off, cnt, expected_crc) in chunks {
+                                    let byte_len = (cnt as usize) * 8;
+                                    if byte_buf.len() < byte_len {
+                                        byte_buf.resize(byte_len, 0);
+                                    }
+                                    read_exact_at(runs_file, &mut byte_buf[..byte_len], off)?;
+                                    if crc32fast::hash(&byte_buf[..byte_len]) != expected_crc {
+                                        return Err(Error::UnSupported(format!(
+                                            "archive block index shard {s}: corrupt spill chunk at offset {off}"
+                                        )));
+                                    }
+                                    for rec in byte_buf[..byte_len].chunks_exact(8) {
+                                        let c =
+                                            u32::from_le_bytes(rec[0..4].try_into().unwrap());
+                                        let number =
+                                            u32::from_le_bytes(rec[4..8].try_into().unwrap());
+                                        entries.push((c, number));
+                                    }
+                                }
+                                if entries.len() != total_entries {
+                                    return Err(Error::UnSupported(format!(
+                                        "archive block index shard {s}: read {} of {total_entries} spilled entries",
+                                        entries.len()
+                                    )));
+                                }
+                                entries.sort_unstable();
+                                entries.dedup();
+                                Ok((entries, total_entries))
+                            })
+                        })
+                        .collect();
+                    let mut batch = Vec::with_capacity(workers.len());
+                    let mut first_err = None;
+                    for w in workers {
+                        match w.join().unwrap() {
+                            Ok(item) => batch.push(item),
+                            Err(e) if first_err.is_none() => first_err = Some(e),
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(e);
+                    }
+                    Ok(batch)
+                })?;
+
+                for (offset, (entries, raw_cnt)) in sorted_batch.into_iter().enumerate() {
+                    total_read += raw_cnt as u64;
+                    sink.write_shard(base_shard + offset, &entries)?;
+                }
+            }
+            Ok(total_read)
+        })();
+
+        let total_read = match build_res {
+            Ok(n) => n,
+            Err(e) => {
+                if let SinkTarget::File { tmp_path, .. } = &sink.target {
+                    let _ = std::fs::remove_file(tmp_path);
+                }
+                return Err(e);
+            }
+        };
+        let expected_spilled = total_spilled.load(Ordering::Relaxed);
+        if total_read != expected_spilled {
+            if let SinkTarget::File { tmp_path, .. } = &sink.target {
+                let _ = std::fs::remove_file(tmp_path);
+            }
+            return Err(Error::UnSupported(format!(
+                "archive block index partitioned rebuild read {total_read} of {expected_spilled} spilled entries"
+            )));
+        }
+
+        drop(runs_file);
+        drop(runs_guard);
+        let shards = sink.finish(last)?;
+        Ok(Self::new(shards, Some(last), Some(path.to_path_buf())))
     }
 
     /// Index the blocks of CF `3` / `blocks.pfx` from `from` on; returns how
@@ -2281,5 +2632,276 @@ mod tests {
         assert!(load(&file).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partitioned_rebuild_matches_in_memory_rebuild_byte_for_byte() {
+        struct MockBlockHashes {
+            blocks: std::collections::BTreeMap<u64, H256>,
+        }
+
+        impl BlockHashes for MockBlockHashes {
+            fn last(&self) -> Result<Option<(u64, H256)>, Error> {
+                Ok(self.blocks.iter().next_back().map(|(&n, &h)| (n, h)))
+            }
+
+            fn hash(&self, number: u64) -> Result<Option<H256>, Error> {
+                Ok(self.blocks.get(&number).copied())
+            }
+
+            fn scan(
+                &self,
+                from: u64,
+                to: u64,
+                f: &mut dyn FnMut(u64, H256) -> Result<(), Error>,
+            ) -> Result<(), Error> {
+                for (&number, &h) in self.blocks.range(from..to) {
+                    f(number, h)?;
+                }
+                Ok(())
+            }
+        }
+
+        let mut blocks_map = std::collections::BTreeMap::new();
+        // Spread blocks across shards 0x00..=0xfe (leaving shard 0xff empty),
+        // with sparse gaps.
+        for n in 1..=3_600u64 {
+            if n % 7 == 0 || (1_000..1_200).contains(&n) {
+                continue;
+            }
+            let mut h = hash(n, false);
+            h.0[0] = (n % 255) as u8;
+            blocks_map.insert(n, h);
+        }
+        // Concentrate >2x SPILL_FLUSH_ENTRIES in shard 0x42 to exercise mid-scan
+        // flushes across multiple scan threads.
+        for n in 4_000..6_600u64 {
+            let mut h = hash(n, false);
+            h.0[0] = 0x42;
+            blocks_map.insert(n, h);
+        }
+        // Deliberate duplicate 8-byte hash prefixes on distinct block numbers.
+        let dup_base = blocks_map[&41];
+        for (idx, n) in [7_001u64, 7_002, 7_050].into_iter().enumerate() {
+            let mut h = dup_base;
+            h.0[31] = (idx as u8).wrapping_add(1);
+            blocks_map.insert(n, h);
+        }
+        let fixture = MockBlockHashes { blocks: blocks_map };
+
+        let dir_mem = temp_dir("part-mem", false);
+        let dir_part = temp_dir("part-spill", false);
+
+        let mem_index = BlockIndex::rebuild(&fixture, &dir_mem).unwrap();
+
+        let (last_num, last_hash) = fixture.last().unwrap().unwrap();
+        let blocks = last_num + 1;
+        let k = bucket_bits(blocks);
+        let (last_h, last_u32) = entry(&last_hash, last_num).unwrap();
+        let part_path = dir_part.join(FILE);
+        // Use a 64-entry flush threshold so shard 0x42 (2,600 entries across 8 scan
+        // threads) triggers dozens of mid-scan chunk flushes concurrently.
+        let part_index = BlockIndex::build_inner_partitioned_with_flush(
+            &fixture,
+            &part_path,
+            blocks,
+            k,
+            (last_u32, last_h),
+            64,
+        )
+        .unwrap();
+
+        // Output files must be byte-for-byte identical.
+        let mem_bytes = std::fs::read(dir_mem.join(FILE)).unwrap();
+        let part_bytes = std::fs::read(&part_path).unwrap();
+        assert_eq!(mem_bytes, part_bytes);
+
+        // No temporary spill or sink files may remain on disk.
+        for entry in std::fs::read_dir(&dir_part).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".runs.tmp.") && !name.ends_with(".tmp"),
+                "unexpected leftover temp file: {name}"
+            );
+        }
+
+        assert!(part_index.state.shards.load().is_mapped());
+        assert_eq!(part_index.len(), mem_index.len());
+        assert_eq!(part_index.len(), fixture.blocks.len());
+
+        // Every block lookup must match between both indices.
+        for (&n, &h) in &fixture.blocks {
+            assert_eq!(
+                part_index.candidates(&h),
+                mem_index.candidates(&h),
+                "candidates mismatch for block {n}"
+            );
+            assert!(part_index.contains(&h, n), "missing block {n}");
+        }
+        // Empty shard and missing hash lookups match too.
+        assert!(part_index.candidates(&H256::repeat_byte(0xff)).is_empty());
+        assert_eq!(
+            part_index.candidates(&H256::repeat_byte(0x42)),
+            mem_index.candidates(&H256::repeat_byte(0x42))
+        );
+        // Duplicate prefix lookup returns all colliding block numbers.
+        let dup_cands = part_index.candidates(&dup_base);
+        for n in [41u64, 7_001, 7_002, 7_050] {
+            assert!(dup_cands.contains(&n), "missing duplicate-prefix block {n}");
+        }
+
+        // Saved file also round-trips cleanly via `load`.
+        let (loaded_shards, loaded_last) = load(&part_path).unwrap().unwrap();
+        assert_eq!(loaded_last, (last_u32, last_h));
+        assert_eq!(loaded_shards.blocks, fixture.blocks.len());
+
+        drop(loaded_shards);
+        drop(part_index);
+        drop(mem_index);
+        let _ = std::fs::remove_dir_all(&dir_mem);
+        let _ = std::fs::remove_dir_all(&dir_part);
+    }
+
+    #[test]
+    fn partitioned_rebuild_rejects_spill_faults_and_cleans_temp_files() {
+        struct FaultyBlockHashes {
+            dir: PathBuf,
+            mode: u8,
+        }
+
+        impl FaultyBlockHashes {
+            fn find_runs_tmp(&self) -> PathBuf {
+                std::fs::read_dir(&self.dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.contains(".runs.tmp."))
+                    })
+                    .expect("active runs.tmp spill file")
+            }
+        }
+
+        impl BlockHashes for FaultyBlockHashes {
+            fn last(&self) -> Result<Option<(u64, H256)>, Error> {
+                Ok(Some((4_000_000, hash(4_000_000, false))))
+            }
+
+            fn hash(&self, n: u64) -> Result<Option<H256>, Error> {
+                Ok(Some(hash(n, false)))
+            }
+
+            fn scan(
+                &self,
+                from: u64,
+                to: u64,
+                f: &mut dyn FnMut(u64, H256) -> Result<(), Error>,
+            ) -> Result<(), Error> {
+                if from == 0 {
+                    for n in 0..3_100u64 {
+                        let mut h = hash(n, false);
+                        h.0[0] = 0x11;
+                        f(n, h)?;
+                    }
+                    let spill = self.find_runs_tmp();
+                    match self.mode {
+                        1 => {
+                            // Corrupt one byte inside an already-flushed chunk.
+                            let file = OpenOptions::new().read(true).write(true).open(&spill)?;
+                            let mut byte = [0u8; 1];
+                            read_exact_at(&file, &mut byte, 12)?;
+                            byte[0] ^= 0xff;
+                            write_all_at(&file, &byte, 12)?;
+                        }
+                        2 => {
+                            return Err(Error::UnSupported("simulated scanner failure".into()));
+                        }
+                        3 => {
+                            // Truncate the spill file mid-scan so flushed chunks hit EOF/zero hole.
+                            OpenOptions::new().write(true).open(&spill)?.set_len(0)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                if from <= 4_000_000 && to > 4_000_000 {
+                    f(4_000_000, hash(4_000_000, false))?;
+                }
+                Ok(())
+            }
+        }
+
+        for mode in [1u8, 2, 3] {
+            let dir = temp_dir(&format!("part-fault-{mode}"), false);
+            let db = FaultyBlockHashes {
+                dir: dir.clone(),
+                mode,
+            };
+            let res = BlockIndex::rebuild(&db, &dir);
+            assert!(res.is_err(), "mode {mode} unexpectedly succeeded");
+            assert!(!dir.join(FILE).exists(), "mode {mode} published final index");
+            let remaining: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                remaining.is_empty(),
+                "mode {mode} leaked temporary files: {remaining:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Pre-existing stale `LEAFAGE_BLOCK_INDEX.runs.tmp.<pid>.<next_seq>` left by a
+        // SIGKILL/OOMKilled container with PID 1 must neither block `rebuild`/`open`
+        // nor remain orphaned on disk.
+        let restart_dir = temp_dir("part-stale-restart", false);
+        let forced_seq = SPILL_SEQ.load(Ordering::Relaxed);
+        let stale_path =
+            restart_dir.join(format!("{FILE}.runs.tmp.{}.{forced_seq}", std::process::id()));
+        std::fs::write(&stale_path, b"stale-spill-bytes").unwrap();
+
+        struct SimpleHashes;
+        impl BlockHashes for SimpleHashes {
+            fn last(&self) -> Result<Option<(u64, H256)>, Error> {
+                Ok(Some((2, hash(2, false))))
+            }
+            fn hash(&self, n: u64) -> Result<Option<H256>, Error> {
+                Ok((n <= 2).then(|| hash(n, false)))
+            }
+            fn scan(
+                &self,
+                from: u64,
+                to: u64,
+                f: &mut dyn FnMut(u64, H256) -> Result<(), Error>,
+            ) -> Result<(), Error> {
+                for n in from..to.min(3) {
+                    f(n, hash(n, false))?;
+                }
+                Ok(())
+            }
+        }
+
+        let part_path = restart_dir.join(FILE);
+        let k = bucket_bits(3);
+        let (last_h, last_u32) = entry(&hash(2, false), 2).unwrap();
+        // Direct partitioned build skips pre-existing `.0` via `AlreadyExists` retry.
+        let idx = BlockIndex::build_inner_partitioned_with_flush(
+            &SimpleHashes,
+            &part_path,
+            3,
+            k,
+            (last_u32, last_h),
+            2,
+        )
+        .unwrap();
+        assert_eq!(idx.len(), 3);
+        drop(idx);
+        assert!(stale_path.exists());
+        // Startup `open` sweeps any leftover `.runs.tmp.*` files in `dir`.
+        let reopened = BlockIndex::open(&SimpleHashes, &restart_dir).unwrap();
+        assert_eq!(reopened.len(), 3);
+        assert!(!stale_path.exists());
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&restart_dir);
     }
 }
