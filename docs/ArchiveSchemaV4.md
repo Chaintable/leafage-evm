@@ -299,7 +299,8 @@ gigabytes on a chain that makes contracts by the hundred million (6.2 GiB
 for the 419 M codes of opbnb in December 2026), more while a long run is
 merged, and none of it memory the kernel can take back.
 
-`ARCHIVE_V4_CODE_MAP_MIN_CODES` is for such a chain: from that many codes
+`--archive-v4-code-map-min-codes` of `standalone`, or the variable
+`ARCHIVE_V4_CODE_MAP_MIN_CODES`, is for such a chain: from that many codes
 on, the table is saved in `code.map` and mapped read-only, as
 `LEAFAGE_BLOCK_INDEX` is. It is off by default. A lookup may have to read
 its page of the table from the device then, so a chain whose table fits in
@@ -647,7 +648,7 @@ replicas from the snapshot, as for v2 → v3. `--db-cache` stays as it is.
 | `ARCHIVE_V4_PAGE_KB` | 12 | raw size at which a page is closed (4 to 32): applies to the pages a process writes (conversion, flushes, merges, rewrites); readers take any page size |
 | `ARCHIVE_V4_BASE_FILE_MB` | 2048 | size at which a base file is closed: what a rewrite that is interrupted loses, and the free space a pass needs beside the delta. A larger file of an older archive is cut when a pass rewrites it |
 | `ARCHIVE_V4_BASE_ZSTD_LEVEL` | 3 | zstd level of base files (15 – 19: about 3 % smaller, 5 – 10 times slower to write) |
-| `ARCHIVE_V4_CODE_MAP_MIN_CODES` | 0 | number of codes from which the table from code hash to code is saved in `code.map` and mapped (0: never, it is in memory, 16 bytes per code). For a chain with codes by the ten million or more, e.g. 20000000 on opbnb ("Block infos and code") |
+| `--archive-v4-code-map-min-codes` / `ARCHIVE_V4_CODE_MAP_MIN_CODES` | 0 | the option of `standalone`, or the variable where it is not given: number of codes from which the table from code hash to code is saved in `code.map` and mapped (0: never, it is in memory, 16 bytes per code). For a chain with codes by the ten million or more, e.g. 20000000 on opbnb ("Block infos and code") |
 | `ARCHIVE_V4_BLOCK_CACHE_MB` | 64 | memory for decoded chunks of block infos |
 
 `ARCHIVE_STATE_CACHE_MB` and `ARCHIVE_CODE_CACHE_MB` work as on v3. The

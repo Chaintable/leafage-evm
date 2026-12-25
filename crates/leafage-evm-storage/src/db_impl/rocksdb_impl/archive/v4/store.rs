@@ -3131,7 +3131,7 @@ fn warn_codes_held(opts: &Options, before: u64, count: u64) {
     if codes_held_warning(opts, before, count) {
         warn!(
             target: "archive_v4",
-            "the table of {count} codes takes {:.0} MiB of memory: set {} to have it in a file",
+            "the table of {count} codes takes {:.0} MiB of memory: set --archive-v4-code-map-min-codes or {} to have it in a file",
             (count * 16) as f64 / (1u64 << 20) as f64,
             side::SAVE_FROM_VAR,
         );
