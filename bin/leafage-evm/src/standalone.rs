@@ -464,6 +464,16 @@ pub struct Command {
     #[arg(long, env = "ARCHIVE_CODE_CACHE_MB", default_value = "256")]
     archive_code_cache_mb: u64,
 
+    /// Number of contract codes from which a schema v4 archive saves its
+    /// table from code hash to code in `code.map` and maps the file, instead
+    /// of holding the table in memory (16 bytes per code).
+    /// Default: 0 (never)
+    ///
+    /// For a chain with codes by the ten million or more, e.g. 20000000 on
+    /// opbnb; see docs/ArchiveSchemaV4.md. Other archives ignore it.
+    #[arg(long, env = "ARCHIVE_V4_CODE_MAP_MIN_CODES", default_value = "0")]
+    archive_v4_code_map_min_codes: u64,
+
     /// Gas estimation buffer percentage (100 = no buffer, 120 = +20% buffer)
     /// Default: 100
     ///
@@ -1113,7 +1123,7 @@ impl Command {
             info!(target:"updater", "no kafka s3 config");
         }
 
-        // Set iterator timeout environment variable for archive mode
+        // The storage layer reads these from the environment
         if self.archive {
             std::env::set_var(
                 "ROCKSDB_ITERATOR_TIMEOUT_SECS",
@@ -1122,6 +1132,10 @@ impl Command {
             std::env::set_var(
                 "ARCHIVE_CODE_CACHE_MB",
                 self.archive_code_cache_mb.to_string(),
+            );
+            std::env::set_var(
+                "ARCHIVE_V4_CODE_MAP_MIN_CODES",
+                self.archive_v4_code_map_min_codes.to_string(),
             );
         }
 
@@ -1817,6 +1831,30 @@ mod tests {
         assert!(command.forward_simulate);
         assert!(command.forward_estimategas);
         assert!(command.forward_read_precompiles);
+    }
+
+    #[test]
+    fn archive_v4_code_map_min_codes_is_an_option_and_a_variable() {
+        const FLAG: &str = "--archive-v4-code-map-min-codes";
+        assert_eq!(parse_command(&[]).archive_v4_code_map_min_codes, 0);
+        assert_eq!(
+            parse_command(&[FLAG, "20000000"]).archive_v4_code_map_min_codes,
+            20_000_000
+        );
+        for invalid in ["20M", "-1", ""] {
+            let argv = ["standalone-test", "--db-path", "/dev/null", FLAG, invalid];
+            assert!(Command::try_parse_from(argv).is_err(), "{invalid:?}");
+        }
+        // The name the storage layer reads.
+        let command = <Command as clap::CommandFactory>::command();
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_long() == Some(&FLAG[2..]))
+            .unwrap();
+        assert_eq!(
+            arg.get_env(),
+            Some("ARCHIVE_V4_CODE_MAP_MIN_CODES".as_ref())
+        );
     }
 
     #[test]
