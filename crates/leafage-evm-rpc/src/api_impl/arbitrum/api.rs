@@ -24,7 +24,7 @@ use leafage_evm_chains::arbitrum::arbos_state::ArbStateReader;
 use leafage_evm_chains::arbitrum::config::ClassicBuiltinUpgrades;
 use leafage_evm_chains::arbitrum::evm::ArbitrumExecutionContext;
 use leafage_evm_chains::arbitrum::precompile::ArbitrumPrecompileEnv;
-use leafage_evm_chains::arbitrum::tx::{ArbitrumTxContext, ArbitrumTxEnv, ArbitrumRetryTx};
+use leafage_evm_chains::arbitrum::tx::{ArbitrumRetryTx, ArbitrumTxContext, ArbitrumTxEnv};
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumExecutionMode, ArbitrumHardfork};
 use leafage_evm_storage::BlockIndex;
 use leafage_evm_types::{BlockEnv, BlockInfo, CallRequest, CfgEnv, DebankErrorCode};
@@ -68,9 +68,10 @@ fn precompile_env(
 
 impl<DB> ArbitrumApiImpl<DB> {
     pub(super) fn is_classic(&self) -> bool {
-        self.evm_cfg.custom_cfg.as_ref().is_some_and(|config| {
-            config.execution_mode == ArbitrumExecutionMode::Classic
-        })
+        self.evm_cfg
+            .custom_cfg
+            .as_ref()
+            .is_some_and(|config| config.execution_mode == ArbitrumExecutionMode::Classic)
     }
 
     fn execution_env(
@@ -388,7 +389,12 @@ impl<DB> ArbitrumApiImpl<DB> {
                     Output::Call(bytes) => bytes.clone(),
                     Output::Create(bytes, _) => bytes.clone(),
                 };
-                (true, Some(InstructionResult::Return), output, gas.total_gas_spent())
+                (
+                    true,
+                    Some(InstructionResult::Return),
+                    output,
+                    gas.total_gas_spent(),
+                )
             }
             ExecutionResult::Revert { output, gas, .. } => (
                 false,
@@ -1448,10 +1454,7 @@ mod tests {
                 self.inner.basic_ref(address)
             }
 
-            fn code_by_hash_ref(
-                &self,
-                code_hash: B256,
-            ) -> Result<Bytecode, Self::Error> {
+            fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
                 self.inner.code_by_hash_ref(code_hash)
             }
 
@@ -1526,10 +1529,10 @@ mod tests {
         };
 
         let txs = vec![
-            mk_tx(0, 21_000_001, 500_000),            // unpriced (basefee -> 0), mutates slot 0
-            mk_tx(200_000_000, 21_000_002, 500_000),  // priced (basefee -> 100_000_000), must NOT see slot 0 mutation!
-            mk_tx(200_000_000, 21_000_002, 100),      // invalid intrinsic gas error
-            mk_tx(0, 21_000_003, 500_000),            // subsequent call after error still works identically
+            mk_tx(0, 21_000_001, 500_000), // unpriced (basefee -> 0), mutates slot 0
+            mk_tx(200_000_000, 21_000_002, 500_000), // priced (basefee -> 100_000_000), must NOT see slot 0 mutation!
+            mk_tx(200_000_000, 21_000_002, 100),     // invalid intrinsic gas error
+            mk_tx(0, 21_000_003, 500_000), // subsequent call after error still works identically
         ];
 
         let tracking = TrackingDb {

@@ -3,8 +3,8 @@ pub(crate) use api_impl::ApiImpl;
 
 mod eth;
 
-mod utils;
 mod prefetch;
+mod utils;
 pub use prefetch::{classify_proxy_bytecode, lookup_proxy_profile, CodePrefetchProfile};
 
 mod build;
@@ -27,8 +27,8 @@ pub(crate) mod core;
 pub use core::MultiChainCfgEnv;
 pub(crate) use core::{ApiCore, EvmExecutor, GasFeeHandler};
 
-pub(crate) mod mainnet;
 pub(crate) mod arc;
+pub(crate) mod mainnet;
 
 mod arbitrum;
 mod base;
@@ -38,10 +38,10 @@ mod citrea;
 mod conflux;
 mod op;
 pub use op::build_op_custom_config;
+mod cosmos;
 mod hemi;
 mod hyper;
 mod mantle;
-mod cosmos;
 mod monad;
 mod polygon;
 mod rsk;

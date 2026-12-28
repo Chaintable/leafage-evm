@@ -19,11 +19,12 @@
 use super::registry::{ArbitrumPrecompile, ArbitrumPrecompilePurity};
 use super::state::ArbStorage;
 use super::util::{dispatch, finish_call};
-use super::{ArbPrecompileInput, ArbitrumContext};
+use super::ArbPrecompileInput;
 use crate::arbitrum::arbos_state;
 use crate::arbitrum::evm::ArbResourceKind;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, KECCAK256_EMPTY, U256};
 use alloy::sol_types::SolInterface;
 use leafage_evm_types::ape_yield::{
     ape_shares_and_remainder, ape_yield_slot, ApeYieldFields, APE_APY_OFFSET,
@@ -31,9 +32,6 @@ use leafage_evm_types::ape_yield::{
     APE_SHARE_PRICE_OFFSET, APE_YIELD_ADDRESS, APE_YIELD_AUTOMATIC, APE_YIELD_DELEGATED,
     APE_YIELD_DISABLED, APE_YIELD_SLOT_COUNT,
 };
-use revm::context::{Block, ContextTr, JournalTr};
-use revm::primitives::KECCAK_EMPTY;
-use revm::Database;
 use std::collections::{btree_map, BTreeMap};
 
 /// A signed change of an account's debt (nitro passes a two's-complement uint256).
@@ -65,10 +63,9 @@ pub(super) fn share_count_slot() -> U256 {
 }
 
 impl YieldState {
-    pub(super) fn new<DB: Database>(ctx: &mut ArbitrumContext<DB>) -> Result<Self, DB::Error> {
-        let share_price = ctx
-            .db_mut()
-            .storage(arbos_state::ARBOS_STATE_ADDRESS, share_price_slot())?;
+    pub(super) fn new<H: ArbHost>(ctx: &mut H) -> Result<Self, H::Error> {
+        let share_price =
+            ctx.committed_storage(arbos_state::ARBOS_STATE_ADDRESS, share_price_slot())?;
         Ok(Self {
             share_price,
             accounts: BTreeMap::new(),
@@ -80,23 +77,15 @@ impl YieldState {
         self.share_delta
     }
 
-    fn entry<DB: Database>(
-        &mut self,
-        ctx: &mut ArbitrumContext<DB>,
-        address: Address,
-    ) -> Result<&mut Entry, DB::Error> {
+    fn entry<H: ArbHost>(&mut self, ctx: &mut H, address: Address) -> Result<&mut Entry, H::Error> {
         let vacant = match self.accounts.entry(address) {
             btree_map::Entry::Occupied(entry) => return Ok(entry.into_mut()),
             btree_map::Entry::Vacant(vacant) => vacant,
         };
         let hash = alloy::primitives::keccak256(address);
-        ctx.journal_mut().load_account(APE_YIELD_ADDRESS)?;
         let mut slots = [U256::ZERO; APE_YIELD_SLOT_COUNT];
         for (i, slot) in slots.iter_mut().enumerate() {
-            *slot = ctx
-                .journal_mut()
-                .sload(APE_YIELD_ADDRESS, ape_yield_slot(hash, i))?
-                .data;
+            *slot = ctx.sload(APE_YIELD_ADDRESS, ape_yield_slot(hash, i))?;
         }
         let stored = ApeYieldFields::from_slots(slots);
         Ok(vacant.insert(Entry {
@@ -106,20 +95,20 @@ impl YieldState {
     }
 
     /// The account's yield fields as replayed so far.
-    pub(super) fn fields<DB: Database>(
+    pub(super) fn fields<H: ArbHost>(
         &mut self,
-        ctx: &mut ArbitrumContext<DB>,
+        ctx: &mut H,
         address: Address,
-    ) -> Result<ApeYieldFields, DB::Error> {
+    ) -> Result<ApeYieldFields, H::Error> {
         Ok(self.entry(ctx, address)?.fields)
     }
 
-    fn set_fields<DB: Database>(
+    fn set_fields<H: ArbHost>(
         &mut self,
-        ctx: &mut ArbitrumContext<DB>,
+        ctx: &mut H,
         address: Address,
         fields: ApeYieldFields,
-    ) -> Result<(), DB::Error> {
+    ) -> Result<(), H::Error> {
         self.entry(ctx, address)?.fields = fields;
         Ok(())
     }
@@ -129,27 +118,17 @@ impl YieldState {
     }
 
     /// The account's balance in the journal, else in the database.
-    fn current_balance<DB: Database>(
-        ctx: &mut ArbitrumContext<DB>,
-        address: Address,
-    ) -> Result<U256, DB::Error> {
-        if let Some(account) = ctx.journal().state.get(&address) {
-            return Ok(account.info.balance);
-        }
-        Ok(ctx
-            .db_mut()
-            .basic(address)?
-            .map(|info| info.balance)
-            .unwrap_or_default())
+    fn current_balance<H: ArbHost>(ctx: &mut H, address: Address) -> Result<U256, H::Error> {
+        ctx.account_balance_without_warming(address)
     }
 
     /// Nitro `stateObject.SetBalance`.
-    fn set_balance<DB: Database>(
+    fn set_balance<H: ArbHost>(
         &mut self,
-        ctx: &mut ArbitrumContext<DB>,
+        ctx: &mut H,
         address: Address,
         balance: U256,
-    ) -> Result<(), DB::Error> {
+    ) -> Result<(), H::Error> {
         let mut fields = self.fields(ctx, address)?;
         let amount = balance.wrapping_add(fields.debt);
         let (fixed, shares) = match fields.flags {
@@ -179,12 +158,12 @@ impl YieldState {
 
     /// Nitro `stateObject.adjustDebt`: the delegate keeps its balance; the
     /// delegated amount moves into both `fixed` and `debt`.
-    fn adjust_debt<DB: Database>(
+    fn adjust_debt<H: ArbHost>(
         &mut self,
-        ctx: &mut ArbitrumContext<DB>,
+        ctx: &mut H,
         address: Address,
         delta: Delta,
-    ) -> Result<(), DB::Error> {
+    ) -> Result<(), H::Error> {
         let mut fields = self.fields(ctx, address)?;
         // Nitro clamps a delta that would take debt below zero.
         let delta = match delta {
@@ -219,18 +198,14 @@ impl YieldState {
     }
 
     /// Nitro `stateObject.SetFlags`.
-    pub(super) fn set_flags<DB: Database>(
+    pub(super) fn set_flags<H: ArbHost>(
         &mut self,
-        ctx: &mut ArbitrumContext<DB>,
+        ctx: &mut H,
         address: Address,
         flags: u8,
         delegate: Option<Address>,
-    ) -> Result<(), DB::Error> {
-        let self_destructed = ctx
-            .journal()
-            .state
-            .get(&address)
-            .is_some_and(|account| account.is_selfdestructed());
+    ) -> Result<(), H::Error> {
+        let self_destructed = ctx.account_is_selfdestructed(address);
         if self_destructed && flags != APE_YIELD_DISABLED {
             return Ok(());
         }
@@ -286,11 +261,11 @@ impl YieldState {
     }
 
     /// Replays the account's pending `SetBalance`, if any.
-    pub(super) fn sync<DB: Database>(
+    pub(super) fn sync<H: ArbHost>(
         &mut self,
-        ctx: &mut ArbitrumContext<DB>,
+        ctx: &mut H,
         address: Address,
-    ) -> Result<(), DB::Error> {
+    ) -> Result<(), H::Error> {
         if address == APE_YIELD_ADDRESS {
             return Ok(());
         }
@@ -302,11 +277,12 @@ impl YieldState {
     }
 
     /// Replays the pending `SetBalance` of every account in the journal.
-    pub(super) fn apply_pending<DB: Database>(
-        &mut self,
-        ctx: &mut ArbitrumContext<DB>,
-    ) -> Result<(), DB::Error> {
-        let addresses: Vec<Address> = ctx.journal().state.keys().copied().collect();
+    pub(super) fn apply_pending<H: ArbHost>(&mut self, ctx: &mut H) -> Result<(), H::Error> {
+        let addresses: Vec<Address> = ctx
+            .loaded_accounts()
+            .into_iter()
+            .map(|(addr, _)| addr)
+            .collect();
         for address in addresses {
             self.sync(ctx, address)?;
         }
@@ -314,30 +290,20 @@ impl YieldState {
     }
 
     /// Nitro `StateDB.Empty`, with the yield fields counted.
-    pub(super) fn is_empty<DB: Database>(
+    pub(super) fn is_empty<H: ArbHost>(
         &mut self,
-        ctx: &mut ArbitrumContext<DB>,
+        ctx: &mut H,
         address: Address,
-    ) -> Result<bool, DB::Error> {
+    ) -> Result<bool, H::Error> {
         if !self.fields(ctx, address)?.is_empty() {
             return Ok(false);
         }
-        let (nonce, code_hash) = match ctx.journal().state.get(&address) {
-            Some(account) => (account.info.nonce, account.info.code_hash),
-            None => ctx
-                .db_mut()
-                .basic(address)?
-                .map(|info| (info.nonce, info.code_hash))
-                .unwrap_or((0, KECCAK_EMPTY)),
-        };
-        Ok(nonce == 0 && (code_hash == KECCAK_EMPTY || code_hash.is_zero()))
+        let (nonce, code_hash) = ctx.account_nonce_and_code_hash_without_warming(address)?;
+        Ok(nonce == 0 && (code_hash == KECCAK256_EMPTY || code_hash.is_zero()))
     }
 
     /// Writes the changed yield fields and `shareCount` to the journal.
-    pub(super) fn write<DB: Database>(
-        self,
-        ctx: &mut ArbitrumContext<DB>,
-    ) -> Result<(), DB::Error> {
+    pub(super) fn write<H: ArbHost>(self, ctx: &mut H) -> Result<(), H::Error> {
         let mut touched = false;
         for (address, entry) in &self.accounts {
             if entry.fields == entry.stored {
@@ -347,27 +313,22 @@ impl YieldState {
             let (old, new) = (entry.stored.to_slots(), entry.fields.to_slots());
             for i in 0..APE_YIELD_SLOT_COUNT {
                 if old[i] != new[i] {
-                    ctx.journal_mut()
-                        .sstore(APE_YIELD_ADDRESS, ape_yield_slot(hash, i), new[i])?;
+                    ctx.sstore(APE_YIELD_ADDRESS, ape_yield_slot(hash, i), new[i])?;
                     touched = true;
                 }
             }
         }
         if touched {
-            ctx.journal_mut().touch_account(APE_YIELD_ADDRESS);
+            ctx.touch_account(APE_YIELD_ADDRESS)?;
         }
         if !self.share_delta.is_zero() {
-            let journal = ctx.journal_mut();
-            journal.load_account(arbos_state::ARBOS_STATE_ADDRESS)?;
-            let count = journal
-                .sload(arbos_state::ARBOS_STATE_ADDRESS, share_count_slot())?
-                .data;
-            journal.sstore(
+            let count = ctx.sload(arbos_state::ARBOS_STATE_ADDRESS, share_count_slot())?;
+            ctx.sstore(
                 arbos_state::ARBOS_STATE_ADDRESS,
                 share_count_slot(),
                 count.wrapping_add(self.share_delta),
             )?;
-            journal.touch_account(arbos_state::ARBOS_STATE_ADDRESS);
+            ctx.touch_account(arbos_state::ARBOS_STATE_ADDRESS)?;
         }
         Ok(())
     }
@@ -375,10 +336,7 @@ impl YieldState {
 
 /// Nitro `evm.create`: contracts start with yield disabled, after the value
 /// transfer.
-pub(crate) fn on_create<DB: Database>(
-    ctx: &mut ArbitrumContext<DB>,
-    address: Address,
-) -> Result<(), DB::Error> {
+pub(crate) fn on_create<H: ArbHost>(ctx: &mut H, address: Address) -> Result<(), H::Error> {
     let mut state = YieldState::new(ctx)?;
     state.sync(ctx, address)?;
     state.set_flags(ctx, address, APE_YIELD_DISABLED, None)?;
@@ -387,10 +345,7 @@ pub(crate) fn on_create<DB: Database>(
 
 /// Nitro `StateDB.SelfDestruct` for a contract created in this transaction:
 /// unwind the yield mode, drop the debt, clear the balance.
-pub(crate) fn on_selfdestruct<DB: Database>(
-    ctx: &mut ArbitrumContext<DB>,
-    address: Address,
-) -> Result<(), DB::Error> {
+pub(crate) fn on_selfdestruct<H: ArbHost>(ctx: &mut H, address: Address) -> Result<(), H::Error> {
     let mut state = YieldState::new(ctx)?;
     // The journal balance is already 0, as after nitro's `SubBalance`.
     state.sync(ctx, address)?;
@@ -405,13 +360,11 @@ pub(crate) fn on_selfdestruct<DB: Database>(
 /// brought up to date and written, so the next transaction of a simulation
 /// starts from fields that agree with the balances. An account destroyed in
 /// it leaves no yield fields, as the writer's state diff zeroes them.
-pub(crate) fn on_tx_end<DB: Database>(ctx: &mut ArbitrumContext<DB>) -> Result<(), DB::Error> {
+pub(crate) fn on_tx_end<H: ArbHost>(ctx: &mut H) -> Result<(), H::Error> {
     let (live, destroyed): (Vec<_>, Vec<_>) = ctx
-        .journal()
-        .state
-        .iter()
-        .filter(|(address, _)| **address != APE_YIELD_ADDRESS)
-        .map(|(address, account)| (*address, account.is_selfdestructed()))
+        .loaded_accounts()
+        .into_iter()
+        .filter(|(address, _)| *address != APE_YIELD_ADDRESS)
         .partition(|(_, destroyed)| !destroyed);
     let mut state = YieldState::new(ctx)?;
     for (address, _) in live {
@@ -423,23 +376,16 @@ pub(crate) fn on_tx_end<DB: Database>(ctx: &mut ArbitrumContext<DB>) -> Result<(
     let mut touched = false;
     for address in destroyed {
         let hash = alloy::primitives::keccak256(address);
-        ctx.journal_mut().load_account(APE_YIELD_ADDRESS)?;
         for i in 0..APE_YIELD_SLOT_COUNT {
             let slot = ape_yield_slot(hash, i);
-            if !ctx
-                .journal_mut()
-                .sload(APE_YIELD_ADDRESS, slot)?
-                .data
-                .is_zero()
-            {
-                ctx.journal_mut()
-                    .sstore(APE_YIELD_ADDRESS, slot, U256::ZERO)?;
+            if !ctx.sload(APE_YIELD_ADDRESS, slot)?.is_zero() {
+                ctx.sstore(APE_YIELD_ADDRESS, slot, U256::ZERO)?;
                 touched = true;
             }
         }
     }
     if touched {
-        ctx.journal_mut().touch_account(APE_YIELD_ADDRESS);
+        ctx.touch_account(APE_YIELD_ADDRESS)?;
     }
     Ok(())
 }
@@ -515,8 +461,8 @@ fn fatal<E: std::fmt::Debug>(error: E) -> PrecompileError {
 }
 
 /// Burns `gas` as computation, like nitro's `c.Burn(ResourceKindComputation, ..)`.
-fn burn<DB: Database>(
-    ctx: &mut ArbitrumContext<DB>,
+fn burn<H: ArbHost>(
+    ctx: &mut H,
     gas_used: &mut u64,
     gas_limit: u64,
     gas: u64,
@@ -531,9 +477,7 @@ fn burn<DB: Database>(
 }
 
 /// The ApeChain ArbInfo methods.
-pub(super) fn run_arb_info<DB: Database>(
-    input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-) -> PrecompileResult {
+pub(super) fn run_arb_info<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
     let gas_limit = input.gas;
     let caller = input.caller;
     let ctx = input.context;
@@ -611,9 +555,7 @@ pub(super) fn run_arb_info<DB: Database>(
 }
 
 /// The ApeChain ArbOwnerPublic methods.
-pub(super) fn run_owner_public<DB: Database>(
-    input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-) -> PrecompileResult {
+pub(super) fn run_owner_public<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
     let gas_limit = input.gas;
     let ctx = input.context;
     dispatch::<IApeArbOwnerPublic::IApeArbOwnerPublicCalls>(
@@ -654,11 +596,11 @@ pub(super) fn run_owner_public<DB: Database>(
 
 /// The ApeChain ArbOwner setters (`arbosState.SetSharePrice` / `SetApy`).
 /// Returns `false` where nitro returns an error.
-pub(super) fn run_owner_write<DB: Database>(
-    storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+pub(super) fn run_owner_write<H: ArbHost>(
+    storage: &mut ArbStorage<'_, H>,
     call: IApeArbOwner::IApeArbOwnerCalls,
 ) -> Result<bool, PrecompileError> {
-    let time = storage.context.block().timestamp().saturating_to::<u64>();
+    let time = storage.context.block_timestamp().saturating_to::<u64>();
     match call {
         IApeArbOwner::IApeArbOwnerCalls::setSharePrice(call) => {
             let current = storage.root(APE_SHARE_PRICE_OFFSET)?.wrapping_to::<u64>();
@@ -695,17 +637,18 @@ pub(super) fn run_owner_write<DB: Database>(
 #[cfg(test)]
 mod tests {
     use super::super::util::copy_gas;
-    use super::super::BASE_PRECOMPILE_GAS;
+    use super::super::{ArbitrumContext, BASE_PRECOMPILE_GAS};
     use super::*;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use alloy::sol_types::SolCall;
     use leafage_evm_types::{BlockEnv, CfgEnv};
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
     use revm::database::EmptyDB;
     use revm::state::AccountInfo;
-    use revm::{Context, MainContext};
+    use revm::{Context, Database, MainContext};
 
     type Ctx = ArbitrumContext<CacheDB<EmptyDB>>;
 

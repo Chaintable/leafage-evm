@@ -111,12 +111,8 @@ where
     }
 
     let result = {
-        let mut evm = create_main_evm_from_state(
-            block_env.clone(),
-            cfg.clone(),
-            &*state,
-            NoOpInspector {},
-        );
+        let mut evm =
+            create_main_evm_from_state(block_env.clone(), cfg.clone(), &*state, NoOpInspector {});
 
         evm.system_call(HISTORY_STORAGE_ADDRESS, parent_block_hash.0.into())
             .map_err(|e| {

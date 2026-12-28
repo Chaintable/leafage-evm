@@ -1,18 +1,16 @@
 use super::abi::IArbosTest;
 use super::state::ArbStorage;
 use super::util::{dispatch, empty_revert, finish_call};
-use super::{ArbPrecompileInput, ArbitrumContext};
+use super::ArbPrecompileInput;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::PrecompileResult;
-use revm::Database;
 
 pub(super) struct ArbosTest;
 
 const ARBOS_VERSION_SOLIDITY_REVERTS: u64 = 11;
 
 impl ArbosTest {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let current_arbos_version = input.current_arbos_version;
@@ -44,7 +42,7 @@ impl ArbosTest {
 
 #[cfg(test)]
 mod tests {
-    use super::super::BASE_PRECOMPILE_GAS;
+    use super::super::{ArbitrumContext, BASE_PRECOMPILE_GAS};
     use super::*;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;

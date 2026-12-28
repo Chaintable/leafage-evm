@@ -246,12 +246,10 @@ where
         estimate_gas_buffer: u64,
         listen_backlog: u32,
     ) -> std::io::Result<ServerHandle> {
-        let exec_limiter = (self.evm_exec_concurrency > 0).then(|| {
-            std::sync::Arc::new(tokio::sync::Semaphore::new(self.evm_exec_concurrency))
-        });
-        let state_read_limiter = (self.state_read_concurrency > 0).then(|| {
-            std::sync::Arc::new(tokio::sync::Semaphore::new(self.state_read_concurrency))
-        });
+        let exec_limiter = (self.evm_exec_concurrency > 0)
+            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(self.evm_exec_concurrency)));
+        let state_read_limiter = (self.state_read_concurrency > 0)
+            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(self.state_read_concurrency)));
         // A parallel multicall holds one exec permit per worker, so more
         // workers than permits would deadlock on acquire_many.
         let multicall_parallelism = if self.evm_exec_concurrency > 0 {
@@ -374,12 +372,7 @@ where
             MultiChainCfgEnv::Arbitrum((env, custom_evm_cfg)) => {
                 if custom_evm_cfg.as_ref().is_some_and(|cfg| cfg.ape_yield) {
                     // ApeChain: resolve balances from the writer's yield slots.
-                    run_chain_setup!(
-                        ApeYieldStorage(self.db),
-                        env,
-                        custom_evm_cfg,
-                        |_api| {}
-                    )
+                    run_chain_setup!(ApeYieldStorage(self.db), env, custom_evm_cfg, |_api| {})
                 } else {
                     run_chain_setup!(env, custom_evm_cfg)
                 }
@@ -532,7 +525,7 @@ mod tests {
     use leafage_evm_storage::{
         EvmStorageWrite, MultiStorage, RevmState, StateDBProvider, StateTree, StateTreeConfig,
     };
-    use leafage_evm_types::{Block, BlockId, BlockInfo, BlockStorageDiff, H256, MainnetSpecId};
+    use leafage_evm_types::{Block, BlockId, BlockInfo, BlockStorageDiff, MainnetSpecId, H256};
     use revm::context::CfgEnv;
     use std::sync::Arc;
 

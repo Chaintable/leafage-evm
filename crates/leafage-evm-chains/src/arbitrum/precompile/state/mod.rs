@@ -9,20 +9,17 @@ mod stylus;
 
 use super::util::{address_from_word, address_key, signed_diff};
 use super::{
-    ASSUMED_SIMPLE_TX_SIZE, ArbitrumContext, GAS_CONSTRAINTS_KEY, L1_PRICER_FUNDS_POOL_ADDRESS,
-    MAX_GET_ALL_MEMBERS, MULTI_GAS_CONSTRAINTS_KEY, NUM_RESOURCE_KIND, RESOURCE_KIND_SINGLE_DIM,
+    ASSUMED_SIMPLE_TX_SIZE, GAS_CONSTRAINTS_KEY, L1_PRICER_FUNDS_POOL_ADDRESS, MAX_GET_ALL_MEMBERS,
+    MULTI_GAS_CONSTRAINTS_KEY, NUM_RESOURCE_KIND, RESOURCE_KIND_SINGLE_DIM,
     RETRYABLE_LIFETIME_SECONDS, STORAGE_READ_GAS, STORAGE_WRITE_COST, STORAGE_WRITE_ZERO_COST,
     TX_DATA_NON_ZERO_GAS,
 };
 use crate::arbitrum::arbos_state;
 use crate::arbitrum::evm::{ArbMultiGas, ArbResourceKind};
-use alloy::primitives::{Address, B256, Bytes, I256, U256, keccak256};
-use alloy_rlp::{Decodable, Encodable, Header};
-use revm::context::{ContextTr, JournalTr};
-use revm::context_interface::{Block, journaled_state::account::JournaledAccountTr};
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::PrecompileError;
-use revm::primitives::KECCAK_EMPTY;
-use revm::{Database, DatabaseRef};
+use alloy::primitives::{keccak256, Address, Bytes, B256, I256, U256};
+use alloy_rlp::{Decodable, Encodable, Header};
 
 const ARBOS_VERSION_4: u64 = 4;
 const ARBOS_VERSION_60: u64 = 60;
@@ -122,9 +119,9 @@ impl MultiGasPricingConstraint {
     }
 }
 
-impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
+impl<'a, H: ArbHost> ArbStorage<'a, H> {
     pub(super) fn new_with_initial_gas(
-        context: &'a mut ArbitrumContext<DB>,
+        context: &'a mut H,
         gas_limit: u64,
         initial_gas: u64,
     ) -> Self {
@@ -160,9 +157,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
     }
 
     pub(super) fn keccak(&mut self, data: &[u8]) -> Result<B256, PrecompileError> {
-        let words = u64::try_from(data.len())
-            .unwrap_or(u64::MAX)
-            .div_ceil(32);
+        let words = u64::try_from(data.len()).unwrap_or(u64::MAX).div_ceil(32);
         let gas = KECCAK_BASE_GAS.saturating_add(KECCAK_WORD_GAS.saturating_mul(words));
         self.burn_resource(ArbResourceKind::Computation, gas)?;
         Ok(keccak256(data))
@@ -180,7 +175,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         self.context
             .chain()
             .current_l2_block_number()
-            .unwrap_or_else(|| self.context.block().number())
+            .unwrap_or_else(|| self.context.block_number())
     }
 
     pub(in crate::arbitrum::precompile) fn current_l2_block_number_u64(&self) -> u64 {
@@ -193,23 +188,14 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         self.context
             .chain()
             .current_l2_basefee()
-            .unwrap_or_else(|| self.context.block().basefee())
-    }
-
-    fn load_account_concrete(&mut self, account: Address) -> Result<(), DB::Error> {
-        self.context.journal_mut().load_account(account).map(|_| ())
-    }
-
-    fn load_account(&mut self, account: Address) -> Result<(), PrecompileError> {
-        self.load_account_concrete(account)
-            .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))
+            .unwrap_or_else(|| self.context.block_basefee())
     }
 
     pub(in crate::arbitrum::precompile) fn read_key_concrete(
         &mut self,
         storage_key: &[u8],
         key: [u8; 32],
-    ) -> Result<U256, DB::Error> {
+    ) -> Result<U256, H::Error> {
         self.read_account_key_concrete(arbos_state::ARBOS_STATE_ADDRESS, storage_key, key)
     }
 
@@ -218,12 +204,9 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         account: Address,
         storage_key: &[u8],
         key: [u8; 32],
-    ) -> Result<U256, DB::Error> {
-        self.load_account_concrete(account)?;
+    ) -> Result<U256, H::Error> {
         self.context
-            .journal_mut()
             .sload(account, arbos_state::slot_for_key(storage_key, key))
-            .map(|slot| slot.data)
     }
 
     pub(super) fn read_key(
@@ -285,11 +268,8 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
             STORAGE_WRITE_COST
         };
         self.burn_resource(ArbResourceKind::StorageAccessWrite, gas)?;
-        self.load_account(account)?;
         self.context
-            .journal_mut()
             .sstore(account, arbos_state::slot_for_key(storage_key, key), value)
-            .map(|_| ())
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))
     }
 
@@ -300,11 +280,8 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         key: [u8; 32],
         value: U256,
     ) -> Result<(), PrecompileError> {
-        self.load_account(account)?;
         self.context
-            .journal_mut()
             .sstore(account, arbos_state::slot_for_key(storage_key, key), value)
-            .map(|_| ())
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))
     }
 
@@ -404,7 +381,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
 
     pub(in crate::arbitrum::precompile) fn arbos_version_concrete(
         &mut self,
-    ) -> Result<u64, DB::Error> {
+    ) -> Result<u64, H::Error> {
         self.read_key_concrete(
             &[],
             U256::from(arbos_state::ARBOS_VERSION_OFFSET).to_be_bytes(),
@@ -561,14 +538,15 @@ mod tests {
     use super::*;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
+    use crate::arbitrum::precompile::ArbitrumContext;
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use leafage_evm_types::{BlockEnv, CfgEnv};
     use revm::bytecode::Bytecode;
-    use revm::context::JournalTr;
-    use revm::database::EmptyDB;
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
+    use revm::database::EmptyDB;
     use revm::state::AccountInfo;
-    use revm::{Context, MainContext};
+    use revm::{Context, Database, MainContext};
 
     fn context_without_loaded_account(basefee: u64) -> ArbitrumContext<CacheDB<EmptyDB>> {
         Context::mainnet()
@@ -621,6 +599,26 @@ mod tests {
         }
 
         fn block_hash(&mut self, _: u64) -> Result<B256, Self::Error> {
+            Err(ExpectedDbError)
+        }
+    }
+
+    impl revm::DatabaseRef for FailingDb {
+        type Error = ExpectedDbError;
+
+        fn basic_ref(&self, _: Address) -> Result<Option<revm::state::AccountInfo>, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn code_by_hash_ref(&self, _: B256) -> Result<revm::bytecode::Bytecode, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn storage_ref(&self, _: Address, _: U256) -> Result<U256, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn block_hash_ref(&self, _: u64) -> Result<B256, Self::Error> {
             Err(ExpectedDbError)
         }
     }
@@ -743,7 +741,10 @@ mod tests {
         let mut storage = ArbStorage::new_with_initial_gas(&mut context, u64::MAX, 7);
         let data = [0xabu8; 33];
 
-        assert_eq!(storage.keccak(&data).expect("metered keccak"), keccak256(data));
+        assert_eq!(
+            storage.keccak(&data).expect("metered keccak"),
+            keccak256(data)
+        );
         assert_eq!(storage.gas_used, 7 + KECCAK_BASE_GAS + 2 * KECCAK_WORD_GAS);
     }
 

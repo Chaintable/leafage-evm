@@ -1,5 +1,5 @@
-use primitive_types::{H160, U256};
 use super::pubdata::{derive_overhead, encoding_len};
+use primitive_types::{H160, U256};
 
 #[derive(Debug, Clone)]
 pub struct TransactionData {

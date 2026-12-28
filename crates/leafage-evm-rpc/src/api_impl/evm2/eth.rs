@@ -92,9 +92,9 @@ where
                 if collector.should_sample_next() {
                     type CallDb<T> = CacheDB<DbRef<leafage_evm_storage::EvmStorageWrapper<T>>>;
                     let erased: &(dyn evm2::evm::NonStaticAny + 'static) = evm.database();
-                    if let Some(cache_db) = erased.downcast_ref::<
-                        CallDb<<<C as super::core::ApiBase>::DB as EvmStorageRead<Evm2State>>::StateDB>,
-                    >() {
+                    if let Some(cache_db) = erased.downcast_ref::<CallDb<
+                        <<C as super::core::ApiBase>::DB as EvmStorageRead<Evm2State>>::StateDB,
+                    >>() {
                         let (contracts, slots) =
                             super::utils::sample_evm2_cache_db(cache_db, 24, 48);
                         collector.record_sampled_execution(

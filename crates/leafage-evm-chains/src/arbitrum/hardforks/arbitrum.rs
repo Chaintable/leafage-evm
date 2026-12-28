@@ -28,6 +28,7 @@ hardfork!(
     }
 );
 
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
 impl From<ArbitrumHardfork> for SpecId {
     fn from(spec: ArbitrumHardfork) -> Self {
         match spec {
@@ -38,6 +39,21 @@ impl From<ArbitrumHardfork> for SpecId {
             ArbitrumHardfork::Prague => SpecId::PRAGUE,
             ArbitrumHardfork::Osaka => SpecId::OSAKA,
             ArbitrumHardfork::Amsterdam => SpecId::AMSTERDAM,
+        }
+    }
+}
+
+impl From<ArbitrumHardfork> for evm2::SpecId {
+    #[inline]
+    fn from(spec: ArbitrumHardfork) -> Self {
+        match spec {
+            ArbitrumHardfork::Berlin => evm2::SpecId::BERLIN,
+            ArbitrumHardfork::London => evm2::SpecId::LONDON,
+            ArbitrumHardfork::Shanghai => evm2::SpecId::SHANGHAI,
+            ArbitrumHardfork::Cancun => evm2::SpecId::CANCUN,
+            ArbitrumHardfork::Prague => evm2::SpecId::PRAGUE,
+            ArbitrumHardfork::Osaka => evm2::SpecId::OSAKA,
+            ArbitrumHardfork::Amsterdam => evm2::SpecId::AMSTERDAM,
         }
     }
 }
@@ -107,6 +123,21 @@ mod tests {
             (ArbitrumHardfork::Amsterdam, SpecId::AMSTERDAM),
         ] {
             assert_eq!(SpecId::from(hardfork), spec);
+        }
+    }
+
+    #[test]
+    fn maps_arbitrum_hardfork_to_evm2_spec() {
+        for (hardfork, spec) in [
+            (ArbitrumHardfork::Berlin, evm2::SpecId::BERLIN),
+            (ArbitrumHardfork::London, evm2::SpecId::LONDON),
+            (ArbitrumHardfork::Shanghai, evm2::SpecId::SHANGHAI),
+            (ArbitrumHardfork::Cancun, evm2::SpecId::CANCUN),
+            (ArbitrumHardfork::Prague, evm2::SpecId::PRAGUE),
+            (ArbitrumHardfork::Osaka, evm2::SpecId::OSAKA),
+            (ArbitrumHardfork::Amsterdam, evm2::SpecId::AMSTERDAM),
+        ] {
+            assert_eq!(evm2::SpecId::from(hardfork), spec);
         }
     }
 

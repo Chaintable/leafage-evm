@@ -16,12 +16,12 @@ use leafage_evm_chains::base::{
     precompile::{has_b20_prefix, is_forwarded_registry},
 };
 use leafage_evm_types::{Address, Bytes, CfgEnv, OpSpecId};
-use revm::primitives::AddressSet;
 use op_revm::{precompiles::OpPrecompiles, L1BlockInfo, OpTransaction};
 use revm::context::TxEnv;
 use revm::context::{Block, BlockEnv, Cfg, ContextTr, LocalContextTr};
 use revm::handler::PrecompileProvider;
 use revm::interpreter::{CallInput, CallInputs, Gas, InstructionResult, InterpreterResult};
+use revm::primitives::AddressSet;
 use revm::{Context, Database, Journal};
 
 use super::metered::MeteredB20Port;
@@ -90,14 +90,7 @@ impl<DB: Database> PrecompileProvider<BaseCtx<DB>> for BasePrecompiles {
 
         let journal = context.journal_mut();
         let mut port = MeteredB20Port::new(
-            journal,
-            gas_limit,
-            gas_params,
-            caller,
-            call_value,
-            chain_id,
-            timestamp,
-            is_static,
+            journal, gas_limit, gas_params, caller, call_value, chain_id, timestamp, is_static,
         );
 
         let outcome = b20_dispatch(&mut port, addr, is_asset, &data);

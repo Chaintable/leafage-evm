@@ -10,8 +10,8 @@
 //! gas number, which is what makes the result track Base across hardforks rather than
 //! matching it only at the fork it was written against.
 
-use leafage_evm_types::{Address, U256};
 use leafage_evm_chains::base::b20::{B20Error, B20Port, Result as B20Result};
+use leafage_evm_types::{Address, U256};
 use revm::context::JournalTr;
 use revm::context_interface::cfg::GasParams;
 use revm::interpreter::gas::Gas;
@@ -127,8 +127,12 @@ impl<J: JournalTr> B20Port for MeteredB20Port<'_, J> {
             .map_err(|_| B20Error::Fatal("sstore failed".to_string()))?;
 
         self.charge(self.gas_params.sstore_static_gas())?;
-        self.charge(self.gas_params.sstore_dynamic_gas(true, &stored.data, stored.is_cold))?;
-        self.gas.record_refund(self.gas_params.sstore_refund(true, &stored.data));
+        self.charge(
+            self.gas_params
+                .sstore_dynamic_gas(true, &stored.data, stored.is_cold),
+        )?;
+        self.gas
+            .record_refund(self.gas_params.sstore_refund(true, &stored.data));
         Ok(())
     }
 
@@ -137,7 +141,9 @@ impl<J: JournalTr> B20Port for MeteredB20Port<'_, J> {
             return Err(B20Error::StaticCallViolation);
         }
         let cost = revm::interpreter::gas::LOG
-            + self.gas_params.log_cost(log.topics().len() as u8, log.data.len() as u64);
+            + self
+                .gas_params
+                .log_cost(log.topics().len() as u8, log.data.len() as u64);
         self.charge(cost)?;
         self.journal.log(Log { address, data: log });
         Ok(())
@@ -221,7 +227,10 @@ mod tests {
 
         // Never loaded, and read straight away — exactly the production path.
         let value = port.sload(REGISTRY, U256::from(1u64));
-        assert!(value.is_ok(), "sload on an unloaded account must not panic or error");
+        assert!(
+            value.is_ok(),
+            "sload on an unloaded account must not panic or error"
+        );
         assert_eq!(value.unwrap(), U256::ZERO, "an unwritten slot reads zero");
 
         // Only the storage read is billed: the account load itself is free, matching Base.

@@ -10,7 +10,8 @@ use leafage_evm_chains::arbitrum::precompile::{
 use leafage_evm_chains::arbitrum::ArbitrumHardfork;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
-    EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
+    Evm2State, EvmStorageWrite, MultiStorage, RevmState, StateDBProvider, StateDBWrapper,
+    StateTree, StateTreeConfig, StateTypes,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -97,7 +98,6 @@ async fn arbitrum_rpc_estimation_matches_nitro_gas_semantics() {
     let arbos_address_hash = keccak256(ARBOS_STATE_ADDRESS.as_slice());
     let l2_pricing_key = keccak256([1u8]);
 
-    let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
     let genesis = block_info(0, H256::repeat_byte(0xaa), H256::ZERO);
     let genesis_diff = BlockStorageDiff {
         new_accounts: vec![
@@ -165,21 +165,32 @@ async fn arbitrum_rpc_estimation_matches_nitro_gas_semantics() {
         ],
         ..Default::default()
     };
-    StateDBWrapper(
-        db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
-            .unwrap()
-            .unwrap(),
-    )
-    .update_block(genesis, genesis_diff)
-    .unwrap();
-
-    let tree =
-        Arc::new(StateTree::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, true)).unwrap());
-    tree.update_block(
-        block_info(1, H256::repeat_byte(0xbb), H256::repeat_byte(0xaa)),
-        BlockStorageDiff::default(),
-    )
-    .unwrap();
+    let build_db = |suffix: &str| {
+        let path = db_path.join(suffix);
+        std::fs::create_dir_all(&path).unwrap();
+        let db = MultiStorage::open(&path, 64, false, false, false).unwrap();
+        StateDBWrapper(
+            db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
+                .unwrap()
+                .unwrap(),
+        )
+        .update_block(genesis.clone(), genesis_diff.clone())
+        .unwrap();
+        db
+    };
+    fn make_tree<T: StateTypes>(db: MultiStorage) -> Arc<StateTree<MultiStorage, T>> {
+        let tree = Arc::new(
+            StateTree::<_, T>::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, true)).unwrap(),
+        );
+        tree.update_block(
+            block_info(1, H256::repeat_byte(0xbb), H256::repeat_byte(0xaa)),
+            BlockStorageDiff::default(),
+        )
+        .unwrap();
+        tree
+    }
+    let revm_tree = make_tree::<RevmState>(build_db("revm"));
+    let evm2_tree = make_tree::<Evm2State>(build_db("evm2"));
 
     let mut cfg = CfgEnv::new_with_spec(ArbitrumHardfork::Prague);
     cfg.disable_balance_check = true;
@@ -189,7 +200,11 @@ async fn arbitrum_rpc_estimation_matches_nitro_gas_semantics() {
     cfg.chain_id = 42161;
     cfg.tx_gas_limit_cap = Some(100_000_000);
 
-    let handle = ApiBuilder::new(tree.clone(), MultiChainCfgEnv::Arbitrum((cfg, None)))
+    let revm_prague_cfg = MultiChainCfgEnv::Arbitrum((cfg, None));
+    let evm2_prague_cfg =
+        leafage_evm_rpc::evm2::MultiChainCfgEnv::try_from(revm_prague_cfg.clone()).unwrap();
+
+    let revm_handle = ApiBuilder::new(revm_tree.clone(), revm_prague_cfg)
         .with_multicall_parallelism(2)
         .build_and_run(
             "127.0.0.1:18550",
@@ -197,354 +212,410 @@ async fn arbitrum_rpc_estimation_matches_nitro_gas_semantics() {
             Duration::from_secs(10),
             false,
             false,
-            "arbitrum-retryable-test".to_string(),
+            "arbitrum-retryable-revm-test".to_string(),
             100,
             1024,
         )
         .await
         .unwrap();
-    let client = HttpClientBuilder::default()
-        .build("http://127.0.0.1:18550")
+    let evm2_handle = leafage_evm_rpc::evm2::ApiBuilder::new(evm2_tree.clone(), evm2_prague_cfg)
+        .with_multicall_parallelism(2)
+        .build_and_run(
+            "127.0.0.1:18552",
+            100,
+            Duration::from_secs(10),
+            false,
+            false,
+            "arbitrum-retryable-evm2-test".to_string(),
+            100,
+            1024,
+        )
+        .await
         .unwrap();
 
-    let calldata = estimateRetryableTicketCall {
-        sender,
-        deposit: U256::ZERO,
-        to: target,
-        l2CallValue: U256::ZERO,
-        excessFeeRefundAddress: sender,
-        callValueRefundAddress: sender,
-        data: Bytes::from_static(&[1, 2, 3, 4]),
-    }
-    .abi_encode();
+    let mut prague_snapshots = Vec::new();
+    for url in ["http://127.0.0.1:18550", "http://127.0.0.1:18552"] {
+        let client = HttpClientBuilder::default().build(url).unwrap();
 
-    let call_request = CallRequest {
-        inner: TransactionRequest::default()
-            .from(sender)
-            .to(NODE_INTERFACE_ADDRESS)
-            .input(TransactionInput::new(Bytes::from(calldata.clone()))),
-        other: Default::default(),
-    };
-    let ticket_id = EthApiClient::call(
-        &client,
-        call_request.clone(),
-        BlockId::Number(BlockNumberOrTag::Latest),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(ticket_id.len(), 32);
-
-    let read_request = CallRequest {
-        inner: TransactionRequest::default().from(sender).to(target),
-        other: Default::default(),
-    };
-    let simulation = DebankApiClient::simulate_transactions(
-        &client,
-        vec![call_request, read_request],
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(simulation.stats.success);
-    assert_eq!(simulation.results.len(), 2);
-    assert_eq!(simulation.results[0].code, 0);
-    assert_eq!(simulation.results[1].code, 0);
-    assert!(simulation.results[0].gas_used > 21_000);
-    assert!(simulation.results[0].gas_used < 100_000);
-    assert!(simulation.results[0]
-        .traces
-        .iter()
-        .any(|trace| trace.to_addr == NODE_INTERFACE_ADDRESS));
-    assert!(simulation.results[0]
-        .traces
-        .iter()
-        .any(|trace| trace.to_addr == target));
-    // The submission logs sit on the NodeInterface virtual root but are emitted by
-    // ArbRetryableTx; the retry's own log comes from the target.
-    assert_eq!(
-        simulation.results[0]
-            .events
-            .iter()
-            .map(|event| (event.contract_id, event.selector.clone()))
-            .collect::<Vec<_>>(),
-        vec![
-            (
-                ARB_RETRYABLE_TX_ADDRESS,
-                keccak256("TicketCreated(bytes32)").to_string()
-            ),
-            (
-                ARB_RETRYABLE_TX_ADDRESS,
-                keccak256("RedeemScheduled(bytes32,bytes32,uint64,uint64,address,uint256,uint256)")
-                    .to_string()
-            ),
-            (target, String::new()),
-        ]
-    );
-    let read_trace = simulation.results[1]
-        .traces
-        .iter()
-        .find(|trace| trace.to_addr == target)
-        .expect("second simulation should execute the target contract");
-    assert_eq!(read_trace.output.len(), 32);
-    assert_eq!(read_trace.output[31], 0x2a);
-
-    let mut estimates = Vec::new();
-    for requested_gas in [None, Some(100_000), Some(1_000_000), Some(5_000_000)] {
-        let mut tx = TransactionRequest::default()
-            .from(sender)
-            .to(NODE_INTERFACE_ADDRESS)
-            .input(TransactionInput::new(Bytes::from(calldata.clone())));
-        if let Some(gas) = requested_gas {
-            tx = tx.gas_limit(gas);
+        let calldata = estimateRetryableTicketCall {
+            sender,
+            deposit: U256::ZERO,
+            to: target,
+            l2CallValue: U256::ZERO,
+            excessFeeRefundAddress: sender,
+            callValueRefundAddress: sender,
+            data: Bytes::from_static(&[1, 2, 3, 4]),
         }
-        let estimate = DebankApiClient::estimate_gas(
+        .abi_encode();
+
+        let call_request = CallRequest {
+            inner: TransactionRequest::default()
+                .from(sender)
+                .to(NODE_INTERFACE_ADDRESS)
+                .input(TransactionInput::new(Bytes::from(calldata.clone()))),
+            other: Default::default(),
+        };
+        let ticket_id = EthApiClient::call(
             &client,
-            CallRequest {
-                inner: tx,
-                other: Default::default(),
-            },
+            call_request.clone(),
+            BlockId::Number(BlockNumberOrTag::Latest),
             None,
             None,
         )
         .await
         .unwrap();
-        estimates.push(estimate);
-    }
+        assert_eq!(ticket_id.len(), 32);
 
-    assert!(estimates.iter().all(|estimate| *estimate == estimates[0]));
-    assert!(estimates[0] > U256::from(21_000u64), "{estimates:?}");
-    assert!(estimates[0] < U256::from(100_000u64));
+        let read_request = CallRequest {
+            inner: TransactionRequest::default().from(sender).to(target),
+            other: Default::default(),
+        };
+        let simulation = DebankApiClient::simulate_transactions(
+            &client,
+            vec![call_request, read_request],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(simulation.stats.success);
+        assert_eq!(simulation.results.len(), 2);
+        assert_eq!(simulation.results[0].code, 0);
+        assert_eq!(simulation.results[1].code, 0);
+        assert!(simulation.results[0].gas_used > 21_000);
+        assert!(simulation.results[0].gas_used < 100_000);
+        assert!(simulation.results[0]
+            .traces
+            .iter()
+            .any(|trace| trace.to_addr == NODE_INTERFACE_ADDRESS));
+        assert!(simulation.results[0]
+            .traces
+            .iter()
+            .any(|trace| trace.to_addr == target));
+        assert_eq!(
+            simulation.results[0]
+                .events
+                .iter()
+                .map(|event| (event.contract_id, event.selector.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    ARB_RETRYABLE_TX_ADDRESS,
+                    keccak256("TicketCreated(bytes32)").to_string()
+                ),
+                (
+                    ARB_RETRYABLE_TX_ADDRESS,
+                    keccak256(
+                        "RedeemScheduled(bytes32,bytes32,uint64,uint64,address,uint256,uint256)"
+                    )
+                    .to_string()
+                ),
+                (target, String::new()),
+            ]
+        );
+        let read_trace = simulation.results[1]
+            .traces
+            .iter()
+            .find(|trace| trace.to_addr == target)
+            .expect("second simulation should execute the target contract");
+        assert_eq!(read_trace.output.len(), 32);
+        assert_eq!(read_trace.output[31], 0x2a);
 
-    let low_gas_request = CallRequest {
-        inner: TransactionRequest::default()
-            .from(sender)
-            .to(NODE_INTERFACE_ADDRESS)
-            .gas_limit(21_000)
-            .input(TransactionInput::new(Bytes::from(calldata.clone()))),
-        other: Default::default(),
-    };
-    assert!(EthApiClient::call(
-        &client,
-        low_gas_request,
-        BlockId::Number(BlockNumberOrTag::Latest),
-        None,
-        None,
-    )
-    .await
-    .is_err());
-
-    let reverting_calldata = estimateRetryableTicketCall {
-        sender,
-        deposit: U256::ZERO,
-        to: reverting_target,
-        l2CallValue: U256::ZERO,
-        excessFeeRefundAddress: sender,
-        callValueRefundAddress: sender,
-        data: Bytes::new(),
-    }
-    .abi_encode();
-    let reverting_request = CallRequest {
-        inner: TransactionRequest::default()
-            .from(sender)
-            .to(NODE_INTERFACE_ADDRESS)
-            .input(TransactionInput::new(Bytes::from(reverting_calldata))),
-        other: Default::default(),
-    };
-    assert!(EthApiClient::call(
-        &client,
-        reverting_request.clone(),
-        BlockId::Number(BlockNumberOrTag::Latest),
-        None,
-        None,
-    )
-    .await
-    .is_err());
-    assert!(
-        DebankApiClient::estimate_gas(&client, reverting_request.clone(), None, None,)
-            .await
-            .is_err()
-    );
-
-    let reverting_simulation =
-        DebankApiClient::simulate_transactions(&client, vec![reverting_request], None, None)
+        let mut estimates = Vec::new();
+        for requested_gas in [None, Some(100_000), Some(1_000_000), Some(5_000_000)] {
+            let mut tx = TransactionRequest::default()
+                .from(sender)
+                .to(NODE_INTERFACE_ADDRESS)
+                .input(TransactionInput::new(Bytes::from(calldata.clone())));
+            if let Some(gas) = requested_gas {
+                tx = tx.gas_limit(gas);
+            }
+            let estimate = DebankApiClient::estimate_gas(
+                &client,
+                CallRequest {
+                    inner: tx,
+                    other: Default::default(),
+                },
+                None,
+                None,
+            )
             .await
             .unwrap();
-    assert!(!reverting_simulation.stats.success);
-    assert_ne!(reverting_simulation.results[0].code, 0);
-    assert!(reverting_simulation.results[0]
-        .traces
-        .iter()
-        .any(|trace| trace.to_addr == NODE_INTERFACE_ADDRESS));
+            estimates.push(estimate);
+        }
 
-    let above_eip7825_cap = CallRequest {
-        inner: TransactionRequest::default()
-            .from(sender)
-            .to(target)
-            // A real Nitro transaction with this declared gas limit was included
-            // successfully and also replays successfully at its parent block.
-            .gas_limit(20_000_000),
-        other: Default::default(),
-    };
-    EthApiClient::call(
-        &client,
-        above_eip7825_cap.clone(),
-        BlockId::Number(BlockNumberOrTag::Latest),
-        None,
-        None,
-    )
-    .await
-    .expect("an explicit RPC cap above EIP-7825 must allow this Arbitrum call");
+        assert!(estimates.iter().all(|estimate| *estimate == estimates[0]));
+        assert!(estimates[0] > U256::from(21_000u64), "{estimates:?}");
+        assert!(estimates[0] < U256::from(100_000u64));
 
-    // Token probes and invalid virtual calls must fail individually, including
-    // when the surrounding multicall runs in parallel.
-    let node_call = |to, data: Vec<u8>| {
-        TransactionRequest::default()
-            .from(sender)
-            .to(to)
-            .input(TransactionInput::new(data.into()))
-    };
-    let estimate = |to| {
-        gasEstimateComponentsCall {
-            to,
-            contractCreation: false,
+        let low_gas_request = CallRequest {
+            inner: TransactionRequest::default()
+                .from(sender)
+                .to(NODE_INTERFACE_ADDRESS)
+                .gas_limit(21_000)
+                .input(TransactionInput::new(Bytes::from(calldata.clone()))),
+            other: Default::default(),
+        };
+        assert!(EthApiClient::call(
+            &client,
+            low_gas_request,
+            BlockId::Number(BlockNumberOrTag::Latest),
+            None,
+            None,
+        )
+        .await
+        .is_err());
+
+        let reverting_calldata = estimateRetryableTicketCall {
+            sender,
+            deposit: U256::ZERO,
+            to: reverting_target,
+            l2CallValue: U256::ZERO,
+            excessFeeRefundAddress: sender,
+            callValueRefundAddress: sender,
             data: Bytes::new(),
         }
-        .abi_encode()
-    };
-    let mut invalid_bool = estimate(target);
-    invalid_bool[67] = 2;
-    let mut invalid_uint64 = blockL1NumCall { l2BlockNum: 0 }.abi_encode();
-    invalid_uint64[4] = 1;
-    let invalid_calls = vec![
-        node_call(NODE_INTERFACE_ADDRESS, decimalsCall {}.abi_encode()),
-        node_call(NODE_INTERFACE_DEBUG_ADDRESS, decimalsCall {}.abi_encode()),
-        node_call(NODE_INTERFACE_ADDRESS, blockL1NumCall::SELECTOR.to_vec()),
-        node_call(
-            NODE_INTERFACE_DEBUG_ADDRESS,
-            getRetryableCall::SELECTOR.to_vec(),
-        ),
-        node_call(
-            NODE_INTERFACE_ADDRESS,
-            nitroGenesisBlockCall {}.abi_encode(),
+        .abi_encode();
+        let reverting_request = CallRequest {
+            inner: TransactionRequest::default()
+                .from(sender)
+                .to(NODE_INTERFACE_ADDRESS)
+                .input(TransactionInput::new(Bytes::from(reverting_calldata))),
+            other: Default::default(),
+        };
+        assert!(EthApiClient::call(
+            &client,
+            reverting_request.clone(),
+            BlockId::Number(BlockNumberOrTag::Latest),
+            None,
+            None,
         )
-        .value(U256::ONE),
-        node_call(NODE_INTERFACE_ADDRESS, estimate(reverting_target)),
-        node_call(NODE_INTERFACE_ADDRESS, estimate(NODE_INTERFACE_ADDRESS)),
-        node_call(
-            NODE_INTERFACE_DEBUG_ADDRESS,
-            getRetryableCall { ticket: H256::ZERO }.abi_encode(),
-        ),
-        node_call(
-            NODE_INTERFACE_ADDRESS,
-            blockL1NumCall { l2BlockNum: 2 }.abi_encode(),
-        ),
-        node_call(NODE_INTERFACE_ADDRESS, invalid_bool),
-        node_call(NODE_INTERFACE_ADDRESS, invalid_uint64),
-        node_call(
-            NODE_INTERFACE_ADDRESS,
-            nitroGenesisBlockCall {}.abi_encode(),
+        .await
+        .is_err());
+        assert!(
+            DebankApiClient::estimate_gas(&client, reverting_request.clone(), None, None,)
+                .await
+                .is_err()
+        );
+
+        let reverting_simulation =
+            DebankApiClient::simulate_transactions(&client, vec![reverting_request], None, None)
+                .await
+                .unwrap();
+        assert!(!reverting_simulation.stats.success);
+        assert_ne!(reverting_simulation.results[0].code, 0);
+        assert!(reverting_simulation.results[0]
+            .traces
+            .iter()
+            .any(|trace| trace.to_addr == NODE_INTERFACE_ADDRESS));
+
+        let above_eip7825_cap = CallRequest {
+            inner: TransactionRequest::default()
+                .from(sender)
+                .to(target)
+                .gas_limit(20_000_000),
+            other: Default::default(),
+        };
+        EthApiClient::call(
+            &client,
+            above_eip7825_cap,
+            BlockId::Number(BlockNumberOrTag::Latest),
+            None,
+            None,
         )
-        .gas_limit(2),
-    ];
-    let failed_count = invalid_calls.len();
-    let requests: Vec<_> = invalid_calls
-        .into_iter()
-        .chain([
+        .await
+        .expect("an explicit RPC cap above EIP-7825 must allow this Arbitrum call");
+
+        let node_call = |to, data: Vec<u8>| {
+            TransactionRequest::default()
+                .from(sender)
+                .to(to)
+                .input(TransactionInput::new(data.into()))
+        };
+        let estimate = |to| {
+            gasEstimateComponentsCall {
+                to,
+                contractCreation: false,
+                data: Bytes::new(),
+            }
+            .abi_encode()
+        };
+        let mut invalid_bool = estimate(target);
+        invalid_bool[67] = 2;
+        let mut invalid_uint64 = blockL1NumCall { l2BlockNum: 0 }.abi_encode();
+        invalid_uint64[4] = 1;
+        let invalid_calls = vec![
+            node_call(NODE_INTERFACE_ADDRESS, decimalsCall {}.abi_encode()),
+            node_call(NODE_INTERFACE_DEBUG_ADDRESS, decimalsCall {}.abi_encode()),
+            node_call(NODE_INTERFACE_ADDRESS, blockL1NumCall::SELECTOR.to_vec()),
+            node_call(
+                NODE_INTERFACE_DEBUG_ADDRESS,
+                getRetryableCall::SELECTOR.to_vec(),
+            ),
             node_call(
                 NODE_INTERFACE_ADDRESS,
                 nitroGenesisBlockCall {}.abi_encode(),
+            )
+            .value(U256::ONE),
+            node_call(NODE_INTERFACE_ADDRESS, estimate(reverting_target)),
+            node_call(NODE_INTERFACE_ADDRESS, estimate(NODE_INTERFACE_ADDRESS)),
+            node_call(
+                NODE_INTERFACE_DEBUG_ADDRESS,
+                getRetryableCall { ticket: H256::ZERO }.abi_encode(),
             ),
-            TransactionRequest::default().from(sender).to(target),
-        ])
-        .map(|inner| CallRequest {
-            inner,
-            ..Default::default()
-        })
-        .collect();
-    for parallel in [false, true] {
-        let response = DebankApiClient::contract_multi_call(
-            &client,
-            requests.clone(),
-            None,
-            None,
-            None,
-            Some(false),
-            Some(parallel),
-            Some(true),
-        )
-        .await
-        .expect("virtual call failures must not abort the RPC");
-        assert!(!response.stats.success);
-        assert_eq!(response.results.len(), failed_count + 2);
-        for (index, result) in response.results[..failed_count].iter().enumerate() {
-            assert_eq!(
-                result.code, -39000,
-                "case {index}, parallel={parallel}: {result:?}"
-            );
-        }
-        assert_eq!(response.results[failed_count].code, 0);
-        assert_eq!(
-            response.results[failed_count].result.as_ref(),
-            U256::from(22_207_817).abi_encode()
-        );
-        assert_eq!(response.results[failed_count + 1].code, 0);
-        assert_eq!(
-            response.results[failed_count + 1].result.as_ref(),
-            &[0u8; 32]
-        );
-    }
-
-    // A high historical L1 price must not consume the default compute cap.
-    // Explicit gas stays limited, and its failure is isolated within multicall.
-    let pricing_override = StateOverridesBuilder::default()
-        .with_state_diff(
-            ARBOS_STATE_ADDRESS,
-            [
-                (
-                    H256::from(arbos_slot_at(keccak256([0]).as_slice(), 7)),
-                    H256::from(U256::from(100_000)),
-                ),
-                (
-                    H256::from(arbos_slot_at(l2_pricing_key.as_slice(), 3)),
-                    H256::from(U256::ONE),
-                ),
-            ],
-        )
-        .build();
-    let default_call = TransactionRequest::default().from(sender).to(target);
-    for parallel in [false, true] {
-        let response = DebankApiClient::contract_multi_call(
-            &client,
-            [
-                default_call.clone().gas_limit(100_000_000),
-                default_call.clone(),
-            ]
+            node_call(
+                NODE_INTERFACE_ADDRESS,
+                blockL1NumCall { l2BlockNum: 2 }.abi_encode(),
+            ),
+            node_call(NODE_INTERFACE_ADDRESS, invalid_bool),
+            node_call(NODE_INTERFACE_ADDRESS, invalid_uint64),
+            node_call(
+                NODE_INTERFACE_ADDRESS,
+                nitroGenesisBlockCall {}.abi_encode(),
+            )
+            .gas_limit(2),
+        ];
+        let failed_count = invalid_calls.len();
+        let requests: Vec<_> = invalid_calls
             .into_iter()
+            .chain([
+                node_call(
+                    NODE_INTERFACE_ADDRESS,
+                    nitroGenesisBlockCall {}.abi_encode(),
+                ),
+                TransactionRequest::default().from(sender).to(target),
+            ])
             .map(|inner| CallRequest {
                 inner,
                 ..Default::default()
             })
-            .collect(),
-            None,
-            None,
-            Some(pricing_override.clone()),
-            Some(false),
-            Some(parallel),
-            Some(true),
-        )
-        .await
-        .unwrap();
-        assert!(!response.stats.success);
-        assert_eq!(response.results.len(), 2);
-        assert_eq!(response.results[0].code, -39001);
-        assert_eq!(response.results[1].code, 0);
-        assert_eq!(response.results[1].result.as_ref(), &[0u8; 32]);
+            .collect();
+        for parallel in [false, true] {
+            let response = DebankApiClient::contract_multi_call(
+                &client,
+                requests.clone(),
+                None,
+                None,
+                None,
+                Some(false),
+                Some(parallel),
+                Some(true),
+            )
+            .await
+            .expect("virtual call failures must not abort the RPC");
+            assert!(!response.stats.success);
+            assert_eq!(response.results.len(), failed_count + 2);
+            for (index, result) in response.results[..failed_count].iter().enumerate() {
+                assert_eq!(
+                    result.code, -39000,
+                    "url={url}, case {index}, parallel={parallel}: {result:?}"
+                );
+            }
+            assert_eq!(response.results[failed_count].code, 0);
+            assert_eq!(
+                response.results[failed_count].result.as_ref(),
+                U256::from(22_207_817).abi_encode()
+            );
+            assert_eq!(response.results[failed_count + 1].code, 0);
+            assert_eq!(
+                response.results[failed_count + 1].result.as_ref(),
+                &[0u8; 32]
+            );
+        }
+
+        let pricing_override = StateOverridesBuilder::default()
+            .with_state_diff(
+                ARBOS_STATE_ADDRESS,
+                [
+                    (
+                        H256::from(arbos_slot_at(keccak256([0]).as_slice(), 7)),
+                        H256::from(U256::from(100_000)),
+                    ),
+                    (
+                        H256::from(arbos_slot_at(l2_pricing_key.as_slice(), 3)),
+                        H256::from(U256::ONE),
+                    ),
+                ],
+            )
+            .build();
+        let default_call = TransactionRequest::default().from(sender).to(target);
+        for parallel in [false, true] {
+            let response = DebankApiClient::contract_multi_call(
+                &client,
+                [
+                    default_call.clone().gas_limit(100_000_000),
+                    default_call.clone(),
+                ]
+                .into_iter()
+                .map(|inner| CallRequest {
+                    inner,
+                    ..Default::default()
+                })
+                .collect(),
+                None,
+                None,
+                Some(pricing_override.clone()),
+                Some(false),
+                Some(parallel),
+                Some(true),
+            )
+            .await
+            .unwrap();
+            assert!(!response.stats.success);
+            assert_eq!(response.results.len(), 2);
+            assert_eq!(response.results[0].code, -39001);
+            assert_eq!(response.results[1].code, 0);
+            assert_eq!(response.results[1].result.as_ref(), &[0u8; 32]);
+        }
+
+        prague_snapshots.push((ticket_id, simulation, estimates));
     }
 
-    handle.stop().unwrap();
+    fn normalize_sim_ids(val: &mut serde_json::Value) {
+        let mut map = std::collections::HashMap::<String, String>::new();
+        fn visit(v: &mut serde_json::Value, map: &mut std::collections::HashMap<String, String>) {
+            match v {
+                serde_json::Value::Object(obj) => {
+                    for key in ["id", "parent_trace_id", "trace_id", "tx_id"] {
+                        if let Some(serde_json::Value::String(s)) = obj.get_mut(key) {
+                            if !s.is_empty() {
+                                let next = format!("id_{}", map.len());
+                                let mapped = map.entry(s.clone()).or_insert(next).clone();
+                                *s = mapped;
+                            }
+                        }
+                    }
+                    for child in obj.values_mut() {
+                        visit(child, map);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for child in arr {
+                        visit(child, map);
+                    }
+                }
+                _ => {}
+            }
+        }
+        visit(val, &mut map);
+    }
+
+    assert_eq!(
+        prague_snapshots[0].0, prague_snapshots[1].0,
+        "ticket_id parity"
+    );
+    let mut left_sim = serde_json::to_value(&prague_snapshots[0].1).unwrap();
+    let mut right_sim = serde_json::to_value(&prague_snapshots[1].1).unwrap();
+    normalize_sim_ids(&mut left_sim);
+    normalize_sim_ids(&mut right_sim);
+    assert_eq!(left_sim, right_sim, "retryable simulateTransactions parity");
+    assert_eq!(
+        prague_snapshots[0].2, prague_snapshots[1].2,
+        "estimateGas parity"
+    );
+
+    revm_handle.stop().unwrap();
+    evm2_handle.stop().unwrap();
 
     let mut osaka_cfg = CfgEnv::new_with_spec(ArbitrumHardfork::Osaka);
     osaka_cfg.disable_balance_check = true;
@@ -554,54 +625,86 @@ async fn arbitrum_rpc_estimation_matches_nitro_gas_semantics() {
     osaka_cfg.chain_id = 42161;
     osaka_cfg.tx_gas_limit_cap = None;
 
-    let osaka_handle = ApiBuilder::new(tree, MultiChainCfgEnv::Arbitrum((osaka_cfg, None)))
+    let revm_osaka_multi = MultiChainCfgEnv::Arbitrum((osaka_cfg, None));
+    let evm2_osaka_multi =
+        leafage_evm_rpc::evm2::MultiChainCfgEnv::try_from(revm_osaka_multi.clone()).unwrap();
+
+    let revm_osaka_handle = ApiBuilder::new(revm_tree, revm_osaka_multi)
         .build_and_run(
             "127.0.0.1:18551",
             100,
             Duration::from_secs(10),
             false,
             false,
-            "arbitrum-osaka-gas-cap-test".to_string(),
+            "arbitrum-osaka-revm-test".to_string(),
             100,
             1024,
         )
         .await
         .unwrap();
-    let osaka_client = HttpClientBuilder::default()
-        .build("http://127.0.0.1:18551")
+    let evm2_osaka_handle = leafage_evm_rpc::evm2::ApiBuilder::new(evm2_tree, evm2_osaka_multi)
+        .build_and_run(
+            "127.0.0.1:18553",
+            100,
+            Duration::from_secs(10),
+            false,
+            false,
+            "arbitrum-osaka-evm2-test".to_string(),
+            100,
+            1024,
+        )
+        .await
         .unwrap();
-    EthApiClient::call(
-        &osaka_client,
-        above_eip7825_cap,
-        BlockId::Number(BlockNumberOrTag::Latest),
-        None,
-        None,
-    )
-    .await
-    .expect("Arbitrum eth_call must not apply Ethereum's fixed EIP-7825 gas cap");
 
-    let high_gas_estimate = DebankApiClient::estimate_gas(
-        &osaka_client,
-        CallRequest {
-            inner: TransactionRequest::default()
-                .from(sender)
-                .to(high_gas_target),
-            other: Default::default(),
-        },
-        None,
-        None,
-    )
-    .await
-    .expect("Arbitrum estimateGas must use the ArbOS compute limit");
-    assert!(
-        high_gas_estimate > U256::from(revm::primitives::eip7825::TX_GAS_LIMIT_CAP),
-        "estimate must not be capped at Ethereum's EIP-7825 boundary: {high_gas_estimate}",
-    );
-    assert!(
-        high_gas_estimate < U256::from(32_000_000u64),
-        "estimate must remain below the ArbOS per-transaction limit: {high_gas_estimate}",
+    let above_eip7825_cap = CallRequest {
+        inner: TransactionRequest::default()
+            .from(sender)
+            .to(target)
+            .gas_limit(20_000_000),
+        other: Default::default(),
+    };
+    let mut osaka_estimates = Vec::new();
+    for url in ["http://127.0.0.1:18551", "http://127.0.0.1:18553"] {
+        let osaka_client = HttpClientBuilder::default().build(url).unwrap();
+        EthApiClient::call(
+            &osaka_client,
+            above_eip7825_cap.clone(),
+            BlockId::Number(BlockNumberOrTag::Latest),
+            None,
+            None,
+        )
+        .await
+        .expect("Arbitrum eth_call must not apply Ethereum's fixed EIP-7825 gas cap");
+
+        let high_gas_estimate = DebankApiClient::estimate_gas(
+            &osaka_client,
+            CallRequest {
+                inner: TransactionRequest::default()
+                    .from(sender)
+                    .to(high_gas_target),
+                other: Default::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("Arbitrum estimateGas must use the ArbOS compute limit");
+        assert!(
+            high_gas_estimate > U256::from(revm::primitives::eip7825::TX_GAS_LIMIT_CAP),
+            "estimate must not be capped at Ethereum's EIP-7825 boundary: {high_gas_estimate}",
+        );
+        assert!(
+            high_gas_estimate < U256::from(32_000_000u64),
+            "estimate must remain below the ArbOS per-transaction limit: {high_gas_estimate}",
+        );
+        osaka_estimates.push(high_gas_estimate);
+    }
+    assert_eq!(
+        osaka_estimates[0], osaka_estimates[1],
+        "Osaka high_gas_estimate parity"
     );
 
-    osaka_handle.stop().unwrap();
+    revm_osaka_handle.stop().unwrap();
+    evm2_osaka_handle.stop().unwrap();
     let _ = std::fs::remove_dir_all(&db_path);
 }

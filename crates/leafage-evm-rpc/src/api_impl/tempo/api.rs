@@ -140,8 +140,7 @@ fn derive_scope_counts(
     match allowed_calls {
         None => ScopeCounts::default(),
         Some(scopes) => {
-            let selectors_total: usize =
-                scopes.iter().map(|s| s.selector_rules.len()).sum();
+            let selectors_total: usize = scopes.iter().map(|s| s.selector_rules.len()).sum();
             let selector_sets = scopes
                 .iter()
                 .filter(|scope| !scope.selector_rules.is_empty())
@@ -203,8 +202,8 @@ fn parse_signed_key_authorization(
     mock: Option<leafage_evm_chains::tempo::tx::QuorumSignature>,
 ) -> Result<Option<leafage_evm_chains::tempo::fee_payer::SignedKeyAuthorization>, String> {
     use leafage_evm_chains::tempo::fee_payer::{
-        KeyAuthorization, P256SignatureWithPreHash, PrimitiveSignature,
-        SignedKeyAuthorization, TokenLimit, WebAuthnSignature,
+        KeyAuthorization, P256SignatureWithPreHash, PrimitiveSignature, SignedKeyAuthorization,
+        TokenLimit, WebAuthnSignature,
     };
 
     if value.signature.is_none() && mock.is_none() {
@@ -739,7 +738,9 @@ where
         // check); re-apply the AA nonce to the TxEnv here. The protocol nonce
         // check is bypassed for nonceKey > 0 in pre_execution, so a request nonce
         // that differs from the account nonce won't trip NonceTooLow/High.
-        let aa_nonce = nonce_key.filter(|nk| !nk.is_zero()).and(request.inner.nonce);
+        let aa_nonce = nonce_key
+            .filter(|nk| !nk.is_zero())
+            .and(request.inner.nonce);
 
         // Match TempoTransactionRequest::has_aa_fields, including fields that
         // can select AA without an explicit calls list or nonce key.
@@ -926,10 +927,7 @@ where
             .map(|executed| executed.commit());
         evm.set_block(block);
         let res = res?;
-        prepend_root_logs(
-            inspector.traces_mut(),
-            evm.ext().registration_logs.clone(),
-        );
+        prepend_root_logs(inspector.traces_mut(), evm.ext().registration_logs.clone());
         if is_aa {
             // AA subcalls start below the batch checkpoint, leaving a synthetic
             // inspector root whose caller is not initialized by a call hook.
@@ -1019,11 +1017,7 @@ impl TxSetter for TempoTxEnv {
         }
     }
 
-    fn set_stateful_simulation_context(
-        &mut self,
-        block_hash: leafage_evm_types::H256,
-        index: u64,
-    ) {
+    fn set_stateful_simulation_context(&mut self, block_hash: leafage_evm_types::H256, index: u64) {
         TempoTxEnv::set_stateful_simulation_context(self, block_hash, index);
     }
 }
@@ -1196,10 +1190,7 @@ mod tests {
             let tx = create_tx(&api, &block, request, db.clone()).unwrap();
             let result = transact_at(&api, &block, db.clone(), tx).unwrap();
             assert!(result.is_success());
-            assert_eq!(
-                result.output.as_ref(),
-                U256::from(42).to_be_bytes::<32>()
-            );
+            assert_eq!(result.output.as_ref(), U256::from(42).to_be_bytes::<32>());
         }
     }
 
@@ -1693,7 +1684,10 @@ mod tests {
 
     fn make_scope(
         target: alloy::primitives::Address,
-        rules: Vec<(alloy::primitives::FixedBytes<4>, Vec<alloy::primitives::Address>)>,
+        rules: Vec<(
+            alloy::primitives::FixedBytes<4>,
+            Vec<alloy::primitives::Address>,
+        )>,
     ) -> leafage_evm_types::CallScope {
         leafage_evm_types::CallScope {
             target,
@@ -1771,8 +1765,10 @@ mod tests {
         assert_eq!(counts.scopes, 3, "3 targets");
         assert_eq!(counts.selectors, 3, "2 + 1 selectors");
         assert_eq!(counts.selector_sets, 2, "only 2 targets have selectors");
-        assert_eq!(counts.constrained_selectors, 2, "1 + 1 with non-empty recipients");
+        assert_eq!(
+            counts.constrained_selectors, 2,
+            "1 + 1 with non-empty recipients"
+        );
         assert_eq!(counts.recipients, 3, "2 + 1 recipients total");
     }
-
 }

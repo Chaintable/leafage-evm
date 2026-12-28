@@ -66,7 +66,12 @@ fn get_token_ratio<DB: DatabaseRef>(db: &DB) -> u64 {
     }
 }
 
-impl<DB> GasFeeHandler for MantleApiImpl<DB> where DB: Sync + Send + 'static { type Tx = OpTransaction<TxEnv>; }
+impl<DB> GasFeeHandler for MantleApiImpl<DB>
+where
+    DB: Sync + Send + 'static,
+{
+    type Tx = OpTransaction<TxEnv>;
+}
 
 impl<DB> EvmExecutor for MantleApiImpl<DB>
 where
@@ -245,19 +250,31 @@ mod tests {
         let evm_gas = gas(40000, 2000, 30000);
         assert_eq!(evm_gas.tx_gas_used(), 38000);
         let scaled = scale_result_gas(evm_gas, ratio);
-        assert_eq!(scaled.tx_gas_used(), 38000 * ratio, "normal: scaled.tx_gas_used() == unscaled.tx_gas_used() * ratio");
+        assert_eq!(
+            scaled.tx_gas_used(),
+            38000 * ratio,
+            "normal: scaled.tx_gas_used() == unscaled.tx_gas_used() * ratio"
+        );
 
         // Case 2: floor kicks in (spent - refund < floor)
         let evm_gas = gas(25000, 0, 30000);
         assert_eq!(evm_gas.tx_gas_used(), 30000);
         let scaled = scale_result_gas(evm_gas, ratio);
-        assert_eq!(scaled.tx_gas_used(), 30000 * ratio, "floor: scaled.tx_gas_used() == floor * ratio");
+        assert_eq!(
+            scaled.tx_gas_used(),
+            30000 * ratio,
+            "floor: scaled.tx_gas_used() == floor * ratio"
+        );
 
         // Case 3: heavy refund
         let evm_gas = gas(45000, 20000, 30000);
         assert_eq!(evm_gas.tx_gas_used(), 30000);
         let scaled = scale_result_gas(evm_gas, ratio);
-        assert_eq!(scaled.tx_gas_used(), 30000 * ratio, "refund+floor: scaled.tx_gas_used() == floor * ratio");
+        assert_eq!(
+            scaled.tx_gas_used(),
+            30000 * ratio,
+            "refund+floor: scaled.tx_gas_used() == floor * ratio"
+        );
     }
 
     #[test]
@@ -287,8 +304,16 @@ mod tests {
             evm_gas.inner_refunded() * ratio,
             evm_gas.floor_gas(), // BUG: not scaled
         );
-        assert_eq!(wrong.tx_gas_used(), 30000, "bug: unscaled floor=30000, under-charges");
-        assert_ne!(wrong.tx_gas_used(), scaled.tx_gas_used(), "bug gives different result than production");
+        assert_eq!(
+            wrong.tx_gas_used(),
+            30000,
+            "bug: unscaled floor=30000, under-charges"
+        );
+        assert_ne!(
+            wrong.tx_gas_used(),
+            scaled.tx_gas_used(),
+            "bug gives different result than production"
+        );
     }
 
     #[test]

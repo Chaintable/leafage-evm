@@ -736,7 +736,8 @@ where
             };
             Ok((results, sample))
         })?;
-        if let (Some(collector), Some((contracts, slots))) = (self.inner.hotspot_collector(), sample)
+        if let (Some(collector), Some((contracts, slots))) =
+            (self.inner.hotspot_collector(), sample)
         {
             collector.record_sampled_execution(
                 contracts,

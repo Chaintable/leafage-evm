@@ -82,9 +82,9 @@ where
 
         // Extract gas_used and return_value from execution result
         let (gas_used, return_value) = match &exec_res {
-            ExecutionResult::Success {
-                gas, output, ..
-            } => (gas.tx_gas_used(), output.data().clone()),
+            ExecutionResult::Success { gas, output, .. } => {
+                (gas.tx_gas_used(), output.data().clone())
+            }
             ExecutionResult::Revert { gas, output, .. } => (gas.tx_gas_used(), output.clone()),
             ExecutionResult::Halt { gas, .. } => (gas.tx_gas_used(), Bytes::new()),
         };

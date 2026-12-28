@@ -3,9 +3,9 @@ use futures::FutureExt;
 use jsonrpsee::server::middleware::rpc::RpcServiceT;
 use jsonrpsee::server::MethodResponse;
 use jsonrpsee::types::Request;
-use metrics::{counter, histogram};
 #[cfg(any(target_os = "linux", test))]
 use metrics::gauge;
+use metrics::{counter, histogram};
 use std::task::{Context, Poll};
 use std::time::Instant;
 use tower::{BoxError, Layer, Service};

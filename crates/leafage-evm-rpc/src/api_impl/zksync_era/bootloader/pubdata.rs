@@ -1,5 +1,5 @@
-use primitive_types::U256;
 use super::constants::{TX_MEMORY_OVERHEAD_GAS, TX_SLOT_OVERHEAD_GAS};
+use primitive_types::U256;
 
 /// Returns how many slots (32-byte words) ABI-encoding of the transaction with such parameters takes.
 pub fn encoding_len(

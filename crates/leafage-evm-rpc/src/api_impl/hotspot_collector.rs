@@ -325,10 +325,7 @@ impl CollectorState {
             }
         };
 
-        let file_version = raw_val
-            .get("version")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1);
+        let file_version = raw_val.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
         let now = unix_now_secs();
 
         if file_version == 0 || file_version > PROFILE_VERSION as u64 {
@@ -700,11 +697,7 @@ impl CollectorState {
         self.publish_counts();
     }
 
-    fn apply_hashed_hot_keys(
-        &mut self,
-        accounts: &[(H256, u32)],
-        slots: &[((H256, H256), u32)],
-    ) {
+    fn apply_hashed_hot_keys(&mut self, accounts: &[(H256, u32)], slots: &[((H256, H256), u32)]) {
         let now = unix_now_secs();
         self.maybe_decay_by_time(now);
         for &(addr_key, touches) in accounts {
@@ -853,8 +846,7 @@ impl CollectorState {
                 if sd.diffs.is_empty() || sd.address.is_zero() {
                     continue;
                 }
-                if acct_overlay.len() < PRUNE_ACCOUNTS_AT
-                    || acct_overlay.contains_key(&sd.address)
+                if acct_overlay.len() < PRUNE_ACCOUNTS_AT || acct_overlay.contains_key(&sd.address)
                 {
                     let ae = acct_overlay.entry(sd.address).or_insert((0, 0, None, now));
                     ae.1 = ae.1.saturating_add(1);
@@ -953,7 +945,11 @@ impl CollectorState {
             let mut primary = Vec::with_capacity(max_slots.min(all_slots.len()));
             let mut spill = Vec::new();
             for (pair, has_rpc, _, _) in all_slots {
-                let cap = if has_rpc { rpc_owner_cap } else { write_owner_cap };
+                let cap = if has_rpc {
+                    rpc_owner_cap
+                } else {
+                    write_owner_cap
+                };
                 let cnt = per_owner.entry(pair.0).or_insert(0);
                 if *cnt < cap && primary.len() < max_slots {
                     *cnt += 1;
@@ -990,11 +986,8 @@ impl CollectorState {
         });
         slot_list.truncate(RETAINED_SLOTS);
 
-        let mut acct_list: Vec<(H256, AccountEntry)> = self
-            .accounts
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
+        let mut acct_list: Vec<(H256, AccountEntry)> =
+            self.accounts.iter().map(|(&k, v)| (k, v.clone())).collect();
         acct_list.sort_unstable_by(|a, b| {
             Self::account_rank_tuple(&b.1)
                 .cmp(&Self::account_rank_tuple(&a.1))
@@ -1462,7 +1455,9 @@ impl HotspotCollector {
         if let Some(handle) = join_guard.as_mut() {
             let res = match handle.await {
                 Ok(r) => r,
-                Err(err) => Err(format!("hotspot collector actor terminated unexpectedly: {err}")),
+                Err(err) => Err(format!(
+                    "hotspot collector actor terminated unexpectedly: {err}"
+                )),
             };
             let _ = self.shutdown_res.set(res);
             *join_guard = None;
@@ -1634,8 +1629,12 @@ mod tests {
         collector.collect_block_diff(100, Arc::new(diff));
 
         let plan = collector.ranked_warmup_plan(Vec::new(), 16, 16).await;
-        assert!(plan.account_keys.contains(&hash_account_address(&legacy_addr)));
-        assert!(plan.account_keys.contains(&hash_account_address(&router_addr)));
+        assert!(plan
+            .account_keys
+            .contains(&hash_account_address(&legacy_addr)));
+        assert!(plan
+            .account_keys
+            .contains(&hash_account_address(&router_addr)));
         assert!(plan.account_keys.contains(&diff_only_key));
         assert!(plan.raw_accounts.contains(&legacy_addr));
         assert!(plan.raw_accounts.contains(&router_addr));

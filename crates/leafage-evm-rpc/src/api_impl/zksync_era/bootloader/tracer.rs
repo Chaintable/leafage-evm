@@ -177,9 +177,7 @@ pub fn to_debank_trace(call: &Call, tx_hash: B256, trace_addresses: Vec<u32>) ->
         CallType::Call(CallingMode::Normal | CallingMode::Mimic) => {
             ("call".to_string(), "call".to_string())
         }
-        CallType::Call(CallingMode::Delegate) => {
-            ("call".to_string(), "delegatecall".to_string())
-        }
+        CallType::Call(CallingMode::Delegate) => ("call".to_string(), "delegatecall".to_string()),
     };
 
     DebankTrace {
@@ -345,7 +343,12 @@ pub fn merge_events_to_vm_event(events: &[zksync_vm2::interface::Event]) -> Vec<
                     (vec![], vec![], 0, 0)
                 } else if num_topics == 0 {
                     let take_len = 32.min(data_length);
-                    (vec![], buffer[..take_len].to_vec(), 0, data_length - take_len)
+                    (
+                        vec![],
+                        buffer[..take_len].to_vec(),
+                        0,
+                        data_length - take_len,
+                    )
                 } else {
                     (vec![buffer], vec![], num_topics - 1, data_length)
                 };
@@ -497,11 +500,12 @@ impl Tracer for EraCallTracer {
                             }
                         }
                         ReturnType::Revert => {
-                            current_call.farcall.revert_reason = Some(if let Some(output) = &output {
-                                decode_vm_revert_reason(output)
-                            } else {
-                                "Unknown revert reason".to_string()
-                            });
+                            current_call.farcall.revert_reason =
+                                Some(if let Some(output) = &output {
+                                    decode_vm_revert_reason(output)
+                                } else {
+                                    "Unknown revert reason".to_string()
+                                });
                         }
                         ReturnType::Panic => {
                             current_call.farcall.error = Some("Panic".to_string());

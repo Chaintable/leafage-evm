@@ -1,14 +1,12 @@
 use super::abi::{IArbWasm, IArbWasmCache};
 use super::state::{ArbStorage, StylusProgramError, WasmProgram};
 use super::util::{dispatch, empty_revert, finish_call, topic_address};
-use super::{ArbPrecompileInput, ArbitrumContext, ARB_WASM_CACHE_ADDRESS};
+use super::{ArbPrecompileInput, ARB_WASM_CACHE_ADDRESS};
 use crate::arbitrum::evm::ArbResourceKind;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
 use alloy::primitives::{keccak256, Address, Bytes, Log, B256};
 use alloy::sol_types::{SolError, SolValue};
-use revm::context::{ContextTr, JournalTr};
-use revm::context_interface::Block;
-use revm::{Database, DatabaseRef};
 
 pub(super) struct ArbWasmCache;
 
@@ -20,9 +18,7 @@ const LOG_TOPIC_GAS: u64 = 375;
 const LOG_DATA_GAS: u64 = 8;
 
 impl ArbWasmCache {
-    pub(super) fn run<DB: Database + DatabaseRef>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let caller = input.caller;
@@ -98,8 +94,8 @@ impl ArbWasmCache {
         })
     }
 
-    fn set_cached<DB: Database + DatabaseRef>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn set_cached<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         caller: Address,
         is_static: bool,
@@ -144,8 +140,8 @@ impl ArbWasmCache {
         }
     }
 
-    fn has_access<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn has_access<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
     ) -> Result<bool, PrecompileError> {
         let managers_key = storage.wasm_cache_manager_key();
@@ -156,8 +152,8 @@ impl ArbWasmCache {
         storage.address_set_contains(&owners_key, caller)
     }
 
-    fn program_for_cache<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn program_for_cache<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         code_hash: B256,
         cached: bool,
     ) -> Result<WasmProgram, StylusProgramError> {
@@ -174,7 +170,7 @@ impl ArbWasmCache {
             });
         }
 
-        let timestamp = storage.context.block().timestamp().wrapping_to::<u64>();
+        let timestamp = storage.context.block_timestamp().wrapping_to::<u64>();
         let age = storage.wasm_program_age(timestamp, program);
         let expiry = u64::from(params.expiry_days) * 24 * 60 * 60;
         if age > expiry {
@@ -184,8 +180,8 @@ impl ArbWasmCache {
         Ok(program)
     }
 
-    fn ensure_cacheable_code<DB: Database + DatabaseRef>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn ensure_cacheable_code<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         code_hash: B256,
     ) -> Result<(), PrecompileError> {
         if storage.code_by_hash(code_hash)?.is_empty() {
@@ -196,8 +192,8 @@ impl ArbWasmCache {
         Ok(())
     }
 
-    fn handle_precompile_error<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn handle_precompile_error<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         error: PrecompileError,
     ) -> PrecompileResult {
@@ -211,8 +207,8 @@ impl ArbWasmCache {
         }
     }
 
-    fn handle_program_error<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn handle_program_error<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         error: StylusProgramError,
     ) -> PrecompileResult {
@@ -247,16 +243,16 @@ impl ArbWasmCache {
         }
     }
 
-    fn custom_error<DB: Database, T: SolError>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn custom_error<H: ArbHost, T: SolError>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         error: T,
     ) -> PrecompileResult {
         Self::revert_bytes(storage, gas_limit, error.abi_encode().into())
     }
 
-    fn revert_bytes<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn revert_bytes<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         bytes: Bytes,
     ) -> PrecompileResult {
@@ -276,8 +272,8 @@ impl ArbWasmCache {
         COPY_GAS.saturating_mul((byte_count as u64).div_ceil(32))
     }
 
-    fn emit<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         manager: Address,
         code_hash: B256,
         cached: bool,
@@ -286,7 +282,7 @@ impl ArbWasmCache {
             ArbResourceKind::HistoryGrowth,
             Self::update_program_cache_event_gas(),
         )?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_WASM_CACHE_ADDRESS,
             vec![
                 keccak256("UpdateProgramCache(address,bytes32,bool)"),
@@ -306,6 +302,7 @@ impl ArbWasmCache {
 #[cfg(test)]
 mod tests {
     use super::super::state::StylusParams;
+    use super::super::ArbitrumContext;
     use super::*;
     use crate::arbitrum::arbos_state;
     use crate::arbitrum::evm::ArbitrumExecutionContext;

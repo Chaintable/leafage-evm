@@ -23,7 +23,7 @@
 | **内存上限。** evm2 单帧内存上限 100 MiB，revm 不设上限。 | 只有 RPC gas 上限远高于默认值时才付得起。 |
 | **Amsterdam 的交易 gas 总量上限。** Amsterdam（EIP-8037）下 evm2 另外把单笔交易 gas 总量限制在 2^32 - 1，revm 43 不限。 | 只有 RPC gas 上限至少 2^32 时触发。 |
 | **`amsterdam_eip8246_delayed_clear_disabled`。** Amsterdam 下 revm 把清理交给调用方并保留余额；evm2 关闭 `EIP8246` 后，会销毁"在创建交易里自毁给自己"的合约的余额。 | 只有 Arc 设置，而 Arc 跑 Osaka 规则。 |
-| **`gas_params`。** 不转换，使用 spec 默认值。 | Arbitrum 按交易调整，在它迁移时处理。 |
+| **`gas_params`。** 不转换，使用 spec 默认值。 | Arbitrum 在 `evm2` 入口中已按每笔交易的 `ArbOS` 版本动态选择分叉及对应的 `GasParams`，并独立门控 `EIP-7623` 特征位；其余链维持 spec 默认值。 |
 | **estimateGas 的 halt 文字。** 非 OOG 的 halt 用 evm2 `InstrStop` 的文字；revm 先取链自己的 halt 原因，所以 OP 系少一层 `Base(..)`，Monad 的 ReserveBalanceViolation 显示成 OutOfFunds。 | 只差错误文字，错误码相同。主网不受影响，OP、Monad 迁移时再看。 |
 
 ### trace
@@ -39,7 +39,7 @@
 | **struct log 里没有生效的写入。** 写入随子调用回滚，或因 gas 不足没有写成时，revm 之后仍显示那个值；evm2 显示槽的实际值，没读写成功过就不显示。 | struct log 的 `storage`。 |
 | **struct log 里空 initcode 的创建。** CREATE、CREATE2 或创建交易的 initcode 为空时，revm 多记一步没有执行的 `STOP`，evm2 不记。 | struct log 的步数。 |
 | **struct log 里的 `refund`。** 嵌套调用中，evm2 报整笔交易的累计退款（含父帧和 7702 授权的退款），与 geth 一致；revm 按帧从 0 计数，帧的退款为负时显示成接近 2^64 的数。Arc 的 evm2 不含 7702 授权的退款，交易的 gas 不受影响。 | struct log。 |
-| **`pre_traceMany` 的 parity trace。** initcode 回滚的创建按调用报 `{gasUsed, output}`（revm 为 `{gasUsed, code, address}`）；部分帧错误是文字（`Stack underflow`、`Mutable Call In Static Context`、`Out of bounds`、`Contract address collision` 等），revm 是变体名；当前 spec 未激活的操作码报 `Bad instruction`（revm 为 `NotActivated`）。 | parity trace。未激活操作码只在链运行旧 spec 时出现。 |
+| **`pre_traceMany` 的 parity trace。** initcode 回滚的创建按调用报 `{gasUsed, output}`（revm 为 `{gasUsed, code, address}`）；部分帧错误是文字（`Stack underflow`、`Mutable Call In Static Context`、`Out of bounds`、`Contract address collision` 等），revm 是变体名；当前 spec 未激活的操作码报 `Bad instruction`（revm 为 `NotActivated`）。 | parity trace。未激活操作码只在链运行旧 spec 时出现；Arbitrum 上调用未激活或已过期的 Stylus 合约同样以 `NotActivated` 终止，顶层 `error`（`NotActivated`）和 `gasUsed` 相同，仅内层 parity trace 帧 `error` 文字为 `Bad instruction`。 |
 
 ### revm 才有、evm2 没有的 bug
 
@@ -59,6 +59,14 @@ Arc 默认走 evm2 入口。
 | 差异 | 影响范围 |
 |---|---|
 | **CallFrom 自己 gas 不足时的错误文字不同。** revm 版是 `OutOfGas(Basic)`，evm2 是 `OutOfGas(Precompile)`。 | 只有直接以 Memo 或 Multicall3From 的身份调用 CallFrom 的请求能看到。错误码和 gas 相同。 |
+
+## Arbitrum 特有的差异
+
+Arbitrum（`arbitrum`、`ape`、`classic`）默认仍走 revm 入口，通过 `--use-evm2-engine` 启用 evm2 入口。
+
+| 差异 | 影响范围 |
+|---|---|
+| **Stylus `setTrieSlots` 在 `pre_traceCall` 中的合成 `SSTORE` 步 `gas` / `gasCost`。** Stylus WASM 合约通过 hostio 写存储时，两个入口都会向 inspector 发送合成 `SSTORE` 步以驱动 `simulateTransactions` 的状态变更记录；revm 入口在合成 `Interpreter` 中使用占位 `gas = u64::MAX`、`gasCost = 0`，evm2 入口记录该 hostio 当前实际剩余 `gas`、实际 EIP-2929 `SSTORE` `gasCost` 与累计 `refund`。 | 仅影响调用含存储写入的已激活 Stylus 合约时的 `pre_traceCall` `structLogs`。交易总 `gas`、`returnValue`、`stack`、`storage` 以及 `simulateTransactions` / `pre_traceMany` 结果完全相同。 |
 
 ## 共同 bug（main 上也有，在其他 PR 中修复）
 

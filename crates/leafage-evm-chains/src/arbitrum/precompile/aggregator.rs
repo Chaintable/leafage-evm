@@ -1,19 +1,17 @@
 use super::abi::IArbAggregator;
 use super::state::ArbStorage;
 use super::util::{dispatch, empty_revert, finish_call};
-use super::{ArbPrecompileInput, ArbitrumContext, BATCH_POSTER_ADDRESS};
+use super::{ArbPrecompileInput, BATCH_POSTER_ADDRESS};
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
 use alloy::primitives::U256;
-use revm::Database;
 
 pub(super) struct ArbAggregator;
 
 const ARBOS_VERSION_SOLIDITY_REVERTS: u64 = 11;
 
 impl ArbAggregator {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let caller = input.caller;
@@ -131,8 +129,8 @@ impl ArbAggregator {
         }
     }
 
-    fn add_batch_poster<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn add_batch_poster<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: alloy::primitives::Address,
         new_batch_poster: alloy::primitives::Address,
     ) -> Result<(), PrecompileError> {
@@ -146,8 +144,8 @@ impl ArbAggregator {
         Ok(())
     }
 
-    fn set_fee_collector<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn set_fee_collector<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: alloy::primitives::Address,
         batch_poster: alloy::primitives::Address,
         new_fee_collector: alloy::primitives::Address,

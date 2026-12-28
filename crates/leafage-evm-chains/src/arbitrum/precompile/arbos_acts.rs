@@ -1,15 +1,13 @@
 use super::abi::IArbosActs;
 use super::util::{dispatch, sol_error_revert};
-use super::{ArbPrecompileInput, ArbitrumContext};
+use super::ArbPrecompileInput;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::PrecompileResult;
-use revm::Database;
 
 pub(super) struct ArbosActs;
 
 impl ArbosActs {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         dispatch::<IArbosActs::IArbosActsCalls>(input.data, input.gas, |call, initial_gas| {
             match call {
                 IArbosActs::IArbosActsCalls::startBlock(_)

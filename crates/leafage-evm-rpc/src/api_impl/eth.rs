@@ -682,7 +682,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]));
+        let code = Bytecode::new_raw(Bytes::from_static(&[
+            0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ]));
         inner.insert_account_info(target, AccountInfo::from_bytecode(code));
 
         let counting = CountingDb {
@@ -699,7 +701,9 @@ mod tests {
         req.inner.from = Some(caller);
         req.inner.to = Some(alloy::primitives::TxKind::Call(target));
 
-        let tx1 = api.create_txn_env(&block, &block_env, req.clone(), &db, 1).unwrap();
+        let tx1 = api
+            .create_txn_env(&block, &block_env, req.clone(), &db, 1)
+            .unwrap();
         let res1 = api.transact(&block_env, &db, tx1).unwrap();
         assert!(res1.is_success());
 
@@ -714,6 +718,9 @@ mod tests {
             .iter()
             .filter(|&&addr| addr == caller)
             .count();
-        assert_eq!(caller_reads, 1, "caller must be read from underlying DB only once");
+        assert_eq!(
+            caller_reads, 1,
+            "caller must be read from underlying DB only once"
+        );
     }
 }

@@ -20,9 +20,8 @@ use tokio_util::sync::CancellationToken;
 /// The pseudo token address debank clients use to query the chain's
 /// native token through ERC20-shaped calls. Parsed once instead of per
 /// request on the multicall hot path.
-pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> = LazyLock::new(|| {
-    Address::from_str("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap()
-});
+pub(crate) static NATIVE_TOKEN_SENTINEL: LazyLock<Address> =
+    LazyLock::new(|| Address::from_str("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap());
 
 /// Whether eager batched prefetch is recommended for the storage behind
 /// `db`, as `EvmStorageWrapper::supports_batched_reads` decides on the
@@ -476,13 +475,19 @@ mod tests {
 
         // Values pass through unchanged...
         assert_eq!(db.get_account(&addr).unwrap().unwrap().nonce, 7);
-        assert_eq!(db.get_storage(&addr, &U256::from(5u64)).unwrap(), U256::from(42u64));
+        assert_eq!(
+            db.get_storage(&addr, &U256::from(5u64)).unwrap(),
+            U256::from(42u64)
+        );
         let after_first = counting.reads.load(atomic::Ordering::SeqCst);
 
         // ...and repeats are served from the request-local cache.
         for _ in 0..10 {
             assert_eq!(db.get_account(&addr).unwrap().unwrap().nonce, 7);
-            assert_eq!(db.get_storage(&addr, &U256::from(5u64)).unwrap(), U256::from(42u64));
+            assert_eq!(
+                db.get_storage(&addr, &U256::from(5u64)).unwrap(),
+                U256::from(42u64)
+            );
         }
         assert_eq!(counting.reads.load(atomic::Ordering::SeqCst), after_first);
     }
@@ -582,14 +587,16 @@ mod tests {
             }),
         )
         .await;
-        assert!(res.is_err(), "task must still be running when the timeout fires");
+        assert!(
+            res.is_err(),
+            "task must still be running when the timeout fires"
+        );
 
-        let cancelled = tokio::task::spawn_blocking(move || {
-            done_rx.recv_timeout(Duration::from_secs(5))
-        })
-        .await
-        .unwrap()
-        .expect("blocking task did not finish");
+        let cancelled =
+            tokio::task::spawn_blocking(move || done_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .expect("blocking task did not finish");
         assert!(cancelled, "blocking task must observe cancellation");
         assert!(iterations.load(atomic::Ordering::SeqCst) < MAX_ITERATIONS);
     }

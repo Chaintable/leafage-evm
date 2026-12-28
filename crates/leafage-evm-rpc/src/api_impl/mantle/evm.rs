@@ -11,7 +11,7 @@ use revm::handler::instructions::EthInstructions;
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::Context;
 
-pub(crate) fn create_mantle_txn_env<ODB: DatabaseRef,SpecId>(
+pub(crate) fn create_mantle_txn_env<ODB: DatabaseRef, SpecId>(
     block_env: &BlockEnv,
     cfg_env: CfgEnv<SpecId>,
     request: CallRequest,

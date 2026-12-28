@@ -1,12 +1,20 @@
 //! Classic `stdlib/biguint.mini` edge cases after Ethereum's resource checks.
 use alloy::primitives::{Bytes, U256};
-use revm::precompile::utilities::right_pad_with_offset;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rules {
     Legacy,
     ExponentSize,
     UintFastPath,
+}
+
+fn right_pad_32(input: &[u8], offset: usize) -> [u8; 32] {
+    let mut padded = [0u8; 32];
+    if let Some(slice) = input.get(offset..) {
+        let len = slice.len().min(32);
+        padded[..len].copy_from_slice(&slice[..len]);
+    }
+    padded
 }
 
 /// Preserve the Mini implementation's zero exponent and empty-array behavior.
@@ -17,16 +25,13 @@ pub(super) fn adjust_output(
     output: &mut Bytes,
     gas_limit: u64,
     rules: Rules,
+    berlin_modexp: impl FnOnce(&[u8], u64) -> Result<Bytes, ()>,
 ) -> Result<(), ()> {
     if output.is_empty() {
         return Ok(());
     }
-    let length = |offset| {
-        usize::try_from(U256::from_be_slice(
-            right_pad_with_offset::<32>(input, offset).as_ref(),
-        ))
-        .map_err(|_| ())
-    };
+    let length =
+        |offset| usize::try_from(U256::from_be_bytes(right_pad_32(input, offset))).map_err(|_| ());
     let base_len = length(0)?;
     let exp_len = length(32)?;
     let mod_len = length(64)?;
@@ -66,9 +71,7 @@ pub(super) fn adjust_output(
             let mut normalized = input.to_vec();
             let end = (exp_start + exp_len - base_size).min(normalized.len());
             normalized[exp_start.min(end)..end].fill(0);
-            *output = revm::precompile::modexp::berlin_run(&normalized, gas_limit)
-                .map_err(|_| ())?
-                .bytes;
+            *output = berlin_modexp(&normalized, gas_limit)?;
         }
         return Ok(());
     }
@@ -136,7 +139,11 @@ mod tests {
                 let mut output = revm::precompile::modexp::berlin_run(&input, 1_000_000)
                     .unwrap()
                     .bytes;
-                let result = adjust_output(&input, &mut output, 1_000_000, rules);
+                let result = adjust_output(&input, &mut output, 1_000_000, rules, |norm, limit| {
+                    revm::precompile::modexp::berlin_run(norm, limit)
+                        .map(|out| out.bytes)
+                        .map_err(|_| ())
+                });
                 assert_eq!(result.is_ok(), expected.is_some());
                 if let Some(expected) = expected {
                     assert_eq!(output.as_ref(), *expected);

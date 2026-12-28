@@ -1,7 +1,7 @@
 use super::*;
 use alloy::primitives::{address, bytes, Address, Signature, B256, U256};
-use leafage_evm_chains::tempo::{fee_payer as fp, precompile::storage_types::StorageKey};
 use evm2::{bytecode::Bytecode, evm::InMemoryDB, AccountInfo};
+use leafage_evm_chains::tempo::{fee_payer as fp, precompile::storage_types::StorageKey};
 use serde_json::{json, Value};
 
 const CALLER: Address = address!("1111111111111111111111111111111111111111");
@@ -98,7 +98,11 @@ fn review_sponsor_warms_its_own_balance_and_controls_allowance() {
         &TOKEN,
         AccountInfo::new(U256::ZERO, 1, marker.hash_slow(), Some(marker)),
     );
-    db.insert_account_storage(&TOKEN, &CALLER.mapping_slot(U256::from(9)), &U256::from(2500));
+    db.insert_account_storage(
+        &TOKEN,
+        &CALLER.mapping_slot(U256::from(9)),
+        &U256::from(2500),
+    );
     let mut json = request();
     let plain = tests::transact_at(&api, &block(), db.clone(), tx(json.clone(), &db)).unwrap();
     assert_eq!(plain.tx_gas_used(), 271_644);
@@ -116,10 +120,13 @@ fn review_sponsor_warms_its_own_balance_and_controls_allowance() {
     let request: CallRequest = serde_json::from_value(json).unwrap();
     let sponsored = tests::create_tx(&api, &block(), request.clone(), db.clone()).unwrap();
     let payer = sponsored.tempo_fields.as_ref().unwrap().fee_payer.unwrap();
-    db.insert_account_storage(&TOKEN, &payer.mapping_slot(U256::from(9)), &U256::from(123_456));
+    db.insert_account_storage(
+        &TOKEN,
+        &payer.mapping_slot(U256::from(9)),
+        &U256::from(123_456),
+    );
     assert_eq!(
-        tests::gas_allowance_at(&api, &block(), db.clone(), &request, &sponsored)
-            .unwrap(),
+        tests::gas_allowance_at(&api, &block(), db.clone(), &request, &sponsored).unwrap(),
         123_456
     );
 }
@@ -158,7 +165,8 @@ fn review_sponsor_hash_commits_to_original_complete_request() {
             is_admin: false,
             account: None,
         },
-        signature: fp::PrimitiveSignature::Secp256k1(serde_json::from_value(signature()).unwrap()).into(),
+        signature: fp::PrimitiveSignature::Secp256k1(serde_json::from_value(signature()).unwrap())
+            .into(),
     };
     let expected = fp::recover_fee_payer(
         &serde_json::from_value(signature()).unwrap(),
@@ -198,7 +206,8 @@ fn review_sponsor_hash_commits_to_original_complete_request() {
         },
     );
     let resolved = tx(json.clone(), &db)
-        .into_inner().tempo_fields
+        .into_inner()
+        .tempo_fields
         .unwrap()
         .fee_payer
         .unwrap();
@@ -213,7 +222,12 @@ fn review_sponsor_hash_commits_to_original_complete_request() {
         let mut modified = json.clone();
         modified.as_object_mut().unwrap().remove(field);
         assert_ne!(
-            tx(modified, &db).into_inner().tempo_fields.unwrap().fee_payer.unwrap(),
+            tx(modified, &db)
+                .into_inner()
+                .tempo_fields
+                .unwrap()
+                .fee_payer
+                .unwrap(),
             expected,
             "{field}"
         );
@@ -224,7 +238,8 @@ fn review_sponsor_hash_commits_to_original_complete_request() {
     assert_eq!(
         normalized.into_inner().tempo_fields.unwrap().fee_payer,
         tx(json, &InMemoryDB::default())
-            .into_inner().tempo_fields
+            .into_inner()
+            .tempo_fields
             .unwrap()
             .fee_payer,
         "state-derived simulation nonce must not change the signed payer"
@@ -269,10 +284,12 @@ fn review_self_sponsorship_gate_and_incomplete_requests() {
         resolve_fee_payer(4217, &request, &extension, &[], None, TempoHardfork::T1C).unwrap(),
         Some(caller)
     );
-    assert!(resolve_fee_payer(4217, &request, &extension, &[], None, TempoHardfork::T2)
-        .unwrap_err()
-        .message()
-        .contains("cannot resolve to sender"));
+    assert!(
+        resolve_fee_payer(4217, &request, &extension, &[], None, TempoHardfork::T2)
+            .unwrap_err()
+            .message()
+            .contains("cannot resolve to sender")
+    );
     // A missing nonce is not incomplete: create_txn_env fills the state nonce first.
     for field in ["gas", "maxFeePerGas", "maxPriorityFeePerGas", "to"] {
         let mut incomplete = json.clone();
@@ -536,10 +553,7 @@ fn review_signed_authorizations_skip_invalid_recovery_nonce_chain_and_code() {
         let result = tests::transact_at(&api, &block(), db.clone(), tx).unwrap();
         assert!(result.is_success(), "{case}");
         if case == "valid" {
-            assert_eq!(
-                result.output.as_ref(),
-                U256::from(42).to_be_bytes::<32>()
-            );
+            assert_eq!(result.output.as_ref(), U256::from(42).to_be_bytes::<32>());
         } else {
             assert!(result.output.is_empty(), "{case}");
         }
@@ -734,7 +748,8 @@ pub(super) fn t14_registered_request(db: &InMemoryDB) -> (Address, B256, Value) 
     });
     let sig = t14_tx(args.clone(), db)
         .unwrap()
-        .into_inner().tempo_fields
+        .into_inner()
+        .tempo_fields
         .unwrap()
         .configurable_signature
         .unwrap();
@@ -789,10 +804,7 @@ fn t14_registration_and_log_survive_reverted_user_batch() {
         AccountInfo::new(U256::ZERO, 1, revert.hash_slow(), Some(revert)),
     );
     let result = t14_commit(&mut db, args).unwrap();
-    assert!(
-        result.is_revert(),
-        "{result:?}"
-    );
+    assert!(result.is_revert(), "{result:?}");
     assert_eq!(stored_commitment(&db, caller), expected);
     assert_eq!(
         DynDatabase::get_account(&mut db.clone(), &caller)
@@ -890,7 +902,8 @@ fn t14_unsigned_sender_skips_retirement_but_grant_sponsor_and_delegate_do_not() 
     });
     let signer = t14_tx(grant_request.clone(), &probe)
         .unwrap()
-        .into_inner().tempo_fields
+        .into_inner()
+        .tempo_fields
         .unwrap()
         .key_auth
         .unwrap()
@@ -904,7 +917,8 @@ fn t14_unsigned_sender_skips_retirement_but_grant_sponsor_and_delegate_do_not() 
     sponsor_request["feePayerSignature"] = signature();
     let payer = t14_tx(sponsor_request.clone(), &probe)
         .unwrap()
-        .into_inner().tempo_fields
+        .into_inner()
+        .tempo_fields
         .unwrap()
         .fee_payer
         .unwrap();

@@ -19,7 +19,7 @@ use jsonrpsee::{
 };
 use leafage_evm_chains::arc::ARC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
-use leafage_evm_storage::{BlockIndex, Evm2State, EvmStorageRead};
+use leafage_evm_storage::{ApeYieldStorage, BlockIndex, Evm2State, EvmStorageRead};
 use leafage_evm_types::{Address, DebankBlock};
 use std::time::Duration;
 use tracing::warn;
@@ -244,12 +244,10 @@ where
         estimate_gas_buffer: u64,
         listen_backlog: u32,
     ) -> std::io::Result<ServerHandle> {
-        let exec_limiter = (self.evm_exec_concurrency > 0).then(|| {
-            std::sync::Arc::new(tokio::sync::Semaphore::new(self.evm_exec_concurrency))
-        });
-        let state_read_limiter = (self.state_read_concurrency > 0).then(|| {
-            std::sync::Arc::new(tokio::sync::Semaphore::new(self.state_read_concurrency))
-        });
+        let exec_limiter = (self.evm_exec_concurrency > 0)
+            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(self.evm_exec_concurrency)));
+        let state_read_limiter = (self.state_read_concurrency > 0)
+            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(self.state_read_concurrency)));
         // A parallel multicall holds one exec permit per worker, so more
         // workers than permits would deadlock on acquire_many.
         let multicall_parallelism = if self.evm_exec_concurrency > 0 {
@@ -366,9 +364,16 @@ where
                     )?;
                 })
             }
+            MultiChainCfgEnv::Arbitrum((env, custom_evm_cfg)) => {
+                if custom_evm_cfg.as_ref().is_some_and(|cfg| cfg.ape_yield) {
+                    // ApeChain: resolve balances from the writer's yield slots.
+                    run_chain_setup!(ApeYieldStorage(self.db), env, custom_evm_cfg, |_api| {})
+                } else {
+                    run_chain_setup!(env, custom_evm_cfg)
+                }
+            }
             MultiChainCfgEnv::Hyper(_)
             | MultiChainCfgEnv::Zksync(_)
-            | MultiChainCfgEnv::Arbitrum(_)
             | MultiChainCfgEnv::Op(_)
             | MultiChainCfgEnv::Base(_)
             | MultiChainCfgEnv::Bsc(_)

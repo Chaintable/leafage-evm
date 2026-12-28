@@ -16,7 +16,7 @@ use revm::handler::instructions::EthInstructions;
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::interpreter::interpreter_types::StackTr;
 use revm::interpreter::{
-    Instruction, InstructionContext, InstructionExecResult, InstructionResult, push,
+    push, Instruction, InstructionContext, InstructionExecResult, InstructionResult,
 };
 use revm::primitives::U256;
 use revm::{Database, DatabaseRef};
@@ -143,15 +143,15 @@ mod tests {
     use crate::arbitrum::hardforks::ArbitrumHardfork;
     use crate::arbitrum::precompile::ArbitrumPrecompileEnv;
     use crate::arbitrum::tx::ArbitrumTxEnv;
-    use alloy::primitives::{Address, B256, Bytes, address};
+    use alloy::primitives::{address, Address, Bytes, B256};
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::{Context, ExecuteEvm, MainContext};
-    use revm::context::TxEnv;
     use revm::context::result::{ExecutionResult, Output};
+    use revm::context::TxEnv;
     use revm::context_interface::transaction::TransactionType;
-    use revm::database::{EmptyDB, in_memory_db::CacheDB};
+    use revm::database::{in_memory_db::CacheDB, EmptyDB};
     use revm::primitives::TxKind;
     use revm::state::{AccountInfo, Bytecode};
+    use revm::{Context, ExecuteEvm, MainContext};
 
     type TestDb = CacheDB<EmptyDB>;
 

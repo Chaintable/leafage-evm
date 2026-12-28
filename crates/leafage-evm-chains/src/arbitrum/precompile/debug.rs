@@ -1,14 +1,12 @@
 use super::abi::IArbDebug;
 use super::state::ArbStorage;
 use super::util::{copy_gas, dispatch, empty_revert, finish_call, topic_address, topic_u256};
-use super::{ArbPrecompileInput, ArbitrumContext, ARB_DEBUG_ADDRESS};
+use super::{ArbPrecompileInput, ARB_DEBUG_ADDRESS};
 use crate::arbitrum::evm::ArbResourceKind;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileOutput, PrecompileResult};
 use alloy::primitives::{keccak256, Address, Bytes, Log, B256, U256};
 use alloy::sol_types::SolValue;
-use revm::context::{ContextTr, JournalTr};
-use revm::state::Bytecode;
-use revm::Database;
 
 pub(super) struct ArbDebug;
 
@@ -22,9 +20,7 @@ const LOG_TOPIC_GAS: u64 = 375;
 const LOG_DATA_GAS: u64 = 8;
 
 impl ArbDebug {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         if !input.allow_debug_precompiles {
             return empty_revert(gas_limit, gas_limit);
@@ -103,49 +99,34 @@ impl ArbDebug {
         })
     }
 
-    fn overwrite_contract_code<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn overwrite_contract_code<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         target: Address,
         new_code: Bytes,
     ) -> PrecompileResult {
-        let old_code = {
-            let loaded = storage
-                .context
-                .journal_mut()
-                .load_account_with_code(target)
-                .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
-            loaded
-                .data
-                .info
-                .code
-                .as_ref()
-                .map(|code| code.original_bytes())
-                .unwrap_or_default()
-        };
-
-        storage
+        let old_code = storage
             .context
-            .journal_mut()
-            .set_code(target, Bytecode::new_legacy(new_code));
+            .overwrite_account_code(target, new_code)
+            .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
         finish_call::<IArbDebug::overwriteContractCodeCall>(gas_limit, storage.gas_used, old_code)
     }
 
-    fn emit_events<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_events<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         flag: bool,
         value: B256,
     ) -> Result<(), PrecompileError> {
         storage.burn_resource(ArbResourceKind::HistoryGrowth, Self::log_gas(2, 32))?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_DEBUG_ADDRESS,
             vec![keccak256("Basic(bool,bytes32)"), value],
             Bytes::from((!flag,).abi_encode()),
         ));
 
         storage.burn_resource(ArbResourceKind::HistoryGrowth, Self::log_gas(4, 64))?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_DEBUG_ADDRESS,
             vec![
                 keccak256("Mixed(bool,bool,bytes32,address,address)"),
@@ -179,7 +160,7 @@ impl ArbDebug {
 
 #[cfg(test)]
 mod tests {
-    use super::super::BASE_PRECOMPILE_GAS;
+    use super::super::{ArbitrumContext, BASE_PRECOMPILE_GAS};
     use super::*;
     use crate::arbitrum::arbos_state;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
@@ -187,7 +168,7 @@ mod tests {
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use alloy::sol_types::SolCall;
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::context::JournalTr;
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
     use revm::database::EmptyDB;
     use revm::{Context, MainContext};

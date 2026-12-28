@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, B256, Bytes, U256};
+use alloy::primitives::{Address, Bytes, B256, U256};
 use std::collections::{HashMap, VecDeque};
 
 use super::multigas::{ArbMultiGas, ArbResourceKind};
@@ -120,10 +120,15 @@ pub(crate) struct ClassicFrameContext {
 }
 
 impl ArbitrumExecutionContext {
-    pub(crate) fn reset_classic_frame(&mut self, depth: usize) {
+    #[inline]
+    pub(crate) fn ensure_classic_frame(&mut self, depth: usize) {
         if self.classic_frames.len() <= depth {
             self.classic_frames.resize_with(depth + 1, Default::default);
         }
+    }
+
+    pub(crate) fn reset_classic_frame(&mut self, depth: usize) {
+        self.ensure_classic_frame(depth);
         self.classic_frames[depth] = ClassicFrameContext::default();
     }
 
@@ -139,6 +144,14 @@ impl ArbitrumExecutionContext {
         if len != 0 {
             let frame = self.classic_frame_mut(depth);
             frame.memory_size = frame.memory_size.max(offset.saturating_add(len));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn classic_memory_write_ensured(&mut self, depth: usize, offset: usize, len: usize) {
+        if len != 0 {
+            self.ensure_classic_frame(depth);
+            self.classic_memory_write(depth, offset, len);
         }
     }
 
@@ -194,15 +207,15 @@ impl ArbitrumExecutionContext {
         self.current_poster_charge = None;
     }
 
-    pub(crate) fn set_current_arbos_version(&mut self, arbos_version: u64) {
+    pub fn set_current_arbos_version(&mut self, arbos_version: u64) {
         self.current_arbos_version = arbos_version;
     }
 
-    pub(crate) fn current_arbos_version(&self) -> u64 {
+    pub fn current_arbos_version(&self) -> u64 {
         self.current_arbos_version
     }
 
-    pub(crate) fn set_ape_yield(&mut self, ape_yield: bool) {
+    pub fn set_ape_yield(&mut self, ape_yield: bool) {
         self.ape_yield = ape_yield;
     }
 
