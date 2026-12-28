@@ -1,12 +1,9 @@
 use super::abi::IArbInfo;
 use super::util::{copy_gas, dispatch, finish_call};
-use super::{ArbPrecompileInput, ArbitrumContext};
+use super::ArbPrecompileInput;
 use crate::arbitrum::evm::ArbResourceKind;
-use alloy::primitives::{Address, B256, Bytes, U256};
-use revm::Database;
-use revm::context::ContextTr;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
-use revm::primitives::KECCAK_EMPTY;
 
 pub(super) struct ArbInfo;
 
@@ -14,9 +11,7 @@ const BALANCE_GAS: u64 = 700;
 const CODE_STORAGE_READ_GAS: u64 = 2_100;
 
 impl ArbInfo {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         if input.context.chain().ape_yield()
             && super::ape::is_call::<super::ape::IApeArbInfo::IApeArbInfoCalls>(input.data)
         {
@@ -31,7 +26,8 @@ impl ArbInfo {
                 if gas_used > gas_limit {
                     return Err(PrecompileError::OutOfGas);
                 }
-                let balance = Self::account_balance_without_warming(context, call.account)
+                let balance = context
+                    .account_balance_without_warming(call.account)
                     .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
                 finish_call::<IArbInfo::getBalanceCall>(gas_limit, gas_used, balance)
             }
@@ -40,11 +36,11 @@ impl ArbInfo {
                 if gas_used > gas_limit {
                     return Err(PrecompileError::OutOfGas);
                 }
-                context.chain_mut().record_multi_gas(
-                    ArbResourceKind::StorageAccessRead,
-                    CODE_STORAGE_READ_GAS,
-                );
-                let code = Self::account_code_without_warming(context, call.account)
+                context
+                    .chain_mut()
+                    .record_multi_gas(ArbResourceKind::StorageAccessRead, CODE_STORAGE_READ_GAS);
+                let code = context
+                    .account_code_without_warming(call.account)
                     .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
                 let code_copy_gas = copy_gas(code.len());
                 let gas_used = gas_used.saturating_add(code_copy_gas);
@@ -58,86 +54,24 @@ impl ArbInfo {
             }
         })
     }
-
-    fn account_balance_without_warming<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
-        account: Address,
-    ) -> Result<U256, DB::Error> {
-        match context.journal().state.get(&account) {
-            Some(account) if account.is_selfdestructed() => Ok(U256::ZERO),
-            Some(account) => Ok(account.info.balance),
-            None => context
-                .db_mut()
-                .basic(account)
-                .map(|info| info.map(|info| info.balance).unwrap_or_default()),
-        }
-    }
-
-    fn account_code_without_warming<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
-        account: Address,
-    ) -> Result<Bytes, DB::Error> {
-        let source = match context.journal().state.get(&account) {
-            Some(account) if account.is_selfdestructed() => AccountCodeSource::Ready(Bytes::new()),
-            Some(account) => match &account.info.code {
-                Some(code) => AccountCodeSource::Ready(code.original_bytes()),
-                None => AccountCodeSource::Hash(account.info.code_hash),
-            },
-            None => AccountCodeSource::Unloaded,
-        };
-
-        match source {
-            AccountCodeSource::Ready(code) => Ok(code),
-            AccountCodeSource::Hash(code_hash) => {
-                Self::code_by_hash_without_warming(context, code_hash)
-            }
-            AccountCodeSource::Unloaded => {
-                let Some(info) = context.db_mut().basic(account)? else {
-                    return Ok(Bytes::new());
-                };
-                match info.code {
-                    Some(code) => Ok(code.original_bytes()),
-                    None => Self::code_by_hash_without_warming(context, info.code_hash),
-                }
-            }
-        }
-    }
-
-    fn code_by_hash_without_warming<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
-        code_hash: B256,
-    ) -> Result<Bytes, DB::Error> {
-        if code_hash == B256::ZERO || code_hash == KECCAK_EMPTY {
-            return Ok(Bytes::new());
-        }
-        context
-            .db_mut()
-            .code_by_hash(code_hash)
-            .map(|code| code.original_bytes())
-    }
-}
-
-enum AccountCodeSource {
-    Ready(Bytes),
-    Hash(B256),
-    Unloaded,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::BASE_PRECOMPILE_GAS;
     use super::super::util::copy_gas;
+    use super::super::{ArbitrumContext, BASE_PRECOMPILE_GAS};
     use super::*;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
     use crate::arbitrum::tx::ArbitrumTxEnv;
-    use alloy::primitives::{Address, Bytes, U256};
+    use alloy::primitives::{Address, Bytes, B256, U256};
     use alloy::sol_types::SolCall;
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::database::EmptyDB;
+    use revm::context::ContextTr;
     use revm::database::in_memory_db::CacheDB;
+    use revm::database::EmptyDB;
     use revm::state::{AccountInfo, Bytecode};
-    use revm::{Context, MainContext};
+    use revm::{Context, Database, MainContext};
 
     const WORD_COPY_GAS: u64 = 3;
 
@@ -291,6 +225,26 @@ mod tests {
         }
 
         fn block_hash(&mut self, _: u64) -> Result<B256, Self::Error> {
+            Err(ExpectedDbError)
+        }
+    }
+
+    impl revm::DatabaseRef for FailingDb {
+        type Error = ExpectedDbError;
+
+        fn basic_ref(&self, _: Address) -> Result<Option<AccountInfo>, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn code_by_hash_ref(&self, _: B256) -> Result<Bytecode, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn storage_ref(&self, _: Address, _: U256) -> Result<U256, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn block_hash_ref(&self, _: u64) -> Result<B256, Self::Error> {
             Err(ExpectedDbError)
         }
     }

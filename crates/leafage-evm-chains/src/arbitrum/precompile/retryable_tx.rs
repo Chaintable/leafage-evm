@@ -1,16 +1,13 @@
 use super::abi::IArbRetryableTx;
 use super::state::ArbStorage;
 use super::util::{log_gas, sol_error_revert};
-use super::{
-    ArbPrecompileInput, ArbitrumContext, ARB_RETRYABLE_TX_ADDRESS, RETRYABLE_LIFETIME_SECONDS,
-};
+use super::{ArbPrecompileInput, ARB_RETRYABLE_TX_ADDRESS, RETRYABLE_LIFETIME_SECONDS};
 use crate::arbitrum::evm::ArbResourceKind;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileOutput, PrecompileResult};
 use crate::arbitrum::tx::ArbitrumRetryTx;
 use alloy::primitives::{keccak256, Address, Bytes, Log, B256, U256};
 use alloy::sol_types::{SolCall, SolInterface, SolValue};
-use revm::context::{Cfg, ContextTr, JournalTr};
-use revm::Database;
 
 pub(super) struct ArbRetryableTx;
 
@@ -60,9 +57,7 @@ pub fn retryable_redeem_scheduled_log(
 }
 
 impl ArbRetryableTx {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let caller = input.caller;
@@ -78,14 +73,14 @@ impl ArbRetryableTx {
         };
         match call {
             IArbRetryableTx::IArbRetryableTxCalls::getLifetime(_) => {
-                Self::finish_call::<DB, IArbRetryableTx::getLifetimeCall>(
+                Self::finish_call::<H, IArbRetryableTx::getLifetimeCall>(
                     gas_limit,
                     &mut storage,
                     U256::from(RETRYABLE_LIFETIME_SECONDS),
                 )
             }
             IArbRetryableTx::IArbRetryableTxCalls::getCurrentRedeemer(_) => {
-                Self::finish_call::<DB, IArbRetryableTx::getCurrentRedeemerCall>(
+                Self::finish_call::<H, IArbRetryableTx::getCurrentRedeemerCall>(
                     gas_limit,
                     &mut storage,
                     current_refund_to.unwrap_or_default(),
@@ -93,7 +88,7 @@ impl ArbRetryableTx {
             }
             IArbRetryableTx::IArbRetryableTxCalls::getTimeout(call) => {
                 match storage.retryable_timeout(call.ticketId) {
-                    Ok(ret) => Self::finish_call::<DB, IArbRetryableTx::getTimeoutCall>(
+                    Ok(ret) => Self::finish_call::<H, IArbRetryableTx::getTimeoutCall>(
                         gas_limit,
                         &mut storage,
                         U256::from(ret),
@@ -108,7 +103,7 @@ impl ArbRetryableTx {
             }
             IArbRetryableTx::IArbRetryableTxCalls::getBeneficiary(call) => {
                 match storage.retryable_beneficiary(call.ticketId) {
-                    Ok(ret) => Self::finish_call::<DB, IArbRetryableTx::getBeneficiaryCall>(
+                    Ok(ret) => Self::finish_call::<H, IArbRetryableTx::getBeneficiaryCall>(
                         gas_limit,
                         &mut storage,
                         ret,
@@ -133,7 +128,7 @@ impl ArbRetryableTx {
                 ) {
                     Ok(()) => {
                         Self::emit_canceled(&mut storage, call.ticketId)?;
-                        Self::finish_call::<DB, IArbRetryableTx::cancelCall>(
+                        Self::finish_call::<H, IArbRetryableTx::cancelCall>(
                             gas_limit,
                             &mut storage,
                             ().into(),
@@ -157,7 +152,7 @@ impl ArbRetryableTx {
                 match Self::keepalive(&mut storage, call.ticketId) {
                     Ok(ret) => {
                         Self::emit_lifetime_extended(&mut storage, call.ticketId, ret)?;
-                        Self::finish_call::<DB, IArbRetryableTx::keepaliveCall>(
+                        Self::finish_call::<H, IArbRetryableTx::keepaliveCall>(
                             gas_limit,
                             &mut storage,
                             U256::from(ret),
@@ -181,7 +176,7 @@ impl ArbRetryableTx {
                     current_retryable_ticket,
                     call.ticketId,
                 ) {
-                    Ok(retry_tx_hash) => Self::finish_call::<DB, IArbRetryableTx::redeemCall>(
+                    Ok(retry_tx_hash) => Self::finish_call::<H, IArbRetryableTx::redeemCall>(
                         gas_limit,
                         &mut storage,
                         retry_tx_hash,
@@ -197,8 +192,8 @@ impl ArbRetryableTx {
         }
     }
 
-    fn keepalive<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn keepalive<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         ticket_id: B256,
     ) -> Result<u64, PrecompileError> {
         let byte_count = storage.retryable_size_bytes(ticket_id)?;
@@ -214,8 +209,8 @@ impl ArbRetryableTx {
         Ok(timeout)
     }
 
-    fn redeem<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn redeem<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         current_retryable_ticket: Option<B256>,
         ticket_id: B256,
@@ -267,8 +262,8 @@ impl ArbRetryableTx {
         Ok(retry_tx_hash)
     }
 
-    fn cancel<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn cancel<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         current_retryable_ticket: Option<B256>,
         ticket_id: B256,
@@ -286,10 +281,10 @@ impl ArbRetryableTx {
         storage.delete_retryable(ticket_id, beneficiary)
     }
 
-    fn decode_call<DB: Database>(
+    fn decode_call<H: ArbHost>(
         data: &[u8],
         gas_limit: u64,
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+        storage: &mut ArbStorage<'_, H>,
     ) -> Result<IArbRetryableTx::IArbRetryableTxCalls, PrecompileResult> {
         if storage.burn(Self::args_copy_gas(data)).is_err() {
             storage.burn_out();
@@ -305,9 +300,9 @@ impl ArbRetryableTx {
         }
     }
 
-    fn finish_call<DB: Database, T: SolCall>(
+    fn finish_call<H: ArbHost, T: SolCall>(
         gas_limit: u64,
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+        storage: &mut ArbStorage<'_, H>,
         ret: T::Return,
     ) -> PrecompileResult {
         let encoded: Bytes = T::abi_encode_returns(&ret).into();
@@ -318,9 +313,9 @@ impl ArbRetryableTx {
         Ok(PrecompileOutput::new(storage.gas_used, encoded))
     }
 
-    fn handle_precompile_error<DB: Database>(
+    fn handle_precompile_error<H: ArbHost>(
         gas_limit: u64,
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+        storage: &mut ArbStorage<'_, H>,
         arbos_version: u64,
         error: PrecompileError,
     ) -> PrecompileResult {
@@ -348,9 +343,9 @@ impl ArbRetryableTx {
         Self::non_solidity_error(gas_limit, gas_used, arbos_version)
     }
 
-    fn handle_retryable_error<DB: Database>(
+    fn handle_retryable_error<H: ArbHost>(
         gas_limit: u64,
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+        storage: &mut ArbStorage<'_, H>,
         arbos_version: u64,
         error: PrecompileError,
     ) -> PrecompileResult {
@@ -386,15 +381,15 @@ impl ArbRetryableTx {
         Self::empty_revert(gas_limit, gas_used)
     }
 
-    fn emit_canceled<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_canceled<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         ticket_id: B256,
     ) -> Result<(), PrecompileError> {
         storage.burn_resource(
             ArbResourceKind::HistoryGrowth,
             Self::canceled_event_gas_cost(),
         )?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_RETRYABLE_TX_ADDRESS,
             vec![keccak256("Canceled(bytes32)"), ticket_id],
             Bytes::new(),
@@ -402,8 +397,8 @@ impl ArbRetryableTx {
         Ok(())
     }
 
-    fn emit_lifetime_extended<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_lifetime_extended<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         ticket_id: B256,
         new_timeout: u64,
     ) -> Result<(), PrecompileError> {
@@ -412,7 +407,7 @@ impl ArbRetryableTx {
             ArbResourceKind::HistoryGrowth,
             Self::lifetime_extended_event_gas_cost(),
         )?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_RETRYABLE_TX_ADDRESS,
             vec![keccak256("LifetimeExtended(bytes32,uint256)"), ticket_id],
             data,
@@ -420,8 +415,8 @@ impl ArbRetryableTx {
         Ok(())
     }
 
-    fn emit_redeem_scheduled<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_redeem_scheduled<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         ticket_id: B256,
         retry_tx_hash: B256,
         sequence_num: u64,
@@ -432,30 +427,27 @@ impl ArbRetryableTx {
             ArbResourceKind::HistoryGrowth,
             Self::redeem_scheduled_event_gas_cost(),
         )?;
-        storage
-            .context
-            .journal_mut()
-            .log(retryable_redeem_scheduled_log(
-                ticket_id,
-                retry_tx_hash,
-                sequence_num,
-                gas_donated,
-                gas_donor,
-                U256::MAX,
-                U256::ZERO,
-            ));
+        storage.context.log(retryable_redeem_scheduled_log(
+            ticket_id,
+            retry_tx_hash,
+            sequence_num,
+            gas_donated,
+            gas_donor,
+            U256::MAX,
+            U256::ZERO,
+        ));
         Ok(())
     }
 
-    fn retry_tx_hash<DB: Database>(
-        storage: &ArbStorage<'_, ArbitrumContext<DB>>,
+    fn retry_tx_hash<H: ArbHost>(
+        storage: &ArbStorage<'_, H>,
         info: &super::state::RetryableRedeemInfo,
         ticket_id: B256,
         refund_to: Address,
         gas: u64,
     ) -> B256 {
         ArbitrumRetryTx {
-            chain_id: U256::from(storage.context.cfg().chain_id()),
+            chain_id: U256::from(storage.context.chain_id()),
             nonce: info.nonce,
             from: info.from,
             gas_fee_cap: U256::from(storage.current_l2_basefee()),
@@ -494,7 +486,7 @@ impl ArbRetryableTx {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{STORAGE_READ_GAS, STORAGE_WRITE_COST};
+    use super::super::{ArbitrumContext, STORAGE_READ_GAS, STORAGE_WRITE_COST};
     use super::*;
     use crate::arbitrum::arbos_state;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
@@ -502,7 +494,7 @@ mod tests {
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use alloy::sol_types::SolError;
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::context::JournalTr;
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
     use revm::database::EmptyDB;
     use revm::{Context, MainContext};

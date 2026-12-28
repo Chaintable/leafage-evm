@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, B256, Bytes, U256};
+use alloy::primitives::{Address, Bytes, B256, U256};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArbitrumPrecompileEnv {

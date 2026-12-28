@@ -20,7 +20,7 @@ use revm::handler::{
 };
 use revm::inspector::handler::frame_end;
 use revm::inspector::{
-    InspectCommitEvm, InspectEvm, Inspector, InspectorEvmTr, InspectorHandler, inspect_instructions,
+    inspect_instructions, InspectCommitEvm, InspectEvm, Inspector, InspectorEvmTr, InspectorHandler,
 };
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::interpreter::interpreter_action::FrameInit;
@@ -30,18 +30,21 @@ use revm::interpreter::{
 };
 use revm::state::EvmState;
 use revm::{
-    Database, DatabaseCommit, DatabaseRef, Journal,
     context_interface::{
-        Cfg, ContextTr,
         result::{EVMError, ExecutionResult, HaltReason, ResultAndState},
+        Cfg, ContextTr,
     },
+    Database, DatabaseCommit, DatabaseRef, Journal,
 };
 use std::ops::{Deref, DerefMut};
 
 pub use self::context::{ArbitrumCallContext, ArbitrumExecutionContext};
 use self::handler::ArbitrumHandler;
-pub(crate) use self::multigas::{ArbMultiGas, ArbResourceKind};
-pub use self::poster_gas::ArbPosterCharge;
+pub(crate) use self::multigas::{ArbMultiGas, ArbResourceKind, NUM_RESOURCE_KIND};
+pub use self::poster_gas::{ArbPosterCharge, PosterGasTx};
+pub(crate) use self::retryable::{
+    ArbRetryableState, RetryableError, SubmitRetryableHalt, SubmitRetryableOutcome,
+};
 
 pub struct ArbitrumEvm<DB: Database + DatabaseRef, I> {
     pub inner: Evm<
@@ -362,13 +365,11 @@ where
         let frame = self.inner.frame_stack.get();
         let context = &mut self.inner.ctx;
         let instructions = &mut self.inner.instruction;
-        let action = frame
-            .interpreter
-            .run_plain(
-                instructions.instruction_table(),
-                instructions.gas_table(),
-                context,
-            );
+        let action = frame.interpreter.run_plain(
+            instructions.instruction_table(),
+            instructions.gas_table(),
+            context,
+        );
         stylus::process_next_action(context, frame, action).inspect(|item| {
             if item.is_result() {
                 frame.set_finished(true);
@@ -599,7 +600,7 @@ mod tests {
     use crate::arbitrum::arbos_state;
     use revm::bytecode::Bytecode;
     use revm::context::TxEnv;
-    use revm::database::{EmptyDB, in_memory_db::CacheDB};
+    use revm::database::{in_memory_db::CacheDB, EmptyDB};
     use revm::inspector::NoOpInspector;
     use revm::primitives::{Address, Bytes, TxKind, U256};
     use revm::state::AccountInfo;
@@ -711,7 +712,7 @@ mod tests {
     }
 
     fn ape_slots(state: &EvmState, account: Address) -> Option<[U256; 4]> {
-        use leafage_evm_types::ape_yield::{APE_YIELD_ADDRESS, ape_yield_slot};
+        use leafage_evm_types::ape_yield::{ape_yield_slot, APE_YIELD_ADDRESS};
         let hash = revm::primitives::keccak256(account);
         let yield_account = state.get(&APE_YIELD_ADDRESS)?;
         Some(std::array::from_fn(|i| {
@@ -734,7 +735,12 @@ mod tests {
         let created = Address::with_last_byte(1).create(0);
         assert_eq!(
             ape_slots(&state, created),
-            Some([U256::from(1u8) << 248, U256::from(1_000), U256::ZERO, U256::ZERO])
+            Some([
+                U256::from(1u8) << 248,
+                U256::from(1_000),
+                U256::ZERO,
+                U256::ZERO
+            ])
         );
     }
 
@@ -763,7 +769,10 @@ mod tests {
             .transact(ape_create_tx(1_000, initcode_returning(&[0x00])))
             .expect("execute CREATE");
         assert!(result.is_success(), "{result:?}");
-        assert_eq!(ape_slots(&state, Address::with_last_byte(1).create(0)), None);
+        assert_eq!(
+            ape_slots(&state, Address::with_last_byte(1).create(0)),
+            None
+        );
     }
 
     #[test]
@@ -801,20 +810,16 @@ mod tests {
         let invalid = [0xef, 0x00, 0x01];
 
         let mut accepted = test_evm(60, NoOpInspector);
-        assert!(
-            accepted
-                .inspect_one_tx(create_tx(&fragment))
-                .expect("inspect valid component CREATE")
-                .is_success()
-        );
+        assert!(accepted
+            .inspect_one_tx(create_tx(&fragment))
+            .expect("inspect valid component CREATE")
+            .is_success());
 
         let mut rejected = test_evm(60, NoOpInspector);
-        assert!(
-            !rejected
-                .inspect_one_tx(create_tx(&invalid))
-                .expect("inspect invalid EF CREATE")
-                .is_success()
-        );
+        assert!(!rejected
+            .inspect_one_tx(create_tx(&invalid))
+            .expect("inspect invalid EF CREATE")
+            .is_success());
     }
 
     #[test]

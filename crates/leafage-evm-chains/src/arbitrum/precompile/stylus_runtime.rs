@@ -1,12 +1,12 @@
 use super::state::{StylusParams, WasmActivation};
-use alloy::primitives::{Address, B256, Bytes, U256};
+use alloy::primitives::{Address, Bytes, B256, U256};
 use libloading::Library;
+use once_cell::sync::OnceCell;
 use quick_cache::sync::{Cache, DefaultLifecycle};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
-use once_cell::sync::OnceCell;
 use std::env;
 use std::fs;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
@@ -1121,8 +1121,8 @@ impl StylusRuntimeError {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
     use std::thread;
     use std::time::Duration;
 
@@ -1219,12 +1219,10 @@ mod tests {
         assert_eq!(response, &[1]);
         assert_eq!(gas, 0);
         assert!(raw.ptr.is_null());
-        assert!(
-            bridge
-                .trampoline_error
-                .as_deref()
-                .is_some_and(|message| message.contains("synthetic hostio panic"))
-        );
+        assert!(bridge
+            .trampoline_error
+            .as_deref()
+            .is_some_and(|message| message.contains("synthetic hostio panic")));
 
         unsafe {
             hostio_trampoline(

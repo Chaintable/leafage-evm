@@ -1,6 +1,6 @@
 use super::*;
 
-impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
+impl<'a, H: ArbHost> ArbStorage<'a, H> {
     pub(in crate::arbitrum::precompile) fn calldata_price_increase_enabled(
         &mut self,
     ) -> Result<bool, PrecompileError> {
@@ -42,7 +42,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
     pub(in crate::arbitrum::precompile) fn stylus_params_concrete(
         &mut self,
         arbos_version: u64,
-    ) -> Result<StylusParams, DB::Error> {
+    ) -> Result<StylusParams, H::Error> {
         let params_key = self.stylus_params_key();
         self.read_key_concrete(&params_key, U256::ZERO.to_be_bytes())
             .map(|value| Self::decode_stylus_params(value.to_be_bytes(), arbos_version))
@@ -167,64 +167,23 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         &mut self,
         account: Address,
     ) -> Result<B256, PrecompileError> {
-        // Nitro's StateDB.GetCodeHash does not add the account to the EIP-2929
-        // access list. Revert the journal entry created by revm's account load
-        // so activation does not make the following program call warm.
-        let checkpoint = self.context.journal_mut().checkpoint();
-        let result = {
-            self.context
-                .journal_mut()
-                .load_account(account)
-                .map(|account| {
-                    if account.data.is_selfdestructed() {
-                        KECCAK_EMPTY
-                    } else {
-                        account
-                            .data
-                            .info
-                            .code
-                            .as_ref()
-                            .map(|code| code.hash_slow())
-                            .unwrap_or(account.data.info.code_hash)
-                    }
-                })
-        };
-        self.context.journal_mut().checkpoint_revert(checkpoint);
-        result.map_err(|e| PrecompileError::Fatal(format!("{e:?}")))
+        self.context
+            .account_code_hash_without_warming(account)
+            .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))
     }
 
     pub(in crate::arbitrum::precompile) fn account_code_and_hash(
         &mut self,
         account: Address,
     ) -> Result<(Bytes, B256), PrecompileError> {
-        // Nitro's StateDB.GetCode/GetCodeHash reads do not warm the program
-        // account. Keep revm's loaded code, but roll back its access-list side
-        // effect before returning the owned values.
-        let checkpoint = self.context.journal_mut().checkpoint();
-        let result = {
-            self.context
-                .journal_mut()
-                .load_account_with_code(account)
-                .map(|loaded| {
-                    let is_selfdestructed = loaded.data.is_selfdestructed();
-                    let (code, code_hash) = loaded
-                        .data
-                        .info
-                        .code
-                        .as_ref()
-                        .map(|code| (code.original_bytes(), code.hash_slow()))
-                        .unwrap_or((Bytes::new(), loaded.data.info.code_hash));
-                    (code, code_hash, is_selfdestructed)
-                })
-        };
-        self.context.journal_mut().checkpoint_revert(checkpoint);
-
-        let (code, code_hash, is_selfdestructed) =
-            result.map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
-        if is_selfdestructed {
-            return Err(PrecompileError::other("self destructed"));
+        match self
+            .context
+            .account_code_and_hash_without_warming(account)
+            .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?
+        {
+            Some(pair) => Ok(pair),
+            None => Err(PrecompileError::other("self destructed")),
         }
-        Ok((code, code_hash))
     }
 
     pub(in crate::arbitrum::precompile) fn account_code(
@@ -232,44 +191,21 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         account: Address,
     ) -> Result<(Bytes, bool), PrecompileError> {
         self.context
-            .journal_mut()
-            .code(account)
-            .map(|load| (load.data, load.is_cold))
+            .account_code(account)
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))
     }
 
     pub(in crate::arbitrum::precompile) fn code_by_hash(
-        &self,
+        &mut self,
         code_hash: B256,
-    ) -> Result<Bytes, PrecompileError>
-    where
-        DB: DatabaseRef,
-    {
-        for account in self.context.journal().state.values() {
-            if account.is_selfdestructed() || account.info.code_hash != code_hash {
-                continue;
-            }
-            if let Some(code) = &account.info.code {
-                let bytes = code.original_bytes();
-                if !bytes.is_empty() {
-                    return Ok(bytes);
-                }
-            }
-        }
+    ) -> Result<Bytes, PrecompileError> {
         self.context
-            .db()
-            .code_by_hash_ref(code_hash)
-            .map(|code| code.original_bytes())
-            .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))
+            .code_by_hash(code_hash)
+            .map_err(PrecompileError::Fatal)
     }
 
-    pub(in crate::arbitrum::precompile) fn account_is_warm(&self, account: Address) -> bool {
-        let journal = self.context.journal();
-        journal.warm_addresses.is_warm(&account)
-            || journal
-                .state
-                .get(&account)
-                .is_some_and(|account| !account.is_cold_transaction_id(journal.transaction_id))
+    pub(in crate::arbitrum::precompile) fn account_is_warm(&mut self, account: Address) -> bool {
+        self.context.account_is_warm(account)
     }
 
     pub(in crate::arbitrum::precompile) fn wasm_program(
@@ -286,7 +222,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
     pub(in crate::arbitrum::precompile) fn wasm_program_concrete(
         &mut self,
         code_hash: B256,
-    ) -> Result<WasmProgram, DB::Error> {
+    ) -> Result<WasmProgram, H::Error> {
         let programs_key = self.wasm_programs_key();
         self.read_key_concrete(&programs_key, code_hash.0)
             .map(|value| Self::decode_wasm_program(value.to_be_bytes()))
@@ -372,7 +308,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
     pub(in crate::arbitrum::precompile) fn wasm_module_hash_concrete(
         &mut self,
         code_hash: B256,
-    ) -> Result<B256, DB::Error> {
+    ) -> Result<B256, H::Error> {
         let module_hashes_key = self.wasm_module_hashes_key();
         self.read_key_concrete(&module_hashes_key, code_hash.0)
             .map(|value| B256::from(value.to_be_bytes::<32>()))

@@ -2,6 +2,7 @@
 //! revm entry's file of the same name, changed only where evm2 needs it.
 
 pub(crate) mod api_impl;
+pub(crate) mod arbitrum;
 mod blockx;
 mod build;
 pub use build::ApiBuilder;

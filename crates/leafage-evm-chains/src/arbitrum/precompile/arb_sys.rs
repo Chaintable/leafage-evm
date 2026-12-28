@@ -4,21 +4,17 @@ use super::util::{
     alias_l1_address, copy_gas, dispatch, empty_revert, finish_call, inverse_alias_l1_address,
     log_gas,
 };
-use super::{ArbPrecompileInput, ArbitrumContext, ARB_SYS_ADDRESS};
+use super::{ArbPrecompileInput, ARB_SYS_ADDRESS};
 use crate::arbitrum::evm::{ArbResourceKind, ArbitrumCallContext};
+use crate::arbitrum::host::ArbHost;
+use crate::arbitrum::precompile::result::{PrecompileError, PrecompileOutput, PrecompileResult};
 use alloy::primitives::{Address, Bytes, Log, B256, U256};
 use alloy::sol_types::{SolError, SolEvent};
-use revm::context::{Cfg, ContextTr, Transaction};
-use revm::context_interface::Block;
-use crate::arbitrum::precompile::result::{PrecompileError, PrecompileOutput, PrecompileResult};
-use revm::Database;
 
 pub(super) struct ArbSys;
 
 impl ArbSys {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let caller = input.caller;
@@ -28,8 +24,8 @@ impl ArbSys {
         let current_l1_block_number = input.current_l1_block_number;
         let context = input.context;
         let call_context = context.chain().current_call();
-        let tx_origin = context.tx().caller();
-        let tx_aliases_caller = context.tx().aliases_caller();
+        let tx_origin = context.tx_origin();
+        let tx_aliases_caller = context.tx_aliases_caller();
         dispatch::<IArbSys::IArbSysCalls>(data, gas_limit, |call, initial_gas| {
             let mut storage = ArbStorage::new_with_initial_gas(context, gas_limit, initial_gas);
             match call {
@@ -58,7 +54,6 @@ impl ArbSys {
                     let block = requested.wrapping_to::<u64>();
                     let hash = storage
                         .context
-                        .db_mut()
                         .block_hash(block)
                         .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
                     finish_call::<IArbSys::arbBlockHashCall>(
@@ -70,7 +65,7 @@ impl ArbSys {
                 IArbSys::IArbSysCalls::arbChainID(_) => finish_call::<IArbSys::arbChainIDCall>(
                     gas_limit,
                     storage.gas_used,
-                    U256::from(storage.context.cfg().chain_id()),
+                    U256::from(storage.context.chain_id()),
                 ),
                 IArbSys::IArbSysCalls::arbOSVersion(_) => {
                     let version = storage.arbos_version()?.saturating_add(55);
@@ -271,8 +266,8 @@ impl ArbSys {
         address
     }
 
-    fn send_tx_to_l1<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn send_tx_to_l1<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         value: U256,
         destination: Address,
@@ -291,7 +286,7 @@ impl ArbSys {
 
         let arb_block_num = storage.current_l2_block_number();
         let eth_block_num = U256::from(current_l1_block_number);
-        let timestamp = storage.context.block().timestamp();
+        let timestamp = storage.context.block_timestamp();
         let send_hash_data = Self::l2_to_l1_hash_data(
             caller,
             destination,
@@ -355,8 +350,8 @@ impl ArbSys {
         data
     }
 
-    fn emit_send_merkle_update<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_send_merkle_update<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         level: u64,
         leaf: u64,
         hash: B256,
@@ -368,7 +363,7 @@ impl ArbSys {
             position,
         };
         storage.burn_resource(ArbResourceKind::HistoryGrowth, log_gas(3, 0))?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_SYS_ADDRESS,
             event.encode_topics().into_iter().map(Into::into).collect(),
             event.encode_data().into(),
@@ -377,8 +372,8 @@ impl ArbSys {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_l2_to_l1_tx<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_l2_to_l1_tx<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         destination: Address,
         send_hash: B256,
@@ -401,11 +396,8 @@ impl ArbSys {
             data: calldata_for_l1,
         };
         let data = Bytes::from(event.encode_data());
-        storage.burn_resource(
-            ArbResourceKind::HistoryGrowth,
-            log_gas(3, data.len()),
-        )?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.burn_resource(ArbResourceKind::HistoryGrowth, log_gas(3, data.len()))?;
+        storage.context.log(Log::new_unchecked(
             ARB_SYS_ADDRESS,
             event.encode_topics().into_iter().map(Into::into).collect(),
             data,
@@ -423,18 +415,19 @@ struct SendTxToL1Outcome {
 #[cfg(test)]
 mod tests {
     use super::super::util::{topic_address, topic_u256};
+    use super::super::ArbitrumContext;
     use super::*;
     use crate::arbitrum::arbos_state;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
+    use crate::arbitrum::precompile::result::PrecompileOutput;
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use alloy::primitives::keccak256;
     use alloy::sol_types::{SolCall, SolError, SolEvent};
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::context::{JournalTr, TxEnv};
+    use revm::context::{ContextTr, JournalTr, TxEnv};
     use revm::database::in_memory_db::CacheDB;
     use revm::database::EmptyDB;
-    use crate::arbitrum::precompile::result::PrecompileOutput;
     use revm::state::AccountInfo;
     use revm::{Context, MainContext};
 

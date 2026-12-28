@@ -1,19 +1,17 @@
 use super::abi::IArbAddressTable;
 use super::state::ArbStorage;
 use super::util::{dispatch, empty_revert, finish_call};
-use super::{ArbPrecompileInput, ArbitrumContext};
+use super::ArbPrecompileInput;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::PrecompileResult;
 use alloy::primitives::{Bytes, U256};
-use revm::Database;
 
 pub(super) struct ArbAddressTable;
 
 const ARBOS_VERSION_SOLIDITY_REVERTS: u64 = 11;
 
 impl ArbAddressTable {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let is_static = input.is_static;

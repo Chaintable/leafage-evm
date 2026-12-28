@@ -17,10 +17,11 @@
 //! every Orbit chain. Offsets can only change across an ArbOS *major* version;
 //! the layout-check test in the design doc guards that before enabling a chain.
 
+use crate::arbitrum::evm::PosterGasTx;
 use crate::arbitrum::tx::nitro_message_gas_price;
 use once_cell::sync::Lazy;
-use revm::context::TxEnv;
-use revm::primitives::{Address, B256, Bytes, U256, address, keccak256};
+use revm::context_interface::transaction::Transaction;
+use revm::primitives::{address, keccak256, Address, Bytes, B256, U256};
 use revm::{Database, DatabaseRef};
 use std::fmt::Debug;
 
@@ -164,7 +165,7 @@ pub(crate) fn read_blockhashes_l1_block_number<DB: Database>(
 }
 
 /// The three ArbOS pricing values posterGas estimation needs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ArbPricing {
     /// L1 price per calldata unit, in wei (dynamic, updates per block).
     pub price_per_unit: U256,
@@ -194,11 +195,192 @@ impl ArbPricing {
             brotli_raw,
         )))
     }
+
+    pub fn read_from_evm2_state(
+        state: &mut evm2::evm::State<'_>,
+    ) -> evm2::evm::DbResult<Option<Self>> {
+        let price_per_unit =
+            state.storage_slot_untracked(&ARBOS_STATE_ADDRESS, &PRICE_PER_UNIT_SLOT)?;
+        let min_base_fee =
+            state.storage_slot_untracked(&ARBOS_STATE_ADDRESS, &MIN_BASE_FEE_SLOT)?;
+        let brotli_raw = state.storage_slot_untracked(&ARBOS_STATE_ADDRESS, &BROTLI_LEVEL_SLOT)?;
+        Ok(Some(Self::from_values(
+            price_per_unit,
+            min_base_fee,
+            brotli_raw,
+        )))
+    }
 }
 
-pub trait ArbStateReader: DatabaseRef {
+/// Storage slot reader underlying [`ArbStateReader`] across both `revm` and `evm2`.
+pub trait ArbSlotReader {
+    type Error;
+    fn read_arbos_storage(&self, address: Address, slot: U256) -> Result<U256, Self::Error>;
+}
+
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+impl<T: DatabaseRef + ?Sized> ArbSlotReader for T {
+    type Error = T::Error;
+
+    #[inline]
+    fn read_arbos_storage(&self, address: Address, slot: U256) -> Result<U256, Self::Error> {
+        self.storage_ref(address, slot)
+    }
+}
+
+/// Zero-cost adapter exposing [`ArbStateReader`] over any `evm2::evm::DatabaseRef`.
+#[derive(Clone, Copy, Debug)]
+pub struct Evm2SlotReader<'a, DB: ?Sized>(pub &'a DB);
+
+impl<DB: evm2::evm::DatabaseRef + ?Sized> ArbSlotReader for Evm2SlotReader<'_, DB> {
+    type Error = DB::Error;
+
+    #[inline]
+    fn read_arbos_storage(&self, address: Address, slot: U256) -> Result<U256, Self::Error> {
+        self.0.get_storage(&address, &slot)
+    }
+}
+
+/// Mutable `evm2::State` helpers that read ArbOS configuration slots without
+/// warming or materializing accounts in the transaction overlay.
+pub mod evm2_arbos {
+    use super::*;
+
+    #[inline]
+    pub fn try_arbos_version(state: &mut evm2::evm::State<'_>) -> evm2::evm::DbResult<u64> {
+        state
+            .storage_slot_untracked(&ARBOS_STATE_ADDRESS, &ARBOS_VERSION_SLOT)
+            .map(|value| value.wrapping_to::<u64>())
+    }
+
+    #[inline]
+    pub fn try_is_calldata_price_increase_enabled(
+        state: &mut evm2::evm::State<'_>,
+        arbos_version: u64,
+    ) -> evm2::evm::DbResult<bool> {
+        if arbos_version < ARBOS_VERSION_INCREASED_CALLDATA_PRICE {
+            return Ok(false);
+        }
+        state
+            .storage_slot_untracked(&ARBOS_STATE_ADDRESS, &FEATURES_SLOT)
+            .map(|value| value.bit(0))
+    }
+
+    #[inline]
+    pub fn try_collect_tips(
+        state: &mut evm2::evm::State<'_>,
+        arbos_version: u64,
+    ) -> evm2::evm::DbResult<bool> {
+        if arbos_version == 9 {
+            return Ok(true);
+        }
+        if arbos_version < 60 {
+            return Ok(false);
+        }
+        state
+            .storage_slot_untracked(&ARBOS_STATE_ADDRESS, &COLLECT_TIPS_SLOT)
+            .map(|value| !value.is_zero())
+    }
+
+    #[inline]
+    pub fn try_blockhashes_l1_block_number(
+        state: &mut evm2::evm::State<'_>,
+    ) -> evm2::evm::DbResult<u64> {
+        state
+            .storage_slot_untracked(&ARBOS_STATE_ADDRESS, &BLOCKHASHES_L1_BLOCK_NUMBER_SLOT)
+            .map(|value| value.saturating_to::<u64>())
+    }
+
+    #[inline]
+    pub fn try_l1_block_hash(
+        state: &mut evm2::evm::State<'_>,
+        number: u64,
+    ) -> evm2::evm::DbResult<B256> {
+        let slot = slot_at(&*BLOCKHASHES_KEY, 1 + number % 256);
+        state
+            .storage_slot_untracked(&ARBOS_STATE_ADDRESS, &slot)
+            .map(|value| B256::from(value.to_be_bytes::<32>()))
+    }
+
+    #[inline]
+    pub fn try_network_fee_account(
+        state: &mut evm2::evm::State<'_>,
+    ) -> evm2::evm::DbResult<Address> {
+        state
+            .storage_slot_untracked(&ARBOS_STATE_ADDRESS, &NETWORK_FEE_ACCOUNT_SLOT)
+            .map(address_from_word)
+    }
+
+    #[inline]
+    pub fn try_genesis_block_num(state: &mut evm2::evm::State<'_>) -> evm2::evm::DbResult<U256> {
+        state.storage_slot_untracked(&ARBOS_STATE_ADDRESS, &GENESIS_BLOCK_NUM_SLOT)
+    }
+
+    pub fn read_retryable_info(
+        state: &mut evm2::evm::State<'_>,
+        ticket_id: B256,
+    ) -> Result<Option<ArbRetryableInfo>, String> {
+        let retryables_key = child_key(&[], RETRYABLE_SUBSPACE);
+        let retryable_key = child_key(&retryables_key, ticket_id.as_slice());
+        let read_slot = |state: &mut evm2::evm::State<'_>, key: &[u8], offset: u64| {
+            let slot = slot_at(key, offset);
+            state
+                .storage_slot_untracked(&ARBOS_STATE_ADDRESS, &slot)
+                .map_err(|err| format!("{err:?}"))
+        };
+        let timeout = read_slot(state, &retryable_key, 5)?.wrapping_to::<u64>();
+        if timeout == 0 {
+            return Ok(None);
+        }
+        let windows_left = read_slot(state, &retryable_key, 6)?.wrapping_to::<u64>();
+        let timeout =
+            timeout.saturating_add(windows_left.saturating_mul(RETRYABLE_LIFETIME_SECONDS));
+        let tries = read_slot(state, &retryable_key, 0)?.wrapping_to::<u64>();
+        let from = address_from_word(read_slot(state, &retryable_key, 1)?);
+        let to_raw = read_slot(state, &retryable_key, 2)?;
+        let to = if to_raw == (U256::from(1u8) << 255) {
+            None
+        } else {
+            Some(address_from_word(to_raw))
+        };
+        let value = read_slot(state, &retryable_key, 3)?;
+        let beneficiary = address_from_word(read_slot(state, &retryable_key, 4)?);
+        let calldata_key = child_key(&retryable_key, &[1]);
+        let size = read_slot(state, &calldata_key, 0)?.wrapping_to::<u64>();
+        if size > MAX_RETRYABLE_CALLDATA_SIZE {
+            return Err(format!(
+                "retryable calldata size {size} exceeds maximum {MAX_RETRYABLE_CALLDATA_SIZE}"
+            ));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut bytes_left = size;
+        let mut offset = 1;
+        while bytes_left >= 32 {
+            let word = read_slot(state, &calldata_key, offset)?;
+            bytes.extend_from_slice(&word.to_be_bytes::<32>());
+            bytes_left -= 32;
+            offset += 1;
+        }
+        let word = read_slot(state, &calldata_key, offset)?;
+        if bytes_left > 0 {
+            let encoded = word.to_be_bytes::<32>();
+            bytes.extend_from_slice(&encoded[32 - bytes_left as usize..]);
+        }
+        Ok(Some(ArbRetryableInfo {
+            timeout,
+            from,
+            to,
+            value,
+            beneficiary,
+            tries,
+            data: bytes.into(),
+        }))
+    }
+}
+
+pub trait ArbStateReader: ArbSlotReader {
     fn try_read_root(&self, slot: U256) -> Result<U256, Self::Error> {
-        self.storage_ref(ARBOS_STATE_ADDRESS, slot)
+        self.read_arbos_storage(ARBOS_STATE_ADDRESS, slot)
     }
 
     fn read_root(&self, slot: U256) -> Option<U256> {
@@ -295,7 +477,11 @@ pub trait ArbStateReader: DatabaseRef {
             .map(address_from_word)
     }
 
-    fn paid_l1_gas_price(&self, tx: &TxEnv, block_base_fee: u64) -> U256 {
+    fn paid_l1_gas_price(
+        &self,
+        tx: &(impl Transaction + PosterGasTx),
+        block_base_fee: u64,
+    ) -> U256 {
         if self.collect_tips() {
             let price = nitro_message_gas_price(tx, block_base_fee as u128);
             if price != 0 {
@@ -305,7 +491,11 @@ pub trait ArbStateReader: DatabaseRef {
         U256::from(block_base_fee)
     }
 
-    fn current_tx_l1_gas_fee(&self, tx: &TxEnv, block_base_fee: u64) -> U256 {
+    fn current_tx_l1_gas_fee(
+        &self,
+        tx: &(impl Transaction + PosterGasTx),
+        block_base_fee: u64,
+    ) -> U256 {
         if block_base_fee == 0 {
             return U256::ZERO;
         }
@@ -319,7 +509,7 @@ pub trait ArbStateReader: DatabaseRef {
         pricing.current_tx_l1_fee(tx, paid_gas_price)
     }
 
-    fn current_tx_l1_gas_units(&self, tx: &TxEnv, block_base_fee: u64) -> u64 {
+    fn current_tx_l1_gas_units(&self, tx: &impl PosterGasTx, block_base_fee: u64) -> u64 {
         if block_base_fee == 0 {
             return 0;
         }
@@ -337,14 +527,14 @@ pub trait ArbStateReader: DatabaseRef {
     }
 }
 
-impl<T: DatabaseRef + ?Sized> ArbStateReader for T {}
+impl<T: ArbSlotReader + ?Sized> ArbStateReader for T {}
 
 fn read_retryable_info_from_state<S>(
     state: &S,
     ticket_id: B256,
 ) -> Result<Option<ArbRetryableInfo>, String>
 where
-    S: DatabaseRef + ?Sized,
+    S: ArbSlotReader + ?Sized,
     S::Error: Debug,
 {
     let retryables_key = child_key(&[], RETRYABLE_SUBSPACE);
@@ -375,7 +565,7 @@ where
     }))
 }
 
-fn read_key<S: DatabaseRef + ?Sized>(
+fn read_key<S: ArbSlotReader + ?Sized>(
     state: &S,
     storage_key: &[u8],
     key: [u8; 32],
@@ -384,11 +574,11 @@ where
     S::Error: Debug,
 {
     state
-        .storage_ref(ARBOS_STATE_ADDRESS, slot_for_key(storage_key, key))
+        .read_arbos_storage(ARBOS_STATE_ADDRESS, slot_for_key(storage_key, key))
         .map_err(|err| format!("{err:?}"))
 }
 
-fn read_storage<S: DatabaseRef + ?Sized>(
+fn read_storage<S: ArbSlotReader + ?Sized>(
     state: &S,
     storage_key: &[u8],
     offset: u64,
@@ -399,7 +589,7 @@ where
     read_key(state, storage_key, U256::from(offset).to_be_bytes())
 }
 
-fn read_u64<S: DatabaseRef + ?Sized>(
+fn read_u64<S: ArbSlotReader + ?Sized>(
     state: &S,
     storage_key: &[u8],
     offset: u64,
@@ -410,7 +600,7 @@ where
     Ok(read_storage(state, storage_key, offset)?.wrapping_to::<u64>())
 }
 
-fn read_address<S: DatabaseRef + ?Sized>(
+fn read_address<S: ArbSlotReader + ?Sized>(
     state: &S,
     storage_key: &[u8],
     offset: u64,
@@ -421,7 +611,7 @@ where
     Ok(address_from_word(read_storage(state, storage_key, offset)?))
 }
 
-fn read_address_or_nil<S: DatabaseRef + ?Sized>(
+fn read_address_or_nil<S: ArbSlotReader + ?Sized>(
     state: &S,
     storage_key: &[u8],
     offset: u64,
@@ -436,7 +626,7 @@ where
     Ok(Some(address_from_word(value)))
 }
 
-fn read_bytes<S: DatabaseRef + ?Sized>(state: &S, storage_key: &[u8]) -> Result<Bytes, String>
+fn read_bytes<S: ArbSlotReader + ?Sized>(state: &S, storage_key: &[u8]) -> Result<Bytes, String>
 where
     S::Error: Debug,
 {
@@ -588,7 +778,7 @@ mod tests {
 
     #[test]
     fn reads_blockhashes_and_calldata_price_feature() {
-        use revm::database::{EmptyDB, in_memory_db::CacheDB};
+        use revm::database::{in_memory_db::CacheDB, EmptyDB};
 
         let mut db = CacheDB::new(EmptyDB::default());
         db.insert_account_storage(
@@ -621,7 +811,7 @@ mod tests {
 
     #[test]
     fn read_only_u64_slots_wrap_high_bits_instead_of_panicking() {
-        use revm::database::{EmptyDB, in_memory_db::CacheDB};
+        use revm::database::{in_memory_db::CacheDB, EmptyDB};
 
         let mut db = CacheDB::new(EmptyDB::default());
         let high_value = (U256::ONE << 200) | U256::from(42);
@@ -645,7 +835,7 @@ mod tests {
     /// Nitro gates the feature on ArbOS 40 as well as the flag bit.
     #[test]
     fn calldata_price_feature_requires_version_and_flag() {
-        use revm::database::{EmptyDB, in_memory_db::CacheDB};
+        use revm::database::{in_memory_db::CacheDB, EmptyDB};
 
         let mut db = CacheDB::new(EmptyDB::default());
         db.insert_account_storage(ARBOS_STATE_ADDRESS, *FEATURES_SLOT, U256::ONE)
@@ -674,7 +864,7 @@ mod tests {
 
     #[test]
     fn oversized_retryable_calldata_is_rejected_before_loading_words() {
-        use revm::database::{EmptyDB, in_memory_db::CacheDB};
+        use revm::database::{in_memory_db::CacheDB, EmptyDB};
 
         let mut db = CacheDB::new(EmptyDB::default());
         let calldata_key = child_key(&[], &[0x42]);

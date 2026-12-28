@@ -1,19 +1,13 @@
 use crate::arbitrum::arbos_state::{
     self, ARBOS_STATE_ADDRESS, NETWORK_FEE_ACCOUNT_OFFSET, RETRYABLE_SUBSPACE,
 };
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::{
-    retryable_redeem_scheduled_log, retryable_ticket_created_log, ArbitrumContext,
-    ARB_RETRYABLE_TX_ADDRESS,
+    retryable_redeem_scheduled_log, retryable_ticket_created_log, ARB_RETRYABLE_TX_ADDRESS,
 };
 use crate::arbitrum::tx::{ArbitrumRetryTx, ArbitrumSubmitRetryableTx};
 use alloy::primitives::{keccak256, Address, Log, B256, U256};
 use alloy::sol_types::SolValue;
-use revm::context::{Block, Cfg, ContextTr, JournalTr};
-use revm::context_interface::{
-    journaled_state::account::JournaledAccountTr,
-    result::{EVMError, HaltReason},
-};
-use revm::Database;
 
 const MIN_TRANSACTION_GAS: u64 = 21_000;
 const RETRYABLE_LIFETIME_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -21,23 +15,47 @@ const MAX_RETRYABLE_CALLDATA_SIZE: u64 = 256 * 1024;
 const RETRYABLE_TIMEOUT_QUEUE_SUBSPACE: &[u8] = &[0];
 const RETRYABLE_CALLDATA_SUBSPACE: &[u8] = &[1];
 
-pub(super) enum SubmitRetryableOutcome {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SubmitRetryableHalt {
+    OutOfFunds,
+    SubmissionFeeTooLow(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SubmitRetryableOutcome {
     Success {
         ticket_id: B256,
         gas_used: u64,
         scheduled: Option<ArbitrumRetryTx>,
     },
     Halt {
-        reason: HaltReason,
+        reason: SubmitRetryableHalt,
     },
 }
 
-pub(super) struct ArbRetryableState<'a, DB: Database> {
-    context: &'a mut ArbitrumContext<DB>,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RetryableError<E> {
+    Database(E),
+    Custom(String),
 }
 
-fn custom_error<DB: Database>(message: impl Into<String>) -> EVMError<DB::Error> {
-    EVMError::Custom(message.into())
+// [evm2-migration] Transitional conversion while revm and evm2 coexist.
+impl<E> From<RetryableError<E>> for revm::context_interface::result::EVMError<E> {
+    #[inline]
+    fn from(err: RetryableError<E>) -> Self {
+        match err {
+            RetryableError::Database(e) => Self::Database(e),
+            RetryableError::Custom(msg) => Self::Custom(msg),
+        }
+    }
+}
+
+pub(crate) struct ArbRetryableState<'a, H: ArbHost> {
+    context: &'a mut H,
+}
+
+fn custom_error<E>(message: impl Into<String>) -> RetryableError<E> {
+    RetryableError::Custom(message.into())
 }
 
 fn address_word(address: Address) -> U256 {
@@ -77,8 +95,8 @@ fn take_funds(pool: &mut U256, amount: U256) -> U256 {
     taken
 }
 
-impl<'a, DB: Database> ArbRetryableState<'a, DB> {
-    pub(super) fn new(context: &'a mut ArbitrumContext<DB>) -> Self {
+impl<'a, H: ArbHost> ArbRetryableState<'a, H> {
+    pub(crate) fn new(context: &'a mut H) -> Self {
         Self { context }
     }
 
@@ -86,17 +104,11 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         &mut self,
         storage_key: &[u8],
         offset: u64,
-    ) -> Result<U256, EVMError<DB::Error>> {
+    ) -> Result<U256, RetryableError<H::Error>> {
         let slot = arbos_state::slot_at(storage_key, offset);
         self.context
-            .journal_mut()
-            .load_account(ARBOS_STATE_ADDRESS)
-            .map_err(EVMError::Database)?;
-        self.context
-            .journal_mut()
             .sload(ARBOS_STATE_ADDRESS, slot)
-            .map(|value| value.data)
-            .map_err(EVMError::Database)
+            .map_err(RetryableError::Database)
     }
 
     fn write_storage(
@@ -104,23 +116,17 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         storage_key: &[u8],
         offset: u64,
         value: U256,
-    ) -> Result<(), EVMError<DB::Error>> {
+    ) -> Result<(), RetryableError<H::Error>> {
         let slot = arbos_state::slot_at(storage_key, offset);
         self.context
-            .journal_mut()
-            .load_account(ARBOS_STATE_ADDRESS)
-            .map_err(EVMError::Database)?;
-        self.context
-            .journal_mut()
             .sstore(ARBOS_STATE_ADDRESS, slot, value)
-            .map(|_| ())
-            .map_err(EVMError::Database)
+            .map_err(RetryableError::Database)
     }
 
-    fn read_bytes(&mut self, storage_key: &[u8]) -> Result<Vec<u8>, EVMError<DB::Error>> {
+    fn read_bytes(&mut self, storage_key: &[u8]) -> Result<Vec<u8>, RetryableError<H::Error>> {
         let size = self.read_storage(storage_key, 0)?.wrapping_to::<u64>();
         if size > MAX_RETRYABLE_CALLDATA_SIZE {
-            return Err(custom_error::<DB>(format!(
+            return Err(custom_error(format!(
                 "retryable calldata size {size} exceeds maximum {MAX_RETRYABLE_CALLDATA_SIZE}"
             )));
         }
@@ -139,7 +145,11 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         Ok(bytes)
     }
 
-    fn write_bytes(&mut self, storage_key: &[u8], value: &[u8]) -> Result<(), EVMError<DB::Error>> {
+    fn write_bytes(
+        &mut self,
+        storage_key: &[u8],
+        value: &[u8],
+    ) -> Result<(), RetryableError<H::Error>> {
         self.write_storage(storage_key, 0, U256::from(value.len()))?;
         let mut offset = 1;
         let mut chunks = value.chunks_exact(32);
@@ -150,28 +160,24 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         self.write_storage(storage_key, offset, U256::from_be_slice(chunks.remainder()))
     }
 
-    fn account_balance(&mut self, address: Address) -> Result<U256, EVMError<DB::Error>> {
+    fn account_balance(&mut self, address: Address) -> Result<U256, RetryableError<H::Error>> {
         self.context
-            .journal_mut()
-            .load_account(address)
-            .map(|account| account.data.info.balance)
-            .map_err(EVMError::Database)
+            .account_balance(address)
+            .map_err(RetryableError::Database)
     }
 
-    fn mint(&mut self, address: Address, amount: U256) -> Result<(), EVMError<DB::Error>> {
+    fn mint(&mut self, address: Address, amount: U256) -> Result<(), RetryableError<H::Error>> {
         if amount.is_zero() {
             return Ok(());
         }
-        let mut account = self
+        if self
             .context
-            .journal_mut()
-            .load_account_mut(address)
-            .map_err(EVMError::Database)?
-            .data;
-        if account.incr_balance(amount) {
+            .incr_balance(address, amount)
+            .map_err(RetryableError::Database)?
+        {
             Ok(())
         } else {
-            Err(custom_error::<DB>("retryable balance overflow"))
+            Err(custom_error("retryable balance overflow"))
         }
     }
 
@@ -180,11 +186,11 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         from: Address,
         to: Address,
         amount: U256,
-    ) -> Result<(), EVMError<DB::Error>> {
+    ) -> Result<(), RetryableError<H::Error>> {
         if self.try_transfer(from, to, amount)? {
             Ok(())
         } else {
-            Err(custom_error::<DB>("retryable balance transfer failed"))
+            Err(custom_error("retryable balance transfer failed"))
         }
     }
 
@@ -193,19 +199,15 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         from: Address,
         to: Address,
         amount: U256,
-    ) -> Result<bool, EVMError<DB::Error>> {
+    ) -> Result<bool, RetryableError<H::Error>> {
         if amount.is_zero() || from == to {
             return Ok(true);
         }
-        match self
+        Ok(self
             .context
-            .journal_mut()
-            .transfer(from, to, amount)
-            .map_err(EVMError::Database)?
-        {
-            None => Ok(true),
-            Some(_) => Ok(false),
-        }
+            .transfer_balance(from, to, amount)
+            .map_err(RetryableError::Database)?
+            .is_none())
     }
 
     fn refund(
@@ -214,7 +216,7 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         retryable: &ArbitrumRetryTx,
         max_refund: &mut U256,
         amount: U256,
-    ) -> Result<(), EVMError<DB::Error>> {
+    ) -> Result<(), RetryableError<H::Error>> {
         let to_refund_address = take_funds(max_refund, amount);
         let _ = self.try_transfer(refund_from, retryable.refund_to, to_refund_address)?;
         let _ = self.try_transfer(refund_from, retryable.from, amount - to_refund_address)?;
@@ -225,13 +227,12 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         &mut self,
         submit: &ArbitrumSubmitRetryableTx,
         ticket_id: B256,
-    ) -> Result<(), EVMError<DB::Error>> {
+    ) -> Result<(), RetryableError<H::Error>> {
         let retryables_key = arbos_state::child_key(&[], RETRYABLE_SUBSPACE);
         let retryable_key = retryable_storage_key(ticket_id);
         let timeout = self
             .context
-            .block()
-            .timestamp()
+            .block_timestamp()
             .wrapping_to::<u64>()
             .saturating_add(RETRYABLE_LIFETIME_SECONDS);
 
@@ -261,7 +262,7 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         let next_get = if next_get == 0 { 2 } else { next_get };
         let next_put_after = next_put
             .checked_add(1)
-            .ok_or_else(|| custom_error::<DB>("retryable timeout queue overflow"))?;
+            .ok_or_else(|| custom_error("retryable timeout queue overflow"))?;
         self.write_storage(&timeout_queue_key, 0, U256::from(next_put_after))?;
         self.write_storage(&timeout_queue_key, 1, U256::from(next_get))?;
         self.write_storage(
@@ -271,15 +272,15 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         )
     }
 
-    pub(super) fn submit_retryable(
+    pub(crate) fn submit_retryable(
         &mut self,
         submit: &ArbitrumSubmitRetryableTx,
-    ) -> Result<SubmitRetryableOutcome, EVMError<DB::Error>> {
+    ) -> Result<SubmitRetryableOutcome, RetryableError<H::Error>> {
         let ticket_id = submit.ticket_id();
         let network_fee_account =
             address_from_word(self.read_storage(&[], NETWORK_FEE_ACCOUNT_OFFSET)?);
         let escrow = retryable_escrow_address(ticket_id);
-        let basefee = U256::from(self.context.block().basefee());
+        let basefee = U256::from(self.context.block_basefee());
 
         self.mint(submit.from, submit.deposit_value)?;
         let mut available_refund = submit.deposit_value;
@@ -288,7 +289,7 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         let balance_after_mint = self.account_balance(submit.from)?;
         if balance_after_mint < submit.max_submission_fee {
             return Ok(SubmitRetryableOutcome::Halt {
-                reason: HaltReason::OutOfFunds,
+                reason: SubmitRetryableHalt::OutOfFunds,
             });
         }
 
@@ -296,7 +297,7 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
             ArbitrumSubmitRetryableTx::submission_fee(submit.retry_data.len(), submit.l1_base_fee);
         if submit.max_submission_fee < submission_fee {
             return Ok(SubmitRetryableOutcome::Halt {
-                reason: HaltReason::PrecompileErrorWithContext(format!(
+                reason: SubmitRetryableHalt::SubmissionFeeTooLow(format!(
                     "max submission fee {} is less than the actual submission fee {}",
                     submit.max_submission_fee, submission_fee
                 )),
@@ -305,32 +306,23 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
 
         if !self.try_transfer(submit.from, network_fee_account, submission_fee)? {
             return Ok(SubmitRetryableOutcome::Halt {
-                reason: HaltReason::OutOfFunds,
+                reason: SubmitRetryableHalt::OutOfFunds,
             });
         }
         let withheld_submission_fee = take_funds(&mut available_refund, submission_fee);
         let excess_submission_fee = submit.max_submission_fee - submission_fee;
         let submission_fee_refund = take_funds(&mut available_refund, excess_submission_fee);
-        let _ = self.try_transfer(
-            submit.from,
-            submit.fee_refund_addr,
-            submission_fee_refund,
-        )?;
+        let _ = self.try_transfer(submit.from, submit.fee_refund_addr, submission_fee_refund)?;
         if !self.try_transfer(submit.from, escrow, submit.retry_value)? {
             let _ = self.try_transfer(network_fee_account, submit.from, submission_fee)?;
-            let _ = self.try_transfer(
-                submit.from,
-                submit.fee_refund_addr,
-                withheld_submission_fee,
-            )?;
+            let _ =
+                self.try_transfer(submit.from, submit.fee_refund_addr, withheld_submission_fee)?;
             return Ok(SubmitRetryableOutcome::Halt {
-                reason: HaltReason::OutOfFunds,
+                reason: SubmitRetryableHalt::OutOfFunds,
             });
         }
         self.create_retryable(submit, ticket_id)?;
-        self.context
-            .journal_mut()
-            .log(retryable_ticket_created_log(ticket_id));
+        self.context.log(retryable_ticket_created_log(ticket_id));
 
         let max_gas_cost = submit.gas_fee_cap.saturating_mul(U256::from(submit.gas));
         if self.account_balance(submit.from)? < max_gas_cost
@@ -338,11 +330,7 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
             || submit.gas_fee_cap < basefee
         {
             let gas_cost_refund = take_funds(&mut available_refund, max_gas_cost);
-            let _ = self.try_transfer(
-                submit.from,
-                submit.fee_refund_addr,
-                gas_cost_refund,
-            )?;
+            let _ = self.try_transfer(submit.from, submit.fee_refund_addr, gas_cost_refund)?;
             return Ok(SubmitRetryableOutcome::Success {
                 ticket_id,
                 gas_used: 0,
@@ -386,8 +374,7 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
             .saturating_sub(basefee)
             .saturating_mul(U256::from(submit.gas));
         let gas_price_refund = take_funds(&mut available_refund, gas_price_refund);
-        let _ =
-            self.try_transfer(submit.from, submit.fee_refund_addr, gas_price_refund)?;
+        let _ = self.try_transfer(submit.from, submit.fee_refund_addr, gas_price_refund)?;
 
         let max_refund = available_refund
             .saturating_add(withheld_gas_funds)
@@ -395,17 +382,15 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         let retryable_key = retryable_storage_key(ticket_id);
         self.write_storage(&retryable_key, 0, U256::ONE)?;
         let scheduled = submit.retry_tx(ticket_id, 0, basefee, max_refund, submission_fee);
-        self.context
-            .journal_mut()
-            .log(retryable_redeem_scheduled_log(
-                ticket_id,
-                scheduled.hash(),
-                scheduled.nonce,
-                scheduled.gas,
-                scheduled.refund_to,
-                scheduled.max_refund,
-                scheduled.submission_fee_refund,
-            ));
+        self.context.log(retryable_redeem_scheduled_log(
+            ticket_id,
+            scheduled.hash(),
+            scheduled.nonce,
+            scheduled.gas,
+            scheduled.refund_to,
+            scheduled.max_refund,
+            scheduled.submission_fee_refund,
+        ));
 
         Ok(SubmitRetryableOutcome::Success {
             ticket_id,
@@ -414,13 +399,13 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         })
     }
 
-    pub(super) fn prepare_redeem(
+    pub(crate) fn prepare_redeem(
         &mut self,
         retryable: &ArbitrumRetryTx,
-    ) -> Result<(), EVMError<DB::Error>> {
+    ) -> Result<(), RetryableError<H::Error>> {
         let retryable_key = retryable_storage_key(retryable.ticket_id);
         let timeout = self.read_storage(&retryable_key, 5)?.wrapping_to::<u64>();
-        let current_timestamp = self.context.block().timestamp().wrapping_to::<u64>();
+        let current_timestamp = self.context.block_timestamp().wrapping_to::<u64>();
         let effective_timeout = if self.context.chain().current_arbos_version() >= 60 {
             let windows_left = self.read_storage(&retryable_key, 6)?.wrapping_to::<u64>();
             timeout.saturating_add(windows_left.saturating_mul(RETRYABLE_LIFETIME_SECONDS))
@@ -428,7 +413,7 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
             timeout
         };
         if timeout == 0 || effective_timeout < current_timestamp {
-            return Err(custom_error::<DB>(format!(
+            return Err(custom_error(format!(
                 "retryable with ticketId: {:?} not found",
                 retryable.ticket_id
             )));
@@ -440,26 +425,23 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
             retryable.value,
         )?;
         let prepaid =
-            U256::from(self.context.block().basefee()).saturating_mul(U256::from(retryable.gas));
+            U256::from(self.context.block_basefee()).saturating_mul(U256::from(retryable.gas));
         self.mint(retryable.from, prepaid)
     }
 
-    pub(super) fn finish_redeem(
+    pub(crate) fn finish_redeem(
         &mut self,
         retryable: &ArbitrumRetryTx,
         success: bool,
         gas_left: u64,
         multi_gas_refund: U256,
-    ) -> Result<(), EVMError<DB::Error>> {
+    ) -> Result<(), RetryableError<H::Error>> {
         let gas_left = gas_left.min(retryable.gas);
         let gas_refund = retryable.gas_fee_cap.saturating_mul(U256::from(gas_left));
         let _ = self
             .context
-            .journal_mut()
-            .load_account_mut(retryable.from)
-            .map_err(EVMError::Database)?
-            .data
-            .decr_balance(gas_refund);
+            .decr_balance(retryable.from, gas_refund)
+            .map_err(RetryableError::Database)?;
 
         let network_fee_account =
             address_from_word(self.read_storage(&[], NETWORK_FEE_ACCOUNT_OFFSET)?);
@@ -531,10 +513,10 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
         self.transfer(escrow, beneficiary, remaining)
     }
 
-    pub(super) fn scheduled_retryables_from_logs(
+    pub(crate) fn scheduled_retryables_from_logs(
         &mut self,
         logs: &[Log],
-    ) -> Result<Vec<ArbitrumRetryTx>, EVMError<DB::Error>> {
+    ) -> Result<Vec<ArbitrumRetryTx>, RetryableError<H::Error>> {
         if logs.is_empty() {
             return Ok(Vec::new());
         }
@@ -553,7 +535,7 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
             let sequence_num = U256::from_be_slice(topics[3].as_slice()).wrapping_to::<u64>();
             let (gas_donated, gas_donor, max_refund, submission_fee_refund) =
                 <(U256, Address, U256, U256)>::abi_decode(log.data.data.as_ref()).map_err(
-                    |error| custom_error::<DB>(format!("invalid RedeemScheduled log: {error}")),
+                    |error| custom_error(format!("invalid RedeemScheduled log: {error}")),
                 )?;
 
             let retryable_key = retryable_storage_key(ticket_id);
@@ -562,14 +544,14 @@ impl<'a, DB: Database> ArbRetryableState<'a, DB> {
             }
             let calldata_key = arbos_state::child_key(&retryable_key, RETRYABLE_CALLDATA_SUBSPACE);
             let retryable = ArbitrumRetryTx {
-                chain_id: U256::from(self.context.cfg().chain_id()),
+                chain_id: U256::from(self.context.chain_id()),
                 nonce: sequence_num,
                 from: address_from_word(self.read_storage(&retryable_key, 1)?),
                 gas_fee_cap: U256::from(
                     self.context
                         .chain()
                         .current_l2_basefee()
-                        .unwrap_or_else(|| self.context.block().basefee()),
+                        .unwrap_or_else(|| self.context.block_basefee()),
                 ),
                 gas: gas_donated.wrapping_to::<u64>(),
                 to: optional_address_from_word(self.read_storage(&retryable_key, 2)?),

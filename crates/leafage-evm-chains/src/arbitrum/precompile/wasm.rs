@@ -1,22 +1,19 @@
 use super::abi::IArbWasm;
 use super::state::{ArbStorage, StylusParams, StylusProgramError, WasmActivation, WasmProgram};
-use super::stylus_dictionary::{PROGRAM_DICTIONARY_ID, program_dictionary_owned};
+use super::stylus_dictionary::{program_dictionary_owned, PROGRAM_DICTIONARY_ID};
 use super::stylus_runtime::{ActivatedWasm, StylusRuntime, StylusRuntimeError};
 use super::util::{dispatch, empty_revert, finish_call};
-use super::{ARB_WASM_ADDRESS, ArbPrecompileInput, ArbitrumContext};
+use super::{ArbPrecompileInput, ARB_WASM_ADDRESS};
 use crate::arbitrum::arbos_state;
 use crate::arbitrum::evm::{ArbMultiGas, ArbResourceKind};
-use crate::arbitrum::stylus_prefix::{
-    ARBOS_VERSION_STYLUS, ARBOS_VERSION_STYLUS_CONTRACT_LIMIT, STYLUS_FRAGMENT_PREFIX,
-    has_stylus_prefix, is_stylus_classic, is_stylus_fragment, is_stylus_root,
-};
-use alloy::primitives::{Address, B256, Bytes, Log, U256, keccak256};
-use alloy::sol_types::{SolError, SolValue};
-use revm::Database;
-use revm::context::{ContextTr, JournalTr};
-use revm::context_interface::{Block, Cfg};
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
-use revm::primitives::KECCAK_EMPTY;
+use crate::arbitrum::stylus_prefix::{
+    has_stylus_prefix, is_stylus_classic, is_stylus_fragment, is_stylus_root, ARBOS_VERSION_STYLUS,
+    ARBOS_VERSION_STYLUS_CONTRACT_LIMIT, STYLUS_FRAGMENT_PREFIX,
+};
+use alloy::primitives::{keccak256, Address, Bytes, Log, B256, U256};
+use alloy::sol_types::{SolError, SolValue};
 use std::io::{Cursor, Read};
 
 const PAGE_RAMP: u64 = 620_674_314;
@@ -71,12 +68,6 @@ struct StylusRoot {
     fragments: Vec<Address>,
 }
 
-enum ExecutionCodeSource {
-    Ready(Bytes),
-    Hash(B256),
-    Unloaded,
-}
-
 #[derive(Debug)]
 enum ArbWasmError {
     Precompile(PrecompileError),
@@ -116,9 +107,7 @@ impl From<StylusProgramError> for ArbWasmError {
 }
 
 impl ArbWasm {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let caller = input.caller;
@@ -297,8 +286,8 @@ impl ArbWasm {
         })
     }
 
-    fn activate_program<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn activate_program<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         value: U256,
         program: Address,
@@ -334,8 +323,8 @@ impl ArbWasm {
         Ok(ret)
     }
 
-    fn activate_program_runtime<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn activate_program_runtime<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         _program: Address,
         code_hash: B256,
         wasm: &[u8],
@@ -366,8 +355,8 @@ impl ArbWasm {
         }
     }
 
-    fn finish_activation<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn finish_activation<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         value: U256,
         program: Address,
@@ -376,7 +365,7 @@ impl ArbWasm {
         cached: bool,
         activation: WasmActivation,
     ) -> Result<(u16, U256), ArbWasmError> {
-        let timestamp = storage.context.block().timestamp().wrapping_to::<u64>();
+        let timestamp = storage.context.block_timestamp().wrapping_to::<u64>();
         let module_hash = activation.module_hash;
         let data_fee = storage
             .save_activated_wasm_program(code_hash, params, activation, timestamp, cached)?;
@@ -392,27 +381,27 @@ impl ArbWasm {
         Ok((params.version, data_fee))
     }
 
-    fn active_program<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn active_program<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         code_hash: B256,
     ) -> Result<WasmProgram, ArbWasmError> {
         let params = storage.stylus_params()?;
         Self::active_program_with_params(storage, code_hash, params)
     }
 
-    fn active_program_with_params<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn active_program_with_params<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         code_hash: B256,
         params: StylusParams,
     ) -> Result<WasmProgram, ArbWasmError> {
-        let timestamp = storage.context.block().timestamp().wrapping_to::<u64>();
+        let timestamp = storage.context.block_timestamp().wrapping_to::<u64>();
         storage
             .active_wasm_program(code_hash, timestamp, params)
             .map_err(Into::into)
     }
 
-    fn program_is_up_to_date<DB: Database>(
-        storage: &ArbStorage<'_, ArbitrumContext<DB>>,
+    fn program_is_up_to_date<H: ArbHost>(
+        storage: &ArbStorage<'_, H>,
         program: WasmProgram,
         params: StylusParams,
     ) -> bool {
@@ -423,22 +412,22 @@ impl ArbWasm {
         Self::program_age(storage, program) <= expiry
     }
 
-    fn codehash_keepalive<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn codehash_keepalive<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         value: U256,
         code_hash: B256,
     ) -> Result<(), ArbWasmError> {
         let params = storage.stylus_params()?;
-        let timestamp = storage.context.block().timestamp().wrapping_to::<u64>();
+        let timestamp = storage.context.block_timestamp().wrapping_to::<u64>();
         let data_fee = storage.keepalive_wasm_program(code_hash, timestamp, params)?;
         Self::pay_activation_data_fee(storage, caller, value, data_fee)?;
         Self::emit_program_lifetime_extended(storage, code_hash, data_fee)?;
         Ok(())
     }
 
-    fn pay_activation_data_fee<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn pay_activation_data_fee<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
         value: U256,
         data_fee: U256,
@@ -456,8 +445,8 @@ impl ArbWasm {
             .map_err(Into::into)
     }
 
-    fn emit_program_lifetime_extended<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_program_lifetime_extended<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         code_hash: B256,
         data_fee: U256,
     ) -> Result<(), PrecompileError> {
@@ -465,7 +454,7 @@ impl ArbWasm {
             ArbResourceKind::HistoryGrowth,
             Self::program_lifetime_extended_event_gas(),
         )?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_WASM_ADDRESS,
             vec![
                 keccak256("ProgramLifetimeExtended(bytes32,uint256)"),
@@ -476,8 +465,8 @@ impl ArbWasm {
         Ok(())
     }
 
-    fn emit_program_activated<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_program_activated<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         code_hash: B256,
         module_hash: B256,
         program: Address,
@@ -488,7 +477,7 @@ impl ArbWasm {
             ArbResourceKind::HistoryGrowth,
             Self::program_activated_event_gas(),
         )?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_WASM_ADDRESS,
             vec![
                 keccak256("ProgramActivated(bytes32,bytes32,address,uint256,uint16)"),
@@ -509,8 +498,8 @@ impl ArbWasm {
         LOG_GAS + 2 * LOG_TOPIC_GAS + 32 * LOG_DATA_GAS
     }
 
-    fn handle_error<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn handle_error<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         error: ArbWasmError,
     ) -> PrecompileResult {
@@ -585,16 +574,16 @@ impl ArbWasm {
         }
     }
 
-    fn custom_error<DB: Database, T: SolError>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn custom_error<H: ArbHost, T: SolError>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         error: T,
     ) -> PrecompileResult {
         Self::revert_bytes(storage, gas_limit, error.abi_encode().into())
     }
 
-    fn revert_bytes<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn revert_bytes<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         bytes: Bytes,
     ) -> PrecompileResult {
@@ -602,20 +591,24 @@ impl ArbWasm {
             storage.burn_out();
             return Self::empty_revert(gas_limit, gas_limit);
         }
-        Ok(crate::arbitrum::precompile::result::PrecompileOutput::new_reverted(
-            storage.gas_used,
-            bytes,
-        ))
+        Ok(
+            crate::arbitrum::precompile::result::PrecompileOutput::new_reverted(
+                storage.gas_used,
+                bytes,
+            ),
+        )
     }
 
     fn empty_revert(gas_limit: u64, gas_used: u64) -> PrecompileResult {
         if gas_used > gas_limit {
             return Err(PrecompileError::OutOfGas);
         }
-        Ok(crate::arbitrum::precompile::result::PrecompileOutput::new_reverted(
-            gas_used,
-            Bytes::new(),
-        ))
+        Ok(
+            crate::arbitrum::precompile::result::PrecompileOutput::new_reverted(
+                gas_used,
+                Bytes::new(),
+            ),
+        )
     }
 
     fn copy_gas(byte_count: usize) -> u64 {
@@ -637,24 +630,20 @@ impl ArbWasm {
         (init, cached)
     }
 
-    fn program_age<DB: Database>(
-        storage: &ArbStorage<'_, ArbitrumContext<DB>>,
-        program: WasmProgram,
-    ) -> u64 {
+    fn program_age<H: ArbHost>(storage: &ArbStorage<'_, H>, program: WasmProgram) -> u64 {
         let seconds = u64::from(program.activated_at).saturating_mul(3600);
         let activated_at = ARBITRUM_START_TIME.saturating_add(seconds);
         storage
             .context
-            .block()
-            .timestamp()
+            .block_timestamp()
             .wrapping_to::<u64>()
             .saturating_sub(activated_at)
     }
 
     /// Reads the current ArbOS version without erasing a database error.
-    pub(crate) fn arbos_version_for_execution<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
-    ) -> Result<u64, DB::Error> {
+    pub(crate) fn arbos_version_for_execution<H: ArbHost>(
+        context: &mut H,
+    ) -> Result<u64, H::Error> {
         ArbStorage::new_with_initial_gas(context, u64::MAX, 0).arbos_version_concrete()
     }
 
@@ -663,12 +652,12 @@ impl ArbWasm {
     /// `Ok(None)` means inactive, stale, or expired; the execution layer maps
     /// it to Nitro's exceptional child failure. Database failures retain their
     /// concrete error type.
-    pub(crate) fn prepare_stylus_program<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
+    pub(crate) fn prepare_stylus_program<H: ArbHost>(
+        context: &mut H,
         code_hash: B256,
         timestamp: u64,
         arbos_version: u64,
-    ) -> Result<Option<PreparedStylusProgram>, DB::Error> {
+    ) -> Result<Option<PreparedStylusProgram>, H::Error> {
         let mut storage = ArbStorage::new_with_initial_gas(context, u64::MAX, 0);
         let params = storage.stylus_params_concrete(arbos_version)?;
         let program = storage.wasm_program_concrete(code_hash)?;
@@ -703,8 +692,8 @@ impl ArbWasm {
         }))
     }
 
-    fn decode_stylus_wasm_for_activation<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn decode_stylus_wasm_for_activation<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         params: StylusParams,
         code: &[u8],
     ) -> Result<Vec<u8>, ArbWasmError> {
@@ -732,12 +721,12 @@ impl ArbWasm {
     /// Decodes wasm for active execution without charging or warming fragment
     /// addresses. Root activation limits are intentionally omitted here:
     /// nitro enforces them only when a fragment read charger is present.
-    pub(crate) fn decode_stylus_wasm_for_execution<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
+    pub(crate) fn decode_stylus_wasm_for_execution<H: ArbHost>(
+        context: &mut H,
         code: &[u8],
         max_wasm_size: u32,
         arbos_version: u64,
-    ) -> Result<Option<Vec<u8>>, DB::Error> {
+    ) -> Result<Option<Vec<u8>>, H::Error> {
         if is_stylus_classic(code) {
             return Ok(Self::check_classic_stylus_code(code, max_wasm_size).ok());
         }
@@ -768,13 +757,13 @@ impl ArbWasm {
         Ok((wasm.len() == root.decompressed_len as usize).then_some(wasm))
     }
 
-    fn check_stylus_root<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn check_stylus_root<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         code: &[u8],
         params: StylusParams,
     ) -> Result<Vec<u8>, ArbWasmError> {
         let root = Self::parse_stylus_root(code, params)?;
-        let max_code_size = storage.context.cfg().max_code_size();
+        let max_code_size = storage.context.max_code_size();
         let compressed = Self::read_stylus_fragments(storage, &root.fragments, max_code_size)?;
         Self::check_stylus_dictionary(root.dictionary)?;
         let wasm =
@@ -828,8 +817,8 @@ impl ArbWasm {
         })
     }
 
-    fn read_stylus_fragments<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn read_stylus_fragments<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         fragments: &[Address],
         max_code_size: usize,
     ) -> Result<Vec<u8>, ArbWasmError> {
@@ -855,13 +844,13 @@ impl ArbWasm {
         Ok(compressed)
     }
 
-    fn read_stylus_fragments_for_execution<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
+    fn read_stylus_fragments_for_execution<H: ArbHost>(
+        context: &mut H,
         fragments: &[Address],
-    ) -> Result<Option<Vec<u8>>, DB::Error> {
+    ) -> Result<Option<Vec<u8>>, H::Error> {
         let mut compressed = Vec::new();
         for fragment in fragments {
-            let code = Self::account_code_without_warming(context, *fragment)?;
+            let code = context.account_code_without_warming(*fragment)?;
             let Some(payload) = code.strip_prefix(STYLUS_FRAGMENT_PREFIX) else {
                 return Ok(None);
             };
@@ -873,53 +862,8 @@ impl ArbWasm {
         Ok(Some(compressed))
     }
 
-    fn account_code_without_warming<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
-        address: Address,
-    ) -> Result<Bytes, DB::Error> {
-        let source = match context.journal().state.get(&address) {
-            Some(account) if account.is_selfdestructed() => {
-                ExecutionCodeSource::Ready(Bytes::new())
-            }
-            Some(account) => match &account.info.code {
-                Some(code) => ExecutionCodeSource::Ready(code.original_bytes()),
-                None => ExecutionCodeSource::Hash(account.info.code_hash),
-            },
-            None => ExecutionCodeSource::Unloaded,
-        };
-
-        match source {
-            ExecutionCodeSource::Ready(code) => Ok(code),
-            ExecutionCodeSource::Hash(code_hash) => {
-                Self::code_by_hash_without_warming(context, code_hash)
-            }
-            ExecutionCodeSource::Unloaded => {
-                let Some(info) = context.db_mut().basic(address)? else {
-                    return Ok(Bytes::new());
-                };
-                match info.code {
-                    Some(code) => Ok(code.original_bytes()),
-                    None => Self::code_by_hash_without_warming(context, info.code_hash),
-                }
-            }
-        }
-    }
-
-    fn code_by_hash_without_warming<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
-        code_hash: B256,
-    ) -> Result<Bytes, DB::Error> {
-        if code_hash == B256::ZERO || code_hash == KECCAK_EMPTY {
-            return Ok(Bytes::new());
-        }
-        context
-            .db_mut()
-            .code_by_hash(code_hash)
-            .map(|code| code.original_bytes())
-    }
-
-    fn ensure_can_read_max_fragment<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn ensure_can_read_max_fragment<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         is_cold: bool,
         max_code_size: usize,
     ) -> Result<(), ArbWasmError> {
@@ -991,6 +935,7 @@ impl ArbWasm {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ArbitrumContext;
     use super::*;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
@@ -1002,11 +947,11 @@ mod tests {
     use brotli::enc::BrotliEncoderParams;
     use leafage_evm_types::{BlockEnv, CfgEnv};
     use revm::bytecode::Bytecode;
-    use revm::context::JournalTr;
-    use revm::database::EmptyDB;
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
+    use revm::database::EmptyDB;
     use revm::state::AccountInfo;
-    use revm::{Context, MainContext};
+    use revm::{Context, Database, MainContext};
     use std::sync::Arc;
 
     #[test]
@@ -1460,14 +1405,12 @@ mod tests {
         let wasm = &PROGRAM_DICTIONARY_BYTES[1024..1152];
         let compressed = brotli_compress_with_dictionary(wasm, PROGRAM_DICTIONARY_BYTES);
 
-        assert!(
-            ArbWasm::decompress_stylus_payload(
-                &compressed,
-                STYLUS_EMPTY_DICTIONARY,
-                wasm.len() as u32,
-            )
-            .is_err()
-        );
+        assert!(ArbWasm::decompress_stylus_payload(
+            &compressed,
+            STYLUS_EMPTY_DICTIONARY,
+            wasm.len() as u32,
+        )
+        .is_err());
 
         let decompressed = ArbWasm::decompress_stylus_payload(
             &compressed,
@@ -1912,7 +1855,7 @@ mod tests {
         .expect("decode execution root");
 
         assert_eq!(decoded, wasm);
-        let storage = ArbStorage::new_with_initial_gas(&mut context, u64::MAX, 0);
+        let mut storage = ArbStorage::new_with_initial_gas(&mut context, u64::MAX, 0);
         assert!(!storage.account_is_warm(fragment));
         assert!(
             !storage.context.journal().state.contains_key(&fragment),
@@ -1951,6 +1894,26 @@ mod tests {
         }
 
         fn block_hash(&mut self, _: u64) -> Result<B256, Self::Error> {
+            Err(ExpectedDbError)
+        }
+    }
+
+    impl revm::DatabaseRef for FailingDb {
+        type Error = ExpectedDbError;
+
+        fn basic_ref(&self, _: Address) -> Result<Option<AccountInfo>, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn code_by_hash_ref(&self, _: B256) -> Result<Bytecode, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn storage_ref(&self, _: Address, _: U256) -> Result<U256, Self::Error> {
+            Err(ExpectedDbError)
+        }
+
+        fn block_hash_ref(&self, _: u64) -> Result<B256, Self::Error> {
             Err(ExpectedDbError)
         }
     }

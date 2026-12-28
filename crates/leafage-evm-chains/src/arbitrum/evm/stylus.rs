@@ -21,19 +21,19 @@ use super::multigas::{ArbMultiGas, ArbResourceKind};
 use super::ArbitrumEvm;
 use crate::arbitrum::arbos_state::read_blockhashes_l1_block_number;
 use crate::arbitrum::precompile::{
-    ArbWasm, ArbitrumContext, HostioHandler, NativeAsmCacheKey, PreparedStylusProgram,
-    StylusCompiler, StylusExecInput, StylusOutcome, StylusRuntime, failed_hostio_response,
+    failed_hostio_response, ArbWasm, ArbitrumContext, HostioHandler, NativeAsmCacheKey,
+    PreparedStylusProgram, StylusCompiler, StylusExecInput, StylusOutcome, StylusRuntime,
 };
 use crate::arbitrum::stylus_prefix::{
     is_stylus_classic, is_stylus_component, is_stylus_deployable, is_stylus_fragment,
     is_stylus_root,
 };
-use alloy::primitives::{Address, B256, Bytes, Log, U256, keccak256};
+use alloy::primitives::{keccak256, Address, Bytes, Log, B256, U256};
 use core::marker::PhantomData;
-use revm::bytecode::{Bytecode, opcode};
+use revm::bytecode::{opcode, Bytecode};
 use revm::context::{ContextTr, JournalTr};
 use revm::context_interface::cfg::gas_params::GasParams;
-use revm::context_interface::context::{ContextError, take_error};
+use revm::context_interface::context::{take_error, ContextError};
 use revm::context_interface::{Block, Cfg, CreateScheme, Transaction};
 use revm::handler::evm::{ContextDbError, FrameInitResult};
 use revm::handler::{EthFrame, EvmTr, FrameData, FrameInitOrResult, FrameResult, ItemOrResult};
@@ -538,7 +538,7 @@ where
 /// stock revm path remains responsible for size checks, code-deposit gas,
 /// checkpoint handling, and result construction; only its optional EIP-3541
 /// flag is changed for the duration of this call.
-pub(super) fn process_next_action<DB: Database>(
+pub(super) fn process_next_action<DB: Database + DatabaseRef>(
     context: &mut ArbitrumContext<DB>,
     frame: &mut EthFrame,
     action: InterpreterAction,
@@ -1419,11 +1419,7 @@ impl<D: FrameDriver<DB, I>, DB: Database + DatabaseRef, I> StylusHostio<'_, D, D
             }
         };
         let cost = self.record_account_touch(is_cold, false);
-        (
-            balance.to_be_bytes::<32>().to_vec(),
-            Vec::new(),
-            cost,
-        )
+        (balance.to_be_bytes::<32>().to_vec(), Vec::new(), cost)
     }
 
     fn account_code_hash(&mut self, input: &[u8]) -> (Vec<u8>, Vec<u8>, u64) {
@@ -1445,11 +1441,7 @@ impl<D: FrameDriver<DB, I>, DB: Database + DatabaseRef, I> StylusHostio<'_, D, D
             }
         };
         let cost = self.record_account_touch(is_cold, false);
-        (
-            hash.0.to_vec(),
-            Vec::new(),
-            cost,
-        )
+        (hash.0.to_vec(), Vec::new(), cost)
     }
 
     /// AccountCode: `addr[20] ++ gasLeft[8]`. Code goes on the `raw_data`
@@ -1514,7 +1506,7 @@ mod tests {
     use crate::arbitrum::hardforks::ArbitrumHardfork;
     use crate::arbitrum::precompile::ArbitrumPrecompileEnv;
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::database::{EmptyDB, in_memory_db::CacheDB};
+    use revm::database::{in_memory_db::CacheDB, EmptyDB};
     use revm::interpreter::interpreter_types::Jumps;
     use revm::interpreter::{CallOutcome, CreateOutcome};
 
@@ -2250,11 +2242,10 @@ mod tests {
         let ItemOrResult::Result(result) = evm.frame_run().expect("run recursive call") else {
             panic!("STOP should finish the frame")
         };
-        assert!(
-            evm.frame_return_result(result)
-                .expect("return recursive call")
-                .is_none()
-        );
+        assert!(evm
+            .frame_return_result(result)
+            .expect("return recursive call")
+            .is_none());
         assert_eq!(evm.ctx().chain().open_contract_frame_count(acting), 1);
 
         let delegate = known_call_inputs(
@@ -2272,11 +2263,10 @@ mod tests {
         let ItemOrResult::Result(result) = evm.frame_run().expect("run delegate call") else {
             panic!("STOP should finish the frame")
         };
-        assert!(
-            evm.frame_return_result(result)
-                .expect("return delegate call")
-                .is_none()
-        );
+        assert!(evm
+            .frame_return_result(result)
+            .expect("return delegate call")
+            .is_none());
 
         let create = CreateInputs::new(
             acting,
@@ -2302,22 +2292,20 @@ mod tests {
         let ItemOrResult::Result(result) = evm.frame_run().expect("run create") else {
             panic!("STOP should finish init code")
         };
-        assert!(
-            evm.frame_return_result(result)
-                .expect("return create")
-                .is_none()
-        );
+        assert!(evm
+            .frame_return_result(result)
+            .expect("return create")
+            .is_none());
         assert_eq!(evm.ctx().chain().open_contract_frame_count(created), 0);
         assert_eq!(evm.ctx().chain().open_contract_frame_count(acting), 1);
 
         let ItemOrResult::Result(result) = evm.frame_run().expect("run parent") else {
             panic!("STOP should finish parent")
         };
-        assert!(
-            evm.frame_return_result(result)
-                .expect("return parent")
-                .is_some()
-        );
+        assert!(evm
+            .frame_return_result(result)
+            .expect("return parent")
+            .is_some());
         assert_eq!(evm.ctx().chain().open_contract_frame_count(acting), 0);
     }
 

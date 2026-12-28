@@ -1,22 +1,19 @@
 use super::abi::IArbNativeTokenManager;
 use super::state::ArbStorage;
 use super::util::{dispatch, empty_revert, finish_call, log_gas, topic_address};
-use super::{ArbPrecompileInput, ArbitrumContext, ARB_NATIVE_TOKEN_MANAGER_ADDRESS};
+use super::{ArbPrecompileInput, ARB_NATIVE_TOKEN_MANAGER_ADDRESS};
 use crate::arbitrum::evm::ArbResourceKind;
+use crate::arbitrum::host::ArbHost;
+use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
 use alloy::primitives::{keccak256, Address, Bytes, Log, U256};
 use alloy::sol_types::SolValue;
-use revm::context::{ContextTr, JournalTr};
-use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
-use revm::Database;
 
 pub(super) struct ArbNativeTokenManager;
 
 const MINT_BURN_GAS_COST: u64 = 9_100;
 
 impl ArbNativeTokenManager {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let caller = input.caller;
@@ -83,26 +80,23 @@ impl ArbNativeTokenManager {
         )
     }
 
-    fn has_access<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn has_access<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
     ) -> Result<bool, PrecompileError> {
         let owners_key = storage.native_token_owner_key();
         storage.address_set_contains(&owners_key, caller)
     }
 
-    fn emit<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         event: &'static str,
         account: Address,
         amount: U256,
     ) -> Result<(), PrecompileError> {
         let data = Bytes::from((amount,).abi_encode());
-        storage.burn_resource(
-            ArbResourceKind::HistoryGrowth,
-            log_gas(1, data.len()),
-        )?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.burn_resource(ArbResourceKind::HistoryGrowth, log_gas(1, data.len()))?;
+        storage.context.log(Log::new_unchecked(
             ARB_NATIVE_TOKEN_MANAGER_ADDRESS,
             vec![keccak256(event), topic_address(account)],
             data,
@@ -113,18 +107,18 @@ impl ArbNativeTokenManager {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BASE_PRECOMPILE_GAS, STORAGE_READ_GAS};
+    use super::super::{ArbitrumContext, BASE_PRECOMPILE_GAS, STORAGE_READ_GAS};
     use super::*;
     use crate::arbitrum::arbos_state;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
+    use crate::arbitrum::precompile::result::PrecompileOutput;
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use alloy::sol_types::SolCall;
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::context::JournalTr;
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
     use revm::database::EmptyDB;
-    use crate::arbitrum::precompile::result::PrecompileOutput;
     use revm::state::AccountInfo;
     use revm::{Context, MainContext};
 

@@ -3,16 +3,14 @@ use super::chain_config::NitroChainConfig;
 use super::state::{ArbStorage, MultiGasPricingConstraint};
 use super::util::{dispatch, empty_revert, finish_call, topic_address};
 use super::{
-    ArbPrecompileInput, ArbitrumContext, ARBOS_VERSION_MULTI_GAS_CONSTRAINTS, ARB_OWNER_ADDRESS,
-    NUM_RESOURCE_KIND, RESOURCE_KIND_SINGLE_DIM,
+    ArbPrecompileInput, ARBOS_VERSION_MULTI_GAS_CONSTRAINTS, ARB_OWNER_ADDRESS, NUM_RESOURCE_KIND,
+    RESOURCE_KIND_SINGLE_DIM,
 };
 use crate::arbitrum::arbos_state;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
 use alloy::primitives::{keccak256, Address, Bytes, Log, B256, U256};
 use alloy::sol_types::{SolCall, SolValue};
-use revm::context::{ContextTr, JournalTr};
-use revm::context_interface::Block;
-use revm::Database;
 
 const FEATURE_ENABLE_DELAY: u64 = 7 * 24 * 60 * 60;
 const MAX_UINT24: u32 = 0x00ff_ffff;
@@ -37,9 +35,7 @@ const RESOURCE_KIND_UNKNOWN: usize = 0;
 pub(super) struct ArbOwner;
 
 impl ArbOwner {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let caller = input.caller;
@@ -73,7 +69,7 @@ impl ArbOwner {
                     if is_static || !super::ape::run_owner_write(&mut storage, call)? {
                         return empty_revert(gas_limit, storage.gas_used);
                     }
-                    Self::finish_write::<super::ape::IApeArbOwner::setApyCall, DB>(
+                    Self::finish_write::<super::ape::IApeArbOwner::setApyCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -96,7 +92,7 @@ impl ArbOwner {
                 IArbOwner::IArbOwnerCalls::isChainOwner(call) => {
                     let owners_key = storage.chain_owner_key();
                     let ret = storage.address_set_contains(&owners_key, call.addr)?;
-                    Self::finish_view::<IArbOwner::isChainOwnerCall, DB>(
+                    Self::finish_view::<IArbOwner::isChainOwnerCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -109,7 +105,7 @@ impl ArbOwner {
                 IArbOwner::IArbOwnerCalls::getAllChainOwners(_) => {
                     let owners_key = storage.chain_owner_key();
                     let ret = storage.address_set_members(&owners_key)?;
-                    Self::finish_view::<IArbOwner::getAllChainOwnersCall, DB>(
+                    Self::finish_view::<IArbOwner::getAllChainOwnersCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -122,7 +118,7 @@ impl ArbOwner {
                 IArbOwner::IArbOwnerCalls::isNativeTokenOwner(call) => {
                     let owners_key = storage.native_token_owner_key();
                     let ret = storage.address_set_contains(&owners_key, call.addr)?;
-                    Self::finish_view::<IArbOwner::isNativeTokenOwnerCall, DB>(
+                    Self::finish_view::<IArbOwner::isNativeTokenOwnerCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -135,7 +131,7 @@ impl ArbOwner {
                 IArbOwner::IArbOwnerCalls::getAllNativeTokenOwners(_) => {
                     let owners_key = storage.native_token_owner_key();
                     let ret = storage.address_set_members(&owners_key)?;
-                    Self::finish_view::<IArbOwner::getAllNativeTokenOwnersCall, DB>(
+                    Self::finish_view::<IArbOwner::getAllNativeTokenOwnersCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -148,7 +144,7 @@ impl ArbOwner {
                 IArbOwner::IArbOwnerCalls::isTransactionFilterer(call) => {
                     let filterers_key = storage.transaction_filterer_key();
                     let ret = storage.address_set_contains(&filterers_key, call.filterer)?;
-                    Self::finish_view::<IArbOwner::isTransactionFiltererCall, DB>(
+                    Self::finish_view::<IArbOwner::isTransactionFiltererCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -161,7 +157,7 @@ impl ArbOwner {
                 IArbOwner::IArbOwnerCalls::getAllTransactionFilterers(_) => {
                     let filterers_key = storage.transaction_filterer_key();
                     let ret = storage.address_set_members(&filterers_key)?;
-                    Self::finish_view::<IArbOwner::getAllTransactionFilterersCall, DB>(
+                    Self::finish_view::<IArbOwner::getAllTransactionFilterersCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -174,7 +170,7 @@ impl ArbOwner {
                 IArbOwner::IArbOwnerCalls::getFilteredFundsRecipient(_) => {
                     let ret =
                         storage.read_address(&[], arbos_state::FILTERED_FUNDS_RECIPIENT_OFFSET)?;
-                    Self::finish_view::<IArbOwner::getFilteredFundsRecipientCall, DB>(
+                    Self::finish_view::<IArbOwner::getFilteredFundsRecipientCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -186,7 +182,7 @@ impl ArbOwner {
                 }
                 IArbOwner::IArbOwnerCalls::getNetworkFeeAccount(_) => {
                     let ret = storage.read_address(&[], arbos_state::NETWORK_FEE_ACCOUNT_OFFSET)?;
-                    Self::finish_view::<IArbOwner::getNetworkFeeAccountCall, DB>(
+                    Self::finish_view::<IArbOwner::getNetworkFeeAccountCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -203,7 +199,7 @@ impl ArbOwner {
                         arbos_state::INFRA_FEE_ACCOUNT_OFFSET
                     };
                     let ret = storage.read_address(&[], offset)?;
-                    Self::finish_view::<IArbOwner::getInfraFeeAccountCall, DB>(
+                    Self::finish_view::<IArbOwner::getInfraFeeAccountCall, H>(
                         &mut storage,
                         gas_limit,
                         data,
@@ -229,8 +225,8 @@ impl ArbOwner {
         Self::finish_owner_call(gas_limit, result)
     }
 
-    fn run_write<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn run_write<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         data: &[u8],
         caller: Address,
@@ -250,7 +246,7 @@ impl ArbOwner {
                 if current_arbos_version >= 60 {
                     Self::emit_address(storage, "ChainOwnerAdded(address)", call.newOwner);
                 }
-                Self::finish_write::<IArbOwner::addChainOwnerCall, DB>(
+                Self::finish_write::<IArbOwner::addChainOwnerCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -267,7 +263,7 @@ impl ArbOwner {
                 if current_arbos_version >= 60 {
                     Self::emit_address(storage, "ChainOwnerRemoved(address)", call.ownerToRemove);
                 }
-                Self::finish_write::<IArbOwner::removeChainOwnerCall, DB>(
+                Self::finish_write::<IArbOwner::removeChainOwnerCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -281,7 +277,7 @@ impl ArbOwner {
                     arbos_state::NATIVE_TOKEN_ENABLED_FROM_TIME_OFFSET,
                     call.timestamp,
                 )?;
-                Self::finish_write::<IArbOwner::setNativeTokenManagementFromCall, DB>(
+                Self::finish_write::<IArbOwner::setNativeTokenManagementFromCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -295,7 +291,7 @@ impl ArbOwner {
                     arbos_state::TRANSACTION_FILTERING_ENABLED_FROM_TIME_OFFSET,
                     call.timestamp,
                 )?;
-                Self::finish_write::<IArbOwner::setTransactionFilteringFromCall, DB>(
+                Self::finish_write::<IArbOwner::setTransactionFilteringFromCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -314,7 +310,7 @@ impl ArbOwner {
                 if current_arbos_version >= 60 {
                     Self::emit_address(storage, "NativeTokenOwnerAdded(address)", call.newOwner);
                 }
-                Self::finish_write::<IArbOwner::addNativeTokenOwnerCall, DB>(
+                Self::finish_write::<IArbOwner::addNativeTokenOwnerCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -335,7 +331,7 @@ impl ArbOwner {
                         call.ownerToRemove,
                     );
                 }
-                Self::finish_write::<IArbOwner::removeNativeTokenOwnerCall, DB>(
+                Self::finish_write::<IArbOwner::removeNativeTokenOwnerCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -352,7 +348,7 @@ impl ArbOwner {
                 let filterers_key = storage.transaction_filterer_key();
                 storage.address_set_add(&filterers_key, call.filterer)?;
                 Self::emit_address(storage, "TransactionFiltererAdded(address)", call.filterer);
-                Self::finish_write::<IArbOwner::addTransactionFiltererCall, DB>(
+                Self::finish_write::<IArbOwner::addTransactionFiltererCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -371,7 +367,7 @@ impl ArbOwner {
                     "TransactionFiltererRemoved(address)",
                     call.filterer,
                 );
-                Self::finish_write::<IArbOwner::removeTransactionFiltererCall, DB>(
+                Self::finish_write::<IArbOwner::removeTransactionFiltererCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -390,7 +386,7 @@ impl ArbOwner {
                     "FilteredFundsRecipientSet(address)",
                     call.newRecipient,
                 );
-                Self::finish_write::<IArbOwner::setFilteredFundsRecipientCall, DB>(
+                Self::finish_write::<IArbOwner::setFilteredFundsRecipientCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -404,7 +400,7 @@ impl ArbOwner {
                     arbos_state::NETWORK_FEE_ACCOUNT_OFFSET,
                     call.newNetworkFeeAccount,
                 )?;
-                Self::finish_write::<IArbOwner::setNetworkFeeAccountCall, DB>(
+                Self::finish_write::<IArbOwner::setNetworkFeeAccountCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -418,7 +414,7 @@ impl ArbOwner {
                     arbos_state::INFRA_FEE_ACCOUNT_OFFSET,
                     call.newInfraFeeAccount,
                 )?;
-                Self::finish_write::<IArbOwner::setInfraFeeAccountCall, DB>(
+                Self::finish_write::<IArbOwner::setInfraFeeAccountCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -437,7 +433,7 @@ impl ArbOwner {
                     arbos_state::UPGRADE_TIMESTAMP_OFFSET,
                     U256::from(call.timestamp),
                 )?;
-                Self::finish_write::<IArbOwner::scheduleArbOSUpgradeCall, DB>(
+                Self::finish_write::<IArbOwner::scheduleArbOSUpgradeCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -452,7 +448,7 @@ impl ArbOwner {
                     arbos_state::L1_INERTIA_OFFSET,
                     U256::from(call.inertia),
                 )?;
-                Self::finish_write::<IArbOwner::setL1BaseFeeEstimateInertiaCall, DB>(
+                Self::finish_write::<IArbOwner::setL1BaseFeeEstimateInertiaCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -467,7 +463,7 @@ impl ArbOwner {
                     arbos_state::L2_BASE_FEE_WEI_OFFSET,
                     call.priceInWei,
                 )?;
-                Self::finish_write::<IArbOwner::setL2BaseFeeCall, DB>(
+                Self::finish_write::<IArbOwner::setL2BaseFeeCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -482,7 +478,7 @@ impl ArbOwner {
                     arbos_state::L2_MIN_BASE_FEE_WEI_OFFSET,
                     call.priceInWei,
                 )?;
-                Self::finish_write::<IArbOwner::setMinimumL2BaseFeeCall, DB>(
+                Self::finish_write::<IArbOwner::setMinimumL2BaseFeeCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -500,7 +496,7 @@ impl ArbOwner {
                     arbos_state::L2_SPEED_LIMIT_PER_SECOND_OFFSET,
                     U256::from(call.limit),
                 )?;
-                Self::finish_write::<IArbOwner::setSpeedLimitCall, DB>(
+                Self::finish_write::<IArbOwner::setSpeedLimitCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -516,7 +512,7 @@ impl ArbOwner {
                     arbos_state::L2_PER_TX_GAS_LIMIT_OFFSET
                 };
                 storage.write(&l2_key, offset, U256::from(call.limit))?;
-                Self::finish_write::<IArbOwner::setMaxTxGasLimitCall, DB>(
+                Self::finish_write::<IArbOwner::setMaxTxGasLimitCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -531,7 +527,7 @@ impl ArbOwner {
                     arbos_state::L2_PER_BLOCK_GAS_LIMIT_OFFSET,
                     U256::from(call.limit),
                 )?;
-                Self::finish_write::<IArbOwner::setMaxBlockGasLimitCall, DB>(
+                Self::finish_write::<IArbOwner::setMaxBlockGasLimitCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -549,7 +545,7 @@ impl ArbOwner {
                     arbos_state::L2_PRICING_INERTIA_OFFSET,
                     U256::from(call.sec),
                 )?;
-                Self::finish_write::<IArbOwner::setL2GasPricingInertiaCall, DB>(
+                Self::finish_write::<IArbOwner::setL2GasPricingInertiaCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -564,7 +560,7 @@ impl ArbOwner {
                     arbos_state::L2_BACKLOG_TOLERANCE_OFFSET,
                     U256::from(call.sec),
                 )?;
-                Self::finish_write::<IArbOwner::setL2GasBacklogToleranceCall, DB>(
+                Self::finish_write::<IArbOwner::setL2GasBacklogToleranceCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -579,7 +575,7 @@ impl ArbOwner {
                     arbos_state::L2_GAS_BACKLOG_OFFSET,
                     U256::from(call.backlog),
                 )?;
-                Self::finish_write::<IArbOwner::setGasBacklogCall, DB>(
+                Self::finish_write::<IArbOwner::setGasBacklogCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -607,7 +603,7 @@ impl ArbOwner {
                     }
                     storage.push_gas_pricing_constraint(*constraint)?;
                 }
-                Self::finish_write::<IArbOwner::setGasPricingConstraintsCall, DB>(
+                Self::finish_write::<IArbOwner::setGasPricingConstraintsCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -624,7 +620,7 @@ impl ArbOwner {
                     constraints.push(constraint);
                 }
                 Self::validate_multi_gas_exponents(&constraints)?;
-                Self::finish_write::<IArbOwner::setMultiGasPricingConstraintsCall, DB>(
+                Self::finish_write::<IArbOwner::setMultiGasPricingConstraintsCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -639,7 +635,7 @@ impl ArbOwner {
                     arbos_state::L1_EQUILIBRATION_UNITS_OFFSET,
                     call.equilibrationUnits,
                 )?;
-                Self::finish_write::<IArbOwner::setL1PricingEquilibrationUnitsCall, DB>(
+                Self::finish_write::<IArbOwner::setL1PricingEquilibrationUnitsCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -654,7 +650,7 @@ impl ArbOwner {
                     arbos_state::L1_INERTIA_OFFSET,
                     U256::from(call.inertia),
                 )?;
-                Self::finish_write::<IArbOwner::setL1PricingInertiaCall, DB>(
+                Self::finish_write::<IArbOwner::setL1PricingInertiaCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -669,7 +665,7 @@ impl ArbOwner {
                     arbos_state::L1_PAY_REWARDS_TO_OFFSET,
                     call.recipient,
                 )?;
-                Self::finish_write::<IArbOwner::setL1PricingRewardRecipientCall, DB>(
+                Self::finish_write::<IArbOwner::setL1PricingRewardRecipientCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -684,7 +680,7 @@ impl ArbOwner {
                     arbos_state::L1_PER_UNIT_REWARD_OFFSET,
                     U256::from(call.weiPerUnit),
                 )?;
-                Self::finish_write::<IArbOwner::setL1PricingRewardRateCall, DB>(
+                Self::finish_write::<IArbOwner::setL1PricingRewardRateCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -699,7 +695,7 @@ impl ArbOwner {
                     arbos_state::L1_PRICE_PER_UNIT_OFFSET,
                     call.pricePerUnit,
                 )?;
-                Self::finish_write::<IArbOwner::setL1PricePerUnitCall, DB>(
+                Self::finish_write::<IArbOwner::setL1PricePerUnitCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -714,7 +710,7 @@ impl ArbOwner {
                     arbos_state::L1_GAS_FLOOR_PER_TOKEN_OFFSET,
                     U256::from(call.floorPerToken),
                 )?;
-                Self::finish_write::<IArbOwner::setParentGasFloorPerTokenCall, DB>(
+                Self::finish_write::<IArbOwner::setParentGasFloorPerTokenCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -729,7 +725,7 @@ impl ArbOwner {
                     arbos_state::L1_PER_BATCH_GAS_COST_OFFSET,
                     U256::from(call.cost as u64),
                 )?;
-                Self::finish_write::<IArbOwner::setPerBatchGasChargeCall, DB>(
+                Self::finish_write::<IArbOwner::setPerBatchGasChargeCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -746,7 +742,7 @@ impl ArbOwner {
                     arbos_state::BROTLI_COMPRESSION_LEVEL_OFFSET,
                     U256::from(call.level),
                 )?;
-                Self::finish_write::<IArbOwner::setBrotliCompressionLevelCall, DB>(
+                Self::finish_write::<IArbOwner::setBrotliCompressionLevelCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -761,7 +757,7 @@ impl ArbOwner {
                     arbos_state::L1_AMORTIZED_COST_CAP_BIPS_OFFSET,
                     U256::from(call.cap),
                 )?;
-                Self::finish_write::<IArbOwner::setAmortizedCostCapBipsCall, DB>(
+                Self::finish_write::<IArbOwner::setAmortizedCostCapBipsCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -776,7 +772,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.ink_price = call.price;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setInkPriceCall, DB>(
+                Self::finish_write::<IArbOwner::setInkPriceCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -788,7 +784,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.max_stack_depth = call.depth;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmMaxStackDepthCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmMaxStackDepthCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -800,7 +796,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.free_pages = call.pages;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmFreePagesCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmFreePagesCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -812,7 +808,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.page_gas = call.gas;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmPageGasCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmPageGasCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -824,7 +820,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.page_limit = call.limit;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmPageLimitCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmPageLimitCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -836,7 +832,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.max_wasm_size = call.size;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmMaxSizeCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmMaxSizeCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -851,7 +847,7 @@ impl ArbOwner {
                 params.min_cached_init_gas =
                     Self::saturating_u8(u64::from(call.cached).div_ceil(MIN_CACHED_GAS_UNITS));
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmMinInitGasCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmMinInitGasCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -864,7 +860,7 @@ impl ArbOwner {
                 params.init_cost_scalar =
                     Self::saturating_u8(call.percent.div_ceil(COST_SCALAR_PERCENT));
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmInitCostScalarCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmInitCostScalarCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -876,7 +872,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.expiry_days = call.days;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmExpiryDaysCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmExpiryDaysCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -888,7 +884,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.keepalive_days = call.days;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmKeepaliveDaysCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmKeepaliveDaysCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -900,7 +896,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.block_cache_size = call.count;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setWasmBlockCacheSizeCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmBlockCacheSizeCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -912,7 +908,7 @@ impl ArbOwner {
                 let mut params = storage.stylus_params()?;
                 params.max_fragment_count = call.maxFragments;
                 storage.save_stylus_params(params)?;
-                Self::finish_write::<IArbOwner::setMaxStylusContractFragmentsCall, DB>(
+                Self::finish_write::<IArbOwner::setMaxStylusContractFragmentsCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -922,7 +918,7 @@ impl ArbOwner {
             }
             IArbOwner::IArbOwnerCalls::releaseL1PricerSurplusFunds(call) => {
                 let ret = storage.release_l1_pricer_surplus(call.maxWeiToRelease)?;
-                Self::finish_write::<IArbOwner::releaseL1PricerSurplusFundsCall, DB>(
+                Self::finish_write::<IArbOwner::releaseL1PricerSurplusFundsCall, H>(
                     storage, gas_limit, data, caller, ret,
                 )
             }
@@ -935,7 +931,7 @@ impl ArbOwner {
                     current & !U256::from(1u8)
                 };
                 storage.write(&features_key, 0, next)?;
-                Self::finish_write::<IArbOwner::setCalldataPriceIncreaseCall, DB>(
+                Self::finish_write::<IArbOwner::setCalldataPriceIncreaseCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -949,7 +945,7 @@ impl ArbOwner {
                     arbos_state::COLLECT_TIPS_OFFSET,
                     U256::from(u8::from(call.collectTips)),
                 )?;
-                Self::finish_write::<IArbOwner::setCollectTipsCall, DB>(
+                Self::finish_write::<IArbOwner::setCollectTipsCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -960,7 +956,7 @@ impl ArbOwner {
             IArbOwner::IArbOwnerCalls::addWasmCacheManager(call) => {
                 let managers_key = storage.wasm_cache_manager_key();
                 storage.address_set_add(&managers_key, call.manager)?;
-                Self::finish_write::<IArbOwner::addWasmCacheManagerCall, DB>(
+                Self::finish_write::<IArbOwner::addWasmCacheManagerCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -974,7 +970,7 @@ impl ArbOwner {
                     return empty_revert(gas_limit, storage.gas_used);
                 }
                 storage.address_set_remove(&managers_key, call.manager)?;
-                Self::finish_write::<IArbOwner::removeWasmCacheManagerCall, DB>(
+                Self::finish_write::<IArbOwner::removeWasmCacheManagerCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -985,7 +981,7 @@ impl ArbOwner {
             IArbOwner::IArbOwnerCalls::setWasmActivationGas(call) => {
                 let activation_key = storage.wasm_activation_gas_key();
                 storage.write(&activation_key, 0, U256::from(call.gas))?;
-                Self::finish_write::<IArbOwner::setWasmActivationGasCall, DB>(
+                Self::finish_write::<IArbOwner::setWasmActivationGasCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -995,7 +991,7 @@ impl ArbOwner {
             }
             IArbOwner::IArbOwnerCalls::setChainConfig(call) => {
                 Self::set_chain_config(storage, &call.chainConfig, current_chain_config)?;
-                Self::finish_write::<IArbOwner::setChainConfigCall, DB>(
+                Self::finish_write::<IArbOwner::setChainConfigCall, H>(
                     storage,
                     gas_limit,
                     data,
@@ -1022,16 +1018,16 @@ impl ArbOwner {
         }
     }
 
-    fn caller_is_owner<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn caller_is_owner<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
     ) -> Result<bool, PrecompileError> {
         let owners_key = storage.chain_owner_key();
         storage.address_set_contains(&owners_key, caller)
     }
 
-    fn set_chain_config<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn set_chain_config<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         chain_config: &str,
         current_chain_config: Option<&[u8]>,
     ) -> Result<(), PrecompileError> {
@@ -1040,13 +1036,13 @@ impl ArbOwner {
         storage.write_bytes(&config_key, chain_config.as_bytes())
     }
 
-    fn validate_chain_config<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn validate_chain_config<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         chain_config: &str,
         current_chain_config: Option<&[u8]>,
     ) -> Result<(), PrecompileError> {
         let new_config = NitroChainConfig::parse(chain_config.as_bytes())?;
-        let current_chain_id = storage.context.cfg().chain_id;
+        let current_chain_id = storage.context.chain_id();
         new_config.ensure_chain_id(current_chain_id)?;
 
         let config_key = storage.chain_config_key();
@@ -1059,7 +1055,7 @@ impl ArbOwner {
             old_config.check_compatible(
                 &new_config,
                 storage.current_l2_block_number_u64(),
-                storage.context.block().timestamp().wrapping_to::<u64>(),
+                storage.context.block_timestamp().wrapping_to::<u64>(),
             )?;
         }
         let current_chain_config = current_chain_config
@@ -1068,7 +1064,7 @@ impl ArbOwner {
         current_config.check_compatible(
             &new_config,
             storage.current_l2_block_number_u64(),
-            storage.context.block().timestamp().wrapping_to::<u64>(),
+            storage.context.block_timestamp().wrapping_to::<u64>(),
         )?;
 
         Ok(())
@@ -1198,8 +1194,8 @@ impl ArbOwner {
         Ok(())
     }
 
-    fn set_feature_from_time<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn set_feature_from_time<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         offset: u64,
         timestamp: u64,
     ) -> Result<(), PrecompileError> {
@@ -1207,7 +1203,7 @@ impl ArbOwner {
             return storage.write(&[], offset, U256::ZERO);
         }
 
-        let now = storage.context.block().timestamp().wrapping_to::<u64>();
+        let now = storage.context.block_timestamp().wrapping_to::<u64>();
         let stored = storage.root(offset)?.wrapping_to::<u64>();
         let earliest = now.saturating_add(FEATURE_ENABLE_DELAY);
         if (stored == 0 && timestamp < earliest) || (stored > earliest && timestamp < earliest) {
@@ -1224,21 +1220,21 @@ impl ArbOwner {
         storage.write(&[], offset, U256::from(timestamp))
     }
 
-    fn ensure_feature_enabled<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn ensure_feature_enabled<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         offset: u64,
         reason: &'static str,
     ) -> Result<(), PrecompileError> {
         let enabled_time = storage.root(offset)?.wrapping_to::<u64>();
-        let now = storage.context.block().timestamp().wrapping_to::<u64>();
+        let now = storage.context.block_timestamp().wrapping_to::<u64>();
         if enabled_time == 0 || enabled_time > now {
             return Err(PrecompileError::other(reason));
         }
         Ok(())
     }
 
-    fn finish_write<Call: SolCall, DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn finish_write<Call: SolCall, H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         data: &[u8],
         caller: Address,
@@ -1249,8 +1245,8 @@ impl ArbOwner {
         Ok(output)
     }
 
-    fn finish_view<Call: SolCall, DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn finish_view<Call: SolCall, H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         data: &[u8],
         caller: Address,
@@ -1290,16 +1286,12 @@ impl ArbOwner {
             .unwrap_or(i64::MAX)
     }
 
-    fn emit_owner_acts<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
-        data: &[u8],
-        caller: Address,
-    ) {
+    fn emit_owner_acts<H: ArbHost>(storage: &mut ArbStorage<'_, H>, data: &[u8], caller: Address) {
         let mut selector_topic = [0u8; 32];
         if let Some(selector) = data.get(..4) {
             selector_topic[..4].copy_from_slice(selector);
         }
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_OWNER_ADDRESS,
             vec![
                 keccak256("OwnerActs(bytes4,address,bytes)"),
@@ -1310,12 +1302,12 @@ impl ArbOwner {
         ));
     }
 
-    fn emit_address<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_address<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         event: &'static str,
         address: Address,
     ) {
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_OWNER_ADDRESS,
             vec![keccak256(event), topic_address(address)],
             Bytes::new(),
@@ -1325,15 +1317,16 @@ impl ArbOwner {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BASE_PRECOMPILE_GAS, STORAGE_READ_GAS};
+    use super::super::{ArbitrumContext, BASE_PRECOMPILE_GAS, STORAGE_READ_GAS};
     use super::*;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use leafage_evm_types::{BlockEnv, CfgEnv};
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
     use revm::database::EmptyDB;
-    use revm::{Context, MainContext};
+    use revm::{Context, Database, MainContext};
 
     const WORD_COPY_GAS: u64 = 3;
 
@@ -1356,7 +1349,10 @@ mod tests {
         context
     }
 
-    fn add_chain_owner<DB: Database>(context: &mut ArbitrumContext<DB>, owner: Address) {
+    fn add_chain_owner<DB: Database + revm::DatabaseRef>(
+        context: &mut ArbitrumContext<DB>,
+        owner: Address,
+    ) {
         let mut storage = ArbStorage::new_with_initial_gas(context, u64::MAX, 0);
         let owners_key = storage.chain_owner_key();
         storage

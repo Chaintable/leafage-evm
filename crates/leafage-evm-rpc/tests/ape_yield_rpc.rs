@@ -10,7 +10,8 @@ use leafage_evm_chains::arbitrum::precompile::{ARB_INFO_ADDRESS, ARB_OWNER_PUBLI
 use leafage_evm_chains::arbitrum::{ArbitrumEvmConfig, ArbitrumHardfork};
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
-    EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
+    Evm2State, EvmStorageWrite, MultiStorage, RevmState, StateDBProvider, StateDBWrapper,
+    StateTree, StateTreeConfig, StateTypes,
 };
 use leafage_evm_types::ape_yield::{
     ape_arbos_root_slot, ape_yield_slot, ApeYieldFields, APE_SHARE_COUNT_OFFSET,
@@ -28,6 +29,7 @@ alloy::sol! {
     function getBalanceValues(address account) external view returns (uint256, uint256, uint256);
     function getYieldConfiguration(address account) external view returns (uint8);
     function getShareCount() external view returns (uint256);
+    function configureAutomaticYield() external;
 }
 
 const PRICE: u64 = 1_112_418_342;
@@ -140,7 +142,6 @@ async fn ape_balances_and_precompiles_follow_yield_fields() {
         },
     ));
 
-    let db = MultiStorage::open(&db_path, 64, false, false, false).unwrap();
     let genesis = block_info(0, H256::repeat_byte(0xaa), H256::ZERO);
     let genesis_diff = BlockStorageDiff {
         new_accounts: vec![
@@ -180,20 +181,32 @@ async fn ape_balances_and_precompiles_follow_yield_fields() {
         }],
         ..Default::default()
     };
-    StateDBWrapper(
-        db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
-            .unwrap()
-            .unwrap(),
-    )
-    .update_block(genesis, genesis_diff)
-    .unwrap();
-    let tree =
-        Arc::new(StateTree::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, true)).unwrap());
-    tree.update_block(
-        block_info(1, H256::repeat_byte(0xbb), H256::repeat_byte(0xaa)),
-        BlockStorageDiff::default(),
-    )
-    .unwrap();
+    let build_db = |suffix: &str| {
+        let path = db_path.join(suffix);
+        std::fs::create_dir_all(&path).unwrap();
+        let db = MultiStorage::open(&path, 64, false, false, false).unwrap();
+        StateDBWrapper(
+            db.db_at(BlockId::Number(BlockNumberOrTag::Latest))
+                .unwrap()
+                .unwrap(),
+        )
+        .update_block(genesis.clone(), genesis_diff.clone())
+        .unwrap();
+        db
+    };
+    fn make_tree<T: StateTypes>(db: MultiStorage) -> Arc<StateTree<MultiStorage, T>> {
+        let tree = Arc::new(
+            StateTree::<_, T>::new(db, StateTreeConfig::new(4, 1000, 1000, 1000, true)).unwrap(),
+        );
+        tree.update_block(
+            block_info(1, H256::repeat_byte(0xbb), H256::repeat_byte(0xaa)),
+            BlockStorageDiff::default(),
+        )
+        .unwrap();
+        tree
+    }
+    let revm_tree = make_tree::<RevmState>(build_db("revm"));
+    let evm2_tree = make_tree::<Evm2State>(build_db("evm2"));
 
     let mut cfg = CfgEnv::new_with_spec(ArbitrumHardfork::Prague);
     cfg.disable_balance_check = true;
@@ -206,127 +219,226 @@ async fn ape_balances_and_precompiles_follow_yield_fields() {
         ape_yield: true,
         ..Default::default()
     };
-    let handle = ApiBuilder::new(
-        tree.clone(),
-        MultiChainCfgEnv::Arbitrum((cfg, Some(ape_cfg))),
-    )
-    .build_and_run(
-        "127.0.0.1:18571",
-        100,
-        Duration::from_secs(10),
-        false,
-        false,
-        "ape-yield-test".to_string(),
-        100,
-        1024,
-    )
-    .await
-    .unwrap();
-    let client = HttpClientBuilder::default()
-        .build("http://127.0.0.1:18571")
-        .unwrap();
-    let latest = BlockId::Number(BlockNumberOrTag::Latest);
+    let revm_multi_cfg = MultiChainCfgEnv::Arbitrum((cfg, Some(ape_cfg)));
+    let evm2_multi_cfg =
+        leafage_evm_rpc::evm2::MultiChainCfgEnv::try_from(revm_multi_cfg.clone()).unwrap();
 
-    let balance = |address: Address| {
-        let client = &client;
-        async move {
-            EthApiClient::get_balance(client, address, latest)
+    let revm_handle = ApiBuilder::new(revm_tree, revm_multi_cfg)
+        .build_and_run(
+            "127.0.0.1:18571",
+            100,
+            Duration::from_secs(10),
+            false,
+            false,
+            "ape-yield-revm-test".to_string(),
+            100,
+            1024,
+        )
+        .await
+        .unwrap();
+    let evm2_handle = leafage_evm_rpc::evm2::ApiBuilder::new(evm2_tree, evm2_multi_cfg)
+        .build_and_run(
+            "127.0.0.1:18572",
+            100,
+            Duration::from_secs(10),
+            false,
+            false,
+            "ape-yield-evm2-test".to_string(),
+            100,
+            1024,
+        )
+        .await
+        .unwrap();
+
+    let mut sim_snapshots = Vec::new();
+    for url in ["http://127.0.0.1:18571", "http://127.0.0.1:18572"] {
+        let client = HttpClientBuilder::default().build(url).unwrap();
+        let latest = BlockId::Number(BlockNumberOrTag::Latest);
+
+        let balance = |address: Address| {
+            let client = &client;
+            async move {
+                EthApiClient::get_balance(client, address, latest)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(balance(auto).await, auto_balance);
+        assert_eq!(balance(disabled).await, U256::from(77));
+        assert_eq!(balance(delegator).await, U256::from(300));
+        assert_eq!(balance(delegate).await, U256::from(1_000));
+        assert_eq!(balance(Address::repeat_byte(0x99)).await, U256::ZERO);
+
+        let call = |from: Address, to: Address, value: U256, data: Vec<u8>| {
+            let client = &client;
+            async move {
+                EthApiClient::call(
+                    client,
+                    CallRequest {
+                        inner: TransactionRequest::default()
+                            .from(from)
+                            .to(to)
+                            .value(value)
+                            .input(TransactionInput::new(Bytes::from(data))),
+                        ..Default::default()
+                    },
+                    latest,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap()
-        }
-    };
-    assert_eq!(balance(auto).await, auto_balance);
-    assert_eq!(balance(disabled).await, U256::from(77));
-    assert_eq!(balance(delegator).await, U256::from(300));
-    assert_eq!(balance(delegate).await, U256::from(1_000));
-    assert_eq!(balance(Address::repeat_byte(0x99)).await, U256::ZERO);
+            }
+        };
 
-    let call = |from: Address, to: Address, value: U256, data: Vec<u8>| {
-        let client = &client;
-        async move {
-            EthApiClient::call(
-                client,
+        // ArbInfo.getBalance goes through the same resolved balance.
+        let out = call(
+            auto,
+            ARB_INFO_ADDRESS,
+            U256::ZERO,
+            getBalanceCall { account: delegate }.abi_encode(),
+        )
+        .await;
+        assert_eq!(U256::from_be_slice(&out), U256::from(1_000));
+        let out = call(
+            auto,
+            ARB_INFO_ADDRESS,
+            U256::ZERO,
+            getBalanceValuesCall { account: delegate }.abi_encode(),
+        )
+        .await;
+        let values = getBalanceValuesCall::abi_decode_returns(&out).unwrap();
+        assert_eq!(
+            (values._0, values._1, values._2),
+            (U256::from(1_300), U256::ZERO, U256::from(300))
+        );
+        let out = call(
+            auto,
+            ARB_INFO_ADDRESS,
+            U256::ZERO,
+            getYieldConfigurationCall { account: delegator }.abi_encode(),
+        )
+        .await;
+        assert_eq!(
+            getYieldConfigurationCall::abi_decode_returns(&out).unwrap(),
+            APE_YIELD_DELEGATED
+        );
+        let out = call(
+            auto,
+            ARB_OWNER_PUBLIC_ADDRESS,
+            U256::ZERO,
+            getShareCountCall {}.abi_encode(),
+        )
+        .await;
+        assert_eq!(
+            U256::from_be_slice(&out),
+            U256::from(5_514_621_514_919_413u64)
+        );
+
+        // Value moves like any balance inside the EVM.
+        let out = call(auto, probe, U256::from(1_000), Vec::new()).await;
+        assert_eq!(U256::from_be_slice(&out), U256::from(1_000));
+
+        let gas = DebankApiClient::estimate_gas(
+            &client,
+            CallRequest {
+                inner: TransactionRequest::default()
+                    .from(auto)
+                    .to(Address::repeat_byte(0x99))
+                    .value(U256::from(1_000_000)),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("transfer from an automatic-yield account");
+        assert!(gas >= U256::from(21_000), "{gas}");
+
+        // Multi-tx simulation: configureAutomaticYield on `disabled`, transfer from `auto` to
+        // `disabled`, then read `ArbInfo.getBalance(disabled)`!
+        let sim = DebankApiClient::simulate_transactions(
+            &client,
+            vec![
                 CallRequest {
                     inner: TransactionRequest::default()
-                        .from(from)
-                        .to(to)
-                        .value(value)
-                        .input(TransactionInput::new(Bytes::from(data))),
+                        .from(disabled)
+                        .to(ARB_INFO_ADDRESS)
+                        .input(TransactionInput::new(Bytes::from(
+                            configureAutomaticYieldCall {}.abi_encode(),
+                        ))),
                     ..Default::default()
                 },
-                latest,
-                None,
-                None,
-            )
-            .await
-            .unwrap()
+                CallRequest {
+                    inner: TransactionRequest::default()
+                        .from(auto)
+                        .to(disabled)
+                        .value(U256::from(2_500_000_000u64)),
+                    ..Default::default()
+                },
+                CallRequest {
+                    inner: TransactionRequest::default()
+                        .from(auto)
+                        .to(ARB_INFO_ADDRESS)
+                        .input(TransactionInput::new(Bytes::from(
+                            getBalanceCall { account: disabled }.abi_encode(),
+                        ))),
+                    ..Default::default()
+                },
+            ],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(sim.stats.success, "{url}: {sim:?}");
+        assert_eq!(
+            U256::from_be_slice(&sim.results[2].traces[0].output),
+            U256::from(2_500_000_077u64)
+        );
+        sim_snapshots.push((gas, sim));
+    }
+
+    fn normalize_sim_ids(val: &mut serde_json::Value) {
+        let mut map = std::collections::HashMap::<String, String>::new();
+        fn visit(v: &mut serde_json::Value, map: &mut std::collections::HashMap<String, String>) {
+            match v {
+                serde_json::Value::Object(obj) => {
+                    for key in ["id", "parent_trace_id", "trace_id", "tx_id"] {
+                        if let Some(serde_json::Value::String(s)) = obj.get_mut(key) {
+                            if !s.is_empty() {
+                                let next = format!("id_{}", map.len());
+                                let mapped = map.entry(s.clone()).or_insert(next).clone();
+                                *s = mapped;
+                            }
+                        }
+                    }
+                    for child in obj.values_mut() {
+                        visit(child, map);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for child in arr {
+                        visit(child, map);
+                    }
+                }
+                _ => {}
+            }
         }
-    };
+        visit(val, &mut map);
+    }
 
-    // ArbInfo.getBalance goes through the same resolved balance.
-    let out = call(
-        auto,
-        ARB_INFO_ADDRESS,
-        U256::ZERO,
-        getBalanceCall { account: delegate }.abi_encode(),
-    )
-    .await;
-    assert_eq!(U256::from_be_slice(&out), U256::from(1_000));
-    let out = call(
-        auto,
-        ARB_INFO_ADDRESS,
-        U256::ZERO,
-        getBalanceValuesCall { account: delegate }.abi_encode(),
-    )
-    .await;
-    let values = getBalanceValuesCall::abi_decode_returns(&out).unwrap();
+    assert_eq!(sim_snapshots[0].0, sim_snapshots[1].0, "estimateGas parity");
+    let mut left_sim = serde_json::to_value(&sim_snapshots[0].1).unwrap();
+    let mut right_sim = serde_json::to_value(&sim_snapshots[1].1).unwrap();
+    normalize_sim_ids(&mut left_sim);
+    normalize_sim_ids(&mut right_sim);
     assert_eq!(
-        (values._0, values._1, values._2),
-        (U256::from(1_300), U256::ZERO, U256::from(300))
-    );
-    let out = call(
-        auto,
-        ARB_INFO_ADDRESS,
-        U256::ZERO,
-        getYieldConfigurationCall { account: delegator }.abi_encode(),
-    )
-    .await;
-    assert_eq!(
-        getYieldConfigurationCall::abi_decode_returns(&out).unwrap(),
-        APE_YIELD_DELEGATED
-    );
-    let out = call(
-        auto,
-        ARB_OWNER_PUBLIC_ADDRESS,
-        U256::ZERO,
-        getShareCountCall {}.abi_encode(),
-    )
-    .await;
-    assert_eq!(
-        U256::from_be_slice(&out),
-        U256::from(5_514_621_514_919_413u64)
+        left_sim, right_sim,
+        "ApeChain multi-tx simulateTransactions parity between revm and evm2"
     );
 
-    // Value moves like any balance inside the EVM.
-    let out = call(auto, probe, U256::from(1_000), Vec::new()).await;
-    assert_eq!(U256::from_be_slice(&out), U256::from(1_000));
-
-    let gas = DebankApiClient::estimate_gas(
-        &client,
-        CallRequest {
-            inner: TransactionRequest::default()
-                .from(auto)
-                .to(Address::repeat_byte(0x99))
-                .value(U256::from(1_000_000)),
-            ..Default::default()
-        },
-        None,
-        None,
-    )
-    .await
-    .expect("transfer from an automatic-yield account");
-    assert!(gas >= U256::from(21_000), "{gas}");
-
-    handle.stop().unwrap();
+    revm_handle.stop().unwrap();
+    evm2_handle.stop().unwrap();
     let _ = std::fs::remove_dir_all(&db_path);
 }

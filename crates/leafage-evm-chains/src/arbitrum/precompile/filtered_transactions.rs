@@ -1,20 +1,17 @@
 use super::abi::IArbFilteredTransactionsManager;
 use super::state::ArbStorage;
 use super::util::{dispatch, empty_revert, finish_call, log_gas};
-use super::{ArbPrecompileInput, ArbitrumContext, ARB_FILTERED_TRANSACTIONS_MANAGER_ADDRESS};
+use super::{ArbPrecompileInput, ARB_FILTERED_TRANSACTIONS_MANAGER_ADDRESS};
 use crate::arbitrum::arbos_state;
 use crate::arbitrum::evm::ArbResourceKind;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
 use alloy::primitives::{keccak256, Address, Bytes, Log, B256};
-use revm::context::{ContextTr, JournalTr};
-use revm::Database;
 
 pub(super) struct ArbFilteredTransactionsManager;
 
 impl ArbFilteredTransactionsManager {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let caller = input.caller;
@@ -46,8 +43,8 @@ impl ArbFilteredTransactionsManager {
         )
     }
 
-    fn mutate<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn mutate<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         gas_limit: u64,
         caller: Address,
         is_static: bool,
@@ -80,8 +77,8 @@ impl ArbFilteredTransactionsManager {
         }
     }
 
-    pub(super) fn wrapper_access<DB: Database>(
-        context: &mut ArbitrumContext<DB>,
+    pub(super) fn wrapper_access<H: ArbHost>(
+        context: &mut H,
         gas_limit: u64,
         caller: Address,
     ) -> Result<(bool, u64), PrecompileError> {
@@ -93,8 +90,8 @@ impl ArbFilteredTransactionsManager {
         Ok((caller_is_filterer, storage.gas_used))
     }
 
-    fn has_access<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn has_access<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         caller: Address,
     ) -> Result<bool, PrecompileError> {
         let filterers_key = storage.transaction_filterer_key();
@@ -122,13 +119,13 @@ impl ArbFilteredTransactionsManager {
         }
     }
 
-    fn emit<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         event: &'static str,
         tx_hash: B256,
     ) -> Result<(), PrecompileError> {
         storage.burn_resource(ArbResourceKind::HistoryGrowth, log_gas(1, 0))?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.context.log(Log::new_unchecked(
             ARB_FILTERED_TRANSACTIONS_MANAGER_ADDRESS,
             vec![keccak256(event), tx_hash],
             Bytes::new(),
@@ -139,7 +136,9 @@ impl ArbFilteredTransactionsManager {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ArbitrumPrecompileEnv, ArbitrumPrecompiles, STORAGE_READ_GAS};
+    use super::super::{
+        ArbitrumContext, ArbitrumPrecompileEnv, ArbitrumPrecompiles, STORAGE_READ_GAS,
+    };
     use super::*;
     use crate::arbitrum::arbos_state;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
@@ -149,7 +148,7 @@ mod tests {
     use alloy::sol_types::SolCall;
     use leafage_evm_types::{BlockEnv, CfgEnv};
     use revm::bytecode::Bytecode;
-    use revm::context::JournalTr;
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
     use revm::database::EmptyDB;
     use revm::handler::PrecompileProvider;
@@ -157,7 +156,7 @@ mod tests {
         CallInput, CallInputs, CallScheme, CallValue, InstructionResult, InterpreterResult,
     };
     use revm::primitives::KECCAK_EMPTY;
-    use revm::{Context, MainContext};
+    use revm::{Context, Database, MainContext};
 
     const WRAPPER_ACCESS_GAS: u64 = STORAGE_READ_GAS * 2;
 
@@ -185,7 +184,10 @@ mod tests {
         context
     }
 
-    fn add_filterer<DB: Database>(context: &mut ArbitrumContext<DB>, filterer: Address) {
+    fn add_filterer<DB: Database + revm::DatabaseRef>(
+        context: &mut ArbitrumContext<DB>,
+        filterer: Address,
+    ) {
         let mut storage = ArbStorage::new_with_initial_gas(context, u64::MAX, 0);
         let filterers_key = storage.transaction_filterer_key();
         storage
@@ -193,14 +195,20 @@ mod tests {
             .expect("add transaction filterer");
     }
 
-    fn set_filtered<DB: Database>(context: &mut ArbitrumContext<DB>, tx_hash: B256) {
+    fn set_filtered<DB: Database + revm::DatabaseRef>(
+        context: &mut ArbitrumContext<DB>,
+        tx_hash: B256,
+    ) {
         let mut storage = ArbStorage::new_with_initial_gas(context, u64::MAX, 0);
         storage
             .add_filtered_transaction(tx_hash)
             .expect("set filtered transaction");
     }
 
-    fn is_filtered<DB: Database>(context: &mut ArbitrumContext<DB>, tx_hash: B256) -> bool {
+    fn is_filtered<DB: Database + revm::DatabaseRef>(
+        context: &mut ArbitrumContext<DB>,
+        tx_hash: B256,
+    ) -> bool {
         let mut storage = ArbStorage::new_with_initial_gas(context, u64::MAX, 0);
         storage
             .is_filtered_transaction(tx_hash)
