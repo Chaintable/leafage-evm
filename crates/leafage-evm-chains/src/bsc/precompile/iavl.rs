@@ -6,6 +6,7 @@ use evm2::{
 };
 use leafage_evm_types::Bytes;
 use parity_bytes::BytesRef;
+use std::panic::{self, AssertUnwindSafe};
 use tendermint::lite::iavl_proof;
 
 define_precompiles! {
@@ -95,7 +96,12 @@ fn iavl_proof_validation_run_inner(
 
     let mut output = [0u8; 32];
     let mut bytes = BytesRef::Fixed(&mut output);
-    let res = iavl_proof::execute(input, &mut bytes, is_moran, is_planck, is_plato);
+    // The verifier panics on some malformed inputs. go-bsc recovers such a panic into a
+    // precompile error.
+    let res = panic::catch_unwind(AssertUnwindSafe(|| {
+        iavl_proof::execute(input, &mut bytes, is_moran, is_planck, is_plato)
+    }))
+    .unwrap_or(Err("internal error"));
     match res {
         Ok(()) => Ok(PrecompileOutput::new(Bytes::copy_from_slice(&output[..]))),
         Err(str) => Err(PrecompileHalt::Other(str.into()).into()),

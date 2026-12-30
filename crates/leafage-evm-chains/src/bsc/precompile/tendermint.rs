@@ -8,6 +8,7 @@ use evm2::{
 };
 use leafage_evm_types::Bytes;
 use parity_bytes::BytesRef;
+use std::panic::{self, AssertUnwindSafe};
 use tendermint::lite::light_client;
 
 define_precompiles! {
@@ -55,7 +56,12 @@ fn tendermint_header_validation_run(input: &[u8], gas: &mut GasTracker) -> Preco
 
     let mut output = vec![0u8, 0, 0];
     let mut bytes = BytesRef::Flexible(&mut output);
-    let res = light_client::TmHeaderVerifier::execute(input, &mut bytes);
+    // The light client panics on some malformed inputs. go-bsc recovers such a panic into a
+    // precompile error.
+    let res = panic::catch_unwind(AssertUnwindSafe(|| {
+        light_client::TmHeaderVerifier::execute(input, &mut bytes)
+    }))
+    .unwrap_or(Err("internal error"));
     match res {
         Ok(()) => Ok(PrecompileOutput::new(Bytes::from(output))),
         Err(str) => Err(PrecompileHalt::Other(str.into()).into()),

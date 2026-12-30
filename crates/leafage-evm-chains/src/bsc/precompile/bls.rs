@@ -1,7 +1,9 @@
 //! Credits to <https://github.com/bnb-chain/revm/blob/d66170e712460ae766fc26a063f106658ce33e9d/crates/precompile/src/bls.rs>
 
-use super::error::BscPrecompileError;
-use bls_on_arkworks as bls;
+use blst::{
+    min_pk::{PublicKey, Signature},
+    BLST_ERROR,
+};
 use evm2::{
     evm::precompile::PrecompileOutput,
     interpreter::GasTracker,
@@ -21,7 +23,7 @@ define_precompiles! {
 const BLS_MSG_HASH_LENGTH: u64 = 32;
 const BLS_SIGNATURE_LENGTH: u64 = 96;
 const BLS_SINGLE_PUBKEY_LENGTH: u64 = 48;
-const BLS_DST: &[u8] = bls::DST_ETHEREUM.as_bytes();
+const BLS_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 /// Run bls signature validation precompile.
 ///
@@ -42,40 +44,49 @@ fn bls_signature_validation_run(input: &[u8], gas: &mut GasTracker) -> Precompil
         return revert();
     }
 
-    let msg_hash: &Vec<u8> = &input[..BLS_MSG_HASH_LENGTH as usize].to_vec();
-    let signature = &input[BLS_MSG_HASH_LENGTH as usize..msg_and_sig_length as usize].to_vec();
-    let pub_keys_data = &input[msg_and_sig_length as usize..].to_vec();
-
-    // check signature format
-    if bls::signature_to_point(&signature.to_vec()).is_err() {
+    let (msg_hash, signature) =
+        input[..msg_and_sig_length as usize].split_at(BLS_MSG_HASH_LENGTH as usize);
+    let Ok(signature) = Signature::uncompress(signature) else {
+        return revert();
+    };
+    // Match Prysm's SigValidate(false): check the subgroup but allow infinity
+    // through decoding. A signature mismatch is a successful call with empty output.
+    if signature.validate(false).is_err() {
         return revert();
     }
 
-    let pub_key_count = (input_length - msg_and_sig_length) / BLS_SINGLE_PUBKEY_LENGTH;
-    let mut pub_keys = Vec::with_capacity(pub_key_count as usize);
-    let mut msg_hashes = Vec::with_capacity(pub_key_count as usize);
-
-    // check pubkey format and push to pub_keys
-    for i in 0..pub_key_count {
-        let pub_key = &pub_keys_data[i as usize * BLS_SINGLE_PUBKEY_LENGTH as usize
-            ..(i + 1) as usize * BLS_SINGLE_PUBKEY_LENGTH as usize];
-        if !bls::key_validate(&pub_key.to_vec()) {
+    let (pub_keys, _) =
+        input[msg_and_sig_length as usize..].as_chunks::<{ BLS_SINGLE_PUBKEY_LENGTH as usize }>();
+    let parse_key = |bytes: &[u8]| -> Result<_, BLST_ERROR> {
+        let key = PublicKey::uncompress(bytes)?;
+        key.validate()?;
+        Ok(key)
+    };
+    let result = if let [bytes] = pub_keys {
+        let Ok(key) = parse_key(bytes) else {
             return revert();
+        };
+        // Both the signature and the public key have already been validated.
+        signature.verify(false, msg_hash, BLS_DST, &[], &key, false)
+    } else {
+        // FastAggregateVerify assumes validated keys. Count every occurrence,
+        // including repeated keys, just like go-bsc.
+        let mut keys = Vec::with_capacity(pub_keys.len());
+        for bytes in pub_keys {
+            let Ok(key) = parse_key(bytes) else {
+                return revert();
+            };
+            keys.push(key);
         }
-        pub_keys.push(pub_key.to_vec());
-        msg_hashes.push(msg_hash.clone().to_vec());
-    }
-    if pub_keys.is_empty() {
-        return revert();
-    }
-
-    // verify signature
-    let mut output = Bytes::from(vec![1]);
-    if (pub_keys.len() == 1 && !bls::verify(&pub_keys[0], msg_hash, signature, &BLS_DST.to_vec()))
-        || !bls::aggregate_verify(pub_keys, msg_hashes, signature, &BLS_DST.to_vec())
-    {
-        output = Bytes::from(vec![]);
-    }
+        let refs: Vec<_> = keys.iter().collect();
+        signature.fast_aggregate_verify(true, msg_hash, BLS_DST, &refs)
+    };
+    let verified = result == BLST_ERROR::BLST_SUCCESS;
+    let output = if verified {
+        Bytes::from_static(&[1])
+    } else {
+        Bytes::new()
+    };
 
     Ok(PrecompileOutput::new(output))
 }

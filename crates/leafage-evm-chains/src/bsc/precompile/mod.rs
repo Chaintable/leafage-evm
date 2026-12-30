@@ -1,20 +1,26 @@
 #![allow(unused)]
 
 use crate::bsc::{api::BscEvmTypes, cas20, hardforks::bsc::BscHardfork};
-use alloy::primitives::Address;
+use alloy::primitives::{Address, Bytes};
 use evm2::{
     evm::{
         precompile::{PrecompileOutput, PrecompileProvider},
-        PrewarmSet,
+        NonStaticAny, PrewarmSet,
     },
-    interpreter::{GasTracker, Message},
+    interpreter::{GasTracker, Message, MessageKind},
     precompiles::{
-        self, MovePrecompileError, PrecompileError, PrecompileId, PrecompileMap, Precompiles,
+        self, MovePrecompileError, PrecompileError, PrecompileHalt, PrecompileId, PrecompileMap,
+        Precompiles,
     },
     Evm, SpecId,
 };
 use once_cell::race::OnceBox;
-use std::{borrow::Cow, boxed::Box};
+use std::{
+    any::TypeId,
+    borrow::Cow,
+    boxed::Box,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 mod bls;
 mod cometbft;
@@ -27,14 +33,33 @@ mod tendermint;
 mod test_utils;
 mod tm_secp256k1;
 // BSC precompile provider
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BscPrecompiles {
     /// Inner precompile provider is same as Ethereums.
     inner: Precompiles<BscEvmTypes>,
     spec: BscHardfork,
+    /// The next call is one to the coinbase, which may not run code
+    /// ([`crate::bsc::api::rejects_coinbase_code`]). The provider answers it, because the engine
+    /// asks it right before a call would run code. Precompiles at the coinbase still execute.
+    call_to_coinbase: AtomicBool,
 }
 
 impl BscPrecompiles {
+    /// The provider of `evm`, if it is this one.
+    pub(crate) fn of<'e>(evm: &'e Evm<'_, BscEvmTypes>) -> Option<&'e Self> {
+        let provider: &dyn NonStaticAny = evm.precompiles();
+        (provider.type_id() == TypeId::of::<Self>()).then(|| {
+            // SAFETY: the type was just checked, and `Self` has no lifetime parameters. The
+            // checked downcast only accepts providers that are `'static`.
+            unsafe { provider.downcast_ref_unchecked::<Self>() }
+        })
+    }
+
+    /// Set for every call, as one that fails on its depth or balance leaves the value behind.
+    pub(crate) fn set_call_to_coinbase(&self, value: bool) {
+        self.call_to_coinbase.store(value, Ordering::Relaxed);
+    }
+
     /// Create a new precompile provider with the given bsc spec.
     #[inline]
     pub fn new(spec: BscHardfork) -> Self {
@@ -71,6 +96,7 @@ impl BscPrecompiles {
         Self {
             inner: Precompiles::new(Cow::Borrowed(precompiles)),
             spec,
+            call_to_coinbase: AtomicBool::new(false),
         }
     }
 
@@ -102,7 +128,8 @@ impl PrecompileProvider<BscEvmTypes> for BscPrecompiles {
     }
 
     fn contains(&self, address: &Address) -> bool {
-        PrecompileProvider::<BscEvmTypes>::contains(&self.inner, address)
+        self.call_to_coinbase.load(Ordering::Relaxed)
+            || PrecompileProvider::<BscEvmTypes>::contains(&self.inner, address)
             || self.is_cas20_token(address)
     }
 
@@ -119,10 +146,20 @@ impl PrecompileProvider<BscEvmTypes> for BscPrecompiles {
         message: &Message<BscEvmTypes>,
         gas: &mut GasTracker,
     ) -> Option<Result<PrecompileOutput, PrecompileError>> {
+        let call_to_coinbase = std::mem::take(self.call_to_coinbase.get_mut());
         if self.is_cas20_token(&message.call_target) {
             return Some(cas20::token_precompile(evm, message, gas));
         }
-        self.inner.execute(evm, message, gas)
+        let result = self.inner.execute(evm, message, gas);
+        if result.is_some() || !call_to_coinbase {
+            return result;
+        }
+        // The first call of a transaction with authorizations may turn out to have no code.
+        if message.code.is_empty() && message.kind != MessageKind::StaticCall {
+            return Some(Ok(PrecompileOutput::new(Bytes::new())));
+        }
+        let error = "coinbase address cannot be used as contract address";
+        Some(Err(PrecompileHalt::Other(error.into()).into()))
     }
 }
 

@@ -9,7 +9,7 @@ use evm2::{
     evm::precompile::PrecompileOutput,
     interpreter::{GasTracker, Message},
     precompiles::{PrecompileError, PrecompileHalt, PrecompileResult},
-    Evm,
+    Evm, LoadError,
 };
 
 use super::frame::{calldata_gas, Cas20Host, Frame};
@@ -38,16 +38,32 @@ impl StateHost<'_, '_> {
         }
     }
 
-    /// Loads and warms `slot` and its account, then writes `value` if there is one.
+    /// Whether an accessed account or slot was warm, `None` if its load was skipped.
+    fn was_warm(&mut self, was_cold: Result<bool, LoadError>) -> Option<bool> {
+        match was_cold {
+            Ok(was_cold) => Some(!was_cold),
+            Err(LoadError::ColdLoadSkipped) => None,
+            Err(LoadError::Database(err)) => {
+                self.fail(err.into());
+                Some(true)
+            }
+        }
+    }
+
+    /// Loads and warms `slot` and its account, then writes `value` if there is one. With
+    /// `skip_cold_load`, a cold slot or account is an error instead of a read.
     fn slot(
         &mut self,
         address: Address,
         slot: B256,
         value: Option<U256>,
-    ) -> Result<LoadedSlot, PrecompileError> {
+        skip_cold_load: bool,
+    ) -> Result<LoadedSlot, LoadError> {
         let state = self.evm.state_mut();
-        state.account(&address)?.warm();
-        let mut handle = state.storage(&address)?.into_slot(slot.into())?;
+        state.account_with_skip(&address, skip_cold_load)?.warm();
+        let mut handle = state
+            .storage(&address)?
+            .into_slot_with_skip(slot.into(), skip_cold_load)?;
         let is_cold = handle.warm();
         let loaded = LoadedSlot {
             current: handle.current().into(),
@@ -62,19 +78,13 @@ impl StateHost<'_, '_> {
 }
 
 impl Cas20Host for StateHost<'_, '_> {
-    fn access_account(&mut self, address: Address) -> bool {
+    fn access_account(&mut self, address: Address, skip_cold_load: bool) -> Option<bool> {
         let was_cold = self
             .evm
             .state_mut()
-            .account(&address)
+            .account_with_skip(&address, skip_cold_load)
             .map(|mut account| account.warm());
-        match was_cold {
-            Ok(was_cold) => !was_cold,
-            Err(err) => {
-                self.fail(err.into());
-                true
-            }
-        }
+        self.was_warm(was_cold)
     }
 
     fn code_hash(&mut self, address: Address) -> B256 {
@@ -91,14 +101,11 @@ impl Cas20Host for StateHost<'_, '_> {
         }
     }
 
-    fn access_slot(&mut self, address: Address, slot: B256) -> bool {
-        match self.slot(address, slot, None) {
-            Ok(loaded) => !loaded.is_cold,
-            Err(err) => {
-                self.fail(err);
-                true
-            }
-        }
+    fn access_slot(&mut self, address: Address, slot: B256, skip_cold_load: bool) -> Option<bool> {
+        let was_cold = self
+            .slot(address, slot, None, skip_cold_load)
+            .map(|loaded| loaded.is_cold);
+        self.was_warm(was_cold)
     }
 
     fn state(&mut self, address: Address, slot: B256) -> B256 {
@@ -106,18 +113,18 @@ impl Cas20Host for StateHost<'_, '_> {
     }
 
     fn state_and_committed(&mut self, address: Address, slot: B256) -> (B256, B256) {
-        match self.slot(address, slot, None) {
+        match self.slot(address, slot, None, false) {
             Ok(loaded) => (loaded.current, loaded.original),
             Err(err) => {
-                self.fail(err);
+                self.was_warm(Err(err));
                 (B256::ZERO, B256::ZERO)
             }
         }
     }
 
     fn set_state(&mut self, address: Address, slot: B256, value: B256) {
-        if let Err(err) = self.slot(address, slot, Some(value.into())) {
-            self.fail(err);
+        if let Err(err) = self.slot(address, slot, Some(value.into()), false) {
+            self.was_warm(Err(err));
         }
     }
 

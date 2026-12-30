@@ -4,8 +4,9 @@ use alloy::consensus::{transaction::Recovered, Transaction, TxLegacy};
 use alloy::eips::eip4844::DATA_GAS_PER_BLOB;
 use alloy::primitives::address;
 
-use crate::bsc::api::{forwarded_precompile_error, BscEvmTypes};
+use crate::bsc::api::{forwarded_precompile_error, rejects_coinbase_code, BscEvmTypes};
 use crate::bsc::blacklist::skip_blacklisted_authorities;
+use crate::bsc::precompile::BscPrecompiles;
 use crate::bsc::transaction::BscTxEnv;
 use evm2::{
     env::TxEnvExt,
@@ -28,10 +29,20 @@ fn before_first_message(evm: &mut Evm<'_, BscEvmTypes>, tx: &BscTxEnv) -> Handle
     let error = tx
         .to()
         .and_then(|to| forwarded_precompile_error(evm.config_spec_id(), &to));
-    match error {
-        Some(error) => Err(HandlerError::Fatal(error.into())),
-        None => Ok(()),
+    if let Some(error) = error {
+        return Err(HandlerError::Fatal(error.into()));
     }
+
+    let coinbase = evm.block().beneficiary;
+    let rejects_coinbase_code = rejects_coinbase_code(evm.config_spec_id())
+        && tx.to() == Some(coinbase)
+        // An authorization of the transaction may still delegate the coinbase.
+        && (tx.authorization_list().is_some()
+            || !evm.state_mut().account(&coinbase)?.load_code()?.is_empty());
+    if let Some(precompiles) = BscPrecompiles::of(evm) {
+        precompiles.set_call_to_coinbase(rejects_coinbase_code);
+    }
+    Ok(())
 }
 
 impl TxHandlerHooks<BscEvmTypes> for BscHooks {

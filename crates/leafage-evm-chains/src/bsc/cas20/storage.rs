@@ -108,10 +108,9 @@ impl Store {
     }
 
     fn charge_read(&self, f: &mut Frame<'_>, slot: B256) -> bool {
-        if f.host.access_slot(self.address, slot) {
-            return f.charge_gas(gas::WARM_STORAGE_READ);
-        }
-        f.charge_gas(gas::COLD_SLOAD)
+        f.charge_access(gas::COLD_SLOAD, |host, skip_cold_load| {
+            host.access_slot(self.address, slot, skip_cold_load)
+        })
     }
 
     /// `getWordChecked`: for reads whose value decides a branch.
@@ -139,7 +138,7 @@ impl Store {
         // go-bsc reads the values first and then consults the access list; the order is
         // swapped because the host warms a slot on its first read. The values do not
         // depend on warmth, so the charge is the same.
-        let cost = if f.host.access_slot(self.address, slot) {
+        let cost = if f.host.access_slot(self.address, slot, false) == Some(true) {
             0
         } else {
             gas::COLD_SLOAD

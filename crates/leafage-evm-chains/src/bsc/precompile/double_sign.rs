@@ -1,8 +1,11 @@
 //! Credits to <https://github.com/bnb-chain/revm/blob/d66170e712460ae766fc26a063f106658ce33e9d/crates/precompile/src/double_sign.rs>
 
 use crate::bsc::precompile::error::BscPrecompileError;
-use alloy::primitives::{keccak256, BlockNumber, ChainId, B256};
-use alloy_rlp::{Decodable, RlpDecodable, RlpEncodable};
+use alloy::primitives::{keccak256, B256};
+use alloy_rlp::{
+    BufMut, Decodable, Encodable, Error as RlpError, Header as RlpHeader, RlpDecodable,
+    RlpEncodable, EMPTY_STRING_CODE,
+};
 use core::cmp::Ordering;
 use evm2::{
     evm::precompile::PrecompileOutput,
@@ -12,7 +15,7 @@ use evm2::{
     },
     utils::u64_to_address,
 };
-use leafage_evm_types::{Bytes, U256};
+use leafage_evm_types::Bytes;
 
 define_precompiles! {
     /// Double sign evidence validation precompile for BSC.
@@ -35,16 +38,77 @@ const DOUBLE_SIGN_EVIDENCE_VALIDATION_PER_BYTE: u64 = 16;
 
 const EXTRA_SEAL_LENGTH: usize = 65;
 
+/// Widest block number accepted as evidence, matching go-bsc's
+/// `len(header.Number.Bytes()) > 32` bound check.
+const MAX_BLOCK_NUMBER_BYTES: usize = 32;
+
+/// An RLP integer with go-bsc `*big.Int` semantics: arbitrary precision, canonical minimal
+/// big-endian encoding, no leading zeros.
+///
+/// The value is kept as its raw canonical big-endian bytes rather than being parsed into a
+/// fixed-width integer. Every field this type stands in for is only ever compared for equality,
+/// measured, or re-encoded into the seal hash — never used arithmetically — so preserving the
+/// bytes verbatim reproduces go-bsc's behaviour for the entire unbounded domain, including
+/// values that no fixed-width Rust integer could hold.
+///
+/// An empty byte string is zero, exactly as `big.Int.SetBytes(nil)` yields zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RlpBigInt(Bytes);
+
+impl RlpBigInt {
+    /// Minimal big-endian representation, matching go-bsc's `big.Int.Bytes()` (empty for zero).
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Width of the minimal big-endian representation, in bytes.
+    fn byte_len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Decodable for RlpBigInt {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let payload = RlpHeader::decode_bytes(buf, false)?;
+
+        // go-bsc rejects leading zero bytes with `ErrCanonInt`. The other canonical-form rule
+        // it enforces — a single byte below 0x80 must use the short form, `ErrCanonSize` — is
+        // already applied by `Header::decode` as `NonCanonicalSingleByte`.
+        if payload.first() == Some(&0) {
+            return Err(RlpError::LeadingZero);
+        }
+
+        Ok(Self(Bytes::copy_from_slice(payload)))
+    }
+}
+
+impl Encodable for RlpBigInt {
+    fn encode(&self, out: &mut dyn BufMut) {
+        // A canonical minimal big-endian byte string encodes identically to the `*big.Int`
+        // go-bsc would have encoded, so the seal hash stays byte-identical.
+        let payload: &[u8] = &self.0;
+        payload.encode(out);
+    }
+
+    fn length(&self) -> usize {
+        let payload: &[u8] = &self.0;
+        payload.length()
+    }
+}
+
 /// Double sign evidence with two different headers.
 #[derive(Debug, RlpDecodable, RlpEncodable, PartialEq)]
 pub(crate) struct DoubleSignEvidence {
-    pub(crate) chain_id: ChainId,
+    pub(crate) chain_id: RlpBigInt,
     pub(crate) header_bytes1: Bytes,
     pub(crate) header_bytes2: Bytes,
 }
 
-/// Header of a block.
-#[derive(Debug, RlpDecodable, RlpEncodable, PartialEq, Clone)]
+/// Header of a block, mirroring go-bsc's `types.Header`.
+///
+/// The trailing fields are go-bsc's `rlp:"optional"` tail: they may be absent, but they are
+/// positional, so a field being present implies every field before it is present too.
+#[derive(Debug, PartialEq, Clone)]
 pub(crate) struct Header {
     pub(crate) parent_hash: [u8; 32],
     pub(crate) uncle_hash: [u8; 32],
@@ -53,35 +117,153 @@ pub(crate) struct Header {
     pub(crate) tx_hash: [u8; 32],
     pub(crate) receipt_hash: [u8; 32],
     pub(crate) bloom: [u8; 256],
-    pub(crate) difficulty: U256,
-    pub(crate) number: BlockNumber,
+    pub(crate) difficulty: RlpBigInt,
+    pub(crate) number: RlpBigInt,
     pub(crate) gas_limit: u64,
     pub(crate) gas_used: u64,
     pub(crate) time: u64,
     pub(crate) extra: Bytes,
     pub(crate) mix_digest: [u8; 32],
     pub(crate) nonce: [u8; 8],
+    /// EIP-1559.
+    pub(crate) base_fee: Option<RlpBigInt>,
+    /// EIP-4895.
+    pub(crate) withdrawals_hash: Option<[u8; 32]>,
+    /// EIP-4844.
+    pub(crate) blob_gas_used: Option<u64>,
+    /// EIP-4844.
+    pub(crate) excess_blob_gas: Option<u64>,
+    /// EIP-4788.
+    pub(crate) parent_beacon_root: Option<[u8; 32]>,
+    /// EIP-7685.
+    pub(crate) requests_hash: Option<[u8; 32]>,
+    /// EIP-7928.
+    pub(crate) block_access_list_hash: Option<[u8; 32]>,
+    /// EIP-7843.
+    pub(crate) slot_number: Option<u64>,
 }
 
-/// The fields to generate the seal hash.
-#[derive(Debug, RlpEncodable, RlpDecodable, PartialEq)]
-pub(crate) struct SealContent {
-    pub(crate) chain_id: ChainId,
-    pub(crate) parent_hash: [u8; 32],
-    pub(crate) uncle_hash: [u8; 32],
-    pub(crate) coinbase: [u8; 20],
-    pub(crate) root: [u8; 32],
-    pub(crate) tx_hash: [u8; 32],
-    pub(crate) receipt_hash: [u8; 32],
-    pub(crate) bloom: [u8; 256],
-    pub(crate) difficulty: U256,
-    pub(crate) number: BlockNumber,
-    pub(crate) gas_limit: u64,
-    pub(crate) gas_used: u64,
-    pub(crate) time: u64,
-    pub(crate) extra: Bytes,
-    pub(crate) mix_digest: [u8; 32],
-    pub(crate) nonce: [u8; 8],
+impl Decodable for Header {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let mut payload = RlpHeader::decode_bytes(buf, true)?;
+        let body = &mut payload;
+
+        let mut header = Self {
+            parent_hash: Decodable::decode(body)?,
+            uncle_hash: Decodable::decode(body)?,
+            coinbase: Decodable::decode(body)?,
+            root: Decodable::decode(body)?,
+            tx_hash: Decodable::decode(body)?,
+            receipt_hash: Decodable::decode(body)?,
+            bloom: Decodable::decode(body)?,
+            difficulty: Decodable::decode(body)?,
+            number: Decodable::decode(body)?,
+            gas_limit: Decodable::decode(body)?,
+            gas_used: Decodable::decode(body)?,
+            time: Decodable::decode(body)?,
+            extra: Decodable::decode(body)?,
+            mix_digest: Decodable::decode(body)?,
+            nonce: Decodable::decode(body)?,
+            base_fee: None,
+            withdrawals_hash: None,
+            blob_gas_used: None,
+            excess_blob_gas: None,
+            parent_beacon_root: None,
+            requests_hash: None,
+            block_access_list_hash: None,
+            slot_number: None,
+        };
+
+        // Trailing `rlp:"optional"` fields, decoded in declaration order for as long as payload
+        // remains. Stopping at the first exhausted field is what makes them positional.
+        if !body.is_empty() {
+            header.base_fee = Some(Decodable::decode(body)?);
+        }
+        if !body.is_empty() {
+            header.withdrawals_hash = Some(Decodable::decode(body)?);
+        }
+        if !body.is_empty() {
+            header.blob_gas_used = Some(Decodable::decode(body)?);
+        }
+        if !body.is_empty() {
+            header.excess_blob_gas = Some(Decodable::decode(body)?);
+        }
+        if !body.is_empty() {
+            header.parent_beacon_root = Some(Decodable::decode(body)?);
+        }
+        if !body.is_empty() {
+            header.requests_hash = Some(Decodable::decode(body)?);
+        }
+        if !body.is_empty() {
+            header.block_access_list_hash = Some(Decodable::decode(body)?);
+        }
+        if !body.is_empty() {
+            header.slot_number = Some(Decodable::decode(body)?);
+        }
+
+        // More fields than `types.Header` defines: go-bsc reports "too many elements".
+        if !body.is_empty() {
+            return Err(RlpError::UnexpectedLength);
+        }
+
+        Ok(header)
+    }
+}
+
+impl Encodable for Header {
+    fn encode(&self, out: &mut dyn BufMut) {
+        let mut payload = Vec::new();
+
+        self.parent_hash.encode(&mut payload);
+        self.uncle_hash.encode(&mut payload);
+        self.coinbase.encode(&mut payload);
+        self.root.encode(&mut payload);
+        self.tx_hash.encode(&mut payload);
+        self.receipt_hash.encode(&mut payload);
+        self.bloom.encode(&mut payload);
+        self.difficulty.encode(&mut payload);
+        self.number.encode(&mut payload);
+        self.gas_limit.encode(&mut payload);
+        self.gas_used.encode(&mut payload);
+        self.time.encode(&mut payload);
+        self.extra.encode(&mut payload);
+        self.mix_digest.encode(&mut payload);
+        self.nonce.encode(&mut payload);
+
+        // Trailing optional fields are emitted up to the last one present; absent fields before
+        // it are written as an empty string, which is how go-bsc encodes a nil pointer.
+        let tail = [
+            self.base_fee.as_ref().map(encode_to_vec),
+            self.withdrawals_hash.as_ref().map(encode_to_vec),
+            self.blob_gas_used.as_ref().map(encode_to_vec),
+            self.excess_blob_gas.as_ref().map(encode_to_vec),
+            self.parent_beacon_root.as_ref().map(encode_to_vec),
+            self.requests_hash.as_ref().map(encode_to_vec),
+            self.block_access_list_hash.as_ref().map(encode_to_vec),
+            self.slot_number.as_ref().map(encode_to_vec),
+        ];
+        if let Some(last_present) = tail.iter().rposition(Option::is_some) {
+            for field in &tail[..=last_present] {
+                match field {
+                    Some(encoded) => payload.extend_from_slice(encoded),
+                    None => payload.push(EMPTY_STRING_CODE),
+                }
+            }
+        }
+
+        RlpHeader {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(out);
+        out.put_slice(&payload);
+    }
+}
+
+fn encode_to_vec<T: Encodable>(value: &T) -> Vec<u8> {
+    let mut buf = Vec::new();
+    value.encode(&mut buf);
+    buf
 }
 
 /// Run the double sign evidence validation precompile.
@@ -118,22 +300,26 @@ fn double_sign_evidence_validation_run_inner(
     let invalid_evidence =
         || Err(PrecompileHalt::from(BscPrecompileError::DoubleSignInvalidEvidence).into());
 
-    let Ok(evidence) = DoubleSignEvidence::decode(&mut input.iter().as_ref()) else {
+    // `decode_exact` rather than `decode`: go-bsc's `rlp.DecodeBytes` rejects trailing bytes.
+    let Ok(evidence) = alloy_rlp::decode_exact::<DoubleSignEvidence>(input) else {
         return revert();
     };
 
-    let Ok(header1) = Header::decode(&mut evidence.header_bytes1.as_ref()) else {
+    let Ok(header1) = alloy_rlp::decode_exact::<Header>(evidence.header_bytes1.as_ref()) else {
         return revert();
     };
 
-    let Ok(header2) = Header::decode(&mut evidence.header_bytes2.as_ref()) else {
+    let Ok(header2) = alloy_rlp::decode_exact::<Header>(evidence.header_bytes2.as_ref()) else {
         return revert();
     };
 
     // basic check
-    if header1.number.to_be_bytes().len() > 32 || header2.number.to_be_bytes().len() > 32 {
+    if header1.number.byte_len() > MAX_BLOCK_NUMBER_BYTES
+        || header2.number.byte_len() > MAX_BLOCK_NUMBER_BYTES
+    {
         return invalid_evidence();
     }
+    // Canonical minimal encodings compare equal exactly when the integers do.
     if header1.number != header2.number {
         return invalid_evidence();
     }
@@ -152,22 +338,17 @@ fn double_sign_evidence_validation_run_inner(
     }
 
     // check signature
-    let msg_hash1 = seal_hash(&header1, evidence.chain_id);
-    let msg_hash2 = seal_hash(&header2, evidence.chain_id);
+    let msg_hash1 = seal_hash(&header1, &evidence.chain_id);
+    let msg_hash2 = seal_hash(&header2, &evidence.chain_id);
 
     if msg_hash1.eq(&msg_hash2) {
         return invalid_evidence();
     }
 
-    let recid1 = sig1[64];
-    let sig1 = <&[u8; 64]>::try_from(&sig1[..64]).unwrap();
-    let Ok(addr1) = crypto().secp256k1_ecrecover(sig1, recid1, &msg_hash1) else {
+    let Some(addr1) = recover_evidence_signer(sig1, &msg_hash1) else {
         return revert();
     };
-
-    let recid2 = sig2[64];
-    let sig2 = <&[u8; 64]>::try_from(&sig2[..64]).unwrap();
-    let Ok(addr2) = crypto().secp256k1_ecrecover(sig2, recid2, &msg_hash2) else {
+    let Some(addr2) = recover_evidence_signer(sig2, &msg_hash2) else {
         return revert();
     };
 
@@ -178,33 +359,88 @@ fn double_sign_evidence_validation_run_inner(
     let mut res = [0; 52];
     let signer = &addr1[12..];
     res[..20].clone_from_slice(signer);
-    res[52 - header1.number.to_be_bytes().len()..].clone_from_slice(&header1.number.to_be_bytes());
+    // go-bsc right-aligns the minimal big-endian form of the number. The bound check above
+    // guarantees this never reaches back into the signer.
+    let number = header1.number.as_bytes();
+    res[52 - number.len()..].clone_from_slice(number);
 
     Ok(PrecompileOutput::new(Bytes::copy_from_slice(&res)))
 }
 
-fn seal_hash(header: &Header, chain_id: ChainId) -> B256 {
-    let seal_content = SealContent {
-        chain_id,
-        parent_hash: header.parent_hash,
-        uncle_hash: header.uncle_hash,
-        coinbase: header.coinbase,
-        root: header.root,
-        tx_hash: header.tx_hash,
-        receipt_hash: header.receipt_hash,
-        bloom: header.bloom,
-        difficulty: header.difficulty,
-        number: header.number,
-        gas_limit: header.gas_limit,
-        gas_used: header.gas_used,
-        time: header.time,
-        extra: header.extra.slice(..header.extra.len() - EXTRA_SEAL_LENGTH),
-        mix_digest: header.mix_digest,
-        nonce: header.nonce,
-    };
-    let encoded = alloy_rlp::encode(seal_content);
+/// Recovers a header's signer. go-bsc's `RecoverPubkey` rejects recovery IDs above 3, on which
+/// the engine's recovery panics.
+fn recover_evidence_signer(signature: &[u8], msg_hash: &B256) -> Option<B256> {
+    let (&recovery_id, signature) = signature.split_last()?;
+    let signature = <&[u8; 64]>::try_from(signature).ok()?;
+    if recovery_id >= 4 {
+        return None;
+    }
+    crypto()
+        .secp256k1_ecrecover(signature, recovery_id, msg_hash)
+        .ok()
+        .map(B256::from)
+}
 
-    keccak256(encoded)
+/// Seal hash of a header, mirroring go-bsc's `types.SealHash` / `types.EncodeSigHeader`.
+///
+/// The post-Cancun tail is appended only when `parent_beacon_root` is present, and
+/// `requests_hash` only on top of that, matching go-bsc's nested conditionals.
+fn seal_hash(header: &Header, chain_id: &RlpBigInt) -> B256 {
+    let mut payload = Vec::new();
+
+    chain_id.encode(&mut payload);
+    header.parent_hash.encode(&mut payload);
+    header.uncle_hash.encode(&mut payload);
+    header.coinbase.encode(&mut payload);
+    header.root.encode(&mut payload);
+    header.tx_hash.encode(&mut payload);
+    header.receipt_hash.encode(&mut payload);
+    header.bloom.encode(&mut payload);
+    header.difficulty.encode(&mut payload);
+    header.number.encode(&mut payload);
+    header.gas_limit.encode(&mut payload);
+    header.gas_used.encode(&mut payload);
+    header.time.encode(&mut payload);
+    // Caller guarantees `extra` is at least `EXTRA_SEAL_LENGTH` long.
+    let sealed_extra: &[u8] = &header.extra[..header.extra.len() - EXTRA_SEAL_LENGTH];
+    sealed_extra.encode(&mut payload);
+    header.mix_digest.encode(&mut payload);
+    header.nonce.encode(&mut payload);
+
+    if let Some(parent_beacon_root) = header.parent_beacon_root {
+        encode_optional(header.base_fee.as_ref(), &mut payload);
+        encode_optional(header.withdrawals_hash.as_ref(), &mut payload);
+        encode_optional(header.blob_gas_used.as_ref(), &mut payload);
+        encode_optional(header.excess_blob_gas.as_ref(), &mut payload);
+        parent_beacon_root.encode(&mut payload);
+
+        // https://github.com/bnb-chain/BEPs/blob/master/BEPs/BEP-466.md
+        if let Some(requests_hash) = header.requests_hash {
+            requests_hash.encode(&mut payload);
+        }
+    }
+
+    let mut encoded = Vec::with_capacity(payload.len() + 9);
+    RlpHeader {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut encoded);
+    encoded.extend_from_slice(&payload);
+
+    keccak256(&encoded)
+}
+
+/// Encodes an optional field the way go-bsc encodes the pointer behind it: the value if set,
+/// otherwise an empty string for nil.
+///
+/// Absent fields are unreachable here in practice, because the optional tail is positional and
+/// this is only called once `parent_beacon_root` — a later field — is known to be present.
+fn encode_optional<T: Encodable>(value: Option<&T>, out: &mut Vec<u8>) {
+    match value {
+        Some(value) => value.encode(out),
+        None => out.push(EMPTY_STRING_CODE),
+    }
 }
 
 #[cfg(test)]
@@ -242,14 +478,22 @@ mod tests {
             tx_hash: [0u8; 32],
             receipt_hash: [0u8; 32],
             bloom: [0u8; 256],
-            difficulty: U256::from(1),
-            number: BlockNumber::MAX, // This will create a very large number
+            difficulty: RlpBigInt(Bytes::from_static(&[1])),
+            number: RlpBigInt(Bytes::from_static(&[0xff; 8])), // This will create a very large number
             gas_limit: 1000000,
             gas_used: 0,
             time: 0,
             extra: Bytes::from(vec![0u8; 97]), // 97 = EXTRA_VANITY(32) + EXTRA_SEAL(65)
             mix_digest: [0u8; 32],
             nonce: [0u8; 8],
+            base_fee: None,
+            withdrawals_hash: None,
+            blob_gas_used: None,
+            excess_blob_gas: None,
+            parent_beacon_root: None,
+            requests_hash: None,
+            block_access_list_hash: None,
+            slot_number: None,
         };
 
         let header2 = header1.clone();
@@ -260,7 +504,7 @@ mod tests {
 
         // Create evidence
         let evidence = DoubleSignEvidence {
-            chain_id: 1,
+            chain_id: RlpBigInt(Bytes::from_static(&[1])),
             header_bytes1: Bytes::from(header_bytes1),
             header_bytes2: Bytes::from(header_bytes2),
         };
@@ -287,6 +531,10 @@ mod tests {
             &Bytes::from(input),
             10_000,
         );
-        assert_eq!(res, Ok(TestOutput::revert(10_000)));
+        // The block number has 33 bytes, which go-bsc rejects as `errInvalidEvidence`.
+        assert_eq!(
+            res,
+            Err(BscPrecompileError::DoubleSignInvalidEvidence.into())
+        );
     }
 }
