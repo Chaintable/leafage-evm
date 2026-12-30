@@ -178,19 +178,6 @@ impl ChangeSet {
         Ok(())
     }
 
-    /// Record a write of `value` to `slot` of `address` made outside the
-    /// EVM; `original` is the slot before the write.
-    pub(crate) fn set_slot(change: &mut AccountChange, slot: U256, original: U256, value: U256) {
-        change
-            .storage
-            .entry(slot)
-            .or_insert(SlotChange {
-                original,
-                present: U256::ZERO,
-            })
-            .present = value;
-    }
-
     /// Compare every changed account and slot with the archive state of the
     /// block.
     pub(crate) fn verify<D>(&self, post: &D) -> Result<()>
