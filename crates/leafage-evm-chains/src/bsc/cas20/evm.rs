@@ -1,58 +1,98 @@
-//! Running CAS20 tokens inside revm.
+//! Running CAS20 tokens inside evm2.
 //!
-//! [`JournalHost`] implements [`Cas20Host`] over alloy-evm's [`EvmInternals`], the journal a
-//! dynamic precompile receives, and [`token_precompile`] is the precompile `BscEvm` routes
-//! every CAS20 token address to from Jenner on.
+//! [`StateHost`] implements [`Cas20Host`] over the state of the running EVM, and
+//! [`token_precompile`] is the precompile `BscPrecompiles` routes every CAS20 token address to
+//! from Jenner on.
 
-use alloy::primitives::{Address, Log, B256, U256};
-use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
-use alloy_evm::EvmInternals;
-use revm::precompile::{PrecompileError, PrecompileHalt, PrecompileId, PrecompileOutput};
-use std::borrow::Cow;
+use alloy::primitives::{Address, Bytes, Log, B256, U256};
+use evm2::{
+    evm::precompile::PrecompileOutput,
+    interpreter::{GasTracker, Message},
+    precompiles::{PrecompileError, PrecompileHalt, PrecompileResult},
+    Evm,
+};
 
-use super::frame::{Cas20Host, Frame};
+use super::frame::{calldata_gas, Cas20Host, Frame};
 use super::{run_token, Outcome};
+use crate::bsc::api::BscEvmTypes;
 
-/// [`Cas20Host`] over the live revm journal.
+/// [`Cas20Host`] over the live evm2 state.
 ///
-/// revm's journal loads an account before touching its storage, so reading a registry the
-/// transaction has not touched yet is safe (the failure mode Base's B20 port hit on revm 36).
-struct JournalHost<'a, 'b> {
-    internals: &'a mut EvmInternals<'b>,
-    fatal: Option<String>,
+/// evm2 does not warm what it reads, so every access warms the account and the slot itself.
+struct StateHost<'a, 'b> {
+    evm: &'a mut Evm<'b, BscEvmTypes>,
+    fatal: Option<PrecompileError>,
 }
 
-impl JournalHost<'_, '_> {
-    fn fail(&mut self, err: impl std::fmt::Display) {
+/// A slot's value now and at the start of the transaction, and whether it was cold.
+struct LoadedSlot {
+    current: B256,
+    original: B256,
+    is_cold: bool,
+}
+
+impl StateHost<'_, '_> {
+    fn fail(&mut self, err: PrecompileError) {
         if self.fatal.is_none() {
-            self.fatal = Some(err.to_string());
+            self.fatal = Some(err);
         }
+    }
+
+    /// Loads and warms `slot` and its account, then writes `value` if there is one.
+    fn slot(
+        &mut self,
+        address: Address,
+        slot: B256,
+        value: Option<U256>,
+    ) -> Result<LoadedSlot, PrecompileError> {
+        let state = self.evm.state_mut();
+        state.account(&address)?.warm();
+        let mut handle = state.storage(&address)?.into_slot(slot.into())?;
+        let is_cold = handle.warm();
+        let loaded = LoadedSlot {
+            current: handle.current().into(),
+            original: handle.original().into(),
+            is_cold,
+        };
+        if let Some(value) = value {
+            handle.set(value);
+        }
+        Ok(loaded)
     }
 }
 
-impl Cas20Host for JournalHost<'_, '_> {
+impl Cas20Host for StateHost<'_, '_> {
     fn access_account(&mut self, address: Address) -> bool {
-        match self.internals.load_account(address) {
-            Ok(loaded) => !loaded.is_cold,
+        let was_cold = self
+            .evm
+            .state_mut()
+            .account(&address)
+            .map(|mut account| account.warm());
+        match was_cold {
+            Ok(was_cold) => !was_cold,
             Err(err) => {
-                self.fail(err);
+                self.fail(err.into());
                 true
             }
         }
     }
 
     fn code_hash(&mut self, address: Address) -> B256 {
-        match self.internals.load_account(address) {
-            Ok(loaded) => loaded.data.info.code_hash,
+        let code_hash = self.evm.state_mut().account(&address).map(|mut account| {
+            account.warm();
+            account.get().map(|info| info.code_hash).unwrap_or_default()
+        });
+        match code_hash {
+            Ok(code_hash) => code_hash,
             Err(err) => {
-                self.fail(err);
+                self.fail(err.into());
                 B256::ZERO
             }
         }
     }
 
     fn access_slot(&mut self, address: Address, slot: B256) -> bool {
-        match self.internals.sload(address, slot.into()) {
+        match self.slot(address, slot, None) {
             Ok(loaded) => !loaded.is_cold,
             Err(err) => {
                 self.fail(err);
@@ -62,98 +102,75 @@ impl Cas20Host for JournalHost<'_, '_> {
     }
 
     fn state(&mut self, address: Address, slot: B256) -> B256 {
-        match self.internals.sload(address, slot.into()) {
-            Ok(loaded) => loaded.data.into(),
+        self.state_and_committed(address, slot).0
+    }
+
+    fn state_and_committed(&mut self, address: Address, slot: B256) -> (B256, B256) {
+        match self.slot(address, slot, None) {
+            Ok(loaded) => (loaded.current, loaded.original),
             Err(err) => {
                 self.fail(err);
-                B256::ZERO
+                (B256::ZERO, B256::ZERO)
             }
         }
     }
 
-    fn state_and_committed(&mut self, address: Address, slot: B256) -> (B256, B256) {
-        let key: U256 = slot.into();
-        let current = self.state(address, slot);
-        let original = match self.internals.load_account(address) {
-            Ok(loaded) => loaded
-                .data
-                .storage
-                .get(&key)
-                .map(|s| s.original_value.into())
-                .unwrap_or(current),
-            Err(err) => {
-                self.fail(err);
-                current
-            }
-        };
-        (current, original)
-    }
-
     fn set_state(&mut self, address: Address, slot: B256, value: B256) {
-        if let Err(err) = self.internals.sstore(address, slot.into(), value.into()) {
+        if let Err(err) = self.slot(address, slot, Some(value.into())) {
             self.fail(err);
         }
     }
 
     fn add_log(&mut self, log: Log) {
-        self.internals.log(log);
-    }
-
-    fn take_fatal(&mut self) -> Option<String> {
-        self.fatal.take()
+        self.evm.log(log);
     }
 }
 
 /// The precompile every CAS20 token address dispatches to.
-pub(crate) fn token_precompile() -> DynPrecompile {
-    DynPrecompile::new_stateful(
-        PrecompileId::Custom(Cow::Borrowed("BSC_CAS20_TOKEN")),
-        |input: PrecompileInput<'_>| {
-            let PrecompileInput {
-                data,
-                gas,
-                reservoir,
-                caller,
-                value,
-                target_address,
-                is_static,
-                bytecode_address,
-                mut internals,
-            } = input;
-            let block_time = internals.block_timestamp().as_limbs()[0];
-            let chain_id = internals.chain_id();
-            let mut host = JournalHost {
-                internals: &mut internals,
-                fatal: None,
-            };
-            // CALLCODE and DELEGATECALL run the token's code against another account.
-            let direct_call = target_address == bytecode_address;
-            let mut frame = Frame::new(
-                &mut host,
-                bytecode_address,
-                caller,
-                is_static,
-                direct_call,
-                value,
-                gas,
-                block_time,
-                chain_id,
-            );
-            let outcome = run_token(&mut frame, data);
-            let used = gas - frame.gas_remaining();
-            let refunded = frame.gas_refunded();
-            if let Some(err) = host.take_fatal() {
-                return Err(PrecompileError::Fatal(err));
-            }
-            Ok(match outcome {
-                Outcome::Return(bytes) => {
-                    let mut output = PrecompileOutput::new(used, bytes.into(), reservoir);
-                    output.gas_refunded = refunded;
-                    output
-                }
-                Outcome::Revert(bytes) => PrecompileOutput::revert(used, bytes.into(), reservoir),
-                Outcome::OutOfGas => PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir),
-            })
-        },
-    )
+pub(crate) fn token_precompile(
+    evm: &mut Evm<'_, BscEvmTypes>,
+    message: &Message<BscEvmTypes>,
+    gas: &mut GasTracker,
+) -> PrecompileResult {
+    // CALLCODE and DELEGATECALL run the token's code against another account.
+    let direct_call = message.destination == message.call_target;
+    let input = evm.message_input(message);
+    // Copy the input only for a call that can pay for it. The token rejects the calls with a
+    // value and those against another account before it reads or charges the input.
+    let data = if !direct_call || !message.value.is_zero() {
+        Bytes::new()
+    } else if calldata_gas(input.len()) > gas.remaining() {
+        return Err(PrecompileHalt::OutOfGas.into());
+    } else {
+        Bytes::copy_from_slice(input)
+    };
+    let block_time = evm.block().timestamp.as_limbs()[0];
+    let chain_id = evm.version().chain_id;
+    let mut host = StateHost { evm, fatal: None };
+    let mut frame = Frame::new(
+        &mut host,
+        message.call_target,
+        message.caller,
+        message.is_static(),
+        direct_call,
+        message.value,
+        gas.remaining(),
+        block_time,
+        chain_id,
+    );
+    let outcome = run_token(&mut frame, &data);
+    let remaining = frame.gas_remaining();
+    let refunded = frame.gas_refunded();
+    if let Some(err) = host.fatal {
+        return Err(err);
+    }
+    gas.set_remaining(remaining);
+    match outcome {
+        Outcome::Return(bytes) => {
+            gas.record_refund(refunded);
+            Ok(PrecompileOutput::new(bytes.into()))
+        }
+        Outcome::Revert(bytes) => Err(PrecompileError::Revert(bytes.into())),
+        Outcome::OutOfGas => Err(PrecompileHalt::OutOfGas.into()),
+    }
 }

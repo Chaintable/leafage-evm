@@ -1,5 +1,6 @@
 use super::api_impl::ApiImpl;
 use crate::api::{BlockxApiServer, DebankApiServer, EthApiServer, PreApiServer};
+use crate::api_impl::api_impl::NoneEvmCustomConfig;
 use crate::api_impl::arc::archive_replay::ArcPipeline;
 use crate::api_impl::evm2::core::{Api, ApiCore, MultiChainCfgEnv};
 use crate::api_impl::evm2::mainnet::trace::EthPipeline;
@@ -366,12 +367,14 @@ where
                     )?;
                 })
             }
+            MultiChainCfgEnv::Bsc(env) => {
+                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+            }
             MultiChainCfgEnv::Hyper(_)
             | MultiChainCfgEnv::Zksync(_)
             | MultiChainCfgEnv::Arbitrum(_)
             | MultiChainCfgEnv::Op(_)
             | MultiChainCfgEnv::Base(_)
-            | MultiChainCfgEnv::Bsc(_)
             | MultiChainCfgEnv::Cosmos(_)
             | MultiChainCfgEnv::Mantle(_)
             | MultiChainCfgEnv::Monad(_)

@@ -1,5 +1,4 @@
 use super::api_impl::NoneEvmCustomConfig;
-use super::bsc::trace::BscPipeline;
 use super::hotspot_collector::HotspotCollector;
 use super::mainnet::trace::{ApertumPipeline, EthPipeline};
 use super::mainnet::{ethereum_forks, APERTUM_CHAIN_ID};
@@ -19,7 +18,6 @@ use jsonrpsee::{
     http_client::{HttpClient, HttpClientBuilder},
     RpcModule,
 };
-use leafage_evm_chains::bsc::mainnet::BSC_MAINNET_CHAIN_ID;
 use leafage_evm_chains::eth::mainnet::ETH_MAINNET_CHAIN_ID;
 use leafage_evm_storage::{ApeYieldStorage, BlockIndex, EvmStorageRead};
 use leafage_evm_types::{Address, DebankBlock, DebankErrorCode, PreErrorCode};
@@ -325,7 +323,6 @@ where
         // trace_debankBlock uses the selected chain's mainnet replay.
         let mut trace_block_client = self.trace_block_client.take();
         let traced_chain = match &self.cfg {
-            MultiChainCfgEnv::Bsc(env) => env.chain_id == BSC_MAINNET_CHAIN_ID,
             MultiChainCfgEnv::Mainnet(env) => {
                 matches!(env.chain_id, ETH_MAINNET_CHAIN_ID | APERTUM_CHAIN_ID)
             }
@@ -400,17 +397,6 @@ where
             MultiChainCfgEnv::Base(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
             }
-            MultiChainCfgEnv::Bsc(env) => {
-                run_chain_setup!(env, None, |api| {
-                    merge_trace(
-                        &mut rpc_module,
-                        api,
-                        BscPipeline,
-                        trace_block_client.take(),
-                        self.trace_block_check_state,
-                    )?;
-                })
-            }
             MultiChainCfgEnv::Cosmos((env, custom_evm_cfg)) => {
                 run_chain_setup!(env, custom_evm_cfg)
             }
@@ -427,7 +413,7 @@ where
             }
             // Served by the evm2 entry, see `runs_on_evm2`.
             // [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
-            MultiChainCfgEnv::Tempo(_) | MultiChainCfgEnv::Arc(_) => {
+            MultiChainCfgEnv::Tempo(_) | MultiChainCfgEnv::Arc(_) | MultiChainCfgEnv::Bsc(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
                     format!(

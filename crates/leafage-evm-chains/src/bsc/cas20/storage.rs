@@ -137,7 +137,7 @@ impl Store {
             return false;
         }
         // go-bsc reads the values first and then consults the access list; the order is
-        // swapped because revm's journal warms a slot on its first read. The values do not
+        // swapped because the host warms a slot on its first read. The values do not
         // depend on warmth, so the charge is the same.
         let cost = if f.host.access_slot(self.address, slot) {
             0

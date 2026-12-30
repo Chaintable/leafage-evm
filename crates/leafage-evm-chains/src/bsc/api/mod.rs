@@ -1,232 +1,123 @@
-use alloy_evm::precompiles::PrecompilesMap;
-use std::ops::{Deref, DerefMut};
-
 use crate::bsc::cas20;
 use crate::bsc::hardforks::bsc::BscHardfork;
-use crate::bsc::precompile::{milli_timestamp, BscPrecompiles};
 use crate::bsc::transaction::BscTxEnv;
-use alloy_evm::{Database, EvmEnv};
-use revm::primitives::hardfork::SpecId;
-use revm::{
-    context::{BlockEnv, CfgEnv, ContextError, Evm as EvmCtx, FrameStack, JournalTr},
-    handler::{
-        evm::{ContextDbError, FrameInitResult},
-        instructions::EthInstructions,
-        EthFrame, EvmTr, FrameInitOrResult, FrameResult,
+use alloy::primitives::Address;
+use evm2::{
+    interpreter::{
+        instructions::call_with, op, Gas, InterpreterState, MessageKind, Result, StackMut,
     },
-    inspector::InspectorEvmTr,
-    interpreter::{interpreter::EthInterpreter, interpreter_action::FrameInit, FrameInput},
-    precompile::u64_to_address,
-    primitives::Address,
-    Context, Inspector, Journal,
+    Evm, EvmConfig, EvmConfigSelector, EvmTypesHost, ExecutionConfig, ExecutionError, OpcodeConfig,
+    SpecId,
 };
+use evm2_macros::instruction;
 
-mod exec;
+/// evm2 type family of BSC execution.
+#[derive(Clone, Copy, Debug)]
+pub struct BscEvmTypes;
 
-/// Type alias for the default context type of the BscEvm.
-pub type BscContext<DB> = Context<BlockEnv, BscTxEnv, CfgEnv<BscHardfork>, DB>;
-
-/// BSC EVM implementation.
-///
-/// This is a wrapper type around the `revm` evm with optional [`Inspector`] (tracing)
-/// support. [`Inspector`] support is configurable at runtime because it's part of the underlying
-#[allow(missing_debug_implementations)]
-pub struct BscEvm<DB: revm::database::Database, I> {
-    pub inner: EvmCtx<
-        BscContext<DB>,
-        I,
-        EthInstructions<EthInterpreter, BscContext<DB>>,
-        PrecompilesMap,
-        EthFrame,
-    >,
-    pub inspect: bool,
+impl EvmTypesHost for BscEvmTypes {
+    type ConfigSelector = BscConfigSelector;
+    type SpecId = BscHardfork;
+    type Tx = BscTxEnv;
+    type EvmExt = BscEvmExt;
+    type MessageExt = ();
+    type MessageResultExt = ();
+    type TxEnvExt = ();
+    type TxResultExt = ();
+    type BlockEnvExt = ();
+    type Host<'a> = Evm<'a, Self>;
 }
 
-impl<DB: Database, I> BscEvm<DB, I> {
-    /// Creates a new [`BscEvm`].
-    pub fn new(env: EvmEnv<BscHardfork>, db: DB, inspector: I, inspect: bool) -> Self {
-        let mut precompiles =
-            PrecompilesMap::from_static(BscPrecompiles::new(env.cfg_env.spec).precompiles());
-        if env.cfg_env.spec >= BscHardfork::Jenner {
-            install_jenner_precompiles(&mut precompiles);
-        }
+/// BSC opcodes over an inherited Ethereum specification.
+#[derive(Clone, Copy, Debug)]
+pub struct BscConfig<const BASE_SPEC_ID: u32>(());
 
-        // Match the instruction table to the configured spec; `new_mainnet()` defaults to
-        // the latest spec (Prague), which undercharges pre-Berlin SLOAD in early blocks.
-        let spec_id = SpecId::from(env.cfg_env.spec);
-
-        Self {
-            inner: EvmCtx {
-                ctx: Context {
-                    block: env.block_env,
-                    cfg: env.cfg_env,
-                    journaled_state: Journal::new(db),
-                    tx: Default::default(),
-                    chain: Default::default(),
-                    local: Default::default(),
-                    error: Ok(()),
-                },
-                inspector,
-                instruction: EthInstructions::new_mainnet_with_spec(spec_id),
-                precompiles,
-                frame_stack: Default::default(),
-            },
-            inspect,
-        }
-    }
+impl<const BASE_SPEC_ID: u32> EvmConfig<BscEvmTypes> for BscConfig<BASE_SPEC_ID> {
+    const BASE_SPEC_ID: SpecId =
+        SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid BSC base spec id");
+    const OPCODE_CONFIG: &'static OpcodeConfig<BscEvmTypes> = &{
+        let mut config = OpcodeConfig::base::<Self>();
+        config.set_instruction::<bsc_call>(op::CALL, config.static_gas(op::CALL));
+        config.set_instruction::<bsc_callcode>(op::CALLCODE, config.static_gas(op::CALLCODE));
+        config.set_instruction::<bsc_delegatecall>(
+            op::DELEGATECALL,
+            config.static_gas(op::DELEGATECALL),
+        );
+        config.set_instruction::<bsc_staticcall>(op::STATICCALL, config.static_gas(op::STATICCALL));
+        config
+    };
 }
 
-/// Jenner's context-aware precompiles: `0x70` reads the block's millisecond timestamp, and
-/// CAS20 tokens are a whole address range, resolved by prefix rather than listed (go-bsc
-/// `EVM.precompile`). Lookup-resolved addresses stay out of the warm set, as in go-bsc.
-fn install_jenner_precompiles(precompiles: &mut PrecompilesMap) {
-    precompiles.apply_precompile(
-        &u64_to_address(milli_timestamp::MILLI_TIMESTAMP_ADDRESS),
-        |_| Some(milli_timestamp::milli_timestamp()),
-    );
-    precompiles.set_precompile_lookup(|address: &Address| {
-        cas20::is_cas20_token(address).then(cas20::token_precompile)
-    });
-}
+/// Selects BSC's opcode table for the active Ethereum specification.
+#[derive(Clone, Copy, Debug)]
+pub struct BscConfigSelector;
 
-/// Short-circuits a frame whose `bytecode_address` is a CAS20 singleton leafage forwards
-/// (factory, activation registry, policy registry; see [`cas20::is_forwarded`]). The message
-/// format is parsed by `leafage-evm-rpc` `ToJsonRpcError for EVMError` into `-39008`.
-fn check_forwarded_precompiles<D>(
-    spec: BscHardfork,
-    frame_input: &FrameInput,
-) -> Result<(), ContextError<D>> {
-    if spec < BscHardfork::Jenner {
-        return Ok(());
-    }
-    if let FrameInput::Call(call) = frame_input {
-        if cas20::is_forwarded(&call.bytecode_address) {
-            return Err(ContextError::Custom(format!(
-                "unsupported precompile address: {}",
-                call.bytecode_address
-            )));
-        }
-    }
-    Ok(())
-}
+impl EvmConfigSelector<BscEvmTypes> for BscConfigSelector {
+    type Config<const BASE_SPEC_ID: u32, const CUSTOM_SPEC_ID: u32> = BscConfig<BASE_SPEC_ID>;
 
-impl<DB: Database, I> BscEvm<DB, I> {
-    /// Provides a reference to the EVM context.
-    pub const fn ctx(&self) -> &BscContext<DB> {
-        &self.inner.ctx
-    }
-
-    /// Provides a mutable reference to the EVM context.
-    pub fn ctx_mut(&mut self) -> &mut BscContext<DB> {
-        &mut self.inner.ctx
+    fn execution_config(spec: BscHardfork) -> ExecutionConfig<BscEvmTypes> {
+        let spec_id = SpecId::from(spec);
+        evm2::spec_to_generic!(spec_id, |SPEC_ID| ExecutionConfig::for_config::<
+            BscConfig<SPEC_ID>,
+        >())
     }
 }
 
-impl<DB: Database, I> Deref for BscEvm<DB, I> {
-    type Target = BscContext<DB>;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.ctx()
-    }
+/// Values of the running transaction that the engine does not pass on to BSC's precompiles.
+/// The handler overwrites all of them for every transaction.
+#[derive(Clone, Debug, Default)]
+pub struct BscEvmExt {
+    /// [`BscTxEnv::milli_timestamp`].
+    pub(crate) milli_timestamp: Option<u64>,
 }
 
-impl<DB: Database, I> DerefMut for BscEvm<DB, I> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.ctx_mut()
-    }
+/// The error of a call to a CAS20 singleton leafage forwards (factory, activation registry,
+/// policy registry; see [`cas20::is_forwarded`]), if `address` is one. The message format is
+/// parsed by `leafage-evm-rpc` into `-39008`.
+pub(crate) fn forwarded_precompile_error(spec: BscHardfork, address: &Address) -> Option<String> {
+    (spec >= BscHardfork::Jenner && cas20::is_forwarded(address))
+        .then(|| format!("unsupported precompile address: {address}"))
 }
 
-impl<DB, INSP> EvmTr for BscEvm<DB, INSP>
-where
-    DB: Database,
-{
-    type Context = BscContext<DB>;
-    type Instructions = EthInstructions<EthInterpreter, BscContext<DB>>;
-    type Precompiles = PrecompilesMap;
-    type Frame = EthFrame;
-
-    fn all(
-        &self,
-    ) -> (
-        &Self::Context,
-        &Self::Instructions,
-        &Self::Precompiles,
-        &FrameStack<Self::Frame>,
-    ) {
-        self.inner.all()
-    }
-
-    fn all_mut(
-        &mut self,
-    ) -> (
-        &mut Self::Context,
-        &mut Self::Instructions,
-        &mut Self::Precompiles,
-        &mut FrameStack<Self::Frame>,
-    ) {
-        self.inner.all_mut()
-    }
-
-    fn frame_init(
-        &mut self,
-        frame_input: FrameInit,
-    ) -> Result<FrameInitResult<'_, Self::Frame>, ContextDbError<Self::Context>> {
-        check_forwarded_precompiles(self.inner.ctx.cfg.spec, &frame_input.frame_input)?;
-        self.inner.frame_init(frame_input)
-    }
-
-    fn frame_run(
-        &mut self,
-    ) -> Result<FrameInitOrResult<Self::Frame>, ContextDbError<Self::Context>> {
-        self.inner.frame_run()
-    }
-
-    fn frame_return_result(
-        &mut self,
-        result: FrameResult,
-    ) -> Result<Option<FrameResult>, ContextDbError<Self::Context>> {
-        self.inner.frame_return_result(result)
-    }
+/// Fails a call to a forwarded precompile before the engine checks its depth and balance.
+fn call_inner(
+    stack: StackMut<'_>,
+    gas: &mut Gas,
+    state: &mut InterpreterState<'_, '_, BscEvmTypes>,
+    kind: MessageKind,
+) -> Result {
+    call_with(
+        stack,
+        gas,
+        state,
+        kind,
+        |_, state, message| {
+            let spec = state.host().config_spec_id();
+            match forwarded_precompile_error(spec, &message.call_target) {
+                Some(error) => Err(state.fail(ExecutionError::Fatal(error.into()))),
+                None => Ok(()),
+            }
+        },
+        |_, _, _, _| Ok(()),
+    )
 }
 
-impl<DB, INSP> InspectorEvmTr for BscEvm<DB, INSP>
-where
-    DB: Database,
-    INSP: Inspector<BscContext<DB>, EthInterpreter>,
-{
-    type Inspector = INSP;
+#[instruction(EvmTypes = BscEvmTypes, no_stack_preamble, hooked)]
+fn bsc_call(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::Call)
+}
 
-    fn all_inspector(
-        &self,
-    ) -> (
-        &Self::Context,
-        &Self::Instructions,
-        &Self::Precompiles,
-        &FrameStack<Self::Frame>,
-        &Self::Inspector,
-    ) {
-        self.inner.all_inspector()
-    }
+#[instruction(EvmTypes = BscEvmTypes, no_stack_preamble, hooked)]
+fn bsc_callcode(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::CallCode)
+}
 
-    fn all_mut_inspector(
-        &mut self,
-    ) -> (
-        &mut Self::Context,
-        &mut Self::Instructions,
-        &mut Self::Precompiles,
-        &mut FrameStack<Self::Frame>,
-        &mut Self::Inspector,
-    ) {
-        self.inner.all_mut_inspector()
-    }
+#[instruction(EvmTypes = BscEvmTypes, no_stack_preamble, hooked)]
+fn bsc_delegatecall(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::DelegateCall)
+}
 
-    fn inspect_frame_init(
-        &mut self,
-        frame_init: FrameInit,
-    ) -> Result<FrameInitResult<'_, Self::Frame>, ContextDbError<Self::Context>> {
-        check_forwarded_precompiles(self.inner.ctx.cfg.spec, &frame_init.frame_input)?;
-        self.inner.inspect_frame_init(frame_init)
-    }
+#[instruction(EvmTypes = BscEvmTypes, no_stack_preamble, hooked)]
+fn bsc_staticcall(cx: _) -> Result {
+    call_inner(stack, cx.gas, cx.state, MessageKind::StaticCall)
 }

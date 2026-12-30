@@ -2,18 +2,21 @@
 
 use super::error::BscPrecompileError;
 use bls_on_arkworks as bls;
-use leafage_evm_types::Bytes;
-use revm::precompile::{
-    u64_to_address, Precompile, PrecompileHalt, PrecompileId, PrecompileOutput, PrecompileResult,
+use evm2::{
+    evm::precompile::PrecompileOutput,
+    interpreter::GasTracker,
+    precompiles::{define_precompiles, PrecompileError, PrecompileId, PrecompileResult},
+    utils::u64_to_address,
 };
-use std::borrow::Cow;
+use leafage_evm_types::Bytes;
 use std::vec::Vec;
 
-pub(crate) const BLS_SIGNATURE_VALIDATION: Precompile = Precompile::new(
-    PrecompileId::Custom(Cow::Borrowed("BSC_BLS_SIGNATURE_VALIDATION")),
-    u64_to_address(102),
-    bls_signature_validation_run,
-);
+define_precompiles! {
+    pub(crate) const BLS_SIGNATURE_VALIDATION = (
+        u64_to_address(102),
+        PrecompileId::custom("BSC_BLS_SIGNATURE_VALIDATION")
+    ) => bls_signature_validation_run;
+}
 
 const BLS_MSG_HASH_LENGTH: u64 = 32;
 const BLS_SIGNATURE_LENGTH: u64 = 96;
@@ -25,19 +28,11 @@ const BLS_DST: &[u8] = bls::DST_ETHEREUM.as_bytes();
 /// The input is encoded as follows:
 /// | msg_hash |  signature  |  [{bls pubkey}]  |
 /// |    32    |      96     |      [{48}]      |
-fn bls_signature_validation_run(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+fn bls_signature_validation_run(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
     let cost = calc_gas_cost(input);
-    if cost > gas_limit {
-        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
-    }
+    gas.spend(cost)?;
 
-    let revert = || {
-        Ok(PrecompileOutput::revert(
-            cost,
-            Default::default(),
-            reservoir,
-        ))
-    };
+    let revert = || Err(PrecompileError::Revert(Bytes::new()));
 
     let msg_and_sig_length = BLS_MSG_HASH_LENGTH + BLS_SIGNATURE_LENGTH;
     let input_length = input.len() as u64;
@@ -82,7 +77,7 @@ fn bls_signature_validation_run(input: &[u8], gas_limit: u64, reservoir: u64) ->
         output = Bytes::from(vec![]);
     }
 
-    Ok(PrecompileOutput::new(cost, output, reservoir))
+    Ok(PrecompileOutput::new(output))
 }
 
 fn calc_gas_cost(input: &[u8]) -> u64 {
@@ -107,6 +102,7 @@ fn calc_gas_cost(input: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bsc::precompile::test_utils::{run_with_gas, TestOutput};
     use leafage_evm_types::hex;
 
     #[test]
@@ -120,8 +116,11 @@ mod tests {
         input.extend_from_slice(&pub_key);
 
         let excepted_output = Bytes::from(vec![1]);
-        let result = match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0)
-        {
+        let result = match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
             Ok(o) => o.bytes,
             Err(e) => panic!("BLS signature validation failed, {e:?}"),
         };
@@ -137,8 +136,11 @@ mod tests {
         input.extend_from_slice(&pub_key);
 
         let excepted_output = Bytes::from(vec![]);
-        let result = match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0)
-        {
+        let result = match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
             Ok(o) => o.bytes,
             Err(e) => panic!("BLS signature validation failed, {e:?}"),
         };
@@ -153,8 +155,12 @@ mod tests {
         input.extend_from_slice(&signature);
         input.extend_from_slice(&pub_key);
 
-        match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0) {
-            Ok(res) => assert_eq!(res, PrecompileOutput::revert(4500, Default::default(), 0)),
+        match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
+            Ok(res) => assert_eq!(res, TestOutput::revert(4500)),
             Err(e) => panic!("BLS signature validation failed, expect error"),
         }
 
@@ -167,8 +173,12 @@ mod tests {
         input.extend_from_slice(&signature);
         input.extend_from_slice(&pub_key);
 
-        match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0) {
-            Ok(res) => assert_eq!(res, PrecompileOutput::revert(4500, Default::default(), 0)),
+        match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
+            Ok(res) => assert_eq!(res, TestOutput::revert(4500)),
             Err(e) => panic!("BLS signature validation failed, expect error"),
         }
     }
@@ -188,8 +198,11 @@ mod tests {
         input.extend_from_slice(&pub_key3);
 
         let excepted_output = Bytes::from(vec![1]);
-        let result = match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0)
-        {
+        let result = match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
             Ok(o) => o.bytes,
             Err(e) => panic!("BLS signature validation failed, {e:?}"),
         };
@@ -208,8 +221,11 @@ mod tests {
         input.extend_from_slice(&pub_key2);
         input.extend_from_slice(&pub_key3);
         let excepted_output = Bytes::from(vec![]);
-        let result = match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0)
-        {
+        let result = match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
             Ok(o) => o.bytes,
             Err(e) => panic!("BLS signature validation failed, {e:?}"),
         };
@@ -228,8 +244,12 @@ mod tests {
         input.extend_from_slice(&pub_key2);
         input.extend_from_slice(&pub_key3);
 
-        match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0) {
-            Ok(res) => assert_eq!(res, PrecompileOutput::revert(11500, Default::default(), 0)),
+        match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
+            Ok(res) => assert_eq!(res, TestOutput::revert(11500)),
             Err(e) => panic!("BLS signature validation failed, expect error"),
         }
 
@@ -246,8 +266,12 @@ mod tests {
         input.extend_from_slice(&pub_key2);
         input.extend_from_slice(&pub_key3);
 
-        match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0) {
-            Ok(res) => assert_eq!(res, PrecompileOutput::revert(11500, Default::default(), 0)),
+        match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
+            Ok(res) => assert_eq!(res, TestOutput::revert(11500)),
             Err(e) => panic!("BLS signature validation failed, expect error"),
         }
 
@@ -264,8 +288,11 @@ mod tests {
         input.extend_from_slice(&pub_key2);
         input.extend_from_slice(&pub_key3);
         let excepted_output = Bytes::from(vec![]);
-        let result = match bls_signature_validation_run(&Bytes::from(input.clone()), 100_000_000, 0)
-        {
+        let result = match run_with_gas(
+            bls_signature_validation_run,
+            &Bytes::from(input.clone()),
+            100_000_000,
+        ) {
             Ok(o) => o.bytes,
             Err(e) => panic!("BLS signature validation failed, {e:?}"),
         };

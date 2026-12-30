@@ -1,157 +1,97 @@
 use crate::api_impl::api_impl::NoneEvmCustomConfig;
-use crate::api_impl::core::{ApiCore, CallExecutor, EvmExecutor, GasFeeHandler, TxSetter};
-use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
-use crate::api_impl::ApiImpl;
-use alloy_evm::EvmEnv;
+use crate::api_impl::evm2::api_impl::ApiImpl;
+use crate::api_impl::evm2::core::{
+    ApiCore, ChainCfg, Evm, EvmExecutor, GasFeeHandler, Spec, Tx, TxSetter,
+};
+use crate::api_impl::evm2::mainnet::evm::create_mainnet_txn_env;
+use alloy::consensus::transaction::Recovered;
+use evm2::config::ExecutionConfig;
+use evm2::env::BlockEnvExt;
+use evm2::precompile::PrecompileProvider;
+use evm2::registry::{HandlerResult, TxRegistry};
+use evm2::{TxResult, Version};
 use jsonrpsee::core::RpcResult;
 use leafage_evm_chains::bsc::mainnet::{bsc_mainnet_spec_at, BSC_MAINNET_CHAIN_ID};
-use leafage_evm_chains::bsc::{header_milli_timestamp, BscEvm, BscHardfork, BscTxEnv};
-use leafage_evm_types::CfgEnv;
-use leafage_evm_types::{BlockEnv, BlockInfo, CallRequest};
-use revm::context::result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction};
-use revm::database::WrapDatabaseRef;
-use revm::inspector::NoOpInspector;
-use revm::primitives::hardfork::SpecId;
-use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
-use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
-use std::fmt::Debug;
+use leafage_evm_chains::bsc::{
+    bsc_tx_registry, header_milli_timestamp, BscEvmTypes, BscHardfork, BscPrecompiles, BscTxEnv,
+};
+use leafage_evm_types::{BlockInfo, CallRequest};
+use std::convert::Infallible;
 
 type BscApiImpl<DB> = ApiImpl<DB, BscHardfork, NoneEvmCustomConfig>;
 
-/// The configured cfg with the hardfork of the executing block. On BSC mainnet the
-/// spec and its gas params follow the fork schedule (as `trace_debankBlock` replay does),
-/// so a new fork takes effect at its activation block without a redeploy; any other chain
-/// id keeps the configured spec. A block of the configured fork keeps the configured gas
-/// params.
-fn block_cfg(cfg: &CfgEnv<BscHardfork>, block_env: &BlockEnv) -> CfgEnv<BscHardfork> {
-    let mut cfg = cfg.clone();
+/// The hardfork of the executing block. On BSC mainnet it follows the fork schedule (as
+/// `trace_debankBlock` replay does), so a new fork takes effect at its activation block
+/// without a redeploy; any other chain id keeps the configured spec.
+fn block_spec(cfg: &ChainCfg<BscHardfork>, block_env: &BlockEnvExt) -> BscHardfork {
     if cfg.chain_id == BSC_MAINNET_CHAIN_ID {
-        let spec = bsc_mainnet_spec_at(
+        bsc_mainnet_spec_at(
             block_env.number.saturating_to(),
             block_env.timestamp.saturating_to(),
-        );
-        if spec != cfg.spec {
-            cfg.set_spec_and_mainnet_gas_params(spec);
-        }
-    }
-    cfg
-}
-
-impl<DB> GasFeeHandler for BscApiImpl<DB>
-where
-    DB: Sync + Send + 'static,
-{
-    type Tx = BscTxEnv;
-
-    /// EIP-7825 follows the executing block's fork, not the configured spec.
-    fn consensus_tx_gas_limit_cap(&self, _spec: SpecId, block_env: &BlockEnv) -> u64 {
-        let spec: SpecId = block_cfg(&self.evm_cfg.cfg, block_env).spec.into();
-        if spec.is_enabled_in(SpecId::OSAKA) {
-            revm::primitives::eip7825::TX_GAS_LIMIT_CAP
-        } else {
-            u64::MAX
-        }
+        )
+    } else {
+        cfg.spec
     }
 }
+
+impl<DB> GasFeeHandler for BscApiImpl<DB> where DB: Sync + Send + 'static {}
 
 impl<DB> EvmExecutor for BscApiImpl<DB>
 where
     DB: Sync + Send + 'static,
 {
-    type Tx = BscTxEnv;
-    type TransactionError = InvalidTransaction;
-    type EvmHaltReason = HaltReason;
+    type Types = BscEvmTypes;
+    type TransactionError = Infallible;
 
-    fn create_txn_env<StateDB: DatabaseRef>(
+    fn evm_config(&self, block_env: &BlockEnvExt) -> (Spec<Self>, ExecutionConfig<Self::Types>) {
+        let cfg = &self.evm_cfg.cfg;
+        let spec = block_spec(cfg, block_env);
+        let mut version = Version::new(spec.into());
+        cfg.apply(&mut version);
+        (spec, ExecutionConfig::for_spec_and_version(spec, version))
+    }
+
+    fn tx_registry(&self, spec: Spec<Self>) -> TxRegistry<Self::Types, TxResult<Self::Types>> {
+        bsc_tx_registry(spec.into())
+    }
+
+    fn precompiles(&self, spec: Spec<Self>) -> Box<dyn PrecompileProvider<Self::Types>> {
+        Box::new(BscPrecompiles::new(spec))
+    }
+
+    fn create_txn_env(
         &self,
         block: &BlockInfo,
-        block_env: &BlockEnv,
         request: CallRequest,
-        db: StateDB,
-        chain_id: u64,
-    ) -> RpcResult<Self::Tx> {
-        let txn_env = create_mainnet_txn_env(
-            block_env,
-            block_cfg(&self.evm_cfg.cfg, block_env),
-            request,
-            db,
-            chain_id,
-        )?;
-        let mut tx = BscTxEnv::new(txn_env);
-        tx.milli_timestamp = Some(header_milli_timestamp(
-            block.header.timestamp,
-            block.header.mix_hash,
-        ));
-        Ok(tx)
+        evm: &mut Evm<Self>,
+    ) -> RpcResult<Recovered<Tx<Self>>> {
+        let cfg = &self.evm_cfg.cfg;
+        let tx = create_mainnet_txn_env(cfg, request, evm, cfg.chain_id)?;
+        Ok(tx.map(|tx| {
+            let mut tx = BscTxEnv::new(tx);
+            tx.milli_timestamp = Some(header_milli_timestamp(
+                block.header.timestamp,
+                block.header.mix_hash,
+            ));
+            tx
+        }))
     }
 
-    fn transact<StateDB: DatabaseRef + Debug>(
+    fn transact(
         &self,
-        block_env: &BlockEnv,
-        state: StateDB,
-        tx: Self::Tx,
-    ) -> Result<
-        ExecutionResult<Self::EvmHaltReason>,
-        EVMError<StateDB::Error, Self::TransactionError>,
-    >
-    where
-        StateDB::Error: Sync + Send + 'static,
-    {
-        let evm_env = EvmEnv::new(block_cfg(&self.evm_cfg.cfg, block_env), block_env.clone());
-        let wrap_database_ref = WrapDatabaseRef(state);
-        let mut evm = BscEvm::new(evm_env, wrap_database_ref, NoOpInspector {}, false);
-        evm.transact_read_only(tx)
-    }
-
-    /// Keeps one EVM for the whole run, so its precompile map, instruction
-    /// table and frame stack are built once instead of per call.
-    fn with_call_executor<StateDB, R>(
-        &self,
-        block_env: &BlockEnv,
-        state: StateDB,
-        f: impl FnOnce(&mut CallExecutor<'_, Self, StateDB>) -> R,
-    ) -> R
-    where
-        StateDB: DatabaseRef + Debug + Clone,
-        StateDB::Error: Sync + Send + 'static,
-    {
-        let cfg = block_cfg(&self.evm_cfg.cfg, block_env);
-        let evm_env = EvmEnv::new(cfg, block_env.clone());
-        let mut evm = BscEvm::new(evm_env, WrapDatabaseRef(state), NoOpInspector {}, false);
-        f(&mut |tx| evm.transact_read_only(tx))
-    }
-
-    fn inspect_tx_commit<StateDB, R, F>(
-        &self,
-        block_env: &BlockEnv,
-        state: StateDB,
-        inspector_cfg: TracingInspectorConfig,
-        inspector_collect: F,
-        tx: Self::Tx,
-    ) -> Result<
-        (ExecutionResult<Self::EvmHaltReason>, R),
-        EVMError<StateDB::Error, Self::TransactionError>,
-    >
-    where
-        StateDB: DatabaseCommit + DatabaseRef + Debug,
-        StateDB::Error: Sync + Send + 'static,
-        F: FnOnce(TracingInspector) -> R,
-    {
-        let evm_env = EvmEnv::new(block_cfg(&self.evm_cfg.cfg, block_env), block_env.clone());
-        let wrap_database_ref = WrapDatabaseRef(state);
-        let mut inspector = TracingInspector::new(inspector_cfg);
-        let mut evm = BscEvm::new(evm_env, wrap_database_ref, &mut inspector, true);
-        let res = evm
-            .inspect_tx_commit(tx)
-            .map(|res| (res.into(), inspector_collect(inspector)));
-
-        res
+        evm: &mut Evm<Self>,
+        tx: Recovered<Tx<Self>>,
+    ) -> HandlerResult<TxResult<Self::Types>> {
+        evm.call_tx(&tx.map(|tx| BscTxEnv {
+            read_only: true,
+            ..tx
+        }))
     }
 }
 
 impl TxSetter for BscTxEnv {
     fn set_gas_limit(&mut self, gas_limit: u64) {
-        self.base.gas_limit = gas_limit;
+        self.base.set_gas_limit(gas_limit);
     }
 }
 
@@ -160,25 +100,22 @@ impl<DB> ApiCore for BscApiImpl<DB> where DB: Sync + Send + 'static {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use leafage_evm_types::U256;
+    use evm2::{interpreter::InstrStop, SpecId};
+    use leafage_evm_types::{CfgEnv, U256};
 
-    fn block(number: u64, timestamp: u64) -> BlockEnv {
-        BlockEnv {
+    fn block(number: u64, timestamp: u64) -> BlockEnvExt {
+        BlockEnvExt {
             number: U256::from(number),
             timestamp: U256::from(timestamp),
+            gas_limit: U256::from(30_000_000),
             ..Default::default()
         }
     }
 
-    /// A multicall's calls run on one EVM give the same results as a fresh
-    /// EVM per call.
-    #[test]
-    fn call_executor_matches_per_call_transact() {
-        use crate::api_impl::core::call_executor_test::assert_matches_transact;
-
-        let api = BscApiImpl::<()>::new(
+    fn api(cfg: CfgEnv<BscHardfork>) -> BscApiImpl<()> {
+        ApiImpl::new(
             (),
-            CfgEnv::<BscHardfork>::default(),
+            cfg.into(),
             None,
             None,
             None,
@@ -190,13 +127,23 @@ mod tests {
             None,
             None,
             None,
-        );
-        let block_env = BlockEnv {
-            basefee: 3,
+        )
+    }
+
+    /// A multicall's calls run on one EVM give the same results as a fresh
+    /// EVM per call.
+    #[test]
+    fn call_executor_matches_per_call_transact() {
+        use crate::api_impl::evm2::core::call_executor_test::assert_matches_transact;
+
+        let block_env = BlockEnvExt {
+            basefee: U256::from(3),
             beneficiary: leafage_evm_types::Address::repeat_byte(0xbb),
-            ..Default::default()
+            ..block(0, 0)
         };
-        assert_matches_transact(&api, &block_env, BscTxEnv::new);
+        assert_matches_transact(&api(CfgEnv::default()), &block_env, |tx| {
+            tx.map(BscTxEnv::new)
+        });
     }
 
     #[test]
@@ -205,44 +152,33 @@ mod tests {
         cfg.chain_id = BSC_MAINNET_CHAIN_ID;
         // The default spec is Maxwell; the block decides.
         assert_eq!(cfg.spec, BscHardfork::Maxwell);
+        let cfg = cfg.into();
         assert_eq!(
-            block_cfg(&cfg, &block(100_000_000, 1_796_697_000)).spec,
+            block_spec(&cfg, &block(100_000_000, 1_796_697_000)),
             BscHardfork::Jenner
         );
         assert_eq!(
-            block_cfg(&cfg, &block(70_000_000, 1_787_625_000)).spec,
+            block_spec(&cfg, &block(70_000_000, 1_787_625_000)),
             BscHardfork::Pasteur
         );
         assert_eq!(
-            block_cfg(&cfg, &block(60_000_000, 1_777_343_399)).spec,
+            block_spec(&cfg, &block(60_000_000, 1_777_343_399)),
             BscHardfork::Fermi
         );
-        assert_eq!(block_cfg(&cfg, &block(1, 0)).spec, BscHardfork::Niels);
+        assert_eq!(block_spec(&cfg, &block(1, 0)), BscHardfork::Niels);
     }
 
     /// The gas table is the block's fork's, not the configured fork's: Niels runs
     /// Istanbul rules, without the cold access costs of the default Maxwell (Prague).
     #[test]
     fn mainnet_gas_params_follow_the_block() {
-        use revm::context_interface::cfg::GasParams;
-
         let mut cfg = CfgEnv::<BscHardfork>::default();
         cfg.chain_id = BSC_MAINNET_CHAIN_ID;
-        let niels = block_cfg(&cfg, &block(1, 0));
-        assert_eq!(niels.spec, BscHardfork::Niels);
-        assert_eq!(
-            niels.gas_params.table(),
-            GasParams::new_spec(SpecId::ISTANBUL).table()
-        );
-        assert_ne!(niels.gas_params.table(), cfg.gas_params.table());
-
-        // A gas table set on the configured fork stays for a block of that fork.
-        let mut cfg = CfgEnv::new_with_spec(BscHardfork::Fermi);
-        cfg.chain_id = BSC_MAINNET_CHAIN_ID;
-        cfg.gas_params = GasParams::new_spec(SpecId::ISTANBUL);
-        let fermi = block_cfg(&cfg, &block(60_000_000, 1_777_343_399));
-        assert_eq!(fermi.spec, BscHardfork::Fermi);
-        assert_eq!(fermi.gas_params.table(), cfg.gas_params.table());
+        let (spec, config) = api(cfg).evm_config(&block(1, 0));
+        assert_eq!(spec, BscHardfork::Niels);
+        let gas_params = &config.version().gas_params;
+        assert_eq!(gas_params, &Version::new(SpecId::ISTANBUL).gas_params);
+        assert_ne!(gas_params, &Version::new(SpecId::PRAGUE).gas_params);
     }
 
     #[test]
@@ -250,7 +186,7 @@ mod tests {
         let mut cfg = CfgEnv::new_with_spec(BscHardfork::Mendel);
         cfg.chain_id = 97;
         assert_eq!(
-            block_cfg(&cfg, &block(70_000_000, 1_787_625_000)).spec,
+            block_spec(&cfg.into(), &block(70_000_000, 1_787_625_000)),
             BscHardfork::Mendel
         );
     }
@@ -259,27 +195,14 @@ mod tests {
     /// default (Maxwell) config, follows the block's fork.
     #[test]
     fn executor_runs_the_block_fork() {
-        use alloy::primitives::{Address, Bytes};
-        use revm::{bytecode::Bytecode, database::InMemoryDB, state::AccountInfo};
+        use alloy::consensus::TxLegacy;
+        use alloy::primitives::{Address, Bytes, TxKind};
+        use evm2::{bytecode::Bytecode, ethereum::TxEnvelope, evm::InMemoryDB, AccountInfo};
 
         let mut cfg = CfgEnv::<BscHardfork>::default();
         cfg.chain_id = BSC_MAINNET_CHAIN_ID;
         cfg.disable_base_fee = true;
-        let api = BscApiImpl::<()>::new(
-            (),
-            cfg,
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            String::new(),
-            100,
-            None,
-            None,
-            None,
-        );
+        let api = api(cfg);
         let caller = Address::repeat_byte(0x11);
         let target = Address::repeat_byte(0x22);
         let mut state = InMemoryDB::default();
@@ -288,35 +211,96 @@ mod tests {
             0x60, 0x01, 0x1e, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
         ]));
         state.insert_account_info(
-            target,
-            AccountInfo {
-                code_hash: code.hash_slow(),
-                code: Some(code),
-                nonce: 1,
-                ..Default::default()
-            },
+            &target,
+            AccountInfo::default().with_nonce(1).with_code(code),
         );
-        let tx = BscTxEnv::new(
-            revm::context::TxEnv::builder()
-                .caller(caller)
-                .to(target)
-                .gas_limit(100_000)
-                .chain_id(Some(BSC_MAINNET_CHAIN_ID))
-                .build()
-                .unwrap(),
+        let tx = Recovered::new_unchecked(
+            BscTxEnv::new(TxEnvelope::Legacy(TxLegacy {
+                chain_id: Some(BSC_MAINNET_CHAIN_ID),
+                gas_limit: 100_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            })),
+            caller,
         );
 
-        let pasteur = api
-            .transact(&block(70_000_000, 1_787_625_000), &state, tx.clone())
-            .unwrap();
+        let mut evm = api.new_evm(block(70_000_000, 1_787_625_000), state.clone());
+        let pasteur = api.transact(&mut evm, tx.clone()).unwrap();
         assert_eq!(
-            pasteur.output().unwrap().as_ref(),
+            pasteur.output.as_ref(),
             U256::from(255).to_be_bytes::<32>(),
             "{pasteur:?}"
         );
-        let fermi = api
-            .transact(&block(60_000_000, 1_777_343_399), &state, tx)
+        let mut evm = api.new_evm(block(60_000_000, 1_777_343_399), state);
+        let fermi = api.transact(&mut evm, tx).unwrap();
+        assert_eq!(fermi.stop, InstrStop::NotActivated, "{fermi:?}");
+    }
+
+    /// A read-only call returns the same result as a committed one without reading the
+    /// system address, which only receives the fee.
+    #[test]
+    fn read_only_call_skips_the_system_address() {
+        use alloy::consensus::TxLegacy;
+        use alloy::primitives::{address, Address, TxKind, B256};
+        use evm2::bytecode::Bytecode;
+        use evm2::ethereum::TxEnvelope;
+        use evm2::evm::{DbResult, DynDatabase, InMemoryDB};
+        use evm2::AccountInfo;
+        use std::sync::{Arc, Mutex};
+
+        const SYSTEM_ADDRESS: Address = address!("fffffffffffffffffffffffffffffffffffffffe");
+
+        struct RecordingDb(InMemoryDB, Arc<Mutex<Vec<Address>>>);
+        impl DynDatabase for RecordingDb {
+            fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+                self.1.lock().unwrap().push(*address);
+                DynDatabase::get_account(&mut self.0, address)
+            }
+            fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<Bytecode> {
+                DynDatabase::get_code_by_hash(&mut self.0, code_hash)
+            }
+            fn get_storage(&mut self, address: &Address, key: &U256) -> DbResult<U256> {
+                DynDatabase::get_storage(&mut self.0, address, key)
+            }
+            fn get_block_hash(&mut self, number: &U256) -> DbResult<B256> {
+                DynDatabase::get_block_hash(&mut self.0, number)
+            }
+        }
+
+        let api = api(CfgEnv::default());
+        let caller = Address::repeat_byte(0x11);
+        let mut state = InMemoryDB::default();
+        state.insert_account_info(
+            &caller,
+            AccountInfo {
+                balance: U256::from(10u128.pow(18)),
+                ..Default::default()
+            },
+        );
+        let tx = Recovered::new_unchecked(
+            BscTxEnv::new(TxEnvelope::Legacy(TxLegacy {
+                gas_limit: 100_000,
+                gas_price: 5,
+                to: TxKind::Call(Address::repeat_byte(0x22)),
+                ..Default::default()
+            })),
+            caller,
+        );
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let new_evm = || api.new_evm(block(0, 0), RecordingDb(state.clone(), reads.clone()));
+        let read_only = api.transact(&mut new_evm(), tx.clone()).unwrap();
+        let addresses = std::mem::take(&mut *reads.lock().unwrap());
+        assert!(addresses.contains(&caller), "{addresses:?}");
+        assert!(!addresses.contains(&SYSTEM_ADDRESS), "{addresses:?}");
+
+        let mut evm = new_evm();
+        let (committed, ()) = api
+            .inspect_tx_commit(&mut evm, Default::default(), |_| (), tx)
             .unwrap();
-        assert!(matches!(fermi, ExecutionResult::Halt { .. }), "{fermi:?}");
+        assert_eq!(read_only, committed);
+        let fee = U256::from(committed.tx_gas_used() * 5);
+        let system = evm.overlay_db_mut().get_account(&SYSTEM_ADDRESS).unwrap();
+        assert_eq!(system.unwrap().balance, fee);
     }
 }

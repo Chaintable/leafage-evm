@@ -19,6 +19,7 @@
 | **余额溢出。** 转账使收款方余额溢出时，evm2 截到最大值，revm halt `OverflowPayment`。SELFDESTRUCT 转出余额时 revm 不报错，结果回绕成很小的值。 | 只有余额接近 `U256::MAX` 时能触发：state override 覆盖余额，或在 Arc 的模拟里以代币合约身份铸出这么多。 |
 | **创建者 nonce 为 `u64::MAX` 的嵌套创建。** evm2 是失败帧，revm 是没有地址的成功帧，debank trace 因此丢掉或保留这个节点。 | 只有 state override 能触发。 |
 | **code hash 为零。** 存储里 code hash 为零的账户，`EXTCODEHASH` 在 evm2 返回空代码哈希，在 revm 返回 0。 | 只在数据异常时。 |
+| **Prague 之前的 7702 委托代码。** Prague（BSC 为 Pascal）之前的区块上，evm2 把 `0xef0100…` 当普通代码执行，遇到无效指令 `0xef` 而失败，与 geth、go-bsc 一致；revm 仍跳到委托目标执行。 | 执行分叉早于 Prague、而状态里有委托代码时触发：查询历史区块时用 state override 写入委托代码，或把区块时间（或区块号）覆盖到 Prague 之前。 |
 | **区块号覆盖超过 `u64` 后的 BLOCKHASH。** revm 把查询截断，能读到覆盖的哈希；evm2 返回 0。 | 只在极端覆盖时。 |
 | **内存上限。** evm2 单帧内存上限 100 MiB，revm 不设上限。 | 只有 RPC gas 上限远高于默认值时才付得起。 |
 | **Amsterdam 的交易 gas 总量上限。** Amsterdam（EIP-8037）下 evm2 另外把单笔交易 gas 总量限制在 2^32 - 1，revm 43 不限。 | 只有 RPC gas 上限至少 2^32 时触发。 |

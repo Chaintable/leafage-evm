@@ -25,7 +25,6 @@ use super::bundle::{BundleObjects, BundleWriter, Resource, BUNDLE_SIZE};
 use super::chain::{Chain, ChainReplay, PipelineChain, ReplayOptions};
 use super::s3::{MultipartUpload, S3Target};
 use crate::api_impl::arc::archive_replay::ArcPipeline;
-use crate::api_impl::bsc::trace::BscPipeline;
 use crate::api_impl::mainnet::trace::EthPipeline;
 use anyhow::{anyhow, Context as _, Result};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
@@ -129,8 +128,7 @@ pub async fn export_bundles(
             export_chain(Arc::new(db), Arc::new(ArcPipeline), config).await
         }
         Chain::Bsc => {
-            let db = StateTree::<_, RevmState>::new(db, tree)?;
-            export_chain(Arc::new(db), Arc::new(BscPipeline), config).await
+            anyhow::bail!("the BSC replay is not on evm2 yet")
         }
         Chain::Eth => {
             let db = StateTree::<_, RevmState>::new(db, tree)?;

@@ -5,45 +5,35 @@
 //! milliseconds BSC keeps in the header's mix digest) as a 32-byte big-endian word, for a flat
 //! 20 gas. Calldata is ignored.
 //!
-//! The value is block context revm's `BlockEnv` does not carry, so it travels on
-//! [`BscTxEnv::milli_timestamp`]. Like go-bsc, a context without it falls back to
+//! The value is block context evm2's `BlockEnv` does not carry, so it travels on
+//! [`BscTxEnv::milli_timestamp`](crate::bsc::BscTxEnv::milli_timestamp) and the handler puts it
+//! on the EVM. Like go-bsc, a context without it falls back to
 //! `time * 1000`: degraded but correct, unlike a near-1970 value.
 
-use crate::bsc::transaction::BscTxEnv;
+use crate::bsc::api::BscEvmTypes;
 use alloy::primitives::{Bytes, B256, U256};
-use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
-use revm::precompile::{
-    u64_to_address, Precompile, PrecompileHalt, PrecompileId, PrecompileOutput, PrecompileResult,
+use evm2::{
+    evm::precompile::PrecompileOutput,
+    interpreter::{GasTracker, Message},
+    precompiles::{Precompile, PrecompileId, PrecompileResult},
+    utils::u64_to_address,
+    Evm,
 };
-use std::borrow::Cow;
 
 /// `params.MilliTimestampGas`.
 const MILLI_TIMESTAMP_GAS: u64 = 20;
 
 pub(crate) const MILLI_TIMESTAMP_ADDRESS: u64 = 0x70;
 
-fn id() -> PrecompileId {
-    PrecompileId::Custom(Cow::Borrowed("BSC_MILLI_TIMESTAMP"))
-}
-
-/// The static entry of the Jenner set. It keeps `0x70` in the precompile address set (so it is
-/// warm, as in go-bsc) and, like go-bsc's `Run`, refuses to fabricate a value without block
-/// context. `BscEvm` replaces it with [`milli_timestamp`].
-pub(crate) const MILLI_TIMESTAMP: Precompile = Precompile::new(
-    PrecompileId::Custom(Cow::Borrowed("BSC_MILLI_TIMESTAMP")),
-    u64_to_address(MILLI_TIMESTAMP_ADDRESS),
-    milli_timestamp_without_context,
-);
-
-fn milli_timestamp_without_context(
-    _input: &[u8],
-    _gas_limit: u64,
-    reservoir: u64,
-) -> PrecompileResult {
-    Ok(PrecompileOutput::halt(
-        PrecompileHalt::other("milliTimestamp: must be dispatched with block context"),
-        reservoir,
-    ))
+/// The static entry of the Jenner set, which keeps `0x70` in the precompile address set (so it is
+/// warm, as in go-bsc).
+#[allow(non_snake_case)]
+pub(crate) const fn MILLI_TIMESTAMP() -> Precompile<BscEvmTypes> {
+    Precompile::new(
+        u64_to_address(MILLI_TIMESTAMP_ADDRESS),
+        PrecompileId::custom("BSC_MILLI_TIMESTAMP"),
+        milli_timestamp,
+    )
 }
 
 /// go-bsc `Header.MilliTimestamp()`: the millisecond part sits in the mix digest.
@@ -53,27 +43,21 @@ pub fn header_milli_timestamp(timestamp: u64, mix_digest: B256) -> u64 {
 }
 
 /// The context-aware `0x70` precompile.
-pub(crate) fn milli_timestamp() -> DynPrecompile {
-    DynPrecompile::new_stateful(id(), |input: PrecompileInput<'_>| {
-        if MILLI_TIMESTAMP_GAS > input.gas {
-            return Ok(PrecompileOutput::halt(
-                PrecompileHalt::OutOfGas,
-                input.reservoir,
-            ));
-        }
-        let time = input.internals.block_timestamp().as_limbs()[0];
-        let ms = input
-            .internals
-            .tx_env_downcast_ref::<BscTxEnv>()
-            .and_then(|tx| tx.milli_timestamp)
-            .filter(|ms| *ms != 0)
-            .unwrap_or_else(|| time.wrapping_mul(1000));
-        Ok(PrecompileOutput::new(
-            MILLI_TIMESTAMP_GAS,
-            Bytes::copy_from_slice(&U256::from(ms).to_be_bytes::<32>()),
-            input.reservoir,
-        ))
-    })
+fn milli_timestamp(
+    evm: &mut Evm<'_, BscEvmTypes>,
+    _message: &Message<BscEvmTypes>,
+    gas: &mut GasTracker,
+) -> PrecompileResult {
+    gas.spend(MILLI_TIMESTAMP_GAS)?;
+    let time = evm.block().timestamp.as_limbs()[0];
+    let ms = evm
+        .ext()
+        .milli_timestamp
+        .filter(|ms| *ms != 0)
+        .unwrap_or_else(|| time.wrapping_mul(1000));
+    Ok(PrecompileOutput::new(Bytes::copy_from_slice(
+        &U256::from(ms).to_be_bytes::<32>(),
+    )))
 }
 
 #[cfg(test)]

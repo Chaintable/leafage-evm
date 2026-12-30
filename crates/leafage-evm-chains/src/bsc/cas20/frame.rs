@@ -36,10 +36,15 @@ pub(crate) mod gas {
     pub const CALLDATA_WORD: u64 = COPY + MEMORY;
 }
 
+/// `cas20EnterCall`'s charge for `len` bytes of calldata.
+pub(crate) fn calldata_gas(len: usize) -> u64 {
+    (len as u64).div_ceil(32).saturating_mul(gas::CALLDATA_WORD)
+}
+
 /// The state a CAS20 frame reads and writes, a subset of go-bsc's `StateDB`.
 ///
 /// Methods are infallible: a database failure is recorded by the implementor and surfaces
-/// once the call returns (see [`Cas20Host::take_fatal`]), so the ported logic stays a
+/// once the call returns, so the ported logic stays a
 /// line-by-line match of go-bsc.
 pub trait Cas20Host {
     /// `AddressInAccessList`, then `AddAddressToAccessList`: returns whether `address` was
@@ -65,9 +70,6 @@ pub trait Cas20Host {
 
     /// `AddLog`.
     fn add_log(&mut self, log: Log);
-
-    /// A database failure seen since the last call, if any.
-    fn take_fatal(&mut self) -> Option<String>;
 }
 
 /// go-bsc `PrecompileContext` plus its `frameAccounting`.
@@ -190,11 +192,11 @@ impl<'h> Frame<'h> {
     }
 
     pub(crate) fn charge_calldata(&mut self, input: &[u8]) -> bool {
-        let words = (input.len() as u64).div_ceil(32);
-        if words == 0 {
+        let gas = calldata_gas(input.len());
+        if gas == 0 {
             return true;
         }
-        self.charge_gas(words.saturating_mul(gas::CALLDATA_WORD))
+        self.charge_gas(gas)
     }
 
     pub(crate) fn charge_keccak(&mut self, size: usize) -> bool {

@@ -3,20 +3,22 @@
 //! `tests/data/bsc_cas20/golden.json` was produced by running the scenario in
 //! `tests/data/bsc_cas20/cas20_golden_gen_test.go` through go-bsc v1.8.1's real state
 //! transition (`core.ApplyMessage`, BSC mainnet rules with Jenner enabled). This test replays
-//! the same transactions on `BscEvm` from the same pre-state and requires every transaction's
+//! the same transactions on the BSC EVM from the same pre-state and requires every transaction's
 //! status, gas used, returndata and logs, and the final storage, to match exactly.
 
-use alloy::primitives::{Address, Bytes, B256, U256};
-use alloy_evm::EvmEnv;
-use leafage_evm_chains::bsc::{BscEvm, BscHardfork, BscTxEnv};
-use revm::context::result::ExecutionResult;
-use revm::context::{BlockEnv, CfgEnv, TxEnv};
-use revm::context_interface::block::BlobExcessGasAndPrice;
-use revm::database::{CacheDB, EmptyDB};
-use revm::inspector::NoOpInspector;
-use revm::primitives::TxKind;
-use revm::state::{AccountInfo, Bytecode};
-use revm::ExecuteCommitEvm;
+use alloy::consensus::{transaction::Recovered, TxLegacy};
+use alloy::primitives::{Address, Bytes, TxKind, B256, U256};
+use evm2::{
+    bytecode::Bytecode,
+    env::BlockEnvExt,
+    ethereum::TxEnvelope,
+    evm::{AccountInfo, InMemoryDB},
+    registry::HandlerResult,
+    Evm, EvmFeatures, ExecutionConfig, TxResult, Version,
+};
+use leafage_evm_chains::bsc::{
+    bsc_tx_registry, BscEvmTypes, BscHardfork, BscPrecompiles, BscTxEnv,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -45,8 +47,8 @@ fn load_golden() -> Value {
     serde_json::from_str(include_str!("data/bsc_cas20/golden.json")).expect("golden json")
 }
 
-fn pre_state(golden: &Value) -> CacheDB<EmptyDB> {
-    let mut db = CacheDB::new(EmptyDB::default());
+fn pre_state(golden: &Value) -> InMemoryDB {
+    let mut db = InMemoryDB::default();
     for (addr, acc) in golden["pre"].as_object().unwrap() {
         let addr = address(addr);
         let code = bytes(&acc["code"]);
@@ -56,58 +58,66 @@ fn pre_state(golden: &Value) -> CacheDB<EmptyDB> {
             ..Default::default()
         };
         if !code.is_empty() {
-            let bytecode = Bytecode::new_raw(code);
-            info.code_hash = bytecode.hash_slow();
-            info.code = Some(bytecode);
+            info.set_code(Bytecode::new_raw(code));
         }
-        db.insert_account_info(addr, info);
+        db.insert_account_info(&addr, info);
         for (slot, value) in acc["storage"].as_object().unwrap() {
             db.insert_account_storage(
-                addr,
-                word(slot).into(),
-                word(value.as_str().unwrap()).into(),
-            )
-            .unwrap();
+                &addr,
+                &word(slot).into(),
+                &word(value.as_str().unwrap()).into(),
+            );
         }
     }
     db
 }
 
-fn env(golden: &Value, spec: BscHardfork) -> EvmEnv<BscHardfork> {
-    let mut cfg = CfgEnv::new_with_spec(spec);
-    cfg.chain_id = hex_u64(&golden["chainId"]);
-    cfg.disable_nonce_check = true;
-    cfg.disable_base_fee = true;
-    let block = BlockEnv {
+fn evm(golden: &Value, spec: BscHardfork) -> Evm<'static, BscEvmTypes> {
+    let mut version = Version::new(spec.into());
+    version.chain_id = hex_u64(&golden["chainId"]);
+    version
+        .features
+        .remove(EvmFeatures::NONCE_CHECK | EvmFeatures::BASE_FEE_CHECK);
+    let block = BlockEnvExt {
         number: U256::from(hex_u64(&golden["number"])),
         beneficiary: address(golden["coinbase"].as_str().unwrap()),
         timestamp: U256::from(hex_u64(&golden["time"])),
-        gas_limit: hex_u64(&golden["gasLimit"]),
-        basefee: 0,
-        difficulty: U256::ZERO,
-        prevrandao: Some(B256::ZERO),
-        blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
-            excess_blob_gas: 0,
-            blob_gasprice: 1,
-        }),
-        slot_num: 0,
+        gas_limit: U256::from(hex_u64(&golden["gasLimit"])),
+        blob_basefee: U256::ONE,
+        ..Default::default()
     };
-    EvmEnv::new(cfg, block)
+    Evm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, version),
+        spec,
+        block,
+        bsc_tx_registry(spec.into()),
+        pre_state(golden),
+        BscPrecompiles::new(spec),
+    )
 }
 
-fn call(from: &str, to: Address, data: Bytes, milli_timestamp: Option<u64>) -> BscTxEnv {
+/// Runs `tx` from `from` and keeps its state changes.
+fn transact(
+    evm: &mut Evm<'_, BscEvmTypes>,
+    from: &str,
+    tx: BscTxEnv,
+) -> HandlerResult<TxResult<BscEvmTypes>> {
+    let tx = Recovered::new_unchecked(tx, address(from));
+    evm.transact(&tx).map(|executed| executed.commit())
+}
+
+fn call(to: Address, input: Bytes, milli_timestamp: Option<u64>) -> BscTxEnv {
     BscTxEnv {
-        base: TxEnv {
-            caller: address(from),
-            kind: TxKind::Call(to),
-            data,
-            gas_limit: 1_000_000,
-            gas_price: 0,
+        base: TxEnvelope::Legacy(TxLegacy {
             chain_id: Some(56),
+            gas_limit: 1_000_000,
+            to: TxKind::Call(to),
+            input,
             ..Default::default()
-        },
+        }),
         is_system_transaction: false,
         milli_timestamp,
+        read_only: false,
     }
 }
 
@@ -137,29 +147,26 @@ fn cas20_tokens(golden: &Value) -> Vec<Address> {
 #[test]
 fn cas20_matches_go_bsc() {
     let golden = load_golden();
-    let mut db = pre_state(&golden);
-    let evm_env = env(&golden, BscHardfork::Jenner);
+    let mut evm = evm(&golden, BscHardfork::Jenner);
     let milli_timestamp = hex_u64(&golden["milliTimestamp"]);
 
     let mut failures = Vec::new();
     for (i, tx) in golden["txs"].as_array().unwrap().iter().enumerate() {
         let name = tx["name"].as_str().unwrap();
         let tx_env = BscTxEnv {
-            base: TxEnv {
-                caller: address(tx["from"].as_str().unwrap()),
-                kind: TxKind::Call(address(tx["to"].as_str().unwrap())),
-                data: bytes(&tx["input"]),
+            base: TxEnvelope::Legacy(TxLegacy {
+                chain_id: Some(evm.version().chain_id),
                 gas_limit: hex_u64(&tx["gas"]),
+                to: TxKind::Call(address(tx["to"].as_str().unwrap())),
                 value: hex_u256(&tx["value"]),
-                gas_price: 0,
-                chain_id: Some(evm_env.cfg_env.chain_id),
+                input: bytes(&tx["input"]),
                 ..Default::default()
-            },
+            }),
             is_system_transaction: false,
             milli_timestamp: Some(milli_timestamp),
+            read_only: false,
         };
-        let mut evm = BscEvm::new(evm_env.clone(), &mut db, NoOpInspector, false);
-        let result = match evm.transact_commit(tx_env) {
+        let result = match transact(&mut evm, tx["from"].as_str().unwrap(), tx_env) {
             Ok(result) => result,
             Err(err) => {
                 failures.push(format!("#{i} {name}: transaction error {err:?}"));
@@ -167,12 +174,12 @@ fn cas20_matches_go_bsc() {
             }
         };
 
-        let (status, output, logs) = match &result {
-            ExecutionResult::Success { output, logs, .. } => {
-                ("success", output.data().clone(), logs.clone())
-            }
-            ExecutionResult::Revert { output, .. } => ("revert", output.clone(), Vec::new()),
-            ExecutionResult::Halt { .. } => ("halt", Bytes::new(), Vec::new()),
+        let (status, output, logs) = if result.is_success() {
+            ("success", result.output.clone(), result.logs.clone())
+        } else if result.stop.is_revert() {
+            ("revert", result.output.clone(), Vec::new())
+        } else {
+            ("halt", Bytes::new(), Vec::new())
         };
         let mut diffs = Vec::new();
         if status != tx["status"].as_str().unwrap() {
@@ -230,21 +237,18 @@ fn cas20_matches_go_bsc() {
         .collect();
     for (addr, slots) in &post {
         for (slot, want) in slots {
-            let got: B256 = db
-                .cache
-                .accounts
-                .get(addr)
-                .and_then(|a| a.storage.get(&U256::from_be_bytes(slot.0)))
-                .copied()
-                .unwrap_or_default()
+            let got: B256 = evm
+                .state_mut()
+                .storage_slot_untracked(addr, &(*slot).into())
+                .unwrap()
                 .into();
             if got != *want {
                 failures.push(format!("post {addr} slot {slot}: {got} != {want}"));
             }
         }
     }
-    for (addr, account) in &db.cache.accounts {
-        for (slot, value) in &account.storage {
+    for (addr, storage) in &evm.state_mut().overlay_db().cache.storage {
+        for (slot, value) in &storage.slots {
             let slot = B256::from(*slot);
             if !value.is_zero() && !post.get(addr).is_some_and(|s| s.contains_key(&slot)) {
                 failures.push(format!("post {addr} slot {slot}: unexpected write {value}"));
@@ -272,22 +276,11 @@ fn singletons_are_forwarded() {
     ];
     for target in singletons {
         for tx in [
-            call(ALICE, target, Bytes::new(), None),
-            call(
-                ALICE,
-                address(PROXY),
-                proxy_input(1, target, 100_000, &[]),
-                None,
-            ),
+            call(target, Bytes::new(), None),
+            call(address(PROXY), proxy_input(1, target, 100_000, &[]), None),
         ] {
-            let mut db = pre_state(&golden);
-            let mut evm = BscEvm::new(
-                env(&golden, BscHardfork::Jenner),
-                &mut db,
-                NoOpInspector,
-                false,
-            );
-            let err = evm.transact_commit(tx).expect_err("forwarded");
+            let mut evm = evm(&golden, BscHardfork::Jenner);
+            let err = transact(&mut evm, ALICE, tx).expect_err("forwarded");
             let msg = format!("{err}");
             assert!(
                 msg.contains(&format!("unsupported precompile address: {target}")),
@@ -303,57 +296,27 @@ fn singletons_are_forwarded() {
 fn nothing_routes_before_jenner() {
     let golden = load_golden();
     let token = cas20_tokens(&golden)[0];
-    let mut db = pre_state(&golden);
-    let mut evm = BscEvm::new(
-        env(&golden, BscHardfork::Pasteur),
-        &mut db,
-        NoOpInspector,
-        false,
-    );
-    let res = evm
-        .transact_commit(call(
-            ALICE,
-            token,
-            Bytes::from_static(&[0x18, 0x16, 0x0d, 0xdd]),
-            None,
-        ))
-        .unwrap();
-    assert!(matches!(res, ExecutionResult::Halt { .. }), "{res:?}");
+    let mut evm = evm(&golden, BscHardfork::Pasteur);
+    let tx = call(token, Bytes::from_static(&[0x18, 0x16, 0x0d, 0xdd]), None);
+    let res = transact(&mut evm, ALICE, tx).unwrap();
+    assert!(res.stop.is_halt(), "{res:?}");
 
     let milli = Address::with_last_byte(0x70);
-    let res = evm
-        .transact_commit(call(
-            ALICE,
-            address(PROXY),
-            proxy_input(1, milli, 100_000, &[]),
-            None,
-        ))
-        .unwrap();
+    let tx = call(address(PROXY), proxy_input(1, milli, 100_000, &[]), None);
+    let res = transact(&mut evm, ALICE, tx).unwrap();
     // ok = 1 with no returndata: a call to an empty account.
-    assert_eq!(res.output().unwrap().len(), 32, "{res:?}");
+    assert_eq!(res.output.len(), 32, "{res:?}");
 }
 
 /// Without a millisecond timestamp in the transaction, 0x70 answers `time * 1000`.
 #[test]
 fn milli_timestamp_falls_back_to_seconds() {
     let golden = load_golden();
-    let mut db = pre_state(&golden);
-    let mut evm = BscEvm::new(
-        env(&golden, BscHardfork::Jenner),
-        &mut db,
-        NoOpInspector,
-        false,
-    );
+    let mut evm = evm(&golden, BscHardfork::Jenner);
     let milli = Address::with_last_byte(0x70);
-    let res = evm
-        .transact_commit(call(
-            ALICE,
-            address(PROXY),
-            proxy_input(1, milli, 100_000, &[]),
-            None,
-        ))
-        .unwrap();
-    let out = res.output().unwrap();
+    let tx = call(address(PROXY), proxy_input(1, milli, 100_000, &[]), None);
+    let res = transact(&mut evm, ALICE, tx).unwrap();
+    let out = &res.output;
     assert_eq!(out[31], 1, "call succeeded");
     assert_eq!(
         U256::from_be_slice(&out[32..64]),

@@ -1,31 +1,34 @@
 //! Credits to <https://github.com/bnb-chain/revm/blob/d66170e712460ae766fc26a063f106658ce33e9d/crates/precompile/src/double_sign.rs>
 
 use crate::bsc::precompile::error::BscPrecompileError;
-use alloy::primitives::{keccak256, BlockNumber, ChainId, B256, B512};
+use alloy::primitives::{keccak256, BlockNumber, ChainId, B256};
 use alloy_rlp::{Decodable, RlpDecodable, RlpEncodable};
 use core::cmp::Ordering;
-use leafage_evm_types::{Bytes, U256};
-use revm::precompile::{
-    secp256k1, u64_to_address, Precompile, PrecompileHalt, PrecompileId, PrecompileOutput,
-    PrecompileResult,
+use evm2::{
+    evm::precompile::PrecompileOutput,
+    interpreter::GasTracker,
+    precompiles::{
+        crypto, define_precompiles, PrecompileError, PrecompileHalt, PrecompileId, PrecompileResult,
+    },
+    utils::u64_to_address,
 };
-use std::borrow::Cow;
+use leafage_evm_types::{Bytes, U256};
 
-/// Double sign evidence validation precompile for BSC.
-pub(crate) const DOUBLE_SIGN_EVIDENCE_VALIDATION: Precompile = Precompile::new(
-    PrecompileId::Custom(Cow::Borrowed("BSC_DOUBLE_SIGN_EVIDENCE_VALIDATION")),
-    u64_to_address(104),
-    double_sign_evidence_validation_run,
-);
+define_precompiles! {
+    /// Double sign evidence validation precompile for BSC.
+    pub(crate) const DOUBLE_SIGN_EVIDENCE_VALIDATION = (
+        u64_to_address(104),
+        PrecompileId::custom("BSC_DOUBLE_SIGN_EVIDENCE_VALIDATION")
+    ) => double_sign_evidence_validation_run;
 
-/// Double sign evidence validation precompile for BSC after Jenner hardfork, priced per input
-/// byte so oversized headers cannot impose unbounded SealHash work for a flat fee
-/// (go-bsc `verifyDoubleSignEvidenceJenner`).
-pub(crate) const DOUBLE_SIGN_EVIDENCE_VALIDATION_JENNER: Precompile = Precompile::new(
-    PrecompileId::Custom(Cow::Borrowed("BSC_DOUBLE_SIGN_EVIDENCE_VALIDATION_JENNER")),
-    u64_to_address(104),
-    double_sign_evidence_validation_run_jenner,
-);
+    /// Double sign evidence validation precompile for BSC after Jenner hardfork, priced per input
+    /// byte so oversized headers cannot impose unbounded SealHash work for a flat fee
+    /// (go-bsc `verifyDoubleSignEvidenceJenner`).
+    pub(crate) const DOUBLE_SIGN_EVIDENCE_VALIDATION_JENNER = (
+        u64_to_address(104),
+        PrecompileId::custom("BSC_DOUBLE_SIGN_EVIDENCE_VALIDATION_JENNER")
+    ) => double_sign_evidence_validation_run_jenner;
+}
 
 const DOUBLE_SIGN_EVIDENCE_VALIDATION_BASE: u64 = 10_000;
 const DOUBLE_SIGN_EVIDENCE_VALIDATION_PER_BYTE: u64 = 16;
@@ -90,47 +93,30 @@ pub(crate) struct SealContent {
 /// signer address| evidence height|
 ///
 /// 20 bytes      | 32 bytes       |
-fn double_sign_evidence_validation_run(
-    input: &[u8],
-    gas_limit: u64,
-    reservoir: u64,
-) -> PrecompileResult {
-    double_sign_evidence_validation_run_inner(
-        input,
-        gas_limit,
-        reservoir,
-        DOUBLE_SIGN_EVIDENCE_VALIDATION_BASE,
-    )
+fn double_sign_evidence_validation_run(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+    double_sign_evidence_validation_run_inner(input, gas, DOUBLE_SIGN_EVIDENCE_VALIDATION_BASE)
 }
 
 fn double_sign_evidence_validation_run_jenner(
     input: &[u8],
-    gas_limit: u64,
-    reservoir: u64,
+    gas: &mut GasTracker,
 ) -> PrecompileResult {
-    let gas = (input.len() as u64)
+    let cost = (input.len() as u64)
         .saturating_mul(DOUBLE_SIGN_EVIDENCE_VALIDATION_PER_BYTE)
         .saturating_add(DOUBLE_SIGN_EVIDENCE_VALIDATION_BASE);
-    double_sign_evidence_validation_run_inner(input, gas_limit, reservoir, gas)
+    double_sign_evidence_validation_run_inner(input, gas, cost)
 }
 
 fn double_sign_evidence_validation_run_inner(
     input: &[u8],
-    gas_limit: u64,
-    reservoir: u64,
-    gas: u64,
+    gas: &mut GasTracker,
+    cost: u64,
 ) -> PrecompileResult {
-    if gas > gas_limit {
-        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
-    }
+    gas.spend(cost)?;
 
-    let revert = || Ok(PrecompileOutput::revert(gas, Default::default(), reservoir));
-    let invalid_evidence = || {
-        Ok(PrecompileOutput::halt(
-            BscPrecompileError::DoubleSignInvalidEvidence.into(),
-            reservoir,
-        ))
-    };
+    let revert = || Err(PrecompileError::Revert(Bytes::new()));
+    let invalid_evidence =
+        || Err(PrecompileHalt::from(BscPrecompileError::DoubleSignInvalidEvidence).into());
 
     let Ok(evidence) = DoubleSignEvidence::decode(&mut input.iter().as_ref()) else {
         return revert();
@@ -174,14 +160,14 @@ fn double_sign_evidence_validation_run_inner(
     }
 
     let recid1 = sig1[64];
-    let sig1 = <&B512>::try_from(&sig1[..64]).unwrap();
-    let Ok(addr1) = secp256k1::ecrecover(sig1, recid1, &msg_hash1) else {
+    let sig1 = <&[u8; 64]>::try_from(&sig1[..64]).unwrap();
+    let Ok(addr1) = crypto().secp256k1_ecrecover(sig1, recid1, &msg_hash1) else {
         return revert();
     };
 
     let recid2 = sig2[64];
-    let sig2 = <&B512>::try_from(&sig2[..64]).unwrap();
-    let Ok(addr2) = secp256k1::ecrecover(sig2, recid2, &msg_hash2) else {
+    let sig2 = <&[u8; 64]>::try_from(&sig2[..64]).unwrap();
+    let Ok(addr2) = crypto().secp256k1_ecrecover(sig2, recid2, &msg_hash2) else {
         return revert();
     };
 
@@ -194,11 +180,7 @@ fn double_sign_evidence_validation_run_inner(
     res[..20].clone_from_slice(signer);
     res[52 - header1.number.to_be_bytes().len()..].clone_from_slice(&header1.number.to_be_bytes());
 
-    Ok(PrecompileOutput::new(
-        gas,
-        Bytes::copy_from_slice(&res),
-        reservoir,
-    ))
+    Ok(PrecompileOutput::new(Bytes::copy_from_slice(&res)))
 }
 
 fn seal_hash(header: &Header, chain_id: ChainId) -> B256 {
@@ -228,13 +210,19 @@ fn seal_hash(header: &Header, chain_id: ChainId) -> B256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bsc::precompile::test_utils::{run_with_gas, TestOutput};
     use leafage_evm_types::hex;
 
     #[test]
     fn test_double_sign_evidence_validation_run() {
         let input = hex::decode("f906278202cab9030ff9030ca01062d3d5015b9242bc193a9b0769f3d3780ecb55f97f40a752ae26d0b68cd0d8a0fae1a05fcb14bfd9b8a9f2b65007a9b6c2000de0627a73be644dd993d32342c494976ea74026e726554db657fa54763abd0c3a0aa9a0f385cc58ed297ff0d66eb5580b02853d3478ba418b1819ac659ee05df49b9794a0bf88464af369ed6b8cf02db00f0b9556ffa8d49cd491b00952a7f83431446638a00a6d0870e586a76278fbfdcedf76ef6679af18fc1f9137cfad495f434974ea81b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001820cdf830f4240830f4240846555fa64b90111d983010301846765746888676f312e32302e378664617277696e00007abd731ef8ae07b86091cb8836d58f5444b883422a18825d899035d3e6ea39ad1a50069bf0b86da8b5573dde1cb4a0a34f19ce94e0ef78ff7518c80265b8a3ca56e3c60167523590d4e8dcc324900559465fc0fa403774096614e135de280949b58a45cc96f2ba9e17f848820d41a08429d0d8b33ee72a84f750fefea846cbca54e487129c7961c680bb72309ca888820d42a08c9db14d938b19f9e2261bbeca2679945462be2b58103dfff73665d0d150fb8a804ae755e0fe64b59753f4db6308a1f679747bce186aa2c62b95fa6eeff3fbd08f3b0667e45428a54ade15bad19f49641c499b431b36f65803ea71b379e6b61de501a0232c9ba2d41b40d36ed794c306747bcbc49bf61a0f37409c18bfe2b5bef26a2d880000000000000000b9030ff9030ca01062d3d5015b9242bc193a9b0769f3d3780ecb55f97f40a752ae26d0b68cd0d8a0b2789a5357827ed838335283e15c4dcc42b9bebcbf2919a18613246787e2f96094976ea74026e726554db657fa54763abd0c3a0aa9a071ce4c09ee275206013f0063761bc19c93c13990582f918cc57333634c94ce89a00e095703e5c9b149f253fe89697230029e32484a410b4b1f2c61442d73c3095aa0d317ae19ede7c8a2d3ac9ef98735b049bcb7278d12f48c42b924538b60a25e12b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001820cdf830f4240830f4240846555fa64b90111d983010301846765746888676f312e32302e378664617277696e00007abd731ef8ae07b86091cb8836d58f5444b883422a18825d899035d3e6ea39ad1a50069bf0b86da8b5573dde1cb4a0a34f19ce94e0ef78ff7518c80265b8a3ca56e3c60167523590d4e8dcc324900559465fc0fa403774096614e135de280949b58a45cc96f2ba9e17f848820d41a08429d0d8b33ee72a84f750fefea846cbca54e487129c7961c680bb72309ca888820d42a08c9db14d938b19f9e2261bbeca2679945462be2b58103dfff73665d0d150fb8a80c0b17bfe88534296ff064cb7156548f6deba2d6310d5044ed6485f087dc6ef232e051c28e1909c2b50a3b4f29345d66681c319bef653e52e5d746480d5a3983b00a0b56228685be711834d0f154292d07826dea42a0fad3e4f56c31470b7fbfbea26880000000000000000").unwrap();
 
-        let res = double_sign_evidence_validation_run(&Bytes::from(input), 10_000, 0).unwrap();
+        let res = run_with_gas(
+            double_sign_evidence_validation_run,
+            &Bytes::from(input),
+            10_000,
+        )
+        .unwrap();
 
         let gas = res.gas_used;
         assert_eq!(gas, 10_000u64);
@@ -281,12 +269,12 @@ mod tests {
         let input = alloy_rlp::encode(evidence);
 
         // Run validation
-        let result = double_sign_evidence_validation_run(&input, 10_000, 0);
+        let result = run_with_gas(double_sign_evidence_validation_run, &input, 10_000);
 
         // Should return DoubleSignInvalidEvidence error
         assert!(matches!(
-            result.unwrap().halt_reason(),
-            Some(PrecompileHalt::Other(s)) if s == "double sign invalid evidence"
+            result,
+            Err(PrecompileHalt::Other(s)) if s == "double sign invalid evidence"
         ));
     }
 
@@ -294,10 +282,11 @@ mod tests {
     fn test_double_sign_evidence_validation_run_invalid_evidence() {
         let input = hex::decode("f9066b38b90332f9032fa01062d3d5015b9242bc193a9b0769f3d3780ecb55f97f40a752ae26d0b68cd0d8a0fae1a05fcb14bfd9b8a9f2b65007a9b6c2000de0627a73be644dd993d32342c494df87f0e2b8519ea2dd4abd8b639cdd628497ed25a0f385cc58ed297ff0d66eb5580b02853d3478ba418b1819ac659ee05df49b9794a0bf88464af369ed6b8cf02db00f0b9556ffa8d49cd491b00952a7f83431446638a00a6d0870e586a76278fbfdcedf76ef6679af18fc1f9137cfad495f434974ea81b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001a1010000000000000000000000000000000000000000000000000000000000000000830f4240830f42408465bc6996b90115d983010306846765746889676f312e32302e3131856c696e7578000053474aa9f8b25fb860b0844a5082bfaa2299d2a23f076e2f6b17b15f839cc3e7d5a875656f6733fd4b87ba3401f906d15f3dea263cd9a6076107c7db620a4630dd3832c4a4b57eb8f497e28a3d69e5c03b30205c4b45675747d513e1accd66329770f3c35b18c9d023f84c84023a5ad6a086a28d985d9a6c8e7f9a4feadd5ace0adba9818e1e1727edca755fcc0bd8344684023a5ad7a0bc3492196b2e68b8e6ceea87cfa7588b4d590089eb885c4f2c1e9d9fb450f7b980988e1b9d0beb91dab063e04879a24c43d33baae3759dee41fd62ffa83c77fd202bea27a829b49e8025bdd198393526dd12b223ab16052fd26a43f3aabf63e76901a0232c9ba2d41b40d36ed794c306747bcbc49bf61a0f37409c18bfe2b5bef26a2d880000000000000000b90332f9032fa01062d3d5015b9242bc193a9b0769f3d3780ecb55f97f40a752ae26d0b68cd0d8a0b2789a5357827ed838335283e15c4dcc42b9bebcbf2919a18613246787e2f96094df87f0e2b8519ea2dd4abd8b639cdd628497ed25a071ce4c09ee275206013f0063761bc19c93c13990582f918cc57333634c94ce89a00e095703e5c9b149f253fe89697230029e32484a410b4b1f2c61442d73c3095aa0d317ae19ede7c8a2d3ac9ef98735b049bcb7278d12f48c42b924538b60a25e12b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001a1010000000000000000000000000000000000000000000000000000000000000000830f4240830f42408465bc6996b90115d983010306846765746889676f312e32302e3131856c696e7578000053474aa9f8b25fb860b0844a5082bfaa2299d2a23f076e2f6b17b15f839cc3e7d5a875656f6733fd4b87ba3401f906d15f3dea263cd9a6076107c7db620a4630dd3832c4a4b57eb8f497e28a3d69e5c03b30205c4b45675747d513e1accd66329770f3c35b18c9d023f84c84023a5ad6a086a28d985d9a6c8e7f9a4feadd5ace0adba9818e1e1727edca755fcc0bd8344684023a5ad7a0bc3492196b2e68b8e6ceea87cfa7588b4d590089eb885c4f2c1e9d9fb450f7b9804c71ed015dd0c5c2d7393b68c2927f83f0a5da4c66f761f09e2f950cc610832c7876144599368404096ddef0eadacfde57717e2c7d23982b927285b797d41bfa00a0b56228685be711834d0f154292d07826dea42a0fad3e4f56c31470b7fbfbea26880000000000000000").unwrap();
 
-        let res = double_sign_evidence_validation_run(&Bytes::from(input), 10_000, 0);
-        assert_eq!(
-            res,
-            Ok(PrecompileOutput::revert(10_000, Default::default(), 0))
+        let res = run_with_gas(
+            double_sign_evidence_validation_run,
+            &Bytes::from(input),
+            10_000,
         );
+        assert_eq!(res, Ok(TestOutput::revert(10_000)));
     }
 }
