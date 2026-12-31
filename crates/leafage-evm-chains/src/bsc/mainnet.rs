@@ -4,8 +4,8 @@
 //! blocks needs the spec that was active at each height instead.
 
 use crate::bsc::hardforks::{bsc::BscHardfork, BscHardforks};
+use alloy::primitives::{address, Address};
 use alloy_hardforks::{EthereumHardfork, EthereumHardforks, ForkCondition};
-use revm::primitives::{address, Address};
 
 pub const BSC_MAINNET_CHAIN_ID: u64 = 56;
 

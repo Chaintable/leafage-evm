@@ -1,4 +1,4 @@
-use revm::precompile::PrecompileHalt;
+use evm2::precompiles::PrecompileHalt;
 use std::borrow::Cow;
 
 /// BSC specific precompile errors.

@@ -129,7 +129,7 @@ pub async fn export_bundles(
             export_chain(Arc::new(db), Arc::new(ArcPipeline), config).await
         }
         Chain::Bsc => {
-            let db = StateTree::<_, RevmState>::new(db, tree)?;
+            let db = StateTree::<_, Evm2State>::new(db, tree)?;
             export_chain(Arc::new(db), Arc::new(BscPipeline), config).await
         }
         Chain::Eth => {

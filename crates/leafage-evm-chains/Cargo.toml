@@ -27,11 +27,10 @@ evm2-macros.workspace = true
 op-revm.workspace = true
 leafage-evm-types.workspace = true
 once_cell.workspace = true
-bls_on_arkworks.workspace = true
 ark-bn254.workspace = true
 ark-ec.workspace = true
 ark-ff.workspace = true
-blst.workspace = true # Monad staking precompile addValidator BLS verify
+blst.workspace = true # Monad staking precompile addValidator BLS verify, BSC 0x66
 blake3.workspace = true # Monad staking precompile addValidator secp digest
 prost.workspace = true
 parity-bytes.workspace = true
@@ -60,7 +59,7 @@ tendermint = { git = "https://github.com/Chaintable/tendermint-rs-parlia", rev =
 bytes = "1.10.1"
 scoped-tls = "1.0"
 ed25519-consensus = { workspace = true }
-curve25519-dalek-ng.workspace = true # Arc Ed25519 precompile: public key validation
+curve25519-dalek-ng.workspace = true # Arc Ed25519 precompile: public key validation; BSC 0x67 vote signatures
 
 # Celo L1's deployed BLS serialization uses arkworks 0.3. Keep this
 # protocol dependency separate from the newer curves used by other chains.

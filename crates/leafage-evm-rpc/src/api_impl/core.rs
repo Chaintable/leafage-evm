@@ -411,7 +411,10 @@ impl MultiChainCfgEnv {
 ///
 /// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
 pub fn runs_on_evm2(cfg: &MultiChainCfgEnv) -> bool {
-    matches!(cfg, MultiChainCfgEnv::Tempo(_) | MultiChainCfgEnv::Arc(_))
+    matches!(
+        cfg,
+        MultiChainCfgEnv::Tempo(_) | MultiChainCfgEnv::Arc(_) | MultiChainCfgEnv::Bsc(_)
+    )
 }
 
 // The node builds revm settings; the evm2 entry takes them converted.

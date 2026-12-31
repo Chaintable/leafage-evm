@@ -46,6 +46,11 @@ pub(crate) trait ReplayChain: Clone + Send + Sync + 'static {
     type Evm: EvmTypes<Tx: Typed2718>;
     type Format: OutputFormat<Self::Evm>;
 
+    /// Whether an empty account differs from an absent one in the state check and the state diff,
+    /// as on Ethereum before Spurious Dragon. An archive of a chain with EIP-161 from genesis may
+    /// still hold the empty accounts of the genesis alloc.
+    const KEEPS_EMPTY_ACCOUNTS: bool = true;
+
     /// The EVM of the block, on `db`.
     fn evm<'a>(&self, header: &Header, db: impl DynDatabase + 'a) -> Evm<'a, Self::Evm>;
 
@@ -139,10 +144,8 @@ pub(crate) struct BlockRun<'a, C: ReplayChain> {
     pub block: &'a FetchedBlock,
     pub transactions: &'a [Transaction],
     /// The header of the block before.
-    #[allow(dead_code)] // For BSC and Apertum, which still replay on revm.
     pub parent: &'a Header,
     /// The archive state after the block, opened when first read.
-    #[allow(dead_code)] // For BSC, which still replays on revm.
     pub post_state: &'a dyn DynDatabaseRef,
     pub executed: ExecutedTransactions,
     format: C::Format,
@@ -159,6 +162,16 @@ impl<'a, C: ReplayChain> BlockRun<'a, C> {
     /// of the transactions executed before.
     pub(crate) fn execute(
         &mut self,
+        tx: &Transaction,
+        recovered: &Recovered<<C::Evm as EvmTypesHost>::Tx>,
+    ) -> Result<()> {
+        self.execute_at(self.executed.receipts.len(), tx, recovered)
+    }
+
+    /// [`Self::execute`] with `index` as the transaction index of the record.
+    pub(crate) fn execute_at(
+        &mut self,
+        index: usize,
         tx: &Transaction,
         recovered: &Recovered<<C::Evm as EvmTypesHost>::Tx>,
     ) -> Result<()> {
@@ -179,7 +192,6 @@ impl<'a, C: ReplayChain> BlockRun<'a, C> {
             .gas_used
             .checked_add(result.tx_gas_used())
             .context("cumulative gas overflow")?;
-        let index = executed.receipts.len();
         executed.receipts.push(receipt_envelope(
             envelope.tx_type(),
             &result,
@@ -206,8 +218,6 @@ impl<'a, C: ReplayChain> BlockRun<'a, C> {
     }
 }
 
-// For BSC and Apertum, which still replay on revm.
-#[allow(dead_code)]
 impl<C: ReplayChain> BlockRun<'_, C> {
     /// Change an account outside the EVM; `None` deletes it. An empty account stays: where EIP-161
     /// removes those, pass `None`. New code goes into `info.code`, its hash alone loses it.
@@ -431,13 +441,19 @@ impl<C: ReplayChain, D: DatabaseRef> Replayer<C, D> {
 
         let started = Instant::now();
         let requests = self.chain.after_transactions(&mut run)?;
-        let (changes, touched, format, mut file) = run.finish();
+        let (mut changes, touched, format, mut file) = run.finish();
         // Contracts the block created start without storage, whatever the archive still holds at
         // their address. The changes only say so of destroyed accounts.
         for (address, _) in touched.storage.iter().filter(|(_, s)| s.wiped) {
             db.cache.storage.entry(*address).or_default().wipe();
         }
         db.commit_source(&BundleSource(&changes));
+        if !C::KEEPS_EMPTY_ACCOUNTS {
+            for account in changes.state.values_mut() {
+                account.info.take_if(|info| is_empty(info));
+                account.original_info.take_if(|info| is_empty(info));
+            }
+        }
         timings.execute += started.elapsed();
 
         let started = Instant::now();
@@ -446,7 +462,13 @@ impl<C: ReplayChain, D: DatabaseRef> Replayer<C, D> {
         }
         if self.options.check_state {
             let post = post_state.inner();
-            let result = verify_state(&changes, &touched, post, post_slots.as_ref())?;
+            let result = verify_state(
+                &changes,
+                &touched,
+                post,
+                post_slots.as_ref(),
+                C::KEEPS_EMPTY_ACCOUNTS,
+            )?;
             check(strict, result)?;
         }
         timings.verify += started.elapsed();
@@ -518,11 +540,13 @@ fn verify_requests(header: &Header, requests: &Requests) -> Result<()> {
 /// failed read of `post`, which says nothing about the replay.
 ///
 /// A destroyed account must not hold any other slot in `post_slots`, if that can list them.
+/// Without `keep_empty`, an empty account counts as absent.
 fn verify_state<D: DatabaseRef>(
     changes: &BundleState,
     touched: &Cache,
     post: &D,
     post_slots: &dyn StorageSlots,
+    keep_empty: bool,
 ) -> Result<Result<()>> {
     let mut mismatches = Vec::new();
     let addresses: BTreeSet<_> = (changes.state.keys())
@@ -533,14 +557,14 @@ fn verify_state<D: DatabaseRef>(
         let account = changes.state.get(address);
         let storage = touched.storage.get(address);
         let info = match account {
-            Some(account) => Some(&account.info),
-            None => touched.accounts.get(address),
+            Some(account) => Some(live(&account.info, keep_empty)),
+            None => (touched.accounts.get(address)).map(|info| live(info, keep_empty)),
         };
         if let Some(info) = info {
             let actual = post
                 .get_account(address)
                 .with_context(|| format!("post account {address}"))?;
-            match (info, &actual) {
+            match (info, live(&actual, keep_empty)) {
                 (None, None) => {}
                 (Some(a), Some(b))
                     if a.balance == b.balance
@@ -613,8 +637,20 @@ fn verify_state<D: DatabaseRef>(
     )))
 }
 
+/// `info` if it counts as an account.
+fn live(info: &Option<AccountInfo>, keep_empty: bool) -> Option<&AccountInfo> {
+    info.as_ref().filter(|info| keep_empty || !is_empty(info))
+}
+
+/// Whether EIP-161 counts the account as empty.
+fn is_empty(info: &AccountInfo) -> bool {
+    info.balance.is_zero()
+        && info.nonce == 0
+        && normalize_code_hash(info.code_hash) == KECCAK256_EMPTY
+}
+
 /// An archive may hold a zero code hash for an account without code.
-fn normalize_code_hash(code_hash: B256) -> B256 {
+pub(crate) fn normalize_code_hash(code_hash: B256) -> B256 {
     if code_hash.is_zero() {
         KECCAK256_EMPTY
     } else {
@@ -1162,6 +1198,7 @@ pub(crate) mod tests {
                 &touched,
                 post,
                 &Accounts::default(),
+                true,
             );
             result.unwrap().map_err(|err| err.to_string())
         };
@@ -1374,6 +1411,7 @@ pub(crate) mod tests {
                 &Default::default(),
                 &archive,
                 &Accounts::default(),
+                true,
             )
             .unwrap()
             .is_ok()
@@ -1418,7 +1456,7 @@ pub(crate) mod tests {
                 BundleAccount::new(Some(info.clone()), Some(info.clone()), storage, status);
             let mut changes = BundleState::default();
             changes.state.insert(address, account);
-            let result = verify_state(&changes, &Default::default(), &archive, &Slots(slots));
+            let result = verify_state(&changes, &Default::default(), &archive, &Slots(slots), true);
             result.unwrap().map_err(|err| err.to_string())
         };
         let destroyed = AccountStatus::DestroyedChanged;

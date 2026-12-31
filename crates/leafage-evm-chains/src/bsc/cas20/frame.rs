@@ -36,22 +36,29 @@ pub(crate) mod gas {
     pub const CALLDATA_WORD: u64 = COPY + MEMORY;
 }
 
+/// `cas20EnterCall`'s charge for `len` bytes of calldata.
+pub(crate) fn calldata_gas(len: usize) -> u64 {
+    (len as u64).div_ceil(32).saturating_mul(gas::CALLDATA_WORD)
+}
+
 /// The state a CAS20 frame reads and writes, a subset of go-bsc's `StateDB`.
 ///
 /// Methods are infallible: a database failure is recorded by the implementor and surfaces
-/// once the call returns (see [`Cas20Host::take_fatal`]), so the ported logic stays a
+/// once the call returns, so the ported logic stays a
 /// line-by-line match of go-bsc.
 pub trait Cas20Host {
     /// `AddressInAccessList`, then `AddAddressToAccessList`: returns whether `address` was
-    /// already warm, and leaves it warm.
-    fn access_account(&mut self, address: Address) -> bool;
+    /// already warm, and leaves it warm. With `skip_cold_load`, a cold account is neither read
+    /// nor warmed and the result is `None`.
+    fn access_account(&mut self, address: Address, skip_cold_load: bool) -> Option<bool>;
 
     /// `GetCodeHash` (zero for a missing account).
     fn code_hash(&mut self, address: Address) -> B256;
 
     /// `SlotInAccessList`, then `AddSlotToAccessList`: returns whether the slot was already
-    /// warm, and leaves it (and its account) warm.
-    fn access_slot(&mut self, address: Address, slot: B256) -> bool;
+    /// warm, and leaves it (and its account) warm. `skip_cold_load` is as in
+    /// [`Self::access_account`].
+    fn access_slot(&mut self, address: Address, slot: B256, skip_cold_load: bool) -> Option<bool>;
 
     /// `GetState`.
     fn state(&mut self, address: Address, slot: B256) -> B256;
@@ -65,9 +72,6 @@ pub trait Cas20Host {
 
     /// `AddLog`.
     fn add_log(&mut self, log: Log);
-
-    /// A database failure seen since the last call, if any.
-    fn take_fatal(&mut self) -> Option<String>;
 }
 
 /// go-bsc `PrecompileContext` plus its `frameAccounting`.
@@ -190,11 +194,11 @@ impl<'h> Frame<'h> {
     }
 
     pub(crate) fn charge_calldata(&mut self, input: &[u8]) -> bool {
-        let words = (input.len() as u64).div_ceil(32);
-        if words == 0 {
+        let gas = calldata_gas(input.len());
+        if gas == 0 {
             return true;
         }
-        self.charge_gas(words.saturating_mul(gas::CALLDATA_WORD))
+        self.charge_gas(gas)
     }
 
     pub(crate) fn charge_keccak(&mut self, size: usize) -> bool {
@@ -210,12 +214,28 @@ impl<'h> Frame<'h> {
         )
     }
 
-    /// Warmed before the charge, in the interpreter's order.
-    pub(crate) fn charge_account_access(&mut self, address: Address) -> bool {
-        if self.host.access_account(address) {
-            return self.charge_gas(gas::WARM_STORAGE_READ);
+    /// Charges a read: the warm price before the state is touched, then the surcharge if it was
+    /// cold. A cold read the frame cannot pay for is out of gas without reaching the database.
+    pub(crate) fn charge_access(
+        &mut self,
+        cold_cost: u64,
+        access: impl FnOnce(&mut dyn Cas20Host, bool) -> Option<bool>,
+    ) -> bool {
+        if !self.charge_gas(gas::WARM_STORAGE_READ) {
+            return false;
         }
-        self.charge_gas(gas::COLD_ACCOUNT_ACCESS)
+        let surcharge = cold_cost - gas::WARM_STORAGE_READ;
+        match access(self.host, self.gas < surcharge) {
+            Some(true) => true,
+            // A skipped load is one whose surcharge the frame cannot pay.
+            Some(false) | None => self.charge_gas(surcharge),
+        }
+    }
+
+    pub(crate) fn charge_account_access(&mut self, address: Address) -> bool {
+        self.charge_access(gas::COLD_ACCOUNT_ACCESS, |host, skip_cold_load| {
+            host.access_account(address, skip_cold_load)
+        })
     }
 
     /// EIP-2200's reentrancy guard: a CAS20 token writes state without SSTORE, so it applies

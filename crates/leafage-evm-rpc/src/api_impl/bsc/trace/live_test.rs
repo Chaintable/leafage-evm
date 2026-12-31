@@ -17,26 +17,27 @@
 //! state is then fetched key by key as the replay reads it. `BSC_STRICT=0`
 //! writes the output even when the replay fails its checks.
 
-use super::replay::{replay_range, RangeBlock};
-use crate::pipeline::chain::{ReplayOptions, ReplayOutput};
+use super::BscPipeline;
+use crate::pipeline::blocks::FetchedBlock;
+use crate::pipeline::chain::{ReplayOptions, ReplayOutput, StorageSlots};
+use crate::pipeline::replay::{ArchiveState, ReplayBlock, Replayer};
 use crate::pipeline::types::DebankBlockOutput;
-use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy::rpc::types::Header;
+use evm2::bytecode::Bytecode;
+use evm2::evm::DatabaseRef;
+use evm2::AccountInfo;
 use jsonrpsee::core::client::ClientT;
 use jsonrpsee::core::params::BatchRequestBuilder;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use jsonrpsee::rpc_params;
-use revm::bytecode::Bytecode;
-use revm::database_interface::DBErrorMarker;
-use revm::state::AccountInfo;
-use revm::DatabaseRef;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, thiserror::Error)]
 #[error("unreachable")]
 struct NoError;
-impl DBErrorMarker for NoError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
@@ -70,31 +71,32 @@ impl MapDb {
 impl DatabaseRef for MapDb {
     type Error = NoError;
 
-    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, NoError> {
-        match self.accounts.get(&address) {
+    fn get_account(&self, address: &Address) -> Result<Option<AccountInfo>, NoError> {
+        match self.accounts.get(address) {
             Some(info) => Ok(info.clone()),
             None => {
-                self.miss(Key::Account(address));
+                self.miss(Key::Account(*address));
                 Ok(None)
             }
         }
     }
 
-    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, NoError> {
-        Ok(self.codes.get(&code_hash).cloned().unwrap_or_default())
+    fn get_code_by_hash(&self, code_hash: &B256) -> Result<Bytecode, NoError> {
+        Ok(self.codes.get(code_hash).cloned().unwrap_or_default())
     }
 
-    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, NoError> {
-        match self.storage.get(&(address, index)) {
+    fn get_storage(&self, address: &Address, index: &U256) -> Result<U256, NoError> {
+        match self.storage.get(&(*address, *index)) {
             Some(value) => Ok(*value),
             None => {
-                self.miss(Key::Storage(address, index));
+                self.miss(Key::Storage(*address, *index));
                 Ok(U256::ZERO)
             }
         }
     }
 
-    fn block_hash_ref(&self, number: u64) -> Result<B256, NoError> {
+    fn get_block_hash(&self, number: &U256) -> Result<B256, NoError> {
+        let number = number.to::<u64>();
         match self.block_hashes.get(&number) {
             Some(hash) => Ok(*hash),
             None => {
@@ -137,24 +139,25 @@ impl LazyDb {
 impl DatabaseRef for LazyDb {
     type Error = NoError;
 
-    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, NoError> {
-        Ok(self.get(Key::Account(address), |db| {
-            db.accounts.get(&address).cloned()
+    fn get_account(&self, address: &Address) -> Result<Option<AccountInfo>, NoError> {
+        Ok(self.get(Key::Account(*address), |db| {
+            db.accounts.get(address).cloned()
         }))
     }
 
-    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, NoError> {
+    fn get_code_by_hash(&self, code_hash: &B256) -> Result<Bytecode, NoError> {
         let db = self.cache.lock().unwrap();
-        Ok(db.codes.get(&code_hash).cloned().unwrap_or_default())
+        Ok(db.codes.get(code_hash).cloned().unwrap_or_default())
     }
 
-    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, NoError> {
-        Ok(self.get(Key::Storage(address, index), |db| {
-            db.storage.get(&(address, index)).copied()
+    fn get_storage(&self, address: &Address, index: &U256) -> Result<U256, NoError> {
+        Ok(self.get(Key::Storage(*address, *index), |db| {
+            db.storage.get(&(*address, *index)).copied()
         }))
     }
 
-    fn block_hash_ref(&self, number: u64) -> Result<B256, NoError> {
+    fn get_block_hash(&self, number: &U256) -> Result<B256, NoError> {
+        let number = number.to::<u64>();
         Ok(self.get(Key::BlockHash(number), |db| {
             db.block_hashes.get(&number).copied()
         }))
@@ -298,33 +301,70 @@ async fn prestate_keys(client: &HttpClient, hash: B256) -> Vec<Key> {
 fn replay<D>(
     parent_state: D,
     post_state: D,
-    parent_timestamp: u64,
-    parent_state_root: B256,
+    parent: Header,
     block: alloy::rpc::types::Block,
     strict: bool,
 ) -> anyhow::Result<ReplayOutput>
 where
-    D: DatabaseRef + std::fmt::Debug,
-    D::Error: Send + Sync + 'static,
+    D: DatabaseRef + StorageSlots + Clone + Send + 'static,
 {
-    let block = RangeBlock {
-        post_state,
-        parent_state: None,
-        parent_timestamp,
-        parent_state_root,
-        block,
-    };
-    let mut outputs = replay_range(
+    let parent_slots = Box::new(parent_state.clone());
+    let mut replayer = Replayer::new(
+        BscPipeline,
         parent_state,
-        vec![block],
         ReplayOptions {
             strict,
             check_state: true,
             state_diff: true,
             traces: true,
         },
-    )?;
-    Ok(outputs.pop().expect("one block replayed"))
+    );
+    replayer.replay(ReplayBlock {
+        parent,
+        post_state: ArchiveState::new(move || Ok(post_state.clone())),
+        post_slots: Box::new(NoSlots),
+        parent_state: parent_slots,
+        block: FetchedBlock {
+            block,
+            ommers: vec![],
+        },
+    })
+}
+
+/// The node cannot list the storage of an account.
+struct NoSlots;
+
+impl StorageSlots for NoSlots {
+    fn storage_slots(&self, _: Address) -> anyhow::Result<Option<Vec<(B256, U256)>>> {
+        Ok(None)
+    }
+}
+
+/// The slots of `address` in `db`. The ones no transaction read are missing, so the state diff does
+/// not list them for a destroyed account.
+fn known_slots(db: &MapDb, address: Address) -> Vec<(B256, U256)> {
+    db.storage
+        .iter()
+        .filter(|((owner, _), value)| *owner == address && !value.is_zero())
+        .map(|((_, slot), value)| (keccak256(slot.to_be_bytes::<32>()), *value))
+        .collect()
+}
+
+impl StorageSlots for Arc<MapDb> {
+    fn storage_slots(&self, address: Address) -> anyhow::Result<Option<Vec<(B256, U256)>>> {
+        Ok(Some(known_slots(self, address)))
+    }
+}
+
+impl StorageSlots for Arc<LazyDb> {
+    fn storage_slots(&self, address: Address) -> anyhow::Result<Option<Vec<(B256, U256)>>> {
+        Ok(Some(known_slots(&self.cache.lock().unwrap(), address)))
+    }
+}
+
+/// The state of `db`, which no replay holds any more.
+fn state_mut(db: &mut Arc<MapDb>) -> &mut MapDb {
+    Arc::get_mut(db).expect("the replay is over")
 }
 
 struct Clients {
@@ -343,31 +383,28 @@ async fn replay_live(clients: &Clients, number: u64) -> DebankBlockOutput {
         )
         .await
         .expect("block");
-    let parent: Value = client
+    let parent: alloy::rpc::types::Block = client
         .request(
             "eth_getBlockByNumber",
             rpc_params![format!("{:#x}", number - 1), false],
         )
         .await
         .expect("parent");
-    let parent_timestamp: alloy::primitives::U64 =
-        serde_json::from_value(parent["timestamp"].clone()).unwrap();
-    let parent_state_root: B256 = serde_json::from_value(parent["stateRoot"].clone()).unwrap();
-
     if !clients.prestate {
-        let lazy = |height| LazyDb {
-            handle: tokio::runtime::Handle::current(),
-            state: clients.state.clone(),
-            block: client.clone(),
-            height,
-            cache: Mutex::new(MapDb::default()),
+        let lazy = |height| {
+            Arc::new(LazyDb {
+                handle: tokio::runtime::Handle::current(),
+                state: clients.state.clone(),
+                block: client.clone(),
+                height,
+                cache: Mutex::new(MapDb::default()),
+            })
         };
         let (parent_db, post_db) = (lazy(number - 1), lazy(number));
         let output = replay(
-            &parent_db,
-            &post_db,
-            parent_timestamp.to(),
-            parent_state_root,
+            parent_db,
+            post_db,
+            parent.header.clone(),
             block,
             clients.strict,
         )
@@ -382,17 +419,16 @@ async fn replay_live(clients: &Clients, number: u64) -> DebankBlockOutput {
     }
     let keys = prestate_keys(client, block.header.hash).await;
     let state = &clients.state;
-    let mut parent_db = MapDb::default();
-    let mut post_db = MapDb::default();
-    fetch(state, client, &mut parent_db, number - 1, &keys).await;
-    fetch(state, client, &mut post_db, number, &keys).await;
+    let mut parent_db = Arc::new(MapDb::default());
+    let mut post_db = Arc::new(MapDb::default());
+    fetch(state, client, state_mut(&mut parent_db), number - 1, &keys).await;
+    fetch(state, client, state_mut(&mut post_db), number, &keys).await;
 
     for round in 0.. {
         let result = replay(
-            &parent_db,
-            &post_db,
-            parent_timestamp.to(),
-            parent_state_root,
+            parent_db.clone(),
+            post_db.clone(),
+            parent.header.clone(),
             block.clone(),
             clients.strict,
         );
@@ -423,8 +459,15 @@ async fn replay_live(clients: &Clients, number: u64) -> DebankBlockOutput {
             round < 200,
             "block {number}: still missing state after {round} rounds"
         );
-        fetch(state, client, &mut parent_db, number - 1, &parent_misses).await;
-        fetch(state, client, &mut post_db, number, &post_misses).await;
+        fetch(
+            state,
+            client,
+            state_mut(&mut parent_db),
+            number - 1,
+            &parent_misses,
+        )
+        .await;
+        fetch(state, client, state_mut(&mut post_db), number, &post_misses).await;
     }
     unreachable!()
 }

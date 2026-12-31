@@ -2,7 +2,7 @@
 use alloy_chains::Chain;
 use alloy_hardforks::{hardfork, EthereumHardfork, Hardfork};
 use core::any::Any;
-use revm::primitives::hardfork::SpecId;
+use evm2::SpecId;
 
 hardfork!(
     /// The name of a bsc hardfork.
@@ -102,7 +102,7 @@ impl From<BscHardfork> for SpecId {
             | BscHardfork::Moran
             | BscHardfork::Planck
             | BscHardfork::Luban
-            // MUIR_GLACIER (removed in revm 39) only delayed the difficulty bomb; its EVM rules equal ISTANBUL.
+            // MUIR_GLACIER (absent from evm2) only delayed the difficulty bomb; its EVM rules equal ISTANBUL.
             | BscHardfork::Plato => SpecId::ISTANBUL,
             BscHardfork::Hertz | BscHardfork::HertzFix => SpecId::LONDON,
             BscHardfork::Kepler | BscHardfork::Feynman | BscHardfork::FeynmanFix => {
@@ -121,6 +121,21 @@ impl From<BscHardfork> for SpecId {
             | BscHardfork::Mendel
             | BscHardfork::Pasteur
             | BscHardfork::Jenner => SpecId::OSAKA,
+        }
+    }
+}
+
+/// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+impl From<BscHardfork> for revm::primitives::hardfork::SpecId {
+    fn from(spec: BscHardfork) -> Self {
+        match SpecId::from(spec) {
+            SpecId::ISTANBUL => Self::ISTANBUL,
+            SpecId::LONDON => Self::LONDON,
+            SpecId::SHANGHAI => Self::SHANGHAI,
+            SpecId::CANCUN => Self::CANCUN,
+            SpecId::PRAGUE => Self::PRAGUE,
+            SpecId::OSAKA => Self::OSAKA,
+            spec => unreachable!("BSC has no hardfork on {spec:?}"),
         }
     }
 }
