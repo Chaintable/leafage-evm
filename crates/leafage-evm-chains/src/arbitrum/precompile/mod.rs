@@ -1,7 +1,7 @@
 mod abi;
 mod address_table;
-mod ape;
 mod aggregator;
+mod ape;
 mod arb_bls;
 mod arb_info;
 mod arb_sys;
@@ -28,17 +28,27 @@ mod util;
 mod wasm;
 mod wasm_cache;
 
-use self::env::ArbPrecompileInput;
 pub(crate) use self::ape::{
     on_create as ape_on_create, on_selfdestruct as ape_on_selfdestruct, on_tx_end as ape_on_tx_end,
 };
+#[allow(unused_imports)]
+pub(crate) use self::classic::{
+    addresses as classic_precompile_addresses, execute as execute_classic_precompile,
+    ClassicCallInput,
+};
+use self::env::ArbPrecompileInput;
 pub use self::env::ArbitrumPrecompileEnv;
 use self::filtered_transactions::ArbFilteredTransactionsManager;
-use self::registry::ArbitrumPrecompile;
+pub(crate) use self::registry::ArbitrumPrecompile;
+#[allow(unused_imports)]
+pub(crate) use self::result::{
+    PrecompileError as ArbPrecompileError, PrecompileOutput as ArbPrecompileOutput,
+    PrecompileResult as ArbPrecompileResult,
+};
 pub use self::retryable_tx::{retryable_redeem_scheduled_log, retryable_ticket_created_log};
 pub(crate) use self::stylus_runtime::{
-    HostioHandler, NativeAsmCacheKey, StylusCompiler, StylusExecInput, StylusOutcome,
-    StylusRuntime, failed_hostio_response,
+    failed_hostio_response, HostioHandler, NativeAsmCacheKey, StylusCompiler, StylusExecInput,
+    StylusOutcome, StylusRuntime,
 };
 use self::util::{
     charge_precompile_context_gas, copy_gas, decode_revert, empty_revert, to_interpreter_result,
@@ -46,15 +56,16 @@ use self::util::{
 pub(crate) use self::wasm::{ArbWasm, PreparedStylusProgram};
 use crate::arbitrum::evm::{ArbResourceKind, ArbitrumExecutionContext};
 use crate::arbitrum::hardforks::ArbitrumHardfork;
+use crate::arbitrum::host::ArbHost;
+use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
 use crate::arbitrum::tx::ArbitrumTxEnv;
-use alloy::primitives::{Address, Bytes, U256, address};
+use alloy::primitives::{address, Address, Bytes, U256};
 use leafage_evm_types::{BlockEnv, CfgEnv};
 use once_cell::race::OnceBox;
-use revm::context::{ContextTr, LocalContextTr};
+use revm::context::LocalContextTr;
 use revm::handler::{EthPrecompiles, PrecompileProvider};
 use revm::interpreter::{CallInput, CallInputs, CallScheme, InterpreterResult};
-use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
-use revm::precompile::{Precompiles, secp256r1};
+use revm::precompile::{secp256r1, Precompiles};
 use revm::primitives::{Address as RevmAddress, AddressSet};
 use revm::{Context, Journal};
 use revm::{Database, DatabaseRef};
@@ -103,11 +114,157 @@ const GAS_CONSTRAINTS_KEY: &[u8] = &[0];
 const MULTI_GAS_CONSTRAINTS_KEY: &[u8] = &[1];
 const NUM_RESOURCE_KIND: usize = 9;
 const RESOURCE_KIND_SINGLE_DIM: usize = 6;
-const ARBOS_VERSION_MULTI_GAS_CONSTRAINTS: u64 = 60;
-const ARBOS_VERSION_STYLUS: u64 = 30;
-const ARBOS_VERSION_NATIVE_TOKEN: u64 = 41;
-const ARBOS_VERSION_BLS_PRECOMPILES: u64 = 50;
-const ARBOS_VERSION_TRANSACTION_FILTERING: u64 = 60;
+pub(crate) const ARBOS_VERSION_MULTI_GAS_CONSTRAINTS: u64 = 60;
+pub(crate) const ARBOS_VERSION_STYLUS: u64 = 30;
+pub(crate) const ARBOS_VERSION_NATIVE_TOKEN: u64 = 41;
+pub(crate) const ARBOS_VERSION_BLS_PRECOMPILES: u64 = 50;
+pub(crate) const ARBOS_VERSION_TRANSACTION_FILTERING: u64 = 60;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ArbitrumPrecompileCall<'a> {
+    pub bytecode_address: Address,
+    pub target_address: Address,
+    pub caller: Address,
+    pub value: U256,
+    pub data: &'a [u8],
+    pub gas_limit: u64,
+    pub is_static: bool,
+    pub is_delegated_or_callcode: bool,
+}
+
+fn run_checked_precompile<H: ArbHost>(
+    env: &ArbitrumPrecompileEnv,
+    precompile: ArbitrumPrecompile,
+    context: &mut H,
+    call: ArbitrumPrecompileCall<'_>,
+    is_valid_call_context: bool,
+) -> PrecompileResult {
+    let purity = if matches!(precompile, ArbitrumPrecompile::ArbOwner) {
+        None
+    } else {
+        let Some(purity) = precompile.purity(call.data, context.chain().ape_yield()) else {
+            return decode_revert(call.gas_limit, "unknown Arbitrum precompile selector");
+        };
+
+        if purity.uses_precompile_context() && !is_valid_call_context {
+            return decode_revert(call.gas_limit, "invalid Arbitrum precompile call context");
+        }
+
+        if purity.mutates_state() && call.is_static {
+            return decode_revert(call.gas_limit, "state-changing staticcall");
+        }
+
+        if !call.value.is_zero() && !purity.accepts_value() {
+            return decode_revert(call.gas_limit, "non-payable Arbitrum precompile method");
+        }
+
+        Some(purity)
+    };
+
+    let context_gas = if purity.is_some_and(|purity| purity.uses_precompile_context()) {
+        STORAGE_READ_GAS
+    } else {
+        0
+    };
+    if context_gas > call.gas_limit {
+        return Err(PrecompileError::OutOfGas);
+    }
+    let precompile_gas_limit = call.gas_limit - context_gas;
+
+    let charge = context.chain().current_poster_charge();
+    let current_tx_l1_gas_fees = charge
+        .map(|charge| charge.poster_fee)
+        .unwrap_or(env.current_tx_l1_gas_fees);
+    let current_tx_l1_gas_units = if charge.is_some() {
+        0
+    } else {
+        env.current_tx_l1_gas_units
+    };
+
+    let result = precompile.run(ArbPrecompileInput {
+        data: call.data,
+        gas: precompile_gas_limit,
+        caller: call.caller,
+        value: call.value,
+        is_static: call.is_static,
+        is_valid_call_context,
+        current_arbos_version: env.current_arbos_version,
+        current_tx_l1_gas_fees,
+        current_tx_l1_gas_units,
+        current_l1_block_number: env.current_l1_block_number,
+        current_retryable_ticket: env.current_retryable_ticket,
+        current_refund_to: env.current_refund_to,
+        allow_debug_precompiles: env.allow_debug_precompiles,
+        current_chain_config: env.current_chain_config.as_ref().map(Bytes::as_ref),
+        context,
+    });
+
+    let args_copy_gas = copy_gas(call.data.len().saturating_sub(4));
+    let args_copy_oog = args_copy_gas > precompile_gas_limit;
+    if !args_copy_oog && !matches!(precompile, ArbitrumPrecompile::ArbOwner) {
+        context
+            .chain_mut()
+            .record_multi_gas(ArbResourceKind::StorageAccessRead, context_gas);
+        context
+            .chain_mut()
+            .record_multi_gas(ArbResourceKind::L2Calldata, args_copy_gas);
+    }
+
+    charge_precompile_context_gas(context_gas, call.gas_limit, result)
+}
+
+pub(crate) fn execute_arbitrum_precompile<H: ArbHost>(
+    env: &ArbitrumPrecompileEnv,
+    precompile: ArbitrumPrecompile,
+    context: &mut H,
+    call: ArbitrumPrecompileCall<'_>,
+) -> PrecompileResult {
+    if matches!(precompile, ArbitrumPrecompile::ArbDebug) && !env.allow_debug_precompiles {
+        return empty_revert(call.gas_limit, call.gas_limit);
+    }
+
+    let is_valid_call_context =
+        call.target_address == call.bytecode_address && !call.is_delegated_or_callcode;
+
+    if matches!(
+        precompile,
+        ArbitrumPrecompile::ArbFilteredTransactionsManager
+    ) {
+        let multi_gas_before = context.chain().multi_gas();
+        match ArbFilteredTransactionsManager::wrapper_access(context, call.gas_limit, call.caller) {
+            Ok((caller_is_filterer, wrapper_gas_used)) => {
+                let multi_gas_after_wrapper = context.chain().multi_gas();
+                let result =
+                    run_checked_precompile(env, precompile, context, call, is_valid_call_context);
+                let result = ArbFilteredTransactionsManager::finish_free_access_call(
+                    call.gas_limit,
+                    result,
+                    caller_is_filterer,
+                    wrapper_gas_used,
+                );
+                context
+                    .chain_mut()
+                    .restore_multi_gas(if caller_is_filterer {
+                        multi_gas_before
+                    } else {
+                        multi_gas_after_wrapper
+                    });
+                result
+            }
+            Err(PrecompileError::Fatal(err)) => Err(PrecompileError::Fatal(err)),
+            Err(_) => empty_revert(call.gas_limit, call.gas_limit),
+        }
+    } else if matches!(precompile, ArbitrumPrecompile::ArbOwner) {
+        let multi_gas_before = context.chain().multi_gas();
+        let result = run_checked_precompile(env, precompile, context, call, is_valid_call_context);
+        if matches!(&result, Ok(output) if output.gas_used == 0) {
+            context.chain_mut().restore_multi_gas(multi_gas_before);
+        }
+        result
+    } else {
+        run_checked_precompile(env, precompile, context, call, is_valid_call_context)
+    }
+}
 
 pub type ArbitrumContext<DB> = Context<
     BlockEnv,
@@ -210,89 +367,6 @@ impl ArbitrumPrecompiles {
             Precompiles::berlin()
         }
     }
-
-    fn run_checked_precompile<DB: Database + DatabaseRef>(
-        &self,
-        precompile: ArbitrumPrecompile,
-        context: &mut ArbitrumContext<DB>,
-        inputs: &CallInputs,
-        data: &[u8],
-        is_valid_call_context: bool,
-    ) -> PrecompileResult {
-        let purity = if matches!(precompile, ArbitrumPrecompile::ArbOwner) {
-            None
-        } else {
-            let Some(purity) = precompile.purity(data, context.chain().ape_yield()) else {
-                return decode_revert(inputs.gas_limit, "unknown Arbitrum precompile selector");
-            };
-
-            if purity.uses_precompile_context() && !is_valid_call_context {
-                return decode_revert(inputs.gas_limit, "invalid Arbitrum precompile call context");
-            }
-
-            if purity.mutates_state() && inputs.is_static {
-                return decode_revert(inputs.gas_limit, "state-changing staticcall");
-            }
-
-            if !inputs.call_value().is_zero() && !purity.accepts_value() {
-                return decode_revert(inputs.gas_limit, "non-payable Arbitrum precompile method");
-            }
-
-            Some(purity)
-        };
-
-        let context_gas = if purity.is_some_and(|purity| purity.uses_precompile_context()) {
-            STORAGE_READ_GAS
-        } else {
-            0
-        };
-        if context_gas > inputs.gas_limit {
-            return Err(PrecompileError::OutOfGas);
-        }
-        let precompile_gas_limit = inputs.gas_limit - context_gas;
-
-        let charge = context.chain().current_poster_charge();
-        let current_tx_l1_gas_fees = charge
-            .map(|charge| charge.poster_fee)
-            .unwrap_or(self.env.current_tx_l1_gas_fees);
-        let current_tx_l1_gas_units = if charge.is_some() {
-            0
-        } else {
-            self.env.current_tx_l1_gas_units
-        };
-
-        let result = precompile.run(ArbPrecompileInput {
-            data,
-            gas: precompile_gas_limit,
-            caller: inputs.caller,
-            value: inputs.call_value(),
-            is_static: inputs.is_static,
-            is_valid_call_context,
-            current_arbos_version: self.env.current_arbos_version,
-            current_tx_l1_gas_fees,
-            current_tx_l1_gas_units,
-            current_l1_block_number: self.env.current_l1_block_number,
-            current_retryable_ticket: self.env.current_retryable_ticket,
-            current_refund_to: self.env.current_refund_to,
-            allow_debug_precompiles: self.env.allow_debug_precompiles,
-            current_chain_config: self.env.current_chain_config.as_ref().map(Bytes::as_ref),
-            context,
-        });
-
-        let args_copy_gas = copy_gas(data.len().saturating_sub(4));
-        let args_copy_oog = args_copy_gas > precompile_gas_limit;
-        if !args_copy_oog && !matches!(precompile, ArbitrumPrecompile::ArbOwner) {
-            context.chain_mut().record_multi_gas(
-                ArbResourceKind::StorageAccessRead,
-                context_gas,
-            );
-            context
-                .chain_mut()
-                .record_multi_gas(ArbResourceKind::L2Calldata, args_copy_gas);
-        }
-
-        charge_precompile_context_gas(context_gas, inputs.gas_limit, result)
-    }
 }
 
 impl<DB: Database + DatabaseRef> PrecompileProvider<ArbitrumContext<DB>> for ArbitrumPrecompiles {
@@ -330,12 +404,16 @@ impl<DB: Database + DatabaseRef> PrecompileProvider<ArbitrumContext<DB>> for Arb
 
         if matches!(precompile, ArbitrumPrecompile::ArbDebug) && !self.env.allow_debug_precompiles {
             let result = empty_revert(inputs.gas_limit, inputs.gas_limit);
-            return Ok(Some(to_interpreter_result(inputs.gas_limit, inputs.reservoir, result)?));
+            return Ok(Some(to_interpreter_result(
+                inputs.gas_limit,
+                inputs.reservoir,
+                result,
+            )?));
         }
 
         let data = match &inputs.input {
             CallInput::SharedBuffer(range) => {
-                let (_, _, _, _, _, local) = context.all_mut();
+                let (_, _, _, _, _, local) = revm::context::ContextTr::all_mut(context);
                 local
                     .shared_memory_buffer_slice(range.clone())
                     .map(|slice| Bytes::copy_from_slice(&slice))
@@ -344,71 +422,30 @@ impl<DB: Database + DatabaseRef> PrecompileProvider<ArbitrumContext<DB>> for Arb
             CallInput::Bytes(bytes) => bytes.clone(),
         };
 
-        let is_valid_call_context = inputs.target_address == address
-            && !matches!(
-                inputs.scheme,
-                CallScheme::CallCode | CallScheme::DelegateCall
-            );
-
-        let result = if matches!(
+        let result = execute_arbitrum_precompile(
+            &self.env,
             precompile,
-            ArbitrumPrecompile::ArbFilteredTransactionsManager
-        ) {
-            let multi_gas_before = context.chain().multi_gas();
-            match ArbFilteredTransactionsManager::wrapper_access(
-                context,
-                inputs.gas_limit,
-                inputs.caller,
-            ) {
-                Ok((caller_is_filterer, wrapper_gas_used)) => {
-                    let multi_gas_after_wrapper = context.chain().multi_gas();
-                    let result = self.run_checked_precompile(
-                        precompile,
-                        context,
-                        inputs,
-                        data.as_ref(),
-                        is_valid_call_context,
-                    );
-                    let result = ArbFilteredTransactionsManager::finish_free_access_call(
-                        inputs.gas_limit,
-                        result,
-                        caller_is_filterer,
-                        wrapper_gas_used,
-                    );
-                    context.chain_mut().restore_multi_gas(if caller_is_filterer {
-                        multi_gas_before
-                    } else {
-                        multi_gas_after_wrapper
-                    });
-                    result
-                }
-                Err(PrecompileError::Fatal(err)) => Err(PrecompileError::Fatal(err)),
-                Err(_) => empty_revert(inputs.gas_limit, inputs.gas_limit),
-            }
-        } else if matches!(precompile, ArbitrumPrecompile::ArbOwner) {
-            let multi_gas_before = context.chain().multi_gas();
-            let result = self.run_checked_precompile(
-                precompile,
-                context,
-                inputs,
-                data.as_ref(),
-                is_valid_call_context,
-            );
-            if matches!(&result, Ok(output) if output.gas_used == 0) {
-                context.chain_mut().restore_multi_gas(multi_gas_before);
-            }
-            result
-        } else {
-            self.run_checked_precompile(
-                precompile,
-                context,
-                inputs,
-                data.as_ref(),
-                is_valid_call_context,
-            )
-        };
+            context,
+            ArbitrumPrecompileCall {
+                bytecode_address: address,
+                target_address: inputs.target_address,
+                caller: inputs.caller,
+                value: inputs.call_value(),
+                data: data.as_ref(),
+                gas_limit: inputs.gas_limit,
+                is_static: inputs.is_static,
+                is_delegated_or_callcode: matches!(
+                    inputs.scheme,
+                    CallScheme::CallCode | CallScheme::DelegateCall
+                ),
+            },
+        );
 
-        Ok(Some(to_interpreter_result(inputs.gas_limit, inputs.reservoir, result)?))
+        Ok(Some(to_interpreter_result(
+            inputs.gas_limit,
+            inputs.reservoir,
+            result,
+        )?))
     }
 
     fn warm_addresses(&self) -> &AddressSet {
@@ -442,13 +479,13 @@ mod tests {
     use crate::arbitrum::arbos_state;
     use crate::arbitrum::evm::ArbPosterCharge;
     use alloy::sol_types::SolCall;
+    use revm::bytecode::Bytecode;
     use revm::context::JournalTr;
-    use revm::database::EmptyDB;
     use revm::database::in_memory_db::CacheDB;
+    use revm::database::EmptyDB;
     use revm::handler::PrecompileProvider;
     use revm::interpreter::{CallValue, InstructionResult};
     use revm::precompile::u64_to_address;
-    use revm::bytecode::Bytecode;
     use revm::primitives::KECCAK_EMPTY;
     use revm::{Context, MainContext};
 
@@ -460,8 +497,7 @@ mod tests {
             .with_cfg(CfgEnv::new_with_spec(ArbitrumHardfork::Prague))
             .with_db(db)
             .with_chain(ArbitrumExecutionContext::default());
-        context
-            .journal_mut()
+        revm::context::ContextTr::journal_mut(&mut context)
             .load_account(arbos_state::ARBOS_STATE_ADDRESS)
             .expect("load ArbOS state account");
         context
@@ -627,8 +663,7 @@ mod tests {
         let mut context = context();
         let l1_key = arbos_state::child_key(&[], arbos_state::L1_PRICING_SUBSPACE);
         let units_slot = arbos_state::slot_at(&l1_key, arbos_state::L1_UNITS_SINCE_UPDATE_OFFSET);
-        context
-            .journal_mut()
+        revm::context::ContextTr::journal_mut(&mut context)
             .sstore(
                 arbos_state::ARBOS_STATE_ADDRESS,
                 units_slot,
@@ -720,7 +755,10 @@ mod tests {
         .expect("ArbSys should be handled");
 
         assert_eq!(result.result, InstructionResult::Return);
-        assert_eq!(result.gas.total_gas_spent(), STORAGE_READ_GAS + copy_gas(32));
+        assert_eq!(
+            result.gas.total_gas_spent(),
+            STORAGE_READ_GAS + copy_gas(32)
+        );
     }
 
     #[test]
@@ -854,11 +892,8 @@ mod tests {
 
         let mut authorized_context = context();
         {
-            let mut storage = state::ArbStorage::new_with_initial_gas(
-                &mut authorized_context,
-                u64::MAX,
-                0,
-            );
+            let mut storage =
+                state::ArbStorage::new_with_initial_gas(&mut authorized_context, u64::MAX, 0);
             let owners_key = storage.chain_owner_key();
             storage
                 .address_set_add(&owners_key, caller)

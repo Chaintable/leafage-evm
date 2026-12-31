@@ -1,8 +1,8 @@
-use leafage_evm_chains::arbitrum::ArbitrumHardfork;
 use leafage_evm_chains::arbitrum::arbos_state::ArbStateReader;
 use leafage_evm_chains::arbitrum::evm::ArbitrumEvm;
 use leafage_evm_chains::arbitrum::evm::ArbitrumExecutionContext;
 use leafage_evm_chains::arbitrum::precompile::ArbitrumPrecompileEnv;
+use leafage_evm_chains::arbitrum::ArbitrumHardfork;
 use leafage_evm_types::{BlockEnv, CfgEnv};
 use revm::database::{DatabaseRef, WrapDatabaseRef};
 
@@ -50,11 +50,11 @@ where
 mod tests {
     use super::*;
     use leafage_evm_chains::arbitrum::tx::ArbitrumTxEnv;
-    use revm::ExecuteEvm;
     use revm::context::TxEnv;
-    use revm::database::{EmptyDB, in_memory_db::CacheDB};
+    use revm::database::{in_memory_db::CacheDB, EmptyDB};
     use revm::inspector::NoOpInspector;
-    use revm::primitives::{Bytes, TxKind, U256, address, keccak256};
+    use revm::primitives::{address, keccak256, Bytes, TxKind, U256};
+    use revm::ExecuteEvm;
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     struct ExpectedDbError;

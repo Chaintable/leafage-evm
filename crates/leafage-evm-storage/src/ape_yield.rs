@@ -7,20 +7,58 @@
 //! slots and the ArbOS share price of the same block. Storage, code and block
 //! reads pass through unchanged.
 
-use crate::interface::{BlockContext, BlockIndex, EvmStorageRead, StateDB};
+use crate::interface::{
+    BlockContext, BlockIndex, Evm2State, EvmStorageRead, RevmState, StateDB, StateTypes,
+};
 use alloy::primitives::keccak256;
 use leafage_evm_types::ape_yield::{
     ape_arbos_root_slot, ape_balance_from_slots, ape_yield_slot, APE_ARBOS_STATE_ADDRESS,
     APE_SHARE_PRICE_OFFSET, APE_YIELD_ADDRESS_HASH, APE_YIELD_SLOT_COUNT,
 };
-use leafage_evm_types::{AccountInfo, BlockId, BlockInfo, BlockStorageDiff, Bytecode, H256, U256};
+use leafage_evm_types::{AccountInfo, BlockId, BlockInfo, BlockStorageDiff, Bytes, H256, U256};
 use std::sync::{Arc, OnceLock};
+
+/// Account mutations [`ApeYieldStateDB`] performs on [`StateTypes::Account`].
+pub trait ApeAccountState: StateTypes {
+    /// The reserved yield account itself: nonce 1 so the EVM never clears it as empty.
+    fn yield_account() -> Self::Account;
+    /// Sets the resolved ApeChain balance on a loaded account.
+    fn set_balance(account: &mut Self::Account, balance: U256);
+}
+
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+impl ApeAccountState for RevmState {
+    #[inline]
+    fn yield_account() -> AccountInfo {
+        AccountInfo {
+            nonce: 1,
+            ..Default::default()
+        }
+    }
+
+    #[inline]
+    fn set_balance(account: &mut AccountInfo, balance: U256) {
+        account.balance = balance;
+    }
+}
+
+impl ApeAccountState for Evm2State {
+    #[inline]
+    fn yield_account() -> evm2::AccountInfo {
+        evm2::AccountInfo::empty().with_nonce(1)
+    }
+
+    #[inline]
+    fn set_balance(account: &mut evm2::AccountInfo, balance: U256) {
+        account.balance = balance;
+    }
+}
 
 /// [`EvmStorageRead`] whose states resolve ApeChain balances.
 #[derive(Clone, Debug)]
 pub struct ApeYieldStorage<T>(pub T);
 
-impl<T: EvmStorageRead> EvmStorageRead for ApeYieldStorage<T> {
+impl<ST: ApeAccountState, T: EvmStorageRead<ST>> EvmStorageRead<ST> for ApeYieldStorage<T> {
     type Error = T::Error;
     type StateDB = ApeYieldStateDB<T::StateDB>;
 
@@ -67,15 +105,7 @@ fn share_price_key() -> (H256, H256) {
     )
 }
 
-/// The reserved account itself: nonce 1 so revm never clears it as empty.
-fn yield_account() -> AccountInfo {
-    AccountInfo {
-        nonce: 1,
-        ..Default::default()
-    }
-}
-
-impl<S: StateDB> ApeYieldStateDB<S> {
+impl<S> ApeYieldStateDB<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
@@ -83,7 +113,11 @@ impl<S: StateDB> ApeYieldStateDB<S> {
         }
     }
 
-    fn share_price(&self) -> Result<U256, S::Error> {
+    #[inline]
+    fn share_price<ST: StateTypes>(&self) -> Result<U256, S::Error>
+    where
+        S: StateDB<ST>,
+    {
         if let Some(price) = self.share_price.get() {
             return Ok(*price);
         }
@@ -93,23 +127,25 @@ impl<S: StateDB> ApeYieldStateDB<S> {
     }
 }
 
-impl<S: StateDB> StateDB for ApeYieldStateDB<S> {
+impl<ST: ApeAccountState, S: StateDB<ST>> StateDB<ST> for ApeYieldStateDB<S> {
     type Error = S::Error;
 
-    fn basic(&self, address: H256) -> Result<Option<AccountInfo>, Self::Error> {
+    fn basic(&self, address: H256) -> Result<Option<ST::Account>, Self::Error> {
         if address == APE_YIELD_ADDRESS_HASH {
-            return Ok(Some(yield_account()));
+            return Ok(Some(ST::yield_account()));
         }
         let Some(mut info) = self.inner.basic(address)? else {
             return Ok(None);
         };
         let slots = self.inner.storage_many(&yield_keys(address))?;
-        info.balance =
-            ape_balance_from_slots(std::array::from_fn(|i| slots[i]), self.share_price()?);
+        ST::set_balance(
+            &mut info,
+            ape_balance_from_slots(std::array::from_fn(|i| slots[i]), self.share_price::<ST>()?),
+        );
         Ok(Some(info))
     }
 
-    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<AccountInfo>>, Self::Error> {
+    fn basic_many(&self, addresses: &[H256]) -> Result<Vec<Option<ST::Account>>, Self::Error> {
         let mut accounts = self.inner.basic_many(addresses)?;
         let found: Vec<usize> = (0..addresses.len())
             .filter(|&i| accounts[i].is_some() && addresses[i] != APE_YIELD_ADDRESS_HASH)
@@ -130,24 +166,26 @@ impl<S: StateDB> StateDB for ApeYieldStateDB<S> {
         let price = if read_price {
             *self.share_price.get_or_init(|| values[values.len() - 1])
         } else {
-            self.share_price()?
+            self.share_price::<ST>()?
         };
         for (n, &i) in found.iter().enumerate() {
             let at = n * APE_YIELD_SLOT_COUNT;
             if let Some(info) = accounts[i].as_mut() {
-                info.balance =
-                    ape_balance_from_slots(std::array::from_fn(|k| values[at + k]), price);
+                ST::set_balance(
+                    info,
+                    ape_balance_from_slots(std::array::from_fn(|k| values[at + k]), price),
+                );
             }
         }
         for (i, address) in addresses.iter().enumerate() {
             if *address == APE_YIELD_ADDRESS_HASH {
-                accounts[i] = Some(yield_account());
+                accounts[i] = Some(ST::yield_account());
             }
         }
         Ok(accounts)
     }
 
-    fn code_by_hash(&self, code_hash: H256) -> Result<Bytecode, Self::Error> {
+    fn code_by_hash(&self, code_hash: H256) -> Result<ST::Code, Self::Error> {
         self.inner.code_by_hash(code_hash)
     }
 
@@ -159,8 +197,16 @@ impl<S: StateDB> StateDB for ApeYieldStateDB<S> {
         self.inner.block_hash(number)
     }
 
-    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytecode>, Self::Error> {
+    fn code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<ST::Code>, Self::Error> {
         self.inner.code_by_hash_many(code_hashes)
+    }
+
+    fn raw_code_by_hash(&self, code_hash: H256) -> Result<Bytes, Self::Error> {
+        self.inner.raw_code_by_hash(code_hash)
+    }
+
+    fn raw_code_by_hash_many(&self, code_hashes: &[H256]) -> Result<Vec<Bytes>, Self::Error> {
+        self.inner.raw_code_by_hash_many(code_hashes)
     }
 
     fn storage_many(&self, keys: &[(H256, H256)]) -> Result<Vec<U256>, Self::Error> {
@@ -200,7 +246,7 @@ impl<S: BlockContext> BlockContext for ApeYieldStateDB<S> {
 mod tests {
     use super::*;
     use leafage_evm_types::ape_yield::{ApeYieldFields, APE_YIELD_DELEGATED, APE_YIELD_DISABLED};
-    use leafage_evm_types::Address;
+    use leafage_evm_types::{Address, Bytecode};
     use revm::database_interface::DBErrorMarker;
     use std::collections::HashMap;
 
@@ -245,6 +291,29 @@ mod tests {
         }
         fn code_by_hash(&self, _: H256) -> Result<Bytecode, MockErr> {
             Ok(Bytecode::default())
+        }
+        fn storage(&self, address: H256, index: H256) -> Result<U256, MockErr> {
+            Ok(self
+                .storage
+                .get(&(address, index))
+                .copied()
+                .unwrap_or_default())
+        }
+        fn block_hash(&self, _: u64) -> Result<H256, MockErr> {
+            Ok(H256::ZERO)
+        }
+    }
+
+    impl StateDB<Evm2State> for MockDB {
+        type Error = MockErr;
+        fn basic(&self, address: H256) -> Result<Option<evm2::AccountInfo>, MockErr> {
+            Ok(self
+                .accounts
+                .get(&address)
+                .map(|a| evm2::AccountInfo::empty().with_nonce(a.nonce)))
+        }
+        fn code_by_hash(&self, _: H256) -> Result<evm2::bytecode::Bytecode, MockErr> {
+            Ok(evm2::bytecode::Bytecode::default())
         }
         fn storage(&self, address: H256, index: H256) -> Result<U256, MockErr> {
             Ok(self
@@ -311,25 +380,39 @@ mod tests {
             },
         );
         let state = ApeYieldStateDB::new(db);
-        let balance = |a: Address| state.basic(keccak256(a)).unwrap().unwrap().balance;
+        let balance = |a: Address| {
+            StateDB::<RevmState>::basic(&state, keccak256(a))
+                .unwrap()
+                .unwrap()
+                .balance
+        };
 
         assert_eq!(balance(automatic), U256::from(5 * price + 123));
         assert_eq!(balance(disabled), U256::from(77));
         assert_eq!(balance(delegated), U256::from(300));
         assert_eq!(balance(delegate), U256::from(1_000));
-        assert_eq!(state.basic(keccak256(automatic)).unwrap().unwrap().nonce, 3);
-        assert!(state
-            .basic(keccak256(Address::repeat_byte(0xee)))
-            .unwrap()
-            .is_none());
         assert_eq!(
-            state.basic(APE_YIELD_ADDRESS_HASH).unwrap().unwrap().nonce,
+            StateDB::<RevmState>::basic(&state, keccak256(automatic))
+                .unwrap()
+                .unwrap()
+                .nonce,
+            3
+        );
+        assert!(
+            StateDB::<RevmState>::basic(&state, keccak256(Address::repeat_byte(0xee)))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            StateDB::<RevmState>::basic(&state, APE_YIELD_ADDRESS_HASH)
+                .unwrap()
+                .unwrap()
+                .nonce,
             1
         );
 
         let hashes = [automatic, Address::repeat_byte(0xee), delegate, disabled].map(keccak256);
-        let batched: Vec<Option<U256>> = state
-            .basic_many(&hashes)
+        let batched: Vec<Option<U256>> = StateDB::<RevmState>::basic_many(&state, &hashes)
             .unwrap()
             .into_iter()
             .map(|a| a.map(|a| a.balance))
@@ -343,6 +426,31 @@ mod tests {
                 Some(U256::from(77)),
             ]
         );
+
+        // Verify Evm2State resolves identical balances, nonces, and batch results.
+        let evm2_balance = |a: Address| {
+            StateDB::<Evm2State>::basic(&state, keccak256(a))
+                .unwrap()
+                .unwrap()
+                .balance
+        };
+        assert_eq!(evm2_balance(automatic), U256::from(5 * price + 123));
+        assert_eq!(evm2_balance(disabled), U256::from(77));
+        assert_eq!(evm2_balance(delegated), U256::from(300));
+        assert_eq!(evm2_balance(delegate), U256::from(1_000));
+        assert_eq!(
+            StateDB::<Evm2State>::basic(&state, APE_YIELD_ADDRESS_HASH)
+                .unwrap()
+                .unwrap()
+                .nonce,
+            1
+        );
+        let evm2_batched: Vec<Option<U256>> = StateDB::<Evm2State>::basic_many(&state, &hashes)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.map(|a| a.balance))
+            .collect();
+        assert_eq!(evm2_batched, batched);
     }
 
     #[test]
@@ -359,12 +467,17 @@ mod tests {
         );
         let state = ApeYieldStateDB::new(db);
         assert_eq!(
-            state.basic(keccak256(a)).unwrap().unwrap().balance,
+            StateDB::<RevmState>::basic(&state, keccak256(a))
+                .unwrap()
+                .unwrap()
+                .balance,
             U256::from(20)
         );
-        let batched = state.basic_many(&[keccak256(a)]).unwrap();
+        let batched = StateDB::<RevmState>::basic_many(&state, &[keccak256(a)]).unwrap();
         assert_eq!(batched[0].as_ref().unwrap().balance, U256::from(20));
-        assert!(state.basic_many(&[]).unwrap().is_empty());
+        assert!(StateDB::<RevmState>::basic_many(&state, &[])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -373,6 +486,13 @@ mod tests {
         let key = (H256::repeat_byte(1), H256::repeat_byte(2));
         db.storage.insert(key, U256::from(42));
         let state = ApeYieldStateDB::new(db);
-        assert_eq!(state.storage(key.0, key.1).unwrap(), U256::from(42));
+        assert_eq!(
+            StateDB::<RevmState>::storage(&state, key.0, key.1).unwrap(),
+            U256::from(42)
+        );
+        assert_eq!(
+            StateDB::<Evm2State>::storage(&state, key.0, key.1).unwrap(),
+            U256::from(42)
+        );
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 
-impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
+impl<'a, H: ArbHost> ArbStorage<'a, H> {
     pub(in crate::arbitrum::precompile) fn gas_prices_in_wei(
         &mut self,
         arbos_version: u64,
@@ -239,9 +239,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         let have_funds = if self.arbos_version()? < 10 {
             self.burn_resource(ArbResourceKind::StorageAccessRead, STORAGE_READ_GAS)?;
             self.context
-                .journal_mut()
-                .load_account(L1_PRICER_FUNDS_POOL_ADDRESS)
-                .map(|account| account.data.info.balance)
+                .account_balance(L1_PRICER_FUNDS_POOL_ADDRESS)
                 .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?
         } else {
             self.read(&l1_key, arbos_state::L1_FEES_AVAILABLE_OFFSET)?
@@ -257,9 +255,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         let l1_key = self.l1_key();
         let balance = self
             .context
-            .journal_mut()
-            .load_account(L1_PRICER_FUNDS_POOL_ADDRESS)
-            .map(|account| account.data.info.balance)
+            .account_balance(L1_PRICER_FUNDS_POOL_ADDRESS)
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
         let recognized = self.read(&l1_key, arbos_state::L1_FEES_AVAILABLE_OFFSET)?;
         let released = balance.saturating_sub(recognized).min(max_wei_to_release);

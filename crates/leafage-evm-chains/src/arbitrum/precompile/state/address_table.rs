@@ -1,6 +1,6 @@
 use super::*;
 
-impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
+impl<'a, H: ArbHost> ArbStorage<'a, H> {
     pub(in crate::arbitrum::precompile) fn address_table_size(
         &mut self,
     ) -> Result<U256, PrecompileError> {

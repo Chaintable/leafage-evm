@@ -8,7 +8,9 @@
 pub mod arbos_state;
 pub mod config;
 pub mod evm;
+pub mod evm2;
 pub mod hardforks;
+pub(crate) mod host;
 pub mod precompile;
 mod stylus_prefix;
 pub mod tx;

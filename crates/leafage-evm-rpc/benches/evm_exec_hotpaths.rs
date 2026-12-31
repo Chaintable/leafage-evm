@@ -13,7 +13,8 @@ use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use leafage_evm_chains::arbitrum::ArbitrumHardfork;
 use leafage_evm_rpc::{ApiBuilder, DebankApiClient, EthApiClient, MultiChainCfgEnv};
 use leafage_evm_storage::{
-    EvmStorageWrite, MultiStorage, StateDBProvider, StateDBWrapper, StateTree, StateTreeConfig,
+    Evm2State, EvmStorageWrite, MultiStorage, RevmState, StateDBProvider, StateDBWrapper,
+    StateTree, StateTreeConfig,
 };
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
@@ -90,7 +91,14 @@ impl Drop for BenchServer {
     }
 }
 
-fn setup_server(tag: &str, multi_cfg: MultiChainCfgEnv, enable_cache: bool, addr: &str) -> BenchServer {
+fn setup_server(
+    tag: &str,
+    multi_cfg: MultiChainCfgEnv,
+    arbos_version: u64,
+    use_evm2: bool,
+    enable_cache: bool,
+    addr: &str,
+) -> BenchServer {
     let dir = std::env::temp_dir().join(format!(
         "leafage-bench-hotpaths-{}-{}",
         std::process::id(),
@@ -123,7 +131,7 @@ fn setup_server(tag: &str, multi_cfg: MultiChainCfgEnv, enable_cache: bool, addr
         diffs: vec![
             IndexValuePair {
                 index: keccak256(arbos_slot(&[], 0).as_slice()),
-                value: U256::from(50u64), // arbos_version = 50
+                value: U256::from(arbos_version),
             },
             IndexValuePair {
                 index: keccak256(arbos_slot(&[], 7).as_slice()),
@@ -194,31 +202,49 @@ fn setup_server(tag: &str, multi_cfg: MultiChainCfgEnv, enable_cache: bool, addr
             .unwrap()
             .unwrap(),
     )
-    .update_block(block_info(0, H256::repeat_byte(0xaa), H256::ZERO, 100_000_000), genesis)
+    .update_block(
+        block_info(0, H256::repeat_byte(0xaa), H256::ZERO, 100_000_000),
+        genesis,
+    )
     .unwrap();
     if let MultiStorage::RocksDBState(inner) = &db {
         inner.flush_all();
     }
-    let tree = Arc::new(
-        StateTree::new(
-            db,
-            StateTreeConfig::new(4, 10000, 10000, 10000, enable_cache),
-        )
-        .unwrap(),
-    );
-    tree.update_block(
-        block_info(1, H256::repeat_byte(0xbb), H256::repeat_byte(0xaa), 100_000_000),
-        BlockStorageDiff::default(),
-    )
-    .unwrap();
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let handle = rt
-        .block_on(
+    let tree_cfg = StateTreeConfig::new(4, 10000, 10000, 10000, enable_cache);
+    let b1 = block_info(
+        1,
+        H256::repeat_byte(0xbb),
+        H256::repeat_byte(0xaa),
+        100_000_000,
+    );
+    let handle = if use_evm2 {
+        let tree = Arc::new(StateTree::<_, Evm2State>::new(db, tree_cfg).unwrap());
+        tree.update_block(b1, BlockStorageDiff::default()).unwrap();
+        let evm2_cfg = leafage_evm_rpc::evm2::MultiChainCfgEnv::try_from(multi_cfg).unwrap();
+        rt.block_on(
+            leafage_evm_rpc::evm2::ApiBuilder::new(tree, evm2_cfg)
+                .with_multicall_parallelism(1)
+                .build_and_run(
+                    addr,
+                    100,
+                    Duration::from_secs(10),
+                    false,
+                    false,
+                    "bench-evm2".to_string(),
+                    100,
+                    1024,
+                ),
+        )
+        .unwrap()
+    } else {
+        let tree = Arc::new(StateTree::<_, RevmState>::new(db, tree_cfg).unwrap());
+        tree.update_block(b1, BlockStorageDiff::default()).unwrap();
+        rt.block_on(
             ApiBuilder::new(tree, multi_cfg)
                 .with_multicall_parallelism(1)
                 .build_and_run(
@@ -232,7 +258,8 @@ fn setup_server(tag: &str, multi_cfg: MultiChainCfgEnv, enable_cache: bool, addr
                     1024,
                 ),
         )
-        .unwrap();
+        .unwrap()
+    };
     let client = HttpClientBuilder::default()
         .build(format!("http://{addr}"))
         .unwrap();
@@ -283,9 +310,35 @@ fn bench_hotpaths(c: &mut Criterion) {
     arb_cfg.chain_id = 42161;
     let arb = setup_server(
         "arb",
-        MultiChainCfgEnv::Arbitrum((arb_cfg, None)),
+        MultiChainCfgEnv::Arbitrum((arb_cfg.clone(), None)),
+        50,
+        false,
         true,
         "127.0.0.1:19891",
+    );
+    let arb_evm2 = setup_server(
+        "arb-evm2",
+        MultiChainCfgEnv::Arbitrum((arb_cfg.clone(), None)),
+        50,
+        true,
+        true,
+        "127.0.0.1:19894",
+    );
+    let arb61_revm = setup_server(
+        "arb61-revm",
+        MultiChainCfgEnv::Arbitrum((arb_cfg.clone(), None)),
+        61,
+        false,
+        true,
+        "127.0.0.1:19895",
+    );
+    let arb61_evm2 = setup_server(
+        "arb61-evm2",
+        MultiChainCfgEnv::Arbitrum((arb_cfg, None)),
+        61,
+        true,
+        true,
+        "127.0.0.1:19896",
     );
 
     let mut main_cfg = CfgEnv::new_with_spec(MainnetSpecId::OSAKA);
@@ -298,12 +351,16 @@ fn bench_hotpaths(c: &mut Criterion) {
     let main_warm = setup_server(
         "main-warm",
         MultiChainCfgEnv::Mainnet(main_cfg.clone()),
+        50,
+        false,
         true,
         "127.0.0.1:19892",
     );
     let main_nocache = setup_server(
         "main-nocache",
         MultiChainCfgEnv::Mainnet(main_cfg),
+        50,
+        false,
         false,
         "127.0.0.1:19893",
     );
@@ -345,6 +402,82 @@ fn bench_hotpaths(c: &mut Criterion) {
                 .await
                 .unwrap();
                 assert!(gas > U256::ZERO);
+            });
+        });
+    });
+
+    group.bench_function("arbitrum_evm2_contract_multicall_100", |b| {
+        b.iter(|| {
+            arb_evm2.rt.block_on(async {
+                let resp = DebankApiClient::contract_multi_call(
+                    &arb_evm2.client,
+                    arb_evm2.multicall_requests.clone(),
+                    Some(arb_evm2.ctx.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(resp.stats.success);
+            });
+        });
+    });
+
+    group.bench_function("arbitrum_evm2_estimate_gas_2kb", |b| {
+        b.iter(|| {
+            arb_evm2.rt.block_on(async {
+                let gas = DebankApiClient::estimate_gas(
+                    &arb_evm2.client,
+                    arb_evm2.estimate_request.clone(),
+                    Some(arb_evm2.ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(gas > U256::ZERO);
+            });
+        });
+    });
+
+    group.bench_function("arbitrum_revm_multicall_arbos61_100", |b| {
+        b.iter(|| {
+            arb61_revm.rt.block_on(async {
+                let resp = DebankApiClient::contract_multi_call(
+                    &arb61_revm.client,
+                    arb61_revm.multicall_requests.clone(),
+                    Some(arb61_revm.ctx.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(resp.stats.success);
+            });
+        });
+    });
+
+    group.bench_function("arbitrum_evm2_multicall_arbos61_100", |b| {
+        b.iter(|| {
+            arb61_evm2.rt.block_on(async {
+                let resp = DebankApiClient::contract_multi_call(
+                    &arb61_evm2.client,
+                    arb61_evm2.multicall_requests.clone(),
+                    Some(arb61_evm2.ctx.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(resp.stats.success);
             });
         });
     });

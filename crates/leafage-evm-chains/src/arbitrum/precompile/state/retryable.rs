@@ -1,6 +1,6 @@
 use super::*;
 
-impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
+impl<'a, H: ArbHost> ArbStorage<'a, H> {
     pub(in crate::arbitrum::precompile) fn retryable_timeout(
         &mut self,
         ticket_id: B256,
@@ -40,14 +40,11 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         let escrow = Self::retryable_escrow_address(ticket_id);
         let balance = self
             .context
-            .journal_mut()
-            .load_account(escrow)
-            .map(|account| account.data.info.balance)
+            .account_balance(escrow)
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
         if !balance.is_zero() {
             self.context
-                .journal_mut()
-                .transfer(escrow, beneficiary, balance)
+                .transfer_balance(escrow, beneficiary, balance)
                 .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?
                 .map_or(Ok(()), |err| {
                     Err(PrecompileError::other(format!("{err:?}")))
@@ -67,8 +64,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
             timeout.saturating_add(windows_left.saturating_mul(RETRYABLE_LIFETIME_SECONDS));
         let limit_before_add = self
             .context
-            .block()
-            .timestamp()
+            .block_timestamp()
             .wrapping_to::<u64>()
             .saturating_add(RETRYABLE_LIFETIME_SECONDS);
         if timeout > limit_before_add {
@@ -152,7 +148,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
             return Err(PrecompileError::other("NoTicketWithID"));
         }
 
-        let now = self.context.block().timestamp().wrapping_to::<u64>();
+        let now = self.context.block_timestamp().wrapping_to::<u64>();
         if timeout < now {
             let mut effective_timeout = timeout;
             if self.arbos_version_unmetered()? >= ARBOS_VERSION_60 {

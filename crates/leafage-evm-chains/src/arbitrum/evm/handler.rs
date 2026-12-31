@@ -1,34 +1,33 @@
 //! EVM handler hooks for Arbitrum Nitro transaction processing.
 
-use super::ArbitrumEvm;
 use super::context::ArbitrumTxFeeContext;
 use super::multigas::{ArbMultiGas, ArbResourceKind, NUM_RESOURCE_KIND};
 use super::poster_gas::ArbPosterCharge;
-use super::retryable::{ArbRetryableState, SubmitRetryableOutcome};
+use super::retryable::{ArbRetryableState, SubmitRetryableHalt, SubmitRetryableOutcome};
+use super::ArbitrumEvm;
 use crate::arbitrum::arbos_state::{self, ArbPricing};
 use crate::arbitrum::precompile::{ArbitrumContext, L1_PRICER_FUNDS_POOL_ADDRESS};
 use crate::arbitrum::tx::nitro_message_gas_price;
 use alloy::primitives::{Address, Bytes, U256};
 use revm::{
-    Database, DatabaseRef,
     context::{
-        Block, ContextTr, LocalContextTr, Transaction,
         result::{EVMError, ExecutionResult, HaltReason, Output, ResultGas, SuccessReason},
-    },
-    context_interface::{
-        Cfg, JournalTr,
-        journaled_state::{JournalCheckpoint, account::JournaledAccountTr},
-        result::InvalidTransaction,
-        transaction::TransactionType,
+        Block, ContextTr, LocalContextTr, Transaction,
     },
     context_interface::cfg::gas::GasTracker,
+    context_interface::{
+        journaled_state::{account::JournaledAccountTr, JournalCheckpoint},
+        result::InvalidTransaction,
+        transaction::TransactionType,
+        Cfg, JournalTr,
+    },
     handler::{
-        EvmTr, FrameResult, FrameTr, Handler, execution, post_execution, pre_execution,
-        validation,
+        execution, post_execution, pre_execution, validation, EvmTr, FrameResult, FrameTr, Handler,
     },
     inspector::{Inspector, InspectorHandler},
-    interpreter::{InitialAndFloorGas, interpreter::EthInterpreter},
+    interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
     primitives::hardfork::SpecId,
+    Database, DatabaseRef,
 };
 
 const ARBOS_VERSION_L1_PRICER_FUNDS_POOL: u64 = 2;
@@ -415,9 +414,7 @@ where
                 &fees_key,
                 NUM_RESOURCE_KIND as u64 + resource as u64,
             )?;
-            let fee = if resource == ArbResourceKind::SingleDim as usize
-                || resource_fee.is_zero()
-            {
+            let fee = if resource == ArbResourceKind::SingleDim as usize || resource_fee.is_zero() {
                 block_basefee
             } else {
                 resource_fee
@@ -548,7 +545,12 @@ where
                 })
             }
             SubmitRetryableOutcome::Halt { reason } => Ok(ExecutionResult::Halt {
-                reason,
+                reason: match reason {
+                    SubmitRetryableHalt::OutOfFunds => HaltReason::OutOfFunds,
+                    SubmitRetryableHalt::SubmissionFeeTooLow(msg) => {
+                        HaltReason::PrecompileErrorWithContext(msg)
+                    }
+                },
                 gas: ResultGas::default(),
                 logs,
             }),
@@ -687,9 +689,7 @@ where
         let gross_gas_used = gas.total_gas_spent().saturating_sub(gas.reservoir());
         let net_gas_used = gross_gas_used.saturating_sub(gas.refunded() as u64);
         let refund = gas.refunded() as u64;
-        evm.ctx_mut()
-            .chain_mut()
-            .finalize_multi_gas(gross_gas_used);
+        evm.ctx_mut().chain_mut().finalize_multi_gas(gross_gas_used);
         let used_multi_gas = evm.ctx().chain().multi_gas().single_gas(refund);
         if net_gas_used < init_and_floor_gas.floor_gas {
             evm.ctx_mut().chain_mut().record_multi_gas(
@@ -838,8 +838,8 @@ where
             )?;
         }
         let exec_result = post_execution::output(evm.ctx(), result, result_gas);
-        let scheduled =
-            ArbRetryableState::new(evm.ctx_mut()).scheduled_retryables_from_logs(exec_result.logs())?;
+        let scheduled = ArbRetryableState::new(evm.ctx_mut())
+            .scheduled_retryables_from_logs(exec_result.logs())?;
         for retryable in scheduled {
             evm.ctx_mut().chain_mut().schedule_retryable(retryable);
         }
@@ -873,17 +873,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use revm::interpreter::Gas;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
     use crate::arbitrum::precompile::ArbitrumPrecompileEnv;
     use crate::arbitrum::precompile::BATCH_POSTER_ADDRESS;
     use crate::arbitrum::tx::{ArbitrumSubmitRetryableTx, ArbitrumTxEnv};
-    use alloy::primitives::{Address, B256, Bytes};
+    use alloy::primitives::{Address, Bytes, B256};
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::MainContext;
     use revm::context::{Context, TxEnv};
-    use revm::database::{EmptyDB, in_memory_db::CacheDB};
+    use revm::database::{in_memory_db::CacheDB, EmptyDB};
+    use revm::interpreter::Gas;
+    use revm::MainContext;
 
     type TestDb = CacheDB<EmptyDB>;
 
@@ -1393,8 +1393,8 @@ mod tests {
 
     #[test]
     fn collect_tips_error_aborts_transaction() {
-        use revm::ExecuteEvm;
         use revm::state::AccountInfo;
+        use revm::ExecuteEvm;
 
         let caller = Address::with_last_byte(0xc0);
         let mut db = CacheDB::new(FailingArbosStorage {
@@ -1439,8 +1439,8 @@ mod tests {
 
     #[test]
     fn network_fee_account_error_aborts_transaction() {
-        use revm::ExecuteEvm;
         use revm::state::AccountInfo;
+        use revm::ExecuteEvm;
 
         let caller = Address::with_last_byte(0xc1);
         let mut db = CacheDB::new(FailingArbosStorage {
@@ -1760,7 +1760,12 @@ mod tests {
         let handler = ArbitrumHandler::<TestDb, ()>::new();
         let l2_pricing_key = arbos_state::child_key(&[], arbos_state::L2_PRICING_SUBSPACE);
         for (version, offset, stored_limit, execution_limit) in [
-            (49, arbos_state::L2_PER_BLOCK_GAS_LIMIT_OFFSET, 100_000, 100_000),
+            (
+                49,
+                arbos_state::L2_PER_BLOCK_GAS_LIMIT_OFFSET,
+                100_000,
+                100_000,
+            ),
             (50, arbos_state::L2_PER_TX_GAS_LIMIT_OFFSET, 100_000, 79_000),
         ] {
             for (available, expected_remaining, expected_held) in [
@@ -1848,19 +1853,15 @@ mod tests {
 
         let mut arbos_61_without_constraints = make_context(61, 0);
         assert_eq!(
-            ArbitrumHandler::<TestDb, ()>::multi_gas_price(
-                &mut arbos_61_without_constraints,
-            )
-            .expect("price unconstrained ArbOS 61 resources"),
+            ArbitrumHandler::<TestDb, ()>::multi_gas_price(&mut arbos_61_without_constraints,)
+                .expect("price unconstrained ArbOS 61 resources"),
             None
         );
 
         let mut arbos_61_with_constraints = make_context(61, 1);
         assert_eq!(
-            ArbitrumHandler::<TestDb, ()>::multi_gas_price(
-                &mut arbos_61_with_constraints,
-            )
-            .expect("price constrained ArbOS 61 resources"),
+            ArbitrumHandler::<TestDb, ()>::multi_gas_price(&mut arbos_61_with_constraints,)
+                .expect("price constrained ArbOS 61 resources"),
             Some(U256::from(22))
         );
     }
@@ -1868,8 +1869,8 @@ mod tests {
     #[test]
     fn computation_hold_gas_is_returned_after_execution() {
         use crate::arbitrum::tx::ArbitrumTxContext;
-        use revm::ExecuteEvm;
         use revm::state::AccountInfo;
+        use revm::ExecuteEvm;
 
         let caller = Address::with_last_byte(0xc2);
         let mut db = db_with_pricing();
@@ -2033,7 +2034,10 @@ mod tests {
 
         assert_eq!(inspect_poster, transact_poster);
         assert_eq!(inspect_multi_gas, transact_multi_gas);
-        assert_eq!(inspect_result.gas().tx_gas_used(), transact_result.result.gas().tx_gas_used());
+        assert_eq!(
+            inspect_result.gas().tx_gas_used(),
+            transact_result.result.gas().tx_gas_used()
+        );
     }
 
     #[test]
@@ -2071,9 +2075,7 @@ mod tests {
         evm.ctx_mut()
             .chain_mut()
             .record_multi_gas(ArbResourceKind::Computation, 80);
-        evm.ctx_mut()
-            .chain_mut()
-            .leave_multi_gas_unattributed(10);
+        evm.ctx_mut().chain_mut().leave_multi_gas_unattributed(10);
 
         let mut gas = Gas::new(100);
         assert!(gas.record_regular_cost(100));
@@ -2106,9 +2108,7 @@ mod tests {
         evm.ctx_mut()
             .chain_mut()
             .record_multi_gas(ArbResourceKind::Computation, 80);
-        evm.ctx_mut()
-            .chain_mut()
-            .leave_multi_gas_unattributed(10);
+        evm.ctx_mut().chain_mut().leave_multi_gas_unattributed(10);
 
         let mut gas = Gas::new(100);
         assert!(gas.record_regular_cost(100));

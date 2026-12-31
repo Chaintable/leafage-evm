@@ -5,7 +5,7 @@ mod trace;
 pub use trace::TraceApiClient;
 
 mod pre;
-pub use pre::PreApiServer;
+pub use pre::{PreApiClient, PreApiServer};
 
 mod debank;
 pub use debank::{DebankApiClient, DebankApiServer};

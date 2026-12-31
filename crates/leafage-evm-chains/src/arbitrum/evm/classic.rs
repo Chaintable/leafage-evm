@@ -12,13 +12,13 @@ use revm::context_interface::{
     context::ContextError,
     result::{EVMError, HaltReason},
 };
-use revm::handler::{FrameResult, Handler, PreExecutionOutput, instructions::EthInstructions};
+use revm::handler::{instructions::EthInstructions, FrameResult, Handler, PreExecutionOutput};
 use revm::inspector::{Inspector, InspectorHandler};
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::interpreter::interpreter_types::{ReturnData, StackTr};
 use revm::interpreter::{
-    InitialAndFloorGas, Instruction, InstructionContext, InstructionExecResult, InstructionResult,
-    as_usize_or_fail,
+    as_usize_or_fail, InitialAndFloorGas, Instruction, InstructionContext, InstructionExecResult,
+    InstructionResult,
 };
 use revm::primitives::hardfork::SpecId;
 use revm::{Database, DatabaseRef};
@@ -106,8 +106,8 @@ where
     type IT = EthInterpreter;
 }
 
-pub(super) fn instructions<DB: Database + DatabaseRef>()
--> EthInstructions<EthInterpreter, ArbitrumContext<DB>> {
+pub(super) fn instructions<DB: Database + DatabaseRef>(
+) -> EthInstructions<EthInterpreter, ArbitrumContext<DB>> {
     let mut table = EthInstructions::new_mainnet_with_spec(SpecId::BERLIN);
     table.insert_instruction(opcode::NUMBER, Instruction::new(number), 2);
     // BLOCKHASH is the private inbox-accumulator hash history,
@@ -333,7 +333,7 @@ mod tests {
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use crate::arbitrum::{ArbitrumExecutionMode, ArbitrumHardfork};
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::context::{TxEnv, result::ExecutionResult};
+    use revm::context::{result::ExecutionResult, TxEnv};
     use revm::database::{CacheDB, EmptyDB};
     use revm::inspector::NoOpInspector;
     use revm::primitives::{Address, Bytes, TxKind, U256};
@@ -422,11 +422,9 @@ mod tests {
                 }
                 .unwrap();
                 assert_eq!(U256::from_be_slice(&output(result.result)), expected);
-                assert!(
-                    !result
-                        .state
-                        .contains_key(&crate::arbitrum::arbos_state::ARBOS_STATE_ADDRESS)
-                );
+                assert!(!result
+                    .state
+                    .contains_key(&crate::arbitrum::arbos_state::ARBOS_STATE_ADDRESS));
                 if let Some(caller) = result.state.get(&CALLER) {
                     assert_eq!(caller.info.nonce, 7);
                     assert_eq!(caller.info.balance, U256::from(1000));
@@ -471,7 +469,8 @@ mod tests {
             for inspect in [false, true] {
                 let mut evm = evm(&parent);
                 code(
-                    evm.ctx_mut().db_mut(), CHILD,
+                    evm.ctx_mut().db_mut(),
+                    CHILD,
                     &[0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, op, 0],
                 );
                 let err = if inspect {
@@ -488,16 +487,22 @@ mod tests {
     fn classic_invalid_execution_reverts_before_private_state() {
         // Return the success flag of STATICCALL to CHILD.
         let parent = [
-            0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0xcc, 0x5a, 0xfa, 0x60, 0, 0x52,
-            0x60, 32, 0x60, 0, 0xf3,
+            0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0xcc, 0x5a, 0xfa, 0x60, 0, 0x52, 0x60, 32,
+            0x60, 0, 0xf3,
         ];
-        for op in [opcode::BLOCKHASH, opcode::CREATE, opcode::CREATE2, opcode::SELFDESTRUCT] {
+        for op in [
+            opcode::BLOCKHASH,
+            opcode::CREATE,
+            opcode::CREATE2,
+            opcode::SELFDESTRUCT,
+        ] {
             let result = evm(&[op]).transact(tx()).unwrap().result;
             assert!(matches!(result, ExecutionResult::Revert { .. }));
             if op != opcode::BLOCKHASH {
                 let mut evm = evm(&parent);
                 code(
-                    evm.ctx_mut().db_mut(), CHILD,
+                    evm.ctx_mut().db_mut(),
+                    CHILD,
                     &[0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, op],
                 );
                 assert_eq!(
@@ -571,12 +576,11 @@ mod tests {
                 );
             }
             tx.base.data = alloy::primitives::hex::decode(unavailable).unwrap().into();
-            assert!(
-                evm.inspect_tx(tx)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Arbitrum Classic:")
-            );
+            assert!(evm
+                .inspect_tx(tx)
+                .unwrap_err()
+                .to_string()
+                .contains("Arbitrum Classic:"));
         }
     }
 
@@ -814,12 +818,10 @@ mod tests {
                 } else {
                     evm.transact(tx())
                 };
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("insufficient-balance CALL to an empty-code account")
-                );
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("insufficient-balance CALL to an empty-code account"));
             }
         }
     }
@@ -1105,13 +1107,11 @@ mod tests {
         request.base.data = [U256::ONE.to_be_bytes::<32>().repeat(3), vec![2, 0, 1]]
             .concat()
             .into();
-        assert!(
-            executor
-                .transact(request.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("requires classic_modexp_upgrades")
-        );
+        assert!(executor
+            .transact(request.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("requires classic_modexp_upgrades"));
         for (exponent_size_block, uint_fast_path_block, valid) in [(0, 0, true), (10, 0, false)] {
             executor.inner.precompiles = ArbitrumPrecompiles::new_with_env(
                 ArbitrumHardfork::Berlin,
@@ -1128,12 +1128,10 @@ mod tests {
             if valid {
                 assert_eq!(output(result.unwrap().result).as_ref(), &[1]);
             } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("invalid classic_modexp_upgrades order")
-                );
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid classic_modexp_upgrades order"));
             }
         }
     }
@@ -1142,12 +1140,11 @@ mod tests {
     fn classic_nonzero_callcode_fails_explicitly() {
         let mut evm =
             evm(&alloy::primitives::hex::decode("6000600060006000600160cc5af200").unwrap());
-        assert!(
-            evm.transact(tx())
-                .unwrap_err()
-                .to_string()
-                .contains("nonzero-value CALLCODE")
-        );
+        assert!(evm
+            .transact(tx())
+            .unwrap_err()
+            .to_string()
+            .contains("nonzero-value CALLCODE"));
     }
 
     #[test]
@@ -1160,12 +1157,11 @@ mod tests {
                 1 => tx.base.gas_price = 1,
                 _ => tx.base.kind = TxKind::Create,
             }
-            assert!(
-                evm.transact(tx)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Arbitrum Classic:")
-            );
+            assert!(evm
+                .transact(tx)
+                .unwrap_err()
+                .to_string()
+                .contains("Arbitrum Classic:"));
         }
     }
 }

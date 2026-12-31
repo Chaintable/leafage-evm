@@ -17,12 +17,110 @@
 //! ```
 
 use crate::arbitrum::arbos_state::ArbPricing;
-use alloy::primitives::{B256, U256, keccak256};
+use alloy::eips::eip2930::AccessList;
+use alloy::primitives::{keccak256, Bytes, TxKind, B256, U256};
 use alloy_rlp::Encodable;
 use once_cell::sync::Lazy;
 use revm::context::TxEnv;
 use revm::context_interface::transaction::TransactionType;
 use std::cell::Cell;
+
+/// Transaction view consumed by Nitro's L1 poster-gas fake transaction encoder.
+pub trait PosterGasTx {
+    fn poster_tx_type(&self) -> u8;
+    fn poster_gas_price(&self) -> u128;
+    fn poster_priority_fee(&self) -> Option<u128>;
+    fn poster_gas_limit(&self) -> u64;
+    fn poster_kind(&self) -> TxKind;
+    fn poster_value(&self) -> U256;
+    fn poster_data(&self) -> &Bytes;
+    fn poster_access_list(&self) -> &AccessList;
+}
+
+// [evm2-migration] Transitional while revm and evm2 coexist; remove once the migration is complete.
+impl PosterGasTx for TxEnv {
+    #[inline]
+    fn poster_tx_type(&self) -> u8 {
+        self.tx_type
+    }
+
+    #[inline]
+    fn poster_gas_price(&self) -> u128 {
+        self.gas_price
+    }
+
+    #[inline]
+    fn poster_priority_fee(&self) -> Option<u128> {
+        self.gas_priority_fee
+    }
+
+    #[inline]
+    fn poster_gas_limit(&self) -> u64 {
+        self.gas_limit
+    }
+
+    #[inline]
+    fn poster_kind(&self) -> TxKind {
+        self.kind
+    }
+
+    #[inline]
+    fn poster_value(&self) -> U256 {
+        self.value
+    }
+
+    #[inline]
+    fn poster_data(&self) -> &Bytes {
+        &self.data
+    }
+
+    #[inline]
+    fn poster_access_list(&self) -> &AccessList {
+        &self.access_list
+    }
+}
+
+impl PosterGasTx for crate::arbitrum::tx::ArbitrumTxEnv {
+    #[inline]
+    fn poster_tx_type(&self) -> u8 {
+        self.base.poster_tx_type()
+    }
+
+    #[inline]
+    fn poster_gas_price(&self) -> u128 {
+        self.base.poster_gas_price()
+    }
+
+    #[inline]
+    fn poster_priority_fee(&self) -> Option<u128> {
+        self.base.poster_priority_fee()
+    }
+
+    #[inline]
+    fn poster_gas_limit(&self) -> u64 {
+        self.base.poster_gas_limit()
+    }
+
+    #[inline]
+    fn poster_kind(&self) -> TxKind {
+        self.base.poster_kind()
+    }
+
+    #[inline]
+    fn poster_value(&self) -> U256 {
+        self.base.poster_value()
+    }
+
+    #[inline]
+    fn poster_data(&self) -> &Bytes {
+        self.base.poster_data()
+    }
+
+    #[inline]
+    fn poster_access_list(&self) -> &AccessList {
+        self.base.poster_access_list()
+    }
+}
 
 /// EIP-2028 non-zero calldata byte gas; Nitro charges this per compressed byte.
 const TX_DATA_NON_ZERO_GAS: u64 = 16;
@@ -74,7 +172,7 @@ enum PosterDataMode {
 /// signed encoding, because Nitro's `V` is a 4-byte integer ([`FAKE_SIG_V`]) that
 /// alloy's bool-parity `Signature` can't express — and the byte count feeds brotli, so
 /// it must match Nitro exactly.
-fn fake_tx_bytes(tx: &TxEnv, mode: PosterDataMode) -> Vec<u8> {
+fn fake_tx_bytes(tx: &impl PosterGasTx, mode: PosterDataMode) -> Vec<u8> {
     // Nitro leaves the fake tx's ChainID unset (encodes as 0).
     let chain_id: u64 = 0;
     // Nitro's RPC ToMessage path always sets nonce 0, then the fake transaction
@@ -85,28 +183,35 @@ fn fake_tx_bytes(tx: &TxEnv, mode: PosterDataMode) -> Vec<u8> {
     // Legacy and EIP-2930 ToMessage map gasPrice to both fee cap and tip cap.
     // Dynamic-fee messages preserve a non-zero priority fee; a zero or absent
     // tip is replaced by Nitro's randomGasTipCap.
-    let fixed_price = tx.tx_type == TransactionType::Legacy as u8
-        || tx.tx_type == TransactionType::Eip2930 as u8;
+    let tx_type = tx.poster_tx_type();
+    let gas_price = tx.poster_gas_price();
+    let gas_limit = tx.poster_gas_limit();
+    let kind = tx.poster_kind();
+    let value = tx.poster_value();
+    let data = tx.poster_data();
+    let access_list = tx.poster_access_list();
+    let fixed_price =
+        tx_type == TransactionType::Legacy as u8 || tx_type == TransactionType::Eip2930 as u8;
     let tip: u128 = if fixed_price {
-        if tx.gas_price == 0 {
+        if gas_price == 0 {
             *RANDOM_GAS_TIP_CAP
         } else {
-            tx.gas_price
+            gas_price
         }
     } else {
-        tx.gas_priority_fee
+        tx.poster_priority_fee()
             .filter(|tip| *tip != 0)
             .unwrap_or(*RANDOM_GAS_TIP_CAP)
     };
-    let fee: u128 = if tx.gas_price == 0 {
+    let fee: u128 = if gas_price == 0 {
         *RANDOM_GAS_FEE_CAP
     } else {
-        tx.gas_price
+        gas_price
     };
-    let gas: u64 = if use_estimation_defaults || tx.gas_limit == 0 {
+    let gas: u64 = if use_estimation_defaults || gas_limit == 0 {
         *RANDOM_GAS
     } else {
-        tx.gas_limit
+        gas_limit
     };
     let r: U256 = *RANDOM_R;
     let s: U256 = *RANDOM_S;
@@ -118,10 +223,10 @@ fn fake_tx_bytes(tx: &TxEnv, mode: PosterDataMode) -> Vec<u8> {
         + tip.length()
         + fee.length()
         + gas.length()
-        + tx.kind.length()
-        + tx.value.length()
-        + tx.data.length()
-        + tx.access_list.length()
+        + kind.length()
+        + value.length()
+        + data.length()
+        + access_list.length()
         + FAKE_SIG_V.length()
         + r.length()
         + s.length();
@@ -138,10 +243,10 @@ fn fake_tx_bytes(tx: &TxEnv, mode: PosterDataMode) -> Vec<u8> {
     tip.encode(&mut out);
     fee.encode(&mut out);
     gas.encode(&mut out);
-    tx.kind.encode(&mut out);
-    tx.value.encode(&mut out);
-    tx.data.encode(&mut out);
-    tx.access_list.encode(&mut out);
+    kind.encode(&mut out);
+    value.encode(&mut out);
+    data.encode(&mut out);
+    access_list.encode(&mut out);
     FAKE_SIG_V.encode(&mut out);
     r.encode(&mut out);
     s.encode(&mut out);
@@ -207,7 +312,7 @@ fn brotli_len(input: &[u8], level: u64) -> Option<usize> {
 impl ArbPricing {
     /// Nitro's RPCPostingGasHook reserves posting gas in addition to the
     /// default compute cap, using the call's gas field and estimation padding.
-    pub fn rpc_posting_gas(&self, tx: &TxEnv, l2_base_fee: u64) -> u64 {
+    pub fn rpc_posting_gas(&self, tx: &impl PosterGasTx, l2_base_fee: u64) -> u64 {
         let cost = self
             .poster_data_cost(tx, PosterDataMode::CurrentTx)
             .unwrap_or_default();
@@ -220,7 +325,7 @@ impl ArbPricing {
 
     /// Replicate Nitro's gas-estimation posterGas for `tx`. `l2_base_fee` is the
     /// block base fee. Returns 0 if the fake tx can't be compressed.
-    pub fn poster_gas(&self, tx: &TxEnv, l2_base_fee: u64) -> u64 {
+    pub fn poster_gas(&self, tx: &impl PosterGasTx, l2_base_fee: u64) -> u64 {
         let cost = match self.poster_data_cost(tx, PosterDataMode::Estimate) {
             Some(cost) => self.pad_estimation_cost(cost),
             None => return 0,
@@ -232,7 +337,7 @@ impl ArbPricing {
     /// uses the fake tx with random gas and L1 price padding, but divides by the
     /// current L2 base fee directly instead of applying gas-estimation's 7/8
     /// price adjustment.
-    pub fn gas_estimate_l1_component(&self, tx: &TxEnv, l2_base_fee: u64) -> u64 {
+    pub fn gas_estimate_l1_component(&self, tx: &impl PosterGasTx, l2_base_fee: u64) -> u64 {
         let cost = match self.poster_data_cost(tx, PosterDataMode::Estimate) {
             Some(cost) => self.pad_estimation_cost(cost),
             None => return 0,
@@ -244,7 +349,7 @@ impl ArbPricing {
     /// mirrors Nitro's `GasChargingHook`: fake tx units are padded by
     /// `PosterDataCost`, but `GetPosterGas` does not apply gas-estimation price
     /// or cost padding for eth_call run mode.
-    pub(crate) fn current_tx_l1_fee(&self, tx: &TxEnv, paid_gas_price: U256) -> U256 {
+    pub(crate) fn current_tx_l1_fee(&self, tx: &impl PosterGasTx, paid_gas_price: U256) -> U256 {
         if paid_gas_price.is_zero() {
             return U256::ZERO;
         }
@@ -259,7 +364,7 @@ impl ArbPricing {
 
     /// Units added to `UnitsSinceUpdate` by Nitro's `GasChargingHook` before
     /// executing an eth_call-style message.
-    pub(crate) fn current_tx_l1_units(&self, tx: &TxEnv) -> u64 {
+    pub(crate) fn current_tx_l1_units(&self, tx: &impl PosterGasTx) -> u64 {
         self.poster_data_units(tx, PosterDataMode::CurrentTx)
             .unwrap_or_default()
     }
@@ -271,7 +376,7 @@ impl ArbPricing {
     /// divide the unpadded cost by the unadjusted paid price.
     pub fn gas_charging_charge(
         &self,
-        tx: &TxEnv,
+        tx: &impl PosterGasTx,
         paid_gas_price: U256,
         gas_estimation: bool,
     ) -> ArbPosterCharge {
@@ -323,14 +428,14 @@ impl ArbPricing {
         u64::try_from(cost / price).unwrap_or(u64::MAX)
     }
 
-    fn poster_data_cost(&self, tx: &TxEnv, mode: PosterDataMode) -> Option<U256> {
+    fn poster_data_cost(&self, tx: &impl PosterGasTx, mode: PosterDataMode) -> Option<U256> {
         Some(
             self.price_per_unit
                 .saturating_mul(U256::from(self.poster_data_units(tx, mode)?)),
         )
     }
 
-    fn poster_data_units(&self, tx: &TxEnv, mode: PosterDataMode) -> Option<u64> {
+    fn poster_data_units(&self, tx: &impl PosterGasTx, mode: PosterDataMode) -> Option<u64> {
         let l1_bytes = brotli_len(&fake_tx_bytes(tx, mode), self.brotli_level)? as u64;
         let raw_units = TX_DATA_NON_ZERO_GAS.saturating_mul(l1_bytes);
         let units = (raw_units as u128 + ESTIMATION_PADDING_UNITS as u128) * UNITS_PADDING_BIPS
@@ -520,7 +625,9 @@ mod tests {
         let explicit = base(Some(0x1234));
         assert_ne!(explicit, base(None));
         assert!(
-            explicit.windows(3).any(|window| window == [0x82, 0x12, 0x34]),
+            explicit
+                .windows(3)
+                .any(|window| window == [0x82, 0x12, 0x34]),
             "explicit priority fee must be encoded as the fake tip cap"
         );
         assert_eq!(base(Some(0)), base(None));

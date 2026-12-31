@@ -1,6 +1,6 @@
 use super::*;
 
-impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
+impl<'a, H: ArbHost> ArbStorage<'a, H> {
     pub(in crate::arbitrum::precompile) fn burn_precompile_balance(
         &mut self,
         precompile: Address,
@@ -10,8 +10,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
             return Ok(());
         }
         self.context
-            .journal_mut()
-            .transfer(precompile, Address::ZERO, value)
+            .transfer_balance(precompile, Address::ZERO, value)
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?
             .map_or(Ok(()), |err| {
                 Err(PrecompileError::other(format!("{err:?}")))
@@ -28,8 +27,7 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
             return Ok(());
         }
         self.context
-            .journal_mut()
-            .transfer(from, to, value)
+            .transfer_balance(from, to, value)
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?
             .map_or(Ok(()), |err| {
                 Err(PrecompileError::other(format!("{err:?}")))
@@ -41,12 +39,11 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         account: Address,
         amount: U256,
     ) -> Result<(), PrecompileError> {
-        let mut account = self
+        let ok = self
             .context
-            .journal_mut()
-            .load_account_mut_skip_cold_load(account, false)
+            .incr_balance(account, amount)
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
-        if !account.data.incr_balance(amount) {
+        if !ok {
             return Err(PrecompileError::other("balance overflow"));
         }
         Ok(())
@@ -57,12 +54,11 @@ impl<'a, DB: Database> ArbStorage<'a, ArbitrumContext<DB>> {
         account: Address,
         amount: U256,
     ) -> Result<(), PrecompileError> {
-        let mut account = self
+        let ok = self
             .context
-            .journal_mut()
-            .load_account_mut_skip_cold_load(account, false)
+            .decr_balance(account, amount)
             .map_err(|e| PrecompileError::Fatal(format!("{e:?}")))?;
-        if !account.data.decr_balance(amount) {
+        if !ok {
             return Err(PrecompileError::other("burn amount exceeds balance"));
         }
         Ok(())

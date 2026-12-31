@@ -22,20 +22,20 @@ use revm::DatabaseRef;
 use std::collections::HashMap;
 use std::fmt::Debug;
 
-const ARBITRUM_ONE_NITRO_GENESIS_BLOCK: u64 = 22_207_817;
-const ARBOS_VERSION_40: u64 = 40;
-const MIN_TRANSACTION_GAS: u64 = 21_000;
-const CALL_STIPEND_GAS: u64 = 2_300;
-const ESTIMATE_GAS_ERROR_RATIO: f64 = 0.015;
-const COPY_GAS: u64 = 3;
-const STORAGE_READ_GAS: u64 = 800;
-const NODE_INTERFACE_CONTEXT_STORAGE_READS: u64 = 1;
-const NODE_INTERFACE_GAS_ESTIMATE_COMPONENTS_STORAGE_READS: u64 = 5;
-const NODE_INTERFACE_GAS_ESTIMATE_L1_COMPONENT_STORAGE_READS: u64 = 4;
-const L2_PRICING_SUBSPACE: &[u8] = &[1];
-const L2_BASE_FEE_WEI_OFFSET: u64 = 2;
+pub(crate) const ARBITRUM_ONE_NITRO_GENESIS_BLOCK: u64 = 22_207_817;
+pub(crate) const ARBOS_VERSION_40: u64 = 40;
+pub(crate) const MIN_TRANSACTION_GAS: u64 = 21_000;
+pub(crate) const CALL_STIPEND_GAS: u64 = 2_300;
+pub(crate) const ESTIMATE_GAS_ERROR_RATIO: f64 = 0.015;
+pub(crate) const COPY_GAS: u64 = 3;
+pub(crate) const STORAGE_READ_GAS: u64 = 800;
+pub(crate) const NODE_INTERFACE_CONTEXT_STORAGE_READS: u64 = 1;
+pub(crate) const NODE_INTERFACE_GAS_ESTIMATE_COMPONENTS_STORAGE_READS: u64 = 5;
+pub(crate) const NODE_INTERFACE_GAS_ESTIMATE_L1_COMPONENT_STORAGE_READS: u64 = 4;
+pub(crate) const L2_PRICING_SUBSPACE: &[u8] = &[1];
+pub(crate) const L2_BASE_FEE_WEI_OFFSET: u64 = 2;
 
-fn random_gas_for_l1_component() -> u64 {
+pub(crate) fn random_gas_for_l1_component() -> u64 {
     u32::from_be_bytes(
         keccak256("Gas").as_slice()[..4]
             .try_into()
@@ -43,15 +43,15 @@ fn random_gas_for_l1_component() -> u64 {
     ) as u64
 }
 
-fn copy_gas(byte_count: usize) -> u64 {
+pub(crate) fn copy_gas(byte_count: usize) -> u64 {
     COPY_GAS.saturating_mul((byte_count as u64).div_ceil(32))
 }
 
-fn arbos_child_key(parent_key: &[u8], id: &[u8]) -> [u8; 32] {
+pub(crate) fn arbos_child_key(parent_key: &[u8], id: &[u8]) -> [u8; 32] {
     keccak256([parent_key, id].concat()).0
 }
 
-fn arbos_slot_for_key(storage_key: &[u8], key: [u8; 32]) -> U256 {
+pub(crate) fn arbos_slot_for_key(storage_key: &[u8], key: [u8; 32]) -> U256 {
     let mut input = Vec::with_capacity(storage_key.len() + 31);
     input.extend_from_slice(storage_key);
     input.extend_from_slice(&key[..31]);
@@ -62,7 +62,7 @@ fn arbos_slot_for_key(storage_key: &[u8], key: [u8; 32]) -> U256 {
     U256::from_be_bytes::<32>(slot)
 }
 
-fn arbos_slot_at(storage_key: &[u8], offset: u64) -> U256 {
+pub(crate) fn arbos_slot_at(storage_key: &[u8], offset: u64) -> U256 {
     arbos_slot_for_key(storage_key, U256::from(offset).to_be_bytes())
 }
 
@@ -168,10 +168,10 @@ alloy::sol! {
     }
 }
 
-use INodeInterfaceDebugVirtual::INodeInterfaceDebugVirtualCalls as DebugCall;
-use INodeInterfaceVirtual::INodeInterfaceVirtualCalls as NodeCall;
+pub(crate) use INodeInterfaceDebugVirtual::INodeInterfaceDebugVirtualCalls as DebugCall;
+pub(crate) use INodeInterfaceVirtual::INodeInterfaceVirtualCalls as NodeCall;
 
-fn decode_node_call(data: &[u8]) -> alloy::sol_types::Result<NodeCall> {
+pub(crate) fn decode_node_call(data: &[u8]) -> alloy::sol_types::Result<NodeCall> {
     let call = NodeCall::abi_decode(data)?;
     // Geth validates bool/uint64 words, but accepts nonzero address padding.
     // Validate only those scalar types rather than tightening the whole ABI.
@@ -196,7 +196,7 @@ fn decode_node_call(data: &[u8]) -> alloy::sol_types::Result<NodeCall> {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::api_impl::arbitrum) struct RetryableRedeemCall {
+pub(crate) struct RetryableRedeemCall {
     pub sender: Address,
     pub deposit: U256,
     pub to: Address,
@@ -239,7 +239,7 @@ fn virtual_out_of_gas(arbos_version: u64) -> ExecutionResult<HaltReason> {
 }
 
 #[derive(Debug)]
-enum BlockLookupError {
+pub(crate) enum BlockLookupError {
     InvalidInput,
     Backend(String),
 }
@@ -258,7 +258,7 @@ impl From<INodeInterfaceVirtual::estimateRetryableTicketCall> for RetryableRedee
     }
 }
 
-pub(in crate::api_impl::arbitrum) fn header_l1_and_arbos_version(
+pub(crate) fn header_l1_and_arbos_version(
     block: &BlockInfo,
     legacy_zero_base_fee_until: u64,
 ) -> (u64, u64) {
@@ -288,14 +288,11 @@ pub(in crate::api_impl::arbitrum) fn header_l1_and_arbos_version(
     (read_u64(8..16).unwrap_or_default(), arbos_format_version)
 }
 
-pub(in crate::api_impl::arbitrum) fn header_l1_block_num(
-    block: &BlockInfo,
-    legacy_zero_base_fee_until: u64,
-) -> u64 {
+pub(crate) fn header_l1_block_num(block: &BlockInfo, legacy_zero_base_fee_until: u64) -> u64 {
     header_l1_and_arbos_version(block, legacy_zero_base_fee_until).0
 }
 
-fn block_by_l2_num<DB>(db: &DB, l2_block_num: u64) -> Result<BlockInfo, BlockLookupError>
+pub(crate) fn block_by_l2_num<DB>(db: &DB, l2_block_num: u64) -> Result<BlockInfo, BlockLookupError>
 where
     DB: BlockIndex,
 {
@@ -308,7 +305,7 @@ where
         .ok_or(BlockLookupError::InvalidInput)
 }
 
-fn block_l1_num<DB>(
+pub(crate) fn block_l1_num<DB>(
     db: &DB,
     l2_block_num: u64,
     legacy_zero_base_fee_until: u64,
@@ -320,7 +317,7 @@ where
     Ok(header_l1_block_num(&block, legacy_zero_base_fee_until))
 }
 
-fn latest_l2_block_num<DB>(db: &DB) -> Result<u64, BlockLookupError>
+pub(crate) fn latest_l2_block_num<DB>(db: &DB) -> Result<u64, BlockLookupError>
 where
     DB: BlockIndex,
 {
@@ -331,7 +328,10 @@ where
     Ok(block.header.number)
 }
 
-fn configured_nitro_genesis_block_num(chain_id: u64, config: Option<&ArbitrumEvmConfig>) -> u64 {
+pub(crate) fn configured_nitro_genesis_block_num(
+    chain_id: u64,
+    config: Option<&ArbitrumEvmConfig>,
+) -> u64 {
     config
         .and_then(|config| config.genesis_block_num)
         .unwrap_or(match chain_id {
@@ -341,9 +341,7 @@ fn configured_nitro_genesis_block_num(chain_id: u64, config: Option<&ArbitrumEvm
         })
 }
 
-pub(in crate::api_impl::arbitrum) fn configured_legacy_zero_base_fee_until(
-    config: Option<&ArbitrumEvmConfig>,
-) -> u64 {
+pub(crate) fn configured_legacy_zero_base_fee_until(config: Option<&ArbitrumEvmConfig>) -> u64 {
     config
         .map(|config| config.legacy_zero_base_fee_until)
         .unwrap_or_default()
@@ -404,7 +402,7 @@ where
     Ok(())
 }
 
-fn l2_block_range_for_l1<DB>(
+pub(crate) fn l2_block_range_for_l1<DB>(
     db: &DB,
     genesis_block_num: u64,
     current_block_num: u64,
@@ -440,16 +438,33 @@ where
     Ok((first_block, last_block))
 }
 
+pub(crate) fn remap_l1_address(address: Address) -> Address {
+    const ADDRESS_ALIAS_OFFSET: U256 =
+        alloy::primitives::uint!(0x1111000000000000000000000000000000001111_U256);
+
+    let value = U256::from_be_slice(address.as_slice());
+    let mask = (U256::from(1u8) << 160) - U256::from(1u8);
+    let aliased: U256 = value.wrapping_add(ADDRESS_ALIAS_OFFSET) & mask;
+    let bytes = aliased.to_be_bytes::<32>();
+    Address::from_slice(&bytes[12..])
+}
+
+pub(crate) fn virtual_call_gas(data: &[u8], output: &[u8], method_storage_reads: u64) -> u64 {
+    let storage_reads = NODE_INTERFACE_CONTEXT_STORAGE_READS.saturating_add(method_storage_reads);
+    copy_gas(data.len().saturating_sub(4))
+        .saturating_add(copy_gas(output.len()))
+        .saturating_add(STORAGE_READ_GAS.saturating_mul(storage_reads))
+}
+
+pub(crate) fn retryable_info_storage_reads(data_len: usize) -> u64 {
+    // Retryable scalar fields, calldata length, and calldata words. The
+    // OpenArbosState read is added by virtual_call_gas.
+    10u64.saturating_add((data_len as u64) / 32)
+}
+
 impl<DB> ArbitrumApiImpl<DB> {
     pub(in crate::api_impl::arbitrum) fn remap_l1_address(address: Address) -> Address {
-        const ADDRESS_ALIAS_OFFSET: U256 =
-            alloy::primitives::uint!(0x1111000000000000000000000000000000001111_U256);
-
-        let value = U256::from_be_slice(address.as_slice());
-        let mask = (U256::from(1u8) << 160) - U256::from(1u8);
-        let aliased: U256 = value.wrapping_add(ADDRESS_ALIAS_OFFSET) & mask;
-        let bytes = aliased.to_be_bytes::<32>();
-        Address::from_slice(&bytes[12..])
+        remap_l1_address(address)
     }
 
     fn virtual_success(
@@ -474,17 +489,11 @@ impl<DB> ArbitrumApiImpl<DB> {
     }
 
     fn virtual_call_gas(data: &[u8], output: &[u8], method_storage_reads: u64) -> u64 {
-        let storage_reads =
-            NODE_INTERFACE_CONTEXT_STORAGE_READS.saturating_add(method_storage_reads);
-        copy_gas(data.len().saturating_sub(4))
-            .saturating_add(copy_gas(output.len()))
-            .saturating_add(STORAGE_READ_GAS.saturating_mul(storage_reads))
+        virtual_call_gas(data, output, method_storage_reads)
     }
 
     fn retryable_info_storage_reads(data_len: usize) -> u64 {
-        // Retryable scalar fields, calldata length, and calldata words. The
-        // OpenArbosState read is added by virtual_call_gas.
-        10u64.saturating_add((data_len as u64) / 32)
+        retryable_info_storage_reads(data_len)
     }
 
     fn l2_basefee_from_state<StateDB>(state: &StateDB) -> Result<u64, StateDB::Error>

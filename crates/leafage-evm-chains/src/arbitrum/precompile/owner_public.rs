@@ -1,14 +1,13 @@
 use super::abi::IArbOwnerPublic;
 use super::state::ArbStorage;
 use super::util::{dispatch, empty_revert, finish_call, log_gas};
-use super::{ArbPrecompileInput, ArbitrumContext};
+use super::ArbPrecompileInput;
 use crate::arbitrum::arbos_state;
 use crate::arbitrum::evm::ArbResourceKind;
+use crate::arbitrum::host::ArbHost;
+use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
 use alloy::primitives::{keccak256, Address, Bytes, Log};
 use alloy::sol_types::SolValue;
-use revm::context::{ContextTr, JournalTr};
-use crate::arbitrum::precompile::result::{PrecompileError, PrecompileResult};
-use revm::Database;
 
 const ARBOS_VERSION_5: u64 = 5;
 const ARBOS_VERSION_11: u64 = 11;
@@ -21,9 +20,7 @@ const ARBOS_VERSION_60: u64 = 60;
 pub(super) struct ArbOwnerPublic;
 
 impl ArbOwnerPublic {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         if input.context.chain().ape_yield()
             && super::ape::is_call::<super::ape::IApeArbOwnerPublic::IApeArbOwnerPublicCalls>(
                 input.data,
@@ -260,16 +257,13 @@ impl ArbOwnerPublic {
         }
     }
 
-    fn emit_chain_owner_rectified<DB: Database>(
-        storage: &mut ArbStorage<'_, ArbitrumContext<DB>>,
+    fn emit_chain_owner_rectified<H: ArbHost>(
+        storage: &mut ArbStorage<'_, H>,
         owner: Address,
     ) -> Result<(), PrecompileError> {
         let data = Bytes::from((owner,).abi_encode());
-        storage.burn_resource(
-            ArbResourceKind::HistoryGrowth,
-            log_gas(0, data.len()),
-        )?;
-        storage.context.journal_mut().log(Log::new_unchecked(
+        storage.burn_resource(ArbResourceKind::HistoryGrowth, log_gas(0, data.len()))?;
+        storage.context.log(Log::new_unchecked(
             super::ARB_OWNER_PUBLIC_ADDRESS,
             vec![keccak256("ChainOwnerRectified(address)")],
             data,
@@ -280,6 +274,7 @@ impl ArbOwnerPublic {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ArbitrumContext;
     use super::*;
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
@@ -287,10 +282,10 @@ mod tests {
     use alloy::primitives::{Address, U256};
     use alloy::sol_types::SolCall;
     use leafage_evm_types::{BlockEnv, CfgEnv};
-    use revm::context::JournalTr;
+    use revm::context::{ContextTr, JournalTr};
     use revm::database::in_memory_db::CacheDB;
     use revm::database::EmptyDB;
-    use revm::{Context, MainContext};
+    use revm::{Context, Database, MainContext};
 
     fn context() -> ArbitrumContext<CacheDB<EmptyDB>> {
         let db = CacheDB::new(EmptyDB::default());
@@ -307,7 +302,7 @@ mod tests {
         context
     }
 
-    fn corrupt_chain_owner_list_slot<DB: Database>(
+    fn corrupt_chain_owner_list_slot<DB: Database + revm::DatabaseRef>(
         context: &mut ArbitrumContext<DB>,
         owner: Address,
     ) {

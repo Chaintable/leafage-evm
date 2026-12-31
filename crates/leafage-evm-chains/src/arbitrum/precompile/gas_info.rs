@@ -1,10 +1,10 @@
 use super::abi::{IArbGasInfo, MultiGasConstraint, WeightedResource};
 use super::state::ArbStorage;
 use super::util::{dispatch, empty_revert, finish_call, low_u64_as_i64, signed_word};
-use super::{ArbPrecompileInput, ArbitrumContext};
+use super::ArbPrecompileInput;
 use crate::arbitrum::arbos_state;
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::PrecompileResult;
-use revm::Database;
 
 const ARBOS_VERSION_10: u64 = 10;
 const ARBOS_VERSION_11: u64 = 11;
@@ -15,9 +15,7 @@ const ARBOS_VERSION_60: u64 = 60;
 pub(super) struct ArbGasInfo;
 
 impl ArbGasInfo {
-    pub(super) fn run<DB: Database>(
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         let gas_limit = input.gas;
         let data = input.data;
         let current_arbos_version = input.current_arbos_version;
@@ -355,6 +353,7 @@ mod tests {
     use crate::arbitrum::evm::ArbitrumExecutionContext;
     use crate::arbitrum::hardforks::ArbitrumHardfork;
     use crate::arbitrum::precompile::state::ArbStorage;
+    use crate::arbitrum::precompile::ArbitrumContext;
     use crate::arbitrum::tx::ArbitrumTxEnv;
     use alloy::sol_types::SolCall;
     use leafage_evm_types::{BlockEnv, CfgEnv, U256};

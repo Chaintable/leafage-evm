@@ -2,7 +2,6 @@
 use super::abi::*;
 use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::{SolCall, SolInterface};
-use revm::interpreter::CallInputs;
 
 pub(super) enum Error {
     Revert,
@@ -45,7 +44,9 @@ enum Length {
 }
 
 pub(super) fn run(
-    inputs: &CallInputs,
+    bytecode_address: Address,
+    caller: Address,
+    is_static: bool,
     data: &[u8],
     depth: usize,
     rules: Option<Rules>,
@@ -54,7 +55,7 @@ pub(super) fn run(
     let Some(selector) = data.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
         return Err(Error::Revert);
     };
-    let id = inputs.bytecode_address.as_slice()[19];
+    let id = bytecode_address.as_slice()[19];
     // These checks come from arb_os/*.mini, not Solidity mutability annotations.
     // If a method reads private state before rejecting malformed input, either
     // outcome still reverts, so it is safe to perform the rejection first.
@@ -202,13 +203,13 @@ pub(super) fn run(
     } {
         return Err(Error::Revert);
     }
-    if id == 0x69 && selector != test::burnArbGasCall::SELECTOR && !inputs.caller.is_zero() {
+    if id == 0x69 && selector != test::burnArbGasCall::SELECTOR && !caller.is_zero() {
         return Err(Error::Revert);
     }
     if id == 0x67 && rules.is_some_and(|r| r.arbos34 && !r.arbos42) {
         return Err(Error::Revert); // ArbBLS was disabled throughout ArbOS 34–41.
     }
-    if inputs.is_static {
+    if is_static {
         let guard = match (id, selector) {
             (0x66, address_table::compressCall::SELECTOR)
             | (0x6b, owner::setFairGasPriceSenderCall::SELECTOR) => {

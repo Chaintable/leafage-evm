@@ -23,21 +23,21 @@ use super::statistics::ArbStatistics;
 use super::wasm::ArbWasm;
 use super::wasm_cache::ArbWasmCache;
 use super::{
-    ArbitrumContext, ARBOS_ACTS_ADDRESS, ARBOS_TEST_ADDRESS, ARBOS_VERSION_NATIVE_TOKEN,
-    ARBOS_VERSION_STYLUS, ARBOS_VERSION_TRANSACTION_FILTERING, ARB_ADDRESS_TABLE_ADDRESS,
-    ARB_AGGREGATOR_ADDRESS, ARB_BLS_ADDRESS, ARB_DEBUG_ADDRESS,
-    ARB_FILTERED_TRANSACTIONS_MANAGER_ADDRESS, ARB_FUNCTION_TABLE_ADDRESS, ARB_GAS_INFO_ADDRESS,
-    ARB_INFO_ADDRESS, ARB_NATIVE_TOKEN_MANAGER_ADDRESS, ARB_OWNER_ADDRESS,
-    ARB_OWNER_PUBLIC_ADDRESS, ARB_RETRYABLE_TX_ADDRESS, ARB_STATISTICS_ADDRESS, ARB_SYS_ADDRESS,
-    ARB_WASM_ADDRESS, ARB_WASM_CACHE_ADDRESS,
+    ARBOS_ACTS_ADDRESS, ARBOS_TEST_ADDRESS, ARBOS_VERSION_NATIVE_TOKEN, ARBOS_VERSION_STYLUS,
+    ARBOS_VERSION_TRANSACTION_FILTERING, ARB_ADDRESS_TABLE_ADDRESS, ARB_AGGREGATOR_ADDRESS,
+    ARB_BLS_ADDRESS, ARB_DEBUG_ADDRESS, ARB_FILTERED_TRANSACTIONS_MANAGER_ADDRESS,
+    ARB_FUNCTION_TABLE_ADDRESS, ARB_GAS_INFO_ADDRESS, ARB_INFO_ADDRESS,
+    ARB_NATIVE_TOKEN_MANAGER_ADDRESS, ARB_OWNER_ADDRESS, ARB_OWNER_PUBLIC_ADDRESS,
+    ARB_RETRYABLE_TX_ADDRESS, ARB_STATISTICS_ADDRESS, ARB_SYS_ADDRESS, ARB_WASM_ADDRESS,
+    ARB_WASM_CACHE_ADDRESS,
 };
+use crate::arbitrum::host::ArbHost;
 use crate::arbitrum::precompile::result::PrecompileResult;
 use alloy::primitives::Address;
 use alloy::sol_types::SolInterface;
-use revm::{Database, DatabaseRef};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ArbitrumPrecompile {
+pub(crate) enum ArbitrumPrecompile {
     ArbSys,
     ArbInfo,
     ArbAddressTable,
@@ -81,7 +81,7 @@ impl ArbitrumPrecompilePurity {
 }
 
 impl ArbitrumPrecompile {
-    pub(super) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::ArbSys,
         Self::ArbInfo,
         Self::ArbAddressTable,
@@ -102,7 +102,7 @@ impl ArbitrumPrecompile {
         Self::ArbosActs,
     ];
 
-    pub(super) fn from_address(address: Address) -> Option<Self> {
+    pub(crate) fn from_address(address: Address) -> Option<Self> {
         match address {
             ARB_SYS_ADDRESS => Some(Self::ArbSys),
             ARB_INFO_ADDRESS => Some(Self::ArbInfo),
@@ -126,7 +126,7 @@ impl ArbitrumPrecompile {
         }
     }
 
-    pub(super) fn address(self) -> Address {
+    pub(crate) fn address(self) -> Address {
         match self {
             Self::ArbSys => ARB_SYS_ADDRESS,
             Self::ArbInfo => ARB_INFO_ADDRESS,
@@ -158,7 +158,7 @@ impl ArbitrumPrecompile {
         }
     }
 
-    pub(super) fn is_active(self, arbos_version: u64) -> bool {
+    pub(crate) fn is_active(self, arbos_version: u64) -> bool {
         arbos_version >= self.min_arbos_version()
     }
 
@@ -275,10 +275,7 @@ impl ArbitrumPrecompile {
         T::abi_decode(data).ok().map(|_| purity)
     }
 
-    pub(super) fn run<DB: Database + DatabaseRef>(
-        self,
-        input: ArbPrecompileInput<'_, ArbitrumContext<DB>>,
-    ) -> PrecompileResult {
+    pub(super) fn run<H: ArbHost>(self, input: ArbPrecompileInput<'_, H>) -> PrecompileResult {
         match self {
             Self::ArbSys => ArbSys::run(input),
             Self::ArbInfo => ArbInfo::run(input),

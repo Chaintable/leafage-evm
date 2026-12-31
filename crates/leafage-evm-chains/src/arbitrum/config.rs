@@ -122,9 +122,10 @@ impl ArbitrumEvmConfig {
         let raw = self.chain_config.as_ref()?.get().as_bytes();
         let ptr = raw.as_ptr() as usize;
         let len = raw.len();
-        let (cached_ptr, cached_len, cached_bytes) = self.chain_config_cache.0.get_or_init(|| {
-            (ptr, len, alloy::primitives::Bytes::copy_from_slice(raw))
-        });
+        let (cached_ptr, cached_len, cached_bytes) = self
+            .chain_config_cache
+            .0
+            .get_or_init(|| (ptr, len, alloy::primitives::Bytes::copy_from_slice(raw)));
         if *cached_ptr == ptr && *cached_len == len {
             Some(cached_bytes.clone())
         } else {

@@ -1,3 +1,3 @@
 mod api;
 mod evm;
-mod node_interface;
+pub(crate) mod node_interface;
