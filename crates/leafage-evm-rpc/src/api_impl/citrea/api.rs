@@ -3,9 +3,7 @@ use crate::api_impl::core::CallExecutor;
 use crate::api_impl::mainnet::evm::create_mainnet_txn_env;
 use crate::api_impl::{ApiCore, ApiImpl, EvmExecutor};
 use alloy_evm::EvmEnv;
-use leafage_evm_chains::citrea::l1_fee::{
-    BROTLI_COMPRESSION_PERCENTAGE, L1_FEE_OVERHEAD, SYSTEM_SIGNER,
-};
+use leafage_evm_chains::citrea::l1_fee::{compressed_diff_size, SYSTEM_SIGNER};
 use leafage_evm_chains::citrea::{CitreaEvm, CitreaHardfork};
 use leafage_evm_storage::EvmStorageRead;
 use leafage_evm_types::{BlockEnv, BlockInfo, CallRequest};
@@ -17,7 +15,7 @@ use revm::{DatabaseCommit, DatabaseRef, InspectCommitEvm};
 use revm_inspectors::tracing::{TracingInspector, TracingInspectorConfig};
 use std::fmt::Debug;
 
-type CitreaApiImpl<DB> = ApiImpl<DB, CitreaHardfork, NoneEvmCustomConfig>;
+pub(super) type CitreaApiImpl<DB> = ApiImpl<DB, CitreaHardfork, NoneEvmCustomConfig>;
 
 /// Extract L1 fee rate from block's extra fields.
 fn extract_l1_fee_rate(block: &BlockInfo) -> u128 {
@@ -122,6 +120,45 @@ where
     }
 }
 
+impl<DB> CitreaApiImpl<DB>
+where
+    DB: Sync + Send + 'static + EvmStorageRead,
+{
+    /// Re-executes `tx` with `CitreaEvm::transact_with_diff_size` and returns
+    /// the compressed L1 state-diff byte size (including fixed overhead), or
+    /// `None` if execution did not succeed. Independent of `l1FeeRate` and
+    /// `SYSTEM_SIGNER`.
+    pub(super) fn estimate_diff_size<StateDB>(
+        &self,
+        block_env: &BlockEnv,
+        tx: TxEnv,
+        state: &StateDB,
+    ) -> Result<Option<u64>, EVMError<StateDB::Error, InvalidTransaction>>
+    where
+        StateDB: DatabaseRef + Debug,
+        StateDB::Error: Sync + Send + 'static,
+    {
+        let mut cfg_env = self.evm_cfg.cfg.clone();
+        cfg_env.disable_nonce_check = true;
+        cfg_env.disable_balance_check = true;
+        cfg_env.disable_base_fee = true;
+
+        let env = EvmEnv {
+            block_env: block_env.clone(),
+            cfg_env,
+        };
+        let fresh_db = CacheDB::new(WrapDatabaseRef(state));
+        let mut evm = CitreaEvm::new(env, fresh_db, NoOpInspector {}, false);
+
+        let (exec_result, uncompressed) = evm.transact_with_diff_size(tx)?;
+        if !exec_result.is_success() {
+            return Ok(None);
+        }
+
+        Ok(Some(compressed_diff_size(uncompressed)))
+    }
+}
+
 impl<DB> crate::api_impl::core::GasFeeHandler for CitreaApiImpl<DB>
 where
     DB: Sync + Send + 'static + EvmStorageRead,
@@ -148,29 +185,10 @@ where
             return 0;
         }
 
-        let mut cfg_env = self.evm_cfg.cfg.clone();
-        cfg_env.disable_nonce_check = true;
-        cfg_env.disable_balance_check = true;
-        cfg_env.disable_base_fee = true;
-
-        let env = EvmEnv {
-            block_env: block_env.clone(),
-            cfg_env,
+        let compressed = match self.estimate_diff_size(block_env, tx, state) {
+            Ok(Some(size)) if size > 0 => size,
+            _ => return 0,
         };
-        let fresh_db = CacheDB::new(WrapDatabaseRef(state));
-        let mut evm = CitreaEvm::new(env, fresh_db, NoOpInspector {}, false);
-
-        let result = match evm.transact_with_diff_size(tx) {
-            Ok(r) => r,
-            Err(_) => return 0,
-        };
-
-        let (exec_result, diff_size) = result;
-        if !exec_result.is_success() || diff_size == 0 {
-            return 0;
-        }
-
-        let compressed = diff_size * BROTLI_COMPRESSION_PERCENTAGE / 100 + L1_FEE_OVERHEAD;
         let l1_fee = l1_fee_rate * compressed as u128;
 
         let base_fee = block_env.basefee as u128;

@@ -83,6 +83,17 @@ impl<C> Api<C> {
     }
 }
 
+/// Result of estimating pure EVM execution gas without adding chain-specific
+/// L1 data-availability overhead.
+pub(crate) struct EvmGasEstimate<Tx, StateDB: DatabaseRef> {
+    pub gas: u64,
+    pub tx: Tx,
+    pub block: Arc<BlockInfo>,
+    pub block_env: BlockEnv,
+    pub memory_db: utils::RequestCacheDB<StateDB>,
+    pub no_code: bool,
+}
+
 impl<C> Api<C>
 where
     C: ApiCore,
@@ -1412,65 +1423,34 @@ where
         Ok(DebankSimulateResp { stats, results })
     }
 
-    fn debank_estimate_gas_inner(
+    /// Estimates pure EVM execution gas (without L1 fee overhead) against an
+    /// already-resolved block state, returning the prepared tx and cached DB so
+    /// callers can run follow-up L1 fee / state-diff calculations.
+    pub(crate) fn estimate_evm_gas_with_state(
         &self,
         mut request: CallRequest,
-        block_ctx: Option<DebankBlockContext>,
-        block_overrides: Option<BlockOverrides>,
+        block: Arc<BlockInfo>,
+        block_env: BlockEnv,
+        mut cache_db: CacheDB<EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>>,
+        state_overrides: Option<StateOverride>,
         cancel_token: CancellationToken,
-    ) -> RpcResult<U256> {
-        let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
-        let block = state.block_info_arc().map_err(|e| {
-            rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
-        })?;
+    ) -> RpcResult<
+        EvmGasEstimate<
+            <C as EvmExecutor>::Tx,
+            EvmStorageWrapper<<C::DB as EvmStorageRead>::StateDB>,
+        >,
+    >
+    {
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.nonce = None;
-        let mut block_env = block_env_from_block(&block);
-        let mut cache_db = CacheDB::new(self.inner.wrap_storage(state));
-        if let Some(overrides) = block_overrides.clone() {
-            utils::apply_block_overrides(
-                overrides,
-                &mut cache_db,
-                &mut block_env,
-                block.header.clone(),
-            );
+        let has_state_overrides = state_overrides.is_some();
+        if let Some(overrides) = state_overrides {
+            utils::apply_state_overrides(overrides, &mut cache_db)?;
         }
         // The binary search below re-executes the same tx many times;
         // the request-scoped cache lets every retry after the first read
         // its state from memory instead of re-walking the layered state.
-        let memory_db = utils::RequestCacheDB::new(cache_db);
-
-        if self.inner.evm_cfg().zksync {
-            let caller = request.from.unwrap_or_else(|| Address::repeat_byte(0x11));
-            let to = match request.to {
-                Some(alloy::primitives::TxKind::Call(addr)) => Some(addr),
-                _ => None,
-            };
-            let data = request.input.clone().into_input().unwrap_or_default();
-            let value = request.value.unwrap_or_default();
-            let block_number = block_env.number.to();
-            let block_timestamp = block_env.timestamp.to();
-            let base_fee = block_env.basefee;
-            let gas_per_pubdata_byte = 0;
-            let block_hash = block.header.hash;
-
-            let gas = crate::api_impl::zksync_era::estimate_era_gas(
-                &memory_db,
-                caller,
-                to,
-                &data,
-                value,
-                block_number,
-                block_timestamp,
-                Some(block_hash),
-                base_fee,
-                gas_per_pubdata_byte,
-                cancel_token,
-            )
-            .map_err(|e| rpc_error_with_code(DebankErrorCode::EvmFailed as i32, e))?;
-
-            return Ok(U256::from(gas));
-        }
+        let memory_db = utils::RequestCacheDB::new_with_overrides(cache_db, has_state_overrides);
 
         let block_env_gas_limit = block_env.gas_limit;
         let cfg = &self.inner.evm_cfg().cfg;
@@ -1533,10 +1513,14 @@ where
             } if no_code => {
                 let used = gas.tx_gas_used();
                 tx.set_gas_limit(used);
-                let overhead = self
-                    .inner
-                    .estimate_l1_overhead(&block, &block_env, tx, &memory_db);
-                return Ok(U256::from(used.saturating_add(overhead)));
+                return Ok(EvmGasEstimate {
+                    gas: used,
+                    tx,
+                    block,
+                    block_env,
+                    memory_db,
+                    no_code: true,
+                });
             }
             ExecutionResult::Success { gas, .. } => gas.inner_refunded(),
             ExecutionResult::Halt { reason, .. } => {
@@ -1662,11 +1646,87 @@ where
         );
 
         tx.set_gas_limit(final_gas);
+
+        Ok(EvmGasEstimate {
+            gas: final_gas,
+            tx,
+            block,
+            block_env,
+            memory_db,
+            no_code: false,
+        })
+    }
+
+    fn debank_estimate_gas_inner(
+        &self,
+        mut request: CallRequest,
+        block_ctx: Option<DebankBlockContext>,
+        block_overrides: Option<BlockOverrides>,
+        cancel_token: CancellationToken,
+    ) -> RpcResult<U256> {
+        let state = self.debank_get_state_by_ctx_impl(block_ctx)?;
+        let block = state.block_info_arc().map_err(|e| {
+            rpc_error_with_code(DebankErrorCode::DataBaseFailed as i32, e.to_string())
+        })?;
+        // set nonce to None so that the correct nonce is chosen by the EVM
+        request.nonce = None;
+        let mut block_env = block_env_from_block(&block);
+        let mut cache_db = CacheDB::new(self.inner.wrap_storage(state));
+        if let Some(overrides) = block_overrides {
+            utils::apply_block_overrides(
+                overrides,
+                &mut cache_db,
+                &mut block_env,
+                block.header.clone(),
+            );
+        }
+
+        if self.inner.evm_cfg().zksync {
+            let memory_db = utils::RequestCacheDB::new(cache_db);
+            let caller = request.from.unwrap_or_else(|| Address::repeat_byte(0x11));
+            let to = match request.to {
+                Some(alloy::primitives::TxKind::Call(addr)) => Some(addr),
+                _ => None,
+            };
+            let data = request.input.clone().into_input().unwrap_or_default();
+            let value = request.value.unwrap_or_default();
+            let block_number = block_env.number.to();
+            let block_timestamp = block_env.timestamp.to();
+            let base_fee = block_env.basefee;
+            let gas_per_pubdata_byte = 0;
+            let block_hash = block.header.hash;
+
+            let gas = crate::api_impl::zksync_era::estimate_era_gas(
+                &memory_db,
+                caller,
+                to,
+                &data,
+                value,
+                block_number,
+                block_timestamp,
+                Some(block_hash),
+                base_fee,
+                gas_per_pubdata_byte,
+                cancel_token,
+            )
+            .map_err(|e| rpc_error_with_code(DebankErrorCode::EvmFailed as i32, e))?;
+
+            return Ok(U256::from(gas));
+        }
+
+        let est = self.estimate_evm_gas_with_state(
+            request,
+            block,
+            block_env,
+            cache_db,
+            None,
+            cancel_token,
+        )?;
         let l1_overhead =
             self.inner
-                .estimate_l1_overhead(&block, &block_env, tx.clone(), &memory_db);
+                .estimate_l1_overhead(&est.block, &est.block_env, est.tx, &est.memory_db);
 
-        Ok(U256::from(final_gas.saturating_add(l1_overhead)))
+        Ok(U256::from(est.gas.saturating_add(l1_overhead)))
     }
 
     async fn debank_estimate_gas_impl(

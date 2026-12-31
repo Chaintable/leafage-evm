@@ -22,6 +22,21 @@ pub const SYSTEM_SIGNER: Address = address!("deaddeaddeaddeaddeaddeaddeaddeaddea
 const STORAGE_DISCOUNTED_PERCENTAGE: usize = 66;
 const ACCOUNT_DISCOUNTED_PERCENTAGE: usize = 32;
 
+/// Estimates the compressed L1 state-diff byte size from the uncompressed size
+/// produced by [`calc_diff_size`], adding the fixed L1 fee overhead.
+#[inline]
+pub fn compressed_diff_size(uncompressed_diff_size: usize) -> u64 {
+    (uncompressed_diff_size * BROTLI_COMPRESSION_PERCENTAGE / 100 + L1_FEE_OVERHEAD) as u64
+}
+
+/// Extra diff size added for a zero-value simple EOA transfer (matches Citrea's
+/// `diff_size_send_eth_eoa()` MetaMask "send max" workaround).
+#[inline]
+pub fn diff_size_send_eth_eoa() -> usize {
+    DB_ACCOUNT_KEY_SIZE * ACCOUNT_DISCOUNTED_PERCENTAGE / 100
+        + (DB_ACCOUNT_SIZE_EOA + DB_ACCOUNT_KEY_SIZE) * ACCOUNT_DISCOUNTED_PERCENTAGE / 100
+}
+
 /// Calculates the diff of the modified state.
 pub(crate) fn calc_diff_size<DB>(context: &mut CitreaContext<DB>) -> usize
 where
