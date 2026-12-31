@@ -10,7 +10,7 @@ This project provides a lightweight EVM executor across multiple chains. Contrib
 
 ### Requirements
 
-* Rust (stable)
+* Rust 1.100 or later (stable)
 * cargo
 * rustfmt
 * clippy

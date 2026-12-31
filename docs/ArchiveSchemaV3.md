@@ -1,7 +1,7 @@
 # Archive schema v3: versions as RocksDB user-defined timestamps
 
-Status: **prototype**. Reads, writes, new v3 archives, an offline v2 → v3
-conversion and offline rewind are implemented.
+Status: **implemented; the default for new archives**. Reads, writes, new v3
+archives, an offline v2 → v3 conversion and offline rewind are implemented.
 
 ## Schema versions
 

@@ -4,7 +4,9 @@ This document describes the RocksDB storage layout for State Node and Archive No
 
 ## Overview
 
-leafage-evm uses RocksDB with 6 Column Families:
+State nodes and archives of schema v1 to v3 use RocksDB with these Column Families.
+A schema v4 archive keeps its data in files of its own, without RocksDB; see
+[ArchiveSchemaV4.md](ArchiveSchemaV4.md).
 
 | Column Family | Description |
 |---------------|-------------|
@@ -49,9 +51,21 @@ read_storage(address, slot):
 
 ## Archive Node Storage
 
-Archive Node stores **all historical state** by appending block number to keys.
+Archive Node stores **all historical state**: every change of an account or slot is kept as a
+version tagged with its block number. The schema decides how:
 
-### Key Layout
+| Schema | Where the block number is | Historical read |
+|--------|---------------------------|-----------------|
+| v1 | 32-byte tail of the key, ascending | iterator, `seek_for_prev()` |
+| v2 | 32-byte tail of the key, `u64::MAX - block_num`, descending | iterator, `seek()` |
+| v3 (default) | RocksDB user-defined timestamp | point `Get` at a timestamp |
+| v4 | page files under `<db-path>/v4` | page lookup, no RocksDB |
+
+`--archive-schema` chooses the schema of a new archive; an existing archive keeps its own. See
+[ArchiveInvertedBlockEncoding.md](ArchiveInvertedBlockEncoding.md) (v2),
+[ArchiveSchemaV3.md](ArchiveSchemaV3.md) and [ArchiveSchemaV4.md](ArchiveSchemaV4.md).
+
+### Key Layout (v1)
 
 ```
 AddressToAccount:
@@ -67,27 +81,17 @@ HashToCode:
   Value: bytecode (variable length)
 ```
 
-### Dual-Write Strategy
+In v3 the key is `address` or `address || slot` alone, and the block number is the timestamp.
+Account values are the same in v1 to v3; v3 stores storage values without leading zeros (zero is
+empty).
 
-When writing state at block N, archive mode writes **two entries**:
+A write at block N adds one entry. A read of the latest state is a read at the head block and
+takes the same path as a historical one. Archives written by early versions can still hold extra
+`u64::MAX` entries; reads skip them, and `db-migrate --reencode-inverted` drops them.
 
-1. **Historical entry**: `address || block_num` → value
-2. **Latest entry**: `address || u64::MAX` → value
+### Historical State Lookup with Iterator (v1)
 
-This enables:
-- O(1) lookup for latest state (block_num = u64::MAX)
-- Efficient historical lookup using iterator
-
-```rust
-// Write account at block N
-fn write_account(address, block_num, account):
-    batch.put(address || block_num, account)      // Historical
-    batch.put(address || u64::MAX, account)       // Latest (fast path)
-```
-
-### Historical State Lookup with Iterator
-
-For historical queries, archive mode uses RocksDB's `seek_for_prev()`:
+For historical queries, a v1 archive uses RocksDB's `seek_for_prev()`:
 
 ```
 Query: get account state at block N
@@ -96,7 +100,6 @@ Keys in RocksDB (sorted):
   address || block_100 → account_v1
   address || block_200 → account_v2
   address || block_300 → account_v3
-  address || u64::MAX  → account_v3 (latest)
 
 seek_for_prev(address || block_250):
   → Returns (address || block_200, account_v2)
@@ -113,7 +116,7 @@ seek_for_prev(address || block_250):
 
 ### Prefix Extractor Optimization
 
-Archive mode configures RocksDB prefix extractors for efficient prefix-based operations:
+v1 and v2 archives configure RocksDB prefix extractors for efficient prefix-based operations:
 
 ```rust
 // AddressToAccount: 32-byte prefix (address)
@@ -130,7 +133,7 @@ Benefits:
 
 ## Iterator Tracking
 
-Archive mode uses persistent RocksDB iterators for historical queries. Long-running iterators can block SST file deletion during compaction.
+v1 and v2 archives use persistent RocksDB iterators for historical queries. Long-running iterators can block SST file deletion during compaction. v3 and v4 hold no iterators, so this section does not apply to them.
 
 ### Iterator Tracker
 
@@ -178,20 +181,20 @@ Timeline:
 
 | Metric | Description |
 |--------|-------------|
-| `active_iterators` | Current number of active StateDB instances |
-| `timed_out_iterators` | Iterators marked as timed out |
-| `force_released_iterators` | Cumulative count of force-released iterators |
+| `leafage_storage_active_iterators` | Current number of active StateDB instances |
+| `leafage_storage_timed_out_iterators` | Iterators marked as timed out |
+| `leafage_storage_force_released_iterators` | Cumulative count of force-released iterators |
 
 ## Storage Comparison
 
 | Aspect | State Node | Archive Node |
 |--------|------------|--------------|
-| Storage Size (ETH) | ~90GB | ~360GB |
+| Storage Size (ETH) | ~120GiB | ~240GiB (schema v4) |
 | Historical Queries | Latest only | Any block |
-| Key Size (Account) | 32 bytes | 64 bytes |
-| Key Size (Storage) | 64 bytes | 96 bytes |
-| Lookup Method | Direct get() | seek_for_prev() or get() |
-| Iterator Usage | No | Yes (for historical) |
+| Key Size (Account) | 32 bytes | 64 bytes (v1/v2); 32 bytes + 8-byte timestamp (v3) |
+| Key Size (Storage) | 64 bytes | 96 bytes (v1/v2); 64 bytes + 8-byte timestamp (v3) |
+| Lookup Method | Direct get() | seek (v1/v2), get at a timestamp (v3), page lookup (v4) |
+| Iterator Usage | No | v1/v2 only |
 
 ## RocksDB Configuration
 

@@ -93,9 +93,11 @@ KafkaUpdater keeps no Kafka offset between runs:
 ```
 Startup:
   1. Fetch Kafka watermarks (lowest, latest)
-  2. Start consuming at the latest offset
-  3. Sync the blocks between the database head and the first
-     notification from S3 (bundle/block storage), then follow Kafka
+  2. Start at the newest message of the topic; its notification sets
+     the target height
+  3. Sync the blocks between the database head and that height
+     from S3 (bundle/block storage), then follow Kafka
+  4. Once caught up: warm up, then register in etcd
 ```
 
 The head a node opens on is not always the block it last took from Kafka: a
@@ -108,8 +110,9 @@ removes that file at start so that a downgraded node does not resume from
 it.
 
 For an empty database, initialization follows the same storage preference:
-the configured genesis block is read from compacted bundle storage first, with
-a fallback to the legacy per-block objects only when the bundle is absent.
+with `bundle_bucket_name` set, the configured genesis block (`--genesis-number`)
+is read from its compacted bundle, and a missing bundle is an error; otherwise it
+is read from the per-block objects.
 
 ### S3 Catch-up
 
@@ -153,9 +156,9 @@ Kafka + S3 config file (`--kafka-s3-config`):
   "bucket_name": "state-diffs-bucket",
   "bundle_bucket_name": "compacted-state-diffs-bucket",
   "outer_bucket_name": "block-info-bucket",
-  "offset_dir": "/path/to/offset",
   "s3_chain_id": "1",
-  "version": "v1"
+  "version": "v1",
+  "s3_read_timeout_secs": 20
 }
 ```
 
@@ -164,12 +167,13 @@ Kafka + S3 config file (`--kafka-s3-config`):
 | `topic` | Kafka topic for block change notifications |
 | `brokers` | Kafka broker addresses |
 | `partition` | Kafka partition to consume |
-| `bucket_name` | S3 bucket for state diffs |
+| `bucket_name` | S3 bucket for block headers and state diffs |
 | `bundle_bucket_name` | Optional S3 bucket for compacted Header and StateDiff bundles; empty disables bundle reads |
-| `outer_bucket_name` | S3 bucket for block info |
+| `outer_bucket_name` | S3 bucket for the block number → hash index |
 | `offset_dir` | No longer used (accepted for existing configurations); the offset file of an earlier version there is removed at start |
 | `s3_chain_id` | Chain identifier in S3 paths |
-| `version` | Data version in S3 paths |
+| `version` | Data version in S3 paths (optional) |
+| `s3_read_timeout_secs` | Timeout of S3 GET and LIST operations in seconds (optional, default 20) |
 
 ## HTTP Mode (Fallback)
 
@@ -240,7 +244,7 @@ Detection:
 |--------|------------|------|
 | Latency | Lower (push-based) | Higher (polling) |
 | Throughput | Higher (parallel S3 fetches) | Lower (sequential) |
-| Reliability | Offset persistence, catch-up | Simple polling |
+| Reliability | Catch-up from S3 at every start | Simple polling |
 | Infrastructure | Kafka + S3 required | Only Geth RPC |
 | Use Case | Production | Development/Fallback |
 
@@ -253,6 +257,9 @@ Detection:
 | `--update-interval` | HTTP polling interval (ms) |
 | `--diff-depth-limit` | Max block diffs in memory / reorg depth |
 | `--init-task-queue-size` | Batch size for S3 catch-up (default: 256) |
+| `--catchup-safe-depth` | Blocks below the catch-up target read along parent hashes (default: 0, disabled) |
+| `--catchup-max-lag-secs` | Block age under which the node counts as caught up (default: 10) |
+| `--statediff-key` | State diff addressing: `state-root` or `block-hash` |
 | `--bundle-range-size <MIB>` | Target size for grouping multiple compacted StateDiff entries into one S3 Range request (default: 32 MiB); oversized single entries are read alone |
 
 ## Related Documentation
