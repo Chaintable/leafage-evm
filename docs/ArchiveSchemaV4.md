@@ -1,8 +1,9 @@
 # Archive schema v4: an archive in files of its own, without RocksDB
 
-Status: **implemented, not yet in production**. Reads, writes, new v4
-archives, an offline conversion from v1, v2 or v3 with a verifier, and
-offline rewind are implemented and tested against v3 (see "Results").
+Status: **implemented; new archives use it with `--archive-schema v4`**
+(the default is v3). Reads, writes, new v4 archives, an offline conversion
+from v1, v2 or v3 with a verifier, and offline rewind are implemented and
+tested against v3 (see "Results").
 
 A v4 archive has no RocksDB and no log. What it has written to files is
 all it keeps: a node that stops loses the last blocks it took (36 minutes
@@ -696,8 +697,8 @@ destination. `--inverted-block-encoding` does not matter for a v4 source.
 
 ## Not supported on v4
 
-- `archive-clear-deleted`, `archive-scan`, `force-compact`, `put-code`,
-  `pipeline-export`: they work on a RocksDB, which a v4 archive does not
+- `archive-clear-deleted`, `archive-scan`, `force-compact`, `put-code`:
+  they work on a RocksDB, which a v4 archive does not
   have. Convert an archive after repairing it.
 - `rewind --head-only`.
 - Block numbers of 2^32 and above.

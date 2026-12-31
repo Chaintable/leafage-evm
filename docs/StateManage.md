@@ -275,6 +275,22 @@ Key points:
 - Fork blocks can still be queried by hash
 - When fork becomes main chain, `latest` and `num_diff_map` are updated
 
+### Reorgs deeper than the limit
+
+A reorg can only switch to a chain whose common ancestor is still in memory. Once
+a block has been written to the database it is not undone, so the node cannot
+follow a reorg deeper than `--diff-depth-limit`: the update fails and is retried,
+and the head stays where it is.
+
+Recover with the node stopped:
+
+- **Archive**: run `leafage-evm rewind --archive` to a block both chains share,
+  then start the node; it catches up from S3. See
+  [ArchiveRewind.md](ArchiveRewind.md).
+- **State DB**: `rewind` moves the head only and does not restore the state on
+  disk. Use a snapshot taken before the reorg, or build a new state DB from a
+  repaired archive.
+
 ## Configuration
 
 ```rust

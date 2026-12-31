@@ -8,13 +8,13 @@ Leafage 是一套**服务海量用户产品的 EVM 节点架构**。它是一个
 
 传统方案中，共识、执行、P2P 网络、状态存储和 RPC 服务全部耦合在一个全节点进程中。Leafage 将这条流水线拆开：一个全节点负责同步和执行区块并导出执行数据，数据通过 Kafka + S3 分发给两类消费者。轻量查询节点（leafage-evm）接收状态变更用于 RPC 服务。外部分析平台和业务应用则接收结构化的区块数据——交易、调用追踪和事件日志——以 JSON+gzip 文件的形式存储在 S3 上，可直接导入数据仓库和大数据管道。
 
-最终效果：可水平扩展的 EVM 状态查询，单节点仅需 ~90GB 存储（而非 1.3TB+），分钟级冷启动，区块同步和 RPC 查询零干扰，以及内置的数据分发层，使完整的区块执行数据可供任何下游系统访问。
+最终效果：可水平扩展的 EVM 状态查询，单节点仅需 ~120GiB 存储（而非 ~1.9TB，ETH 主网，截至 2026.12），分钟级冷启动，区块同步和 RPC 查询零干扰，以及内置的数据分发层，使完整的区块执行数据可供任何下游系统访问。
 
 ### 问题：大规模 Geth 部署无法扩展
 
 扩展 EVM 状态查询的传统方案很直接——部署更多 Geth 节点。但在生产规模下，这种方案在根本层面上出了问题：
 
-**大量资源浪费。** 每个 Geth 全节点在以太坊主网上需要 1.3TB+ 存储空间，Archive 节点更是高达 2–6.5TB。扩展到 100+ 节点意味着需要配置 130TB+ 的大量冗余数据——每个节点存储着完全相同的区块、交易、收据和状态。CPU 和内存的消耗同样成倍增长：每个节点独立执行每个区块（CPU 密集的 EVM 计算）、维护自己的 Merkle Patricia Trie（内存密集的状态树）、运行 P2P 网络和交易池管理——而这些对于服务 RPC 查询来说全是多余的。
+**大量资源浪费。** 每个 Geth 全节点在以太坊主网上需要 ~1.9TB 存储空间，Archive 节点更是高达 2.5–6.5TB。扩展到 100+ 节点意味着需要配置 ~190TB 的大量冗余数据——每个节点存储着完全相同的区块、交易、收据和状态。CPU 和内存的消耗同样成倍增长：每个节点独立执行每个区块（CPU 密集的 EVM 计算）、维护自己的 Merkle Patricia Trie（内存密集的状态树）、运行 P2P 网络和交易池管理——而这些对于服务 RPC 查询来说全是多余的。
 
 **带宽爆炸。** 每个 Geth 节点都参与 P2P gossip 协议，独立从网络中发现和下载区块。100+ 节点时，聚合 P2P 带宽消耗极为庞大——相同的区块数据被从网络上拉取数百次。这不仅浪费带宽，还可能引发 P2P 对等节点数量限制和网络拥塞等问题。
 
@@ -52,9 +52,9 @@ Leafage 通过将单体全节点拆分为分布式流水线来解决上述问题
 
 **跨副本一致性。** 所有查询节点从同一个 Kafka 流消费，按相同顺序应用相同的区块。没有 P2P 的非确定性，没有负载均衡器背后的高度偏差——无论哪个节点处理请求，同一个 `eth_call` 返回相同结果。
 
-**轻量资源占用。** leafage-evm 不执行区块、不维护 Merkle Patricia Trie、不运行 P2P 网络——消除了 Geth 全节点中占主导地位的 CPU、内存和磁盘开销。查询节点只需要账户状态（balance、nonce、code、storage），交易、收据和日志对 `eth_call` 无关，可以丢弃——存储从 1.3TB+ 降至 90GB，CPU 和内存需求也相应大幅下降。
+**轻量资源占用。** leafage-evm 不执行区块、不维护 Merkle Patricia Trie、不运行 P2P 网络——消除了 Geth 全节点中占主导地位的 CPU、内存和磁盘开销。查询节点只需要账户状态（balance、nonce、code、storage），交易、收据和日志对 `eth_call` 无关，可以丢弃——存储从 ~1.9TB 降至 ~120GiB，CPU 和内存需求也相应大幅下降。
 
-**快速恢复。** 故障节点应在分钟内可替换（S3 快照 + Kafka 追赶），而非数小时（P2P 重新同步）。
+**快速恢复。** 故障节点应在分钟内可替换（S3 快照 + S3 补块），而非数小时（P2P 重新同步）。
 
 **内置数据分发。** Pipeline 记录完整的区块执行数据（交易、调用追踪、事件日志）并以结构化 JSON+gzip 上传至 S3——无需定制 ETL 管道，无需昂贵的 `debug_traceBlock` 调用与生产流量争抢资源。
 
@@ -156,12 +156,12 @@ Leafage 通过将单体全节点拆分为分布式流水线来解决上述问题
 
 ### go-ethereum-x
 
-基于 go-ethereum v1.16.8 的分叉，新增两项关键能力，使其成为 Leafage 流水线的数据源：
+基于 go-ethereum 的分叉（截至 2026-12，main 分支为 v1.17.12），新增两项关键能力，使其成为 Leafage 流水线的数据源：
 
 **Pipeline Live Tracer。** 一个 `tracing.Hooks` 实现，在 EVM 执行过程中触发。实时捕获 balance/nonce/storage/code 变更、调用追踪和事件日志，然后交给 Pipeline 上传。启用方式：
 
 ```bash
-geth --vmtrace pipeline --vmtrace.jsonconfig '{"kafka_brokers":"...", "s3_bucket":"..."}'
+geth --vmtrace pipeline --vmtrace.jsonconfig '{"region":"...","node_x_bucket":"...","chain_table_bucket":"...","brokers":["..."],"topic":"...","is_backup":false}'
 ```
 
 **`trace_debankBlock` RPC。** 通过单个 RPC 调用返回一个区块的完整执行输出（header + state diff + traces + events）。当 Kafka 不可用时作为 HTTP 回退模式使用——leafage-evm 可以直接轮询该端点。
@@ -211,7 +211,7 @@ geth --vmtrace pipeline --vmtrace.jsonconfig '{"kafka_brokers":"...", "s3_bucket
 
 ### leafage-evm
 
-基于 revm 和 alloy 构建的 Rust EVM 执行器。不参与 P2P 共识——直接消费 Pipeline 的 Kafka topic 获取区块通知，从 S3 拉取状态变更，提供 RPC 查询服务。
+基于 revm、evm2 和 alloy 构建的 Rust EVM 执行器。不参与 P2P 共识——直接消费 Pipeline 的 Kafka topic 获取区块通知，从 S3 拉取状态变更，提供 RPC 查询服务。
 
 **状态管理：**
 
@@ -228,19 +228,19 @@ Block N ──► Block N-1 ──► ... ──► Block N-63 ──►  CacheD
 
 **两种节点类型：**
 
-| 类型 | 存储（ETH 主网） | 状态范围 | 适用场景 |
+| 类型 | 存储（ETH 主网，截至 2026.12） | 状态范围 | 适用场景 |
 |------|----------------|---------|---------|
-| **State 节点** | ~90 GB | 仅最新状态 | 大多数 RPC 查询 |
-| **Archive 节点** | ~360 GB | 全部历史 | 对任意历史块执行 `eth_call` |
+| **State 节点** | ~120GiB | 仅最新状态 | 大多数 RPC 查询 |
+| **Archive 节点** | ~240GiB（schema v4） | 全部历史 | 对任意历史块执行 `eth_call` |
 
-Archive 节点采用双写策略：`address || block_num` 用于历史查询（通过 RocksDB `seek_for_prev`），`address || u64::MAX` 作为最新状态的快速路径。
+Archive 节点保存账户和存储槽的每个版本及其区块高度。新建 Archive 默认使用 schema v3，把区块高度存为 RocksDB timestamp，任意高度都用一次点查 `Get` 读取；`--archive-schema v4` 把历史保存在页文件中，不使用 RocksDB。详见 [数据库](./Database.md)。
 
 **状态更新模式：**
 
 - **Kafka + S3**（生产环境）— 从 Kafka 消费 `BlockChangeNotification`，并行从 S3 拉取 Header 和 StateDiff，应用到 StateTree。
 - **HTTP 轮询**（开发/回退）— 轮询 go-ethereum-x 的 `trace_debankBlock` RPC，通过回退到共同祖先处理链重组。
 
-**服务注册。** 启动时，leafage-evm 在 etcd 的 `{chain_id}/nodes/{ip}_{port}` 路径注册自身，附带元数据（节点类型、状态类型）。nodex-proxy 自动发现。
+**服务注册。** Kafka + S3 模式下，leafage-evm 追上最新区块并预热（最多 15 秒）后，在 etcd 的 `{chain_id}/[{version}/]nodes/{ip}_{port}` 路径注册自身，附带元数据（节点类型、状态类型）。nodex-proxy 自动发现。
 
 ### nodex-proxy
 
@@ -252,12 +252,8 @@ Archive 节点采用双写策略：`address || block_num` 用于历史查询（�
 
 - Latest / pending / 最近 64 个区块内 → **State 节点**
 - 超过 64 个区块 → **Archive 节点**
-- Cosmos 预编译合约调用 → **Native 节点**
 
-**负载均衡。** 两种策略，可按链配置：
-
-- **Random Weighted** — 基于节点权重的概率选择
-- **Round-Robin Weighted** — 权重调节频率的确定性轮转
+**负载均衡。** 加权随机选择：节点被选中的概率与其权重成正比。
 
 **自动故障转移：**
 
@@ -266,8 +262,7 @@ Archive 节点采用双写策略：`address || block_num` 用于历史查询（�
 
 **附加能力：**
 
-- 方法级 RPS 限流
-- 请求镜像到影子后端（异步，用于流量分析或灰度测试）
+- 请求镜像到影子后端（异步，用于流量分析或灰度测试），每个镜像可单独限流
 - 通过 HTTP 管理 API 动态调整权重
 - 方法级路由规则（按节点配置包含/排除列表）
 
@@ -297,7 +292,7 @@ leafage-evm 通过 `--evm-type` 参数支持多条 EVM 兼容链：
 | `eth_getStorageAt` | 存储槽值 |
 | `eth_getTransactionCount` | 账户 nonce |
 | `eth_blockNumber` | 最新区块号 |
-| `eth_getBlockByNumber` / `eth_getBlockByHash` | 返回区块头和已存储的交易哈希；`full` 不会展开为交易对象 |
+| `eth_getBlockByNumber` / `eth_getBlockByHash` | 仅返回区块头（不含交易） |
 | `eth_chainId` | 链 ID |
 | `eth_baseFee` | 当前 base fee |
 
@@ -305,8 +300,8 @@ leafage-evm 通过 `--evm-type` 参数支持多条 EVM 兼容链：
 
 | 方法 | 说明 |
 |------|------|
-| `eth_multiCall` | 并行批量执行多个调用，支持 `fast_fail` 和缓存控制 |
-| `contractMultiCall` | 批量合约调用，支持 `BlockOverrides` |
+| `eth_multiCall` | 按顺序批量执行多个调用，支持 `fast_fail` |
+| `contractMultiCall` | 批量合约调用，支持 `BlockOverrides`；可用 `--multicall-parallelism` 开启并行 |
 | `simulateTransactions` | 模拟交易序列并预测结果 |
 | `estimateGas` | 增强的 Gas 估算 |
 | `pre_traceCall` | 单个调用追踪 |
@@ -321,10 +316,10 @@ leafage-evm 通过 `--evm-type` 参数支持多条 EVM 兼容链：
 | | 单体 Geth | Leafage |
 |---|---|---|
 | 扩容方式 | 每个实例独立同步全链 | 增加 leafage-evm 实例 |
-| 单实例成本 | 1.3TB+ 磁盘 + 数小时同步 | 90GB 磁盘 + 分钟级 S3 快照 |
+| 单实例成本 | ~1.9TB 磁盘 + 数小时同步 | ~120GiB 磁盘 + 分钟级 S3 快照 |
 | 扩展上限 | 受 P2P 网络和磁盘 I/O 制约 | Kafka + S3 吞吐量（几乎无上限） |
 
-Geth 扩容 10 倍查询能力意味着 10 个全节点，每个带有 1.3TB 冗余数据。Leafage 则是 10 个轻量查询节点，共享同一条数据管道。
+Geth 扩容 10 倍查询能力意味着 10 个全节点，每个带有 ~1.9TB 冗余数据。Leafage 则是 10 个轻量查询节点，共享同一条数据管道。
 
 ### 资源隔离
 
@@ -340,10 +335,10 @@ Leafage 将二者分离：
 
 | | Geth Full | Geth Archive（flat state） | Geth Archive（+ trie） | leafage-evm State | leafage-evm Archive |
 |---|---|---|---|---|---|
-| ETH 主网 | ~900GB | **~2TB** | **~6.5TB** | **~90GB** | **~360GB** |
+| ETH 主网（截至 2026.12） | ~1.9TB | **~2.5TB** | **~6.5TB** | **~120GiB** | **~240GiB**（schema v4） |
 | 存储内容 | 区块、交易、收据、最新状态 | + 全量 flat state 历史 | + 历史 trie 数据 | 仅状态 | 状态 + 历史 |
 
-对比在 Archive 节点上最为悬殊。Geth Archive 保留全量 flat state 历史需要 **~2TB**（如果同时保留历史 trie 数据则达 ~6.5TB）。leafage-evm Archive 仅存储账户状态历史（balance、nonce、code、storage），体积 **~360GB**——根据 Geth 配置不同，小了约 **5 到 18 倍**。
+对比在 Archive 节点上最为悬殊。Geth Archive 保留全量 flat state 历史需要 **~2.5TB**（如果同时保留历史 trie 数据则达 ~6.5TB）。leafage-evm Archive 仅存储账户状态历史（balance、nonce、code、storage），使用 schema v4 时体积 **~240GiB**——根据 Geth 配置不同，小了约 **10 到 25 倍**。
 
 这不是压缩技巧，而是根本性的架构差异。leafage-evm 丢弃所有对 `eth_call` 无关的数据：交易体、收据、调用追踪、事件日志和 trie 节点。剩下的是在任意历史块上执行状态查询所需的最小数据集。
 
@@ -351,7 +346,7 @@ Leafage 将二者分离：
 
 leafage-evm 为原始查询吞吐量而构建。性能优势来自存储引擎和执行运行时的组合：
 
-**RocksDB + 专用列族。** 状态以扁平 key-value 布局存储——无需 Merkle Patricia Trie 遍历。账户查找是直接的 `db.get()` 操作，O(1) 复杂度。Archive 历史查询使用 RocksDB 的 `seek_for_prev`，配合按列族调优的 prefix extractor（账户 32 字节前缀，存储 64 字节前缀），即使面对数十亿键也能保持快速的迭代器定位。
+**RocksDB + 专用列族。** 状态以扁平 key-value 布局存储——无需 Merkle Patricia Trie 遍历。账户查找是直接的 `db.get()` 操作，O(1) 复杂度。默认的 schema v3 下，Archive 历史查询同样是点查：每个键以 RocksDB timestamp 记录区块高度，读取时取不高于目标区块的最新版本。
 
 **revm——最快的 EVM 实现。** leafage-evm 使用 revm（Rust EVM），与 Reth、Foundry 等性能关键的以太坊工具使用同一执行引擎。结合 Rust 的零成本抽象和 alloy 优化的类型系统，`eth_call` 执行避免了 Geth 携带的 Go GC 暂停和运行时开销。
 
@@ -375,8 +370,8 @@ leafage-evm 为原始查询吞吐量而构建。性能优势来自存储引擎�
 
 | | 单体 Geth | Leafage |
 |---|---|---|
-| 冷启动 | 从 genesis 同步或导入 snapshot（数小时至数天） | 从 S3 下载 RocksDB 快照（分钟级），从 Kafka offset 追赶 |
-| 故障恢复 | 重新同步或从备份恢复 | 新实例拉取快照 + 追赶 Kafka，自动注册 etcd |
+| 冷启动 | 从 genesis 同步或导入 snapshot（数小时至数天） | 从 S3 下载数据库快照（分钟级），从 S3 补齐区块，再跟随 Kafka |
+| 故障恢复 | 重新同步或从备份恢复 | 新实例拉取快照 + 从 S3 补齐，然后注册 etcd |
 | 扩容响应 | 慢（需要全量同步） | 快（快照 + 增量） |
 
 ### 增强的查询能力
@@ -385,7 +380,7 @@ leafage-evm 在标准 `eth_*` 接口之外，提供面向业务优化的 RPC 方
 
 - **`contractMultiCall`** — 单次请求批量执行多个合约调用，支持覆盖区块参数
 - **`simulateTransactions`** — 模拟交易序列并预测执行结果
-- **`eth_multiCall`** — 并行批量调用，支持 `fast_fail` 和缓存控制
+- **`eth_multiCall`** — 批量调用，支持 `fast_fail`
 - **`pre_traceCall` / `pre_traceMany`** — 调用追踪，无需全节点 debug API 的开销
 
 这些方法在标准 Geth 中要么不存在，要么需要额外的中间件实现。
@@ -395,8 +390,8 @@ leafage-evm 在标准 `eth_*` 接口之外，提供面向业务优化的 RPC 方
 | 维度 | 单体 Geth | Leafage |
 |------|-----------|---------|
 | 扩展模型 | 垂直（加配置） | 水平（加实例） |
-| Archive 存储 | ~2TB – 6.5TB（ETH 主网） | ~360GB（小 5–18 倍） |
-| State 存储 | ~900GB | ~90GB |
+| Archive 存储 | ~2.5TB – 6.5TB（ETH 主网） | ~240GiB（schema v4，小 10–25 倍） |
+| State 存储 | ~1.9TB | ~120GiB |
 | 状态访问 | MPT 遍历（多次磁盘读取） | 扁平 KV 查找，O(1) |
 | EVM 运行时 | Go（GC 暂停，运行时开销） | revm / Rust（零成本抽象） |
 | 热路径查询 | 始终触碰磁盘（LevelDB） | 内存差异树覆盖最近 64 块 |

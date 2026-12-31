@@ -2,7 +2,7 @@
 
 ## Overview
 
-leafage-evm is a lightweight EVM executor built with [alloy](https://github.com/alloy-rs/alloy) and [revm](https://github.com/bluealloy/revm). It focuses on **state queries** (`eth_call`, `estimateGas`, etc.) and does **not store transaction data**. State updates are received via Kafka + S3, rather than P2P synchronization.
+leafage-evm is a lightweight EVM executor built with [alloy](https://github.com/alloy-rs/alloy), [revm](https://github.com/bluealloy/revm) and [evm2](https://github.com/alloy-rs/evm2). It focuses on **state queries** (`eth_call`, `estimateGas`, etc.) and does **not store transaction data**. State updates are received via Kafka + S3, rather than P2P synchronization.
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -140,7 +140,7 @@ leafage-evm supports two node modes. See [Database.md](Database.md) for detailed
 - Only supports **latest state** queries
 - Recent block diffs in StateTree (default 64 blocks)
 - RocksDB stores only current state snapshot
-- Storage: ~90GB for ETH mainnet (as of 2025.1)
+- Storage: ~120GiB for ETH mainnet (as of 2026.12)
 
 ```
 Query Flow:
@@ -151,14 +151,17 @@ Query Flow:
 #### Archive Node (`--archive`)
 
 - Supports **any historical block** queries
-- All state versions stored in RocksDB with block number suffix
-- Uses RocksDB iterator with `seek_for_prev()` for efficient historical lookup
-- Storage: ~360GB for ETH mainnet (as of 2025.1)
+- All state versions are stored with their block number
+- New archives use schema v3 (RocksDB with user-defined timestamps); `--archive-schema` selects another one. An existing archive keeps its schema
+- Storage: ~240GiB for ETH mainnet (as of 2026.12, schema v4)
 
 ```
 Query Flow:
-  eth_call(block=latest) → StateTree → RocksDB (u64::MAX key, O(1))
-  eth_call(block=12345)  → RocksDB iterator seek_for_prev(addr || 12345)
+  eth_call(block=latest) → StateTree → archive read at the persisted head
+  eth_call(block=12345)  → archive read at block 12345:
+                             v1/v2: iterator seek on addr || block_num
+                             v3:    point Get on addr at timestamp 12345
+                             v4:    lookup in the archive's own page files
 ```
 
 #### Comparison
@@ -166,10 +169,10 @@ Query Flow:
 | Aspect | State Node | Archive Node |
 |--------|------------|--------------|
 | Historical Queries | Latest only | Any block |
-| Storage (ETH) | ~90GB | ~360GB |
-| RocksDB Key (Account) | `address` | `address \|\| block_num` |
-| RocksDB Key (Storage) | `address \|\| slot` | `address \|\| slot \|\| block_num` |
-| Lookup Method | Direct get() | get() or seek_for_prev() |
+| Storage (ETH) | ~120GiB | ~240GiB (schema v4) |
+| Key (Account) | `address` | `address` + block number |
+| Key (Storage) | `address \|\| slot` | `address \|\| slot` + block number |
+| Lookup Method | Direct get() | By schema: seek (v1/v2), get at a timestamp (v3), page lookup (v4) |
 | Use Case | DeFi apps, wallets | Block explorers, analytics |
 
 ## State Update
@@ -203,12 +206,14 @@ Polls `trace_debankBlock` RPC from a modified Geth instance. Used when Kafka is 
 
 Each chain type has its own executor:
 
-| EVM Type | Executor | Special Features |
+| EVM Type | Implementation | Special Features |
 |----------|----------|------------------|
-| mainnet | MainnetExecutor | Standard Ethereum EVM |
-| op | OpExecutor | L2 gas calculation, OVM precompiles |
-| bsc | BscExecutor | Parlia validators, tendermint/IAVL precompiles |
-| cosmos | CosmosExecutor | bech32 address, p256 signatures |
+| mainnet | `MainnetApiImpl` | Standard Ethereum EVM |
+| op | `OpApiImpl` | L2 gas calculation, OVM precompiles |
+| bsc | `BscApiImpl` | Parlia validators, tendermint/IAVL precompiles |
+| cosmos | `CosmosApiImpl` | bech32 address, p256 signatures |
+
+The full list of EVM types is in the `--evm-type` row of the [README](../README.md#main-parameters).
 
 ### Execution Flow
 
@@ -290,7 +295,7 @@ pub(crate) trait ApiBase: Sync + Send + 'static {
 - **Optimism pre-bedrock**: Blocks before the Bedrock upgrade don't have block diff data in S3
 - **Other forked chains**: Any chain where historical state diffs are not available
 
-When a query targets a block number below `historical_height`, the request is automatically forwarded to `historical_client` instead of being processed locally.
+Forwarding covers the DeBank methods. `getBlockByHeight` below `historical_height` goes straight to `historical_client`. Other methods run locally first and are forwarded when that fails and the request names a block number below `historical_height` or a block hash.
 
 ## Data Flow Summary
 

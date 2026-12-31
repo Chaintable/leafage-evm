@@ -154,20 +154,18 @@ s3://{bucket_name}/{chain_id}/{version}/{data_type}
 
 **Format**: Gzip-compressed JSON
 
-**Content**: Standard Ethereum block structure
+**Content**: The block header fields at the top level of the object. `transactions`
+and `uncles` are optional; Pipeline omits both.
 
 ```json
 {
-  "header": {
-    "hash": "0x...",
-    "parentHash": "0x...",
-    "number": "0x123",
-    "stateRoot": "0x...",
-    "timestamp": "0x...",
-    ...
-  },
-  "transactions": ["0x...", "0x..."],
-  "uncles": []
+  "hash": "0x...",
+  "parentHash": "0x...",
+  "number": "0x123",
+  "stateRoot": "0x...",
+  "transactionsRoot": "0x...",
+  "timestamp": "0x...",
+  ...
 }
 ```
 
@@ -239,7 +237,8 @@ When multiple blocks exist at the same height (fork), only the canonical block s
     {
       "hash": "0x...",
       "parentHash": "0x...",
-      "blockNumber": 12345
+      "blockNumber": 12345,
+      "timestamp": 1700000000
     }
   ],
   "dropBlocks": []
@@ -248,9 +247,11 @@ When multiple blocks exist at the same height (fork), only the canonical block s
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `changeType` | `u64` | Type of change (1 = new block) |
-| `newBlocks` | `Array` | List of new blocks to process |
-| `dropBlocks` | `Array` | List of blocks to drop (reorg) |
+| `changeType` | `u64` | Type of change (1 = new block, 2 = reorg) |
+| `newBlocks` | `Array` | List of new blocks to process, in height order |
+| `dropBlocks` | `Array` | List of blocks dropped by a reorg, in height order |
+
+`timestamp` is the block time in Unix seconds. It is optional; a missing value is read as 0.
 
 ### Upload Workflow
 
@@ -292,7 +293,6 @@ For each new block:
   "bucket_name": "state-diffs-bucket",
   "bundle_bucket_name": "compacted-state-diffs-bucket",
   "outer_bucket_name": "block-info-bucket",
-  "offset_dir": "/path/to/offset",
   "s3_chain_id": "1",
   "version": "v1"
 }
@@ -343,35 +343,35 @@ leafage-evm does not store transaction data. The following block query APIs retu
 |--------|-------------|
 | `eth_getBlockByNumber` | Returns block header by number |
 | `eth_getBlockByHash` | Returns block header by hash |
-| `debank_getLatestBlock` | Returns latest block header |
-| `debank_getBlockByHeight` | Returns block header by height |
-| `debank_getBlockById` | Returns block header by hash or number |
+| `getLatestBlock` | Returns latest block header |
+| `getBlockByHeight` | Returns block header by height |
+| `getBlockById` | Returns block header by hash |
 
 ### Response Format
 
-These APIs return a `Block` structure with:
-- `header`: Full block header information
-- `transactions`: Always empty (`[]`)
-- `uncles`: Always empty (`[]`)
+The two `eth_*` methods return the header fields at the top level of the object. The `full`
+argument is ignored. `transactions` is normally an empty array or absent, depending on where the
+block was read from; a block caught up through `--rpc-addr` can carry transaction hashes. Clients
+should accept all three. `uncles` is an empty array.
 
 ```json
 {
-  "header": {
-    "hash": "0x...",
-    "parentHash": "0x...",
-    "number": "0x123",
-    "stateRoot": "0x...",
-    "timestamp": "0x...",
-    "gasLimit": "0x...",
-    "gasUsed": "0x...",
-    "baseFeePerGas": "0x...",
-    "miner": "0x...",
-    ...
-  },
-  "transactions": [],
+  "hash": "0x...",
+  "parentHash": "0x...",
+  "number": "0x123",
+  "stateRoot": "0x...",
+  "timestamp": "0x...",
+  "gasLimit": "0x...",
+  "gasUsed": "0x...",
+  "baseFeePerGas": "0x...",
+  "miner": "0x...",
+  ...
   "uncles": []
 }
 ```
+
+The three DeBank methods return a short header with the fields `id`, `height`, `timestamp`,
+`parent_id`, `base_fee_per_gas`, `miner`, `gas_limit` and `gas_used`.
 
 ### Rationale
 

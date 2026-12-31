@@ -8,13 +8,13 @@ Leafage is a **purpose-built EVM node architecture for massive-scale products**.
 
 Instead of querying a monolithic full node that handles consensus, execution, P2P networking, and RPC all in one process, Leafage splits the pipeline: one full node executes blocks and exports execution data, which is then distributed via Kafka + S3 to two classes of consumers. Lightweight query nodes (leafage-evm) receive state diffs for RPC serving. External analytics platforms and business applications receive structured block data — transactions, call traces, and event logs — as JSON+gzip files on S3, ready for ingestion into data warehouses and big-data pipelines.
 
-The result: horizontally scalable EVM state queries with ~90GB storage per node instead of 1.3TB+, minute-level cold start, zero interference between block sync and RPC workloads, and a built-in data distribution layer that makes complete block execution data accessible to any downstream system.
+The result: horizontally scalable EVM state queries with ~120GiB storage per node instead of ~1.9TB (ETH mainnet, as of 2026.12), minute-level cold start, zero interference between block sync and RPC workloads, and a built-in data distribution layer that makes complete block execution data accessible to any downstream system.
 
 ### The problem: scaling Geth doesn't scale
 
 The standard approach to scaling EVM state queries is straightforward — run more Geth nodes. But at production scale, this approach breaks down in fundamental ways:
 
-**Massive resource waste.** Each Geth full node requires 1.3TB+ of storage on Ethereum mainnet, with Archive nodes reaching 2–6.5TB. Scaling to 100+ nodes means provisioning 130TB+ of largely redundant data — every node stores the same blocks, transactions, receipts, and state. CPU and memory costs compound similarly: every node independently executes every block (CPU-intensive EVM computation), maintains its own Merkle Patricia Trie (memory-intensive state tree), and runs P2P networking and transaction pool management — all of which are irrelevant to serving RPC queries.
+**Massive resource waste.** Each Geth full node requires ~1.9TB of storage on Ethereum mainnet, with Archive nodes reaching 2.5–6.5TB. Scaling to 100+ nodes means provisioning ~190TB of largely redundant data — every node stores the same blocks, transactions, receipts, and state. CPU and memory costs compound similarly: every node independently executes every block (CPU-intensive EVM computation), maintains its own Merkle Patricia Trie (memory-intensive state tree), and runs P2P networking and transaction pool management — all of which are irrelevant to serving RPC queries.
 
 **Bandwidth explosion.** Every Geth node participates in P2P gossip, independently discovering and downloading blocks from the network. At 100+ nodes, the aggregate P2P bandwidth consumption becomes enormous — the same block data is fetched over the network hundreds of times. This not only wastes bandwidth but can also cause issues with P2P peer limits and network congestion.
 
@@ -52,9 +52,9 @@ The project is licensed under MIT OR Apache-2.0.
 
 **Cross-replica consistency.** All query nodes consume from the same Kafka stream and apply the same blocks in the same order. No P2P non-determinism, no height divergence behind a load balancer — the same `eth_call` returns the same result regardless of which node handles it.
 
-**Lightweight resource footprint.** leafage-evm does not execute blocks, does not maintain a Merkle Patricia Trie, and does not run P2P networking — eliminating the CPU, memory, and disk overhead that dominates a Geth full node. Query nodes only need account state (balance, nonce, code, storage); transactions, receipts, and logs are irrelevant for `eth_call` and can be discarded — reducing storage from 1.3TB+ to 90GB, with proportionally lower CPU and memory requirements.
+**Lightweight resource footprint.** leafage-evm does not execute blocks, does not maintain a Merkle Patricia Trie, and does not run P2P networking — eliminating the CPU, memory, and disk overhead that dominates a Geth full node. Query nodes only need account state (balance, nonce, code, storage); transactions, receipts, and logs are irrelevant for `eth_call` and can be discarded — reducing storage from ~1.9TB to ~120GiB, with proportionally lower CPU and memory requirements.
 
-**Fast recovery.** A failed node should be replaceable in minutes (S3 snapshot + Kafka catch-up), not hours (P2P resync).
+**Fast recovery.** A failed node should be replaceable in minutes (S3 snapshot + S3 catch-up), not hours (P2P resync).
 
 **Built-in data distribution.** Pipeline records complete block execution data (transactions, call traces, event logs) and uploads it to S3 as structured JSON+gzip — no custom ETL pipelines, no expensive `debug_traceBlock` calls contending with production traffic.
 
@@ -159,12 +159,12 @@ A new block goes through five stages before it becomes queryable. Separately, co
 
 ### go-ethereum-x
 
-A fork of go-ethereum v1.16.8 with two additions that make it a data source for the Leafage pipeline:
+A fork of go-ethereum (v1.17.12 on its main branch as of 2026-12) with two additions that make it a data source for the Leafage pipeline:
 
 **Pipeline Live Tracer.** A `tracing.Hooks` implementation that fires during EVM execution. It captures balance/nonce/storage/code changes, call traces, and event logs in real time, then hands them to Pipeline for upload. Enabled via:
 
 ```bash
-geth --vmtrace pipeline --vmtrace.jsonconfig '{"kafka_brokers":"...", "s3_bucket":"..."}'
+geth --vmtrace pipeline --vmtrace.jsonconfig '{"region":"...","node_x_bucket":"...","chain_table_bucket":"...","brokers":["..."],"topic":"...","is_backup":false}'
 ```
 
 **`trace_debankBlock` RPC.** Returns the full execution output of a block (header + state diff + traces + events) in a single RPC call. Used as an HTTP fallback when Kafka is unavailable — leafage-evm can poll this endpoint directly.
@@ -214,7 +214,7 @@ External consumers (analytics platforms, indexers, business applications — not
 
 ### leafage-evm
 
-A Rust EVM executor built on revm and alloy. It does not participate in P2P consensus — it consumes block notifications directly from Pipeline's Kafka topic, fetches state diffs from S3, and serves RPC queries.
+A Rust EVM executor built on revm, evm2 and alloy. It does not participate in P2P consensus — it consumes block notifications directly from Pipeline's Kafka topic, fetches state diffs from S3, and serves RPC queries.
 
 **State management:**
 
@@ -231,19 +231,19 @@ Block N ──► Block N-1 ──► ... ──► Block N-63 ──►  CacheD
 
 **Two node types:**
 
-| Type | Storage (ETH mainnet) | State range | Use case |
+| Type | Storage (ETH mainnet, as of 2026.12) | State range | Use case |
 |------|----------------------|-------------|----------|
-| **State Node** | ~90 GB | Latest only | Most RPC queries |
-| **Archive Node** | ~360 GB | Full history | Historical `eth_call` at arbitrary blocks |
+| **State Node** | ~120GiB | Latest only | Most RPC queries |
+| **Archive Node** | ~240GiB (schema v4) | Full history | Historical `eth_call` at arbitrary blocks |
 
-Archive nodes use a dual-write strategy: `address || block_num` for historical lookups (via RocksDB `seek_for_prev`) and `address || u64::MAX` for latest-state fast path.
+Archive nodes keep every version of an account or slot with its block number. New archives use schema v3 by default, which stores the block number as a RocksDB timestamp and reads any height with a point `Get`; `--archive-schema v4` stores the history in page files without RocksDB. See [Database](./Database.md).
 
 **State update modes:**
 
 - **Kafka + S3** (production) — consumes `BlockChangeNotification` from Kafka, fetches Header and StateDiff from S3 in parallel, applies to StateTree.
 - **HTTP polling** (development/fallback) — polls `trace_debankBlock` RPC on go-ethereum-x, handles reorgs by walking back to the common ancestor.
 
-**Service registration.** On startup, leafage-evm registers itself in etcd at `{chain_id}/nodes/{ip}_{port}` with metadata (node type, state type). nodex-proxy discovers it automatically.
+**Service registration.** In Kafka + S3 mode, once it has caught up and warmed up (at most 15 seconds), leafage-evm registers itself in etcd at `{chain_id}/[{version}/]nodes/{ip}_{port}` with metadata (node type, state type). nodex-proxy discovers it automatically.
 
 ### nodex-proxy
 
@@ -255,12 +255,8 @@ A JSON-RPC gateway built on Cloudwego Hertz. It abstracts the leafage-evm cluste
 
 - Latest / pending / within 64 blocks → **State Node**
 - Older than 64 blocks → **Archive Node**
-- Cosmos precompile call → **Native Node**
 
-**Load balancing.** Two strategies, configurable per chain:
-
-- **Random Weighted** — probabilistic selection based on node weights
-- **Round-Robin Weighted** — deterministic rotation with weight-adjusted frequency
+**Load balancing.** Weighted random selection: a node is picked with probability proportional to its weight.
 
 **Automatic failover:**
 
@@ -269,8 +265,7 @@ A JSON-RPC gateway built on Cloudwego Hertz. It abstracts the leafage-evm cluste
 
 **Additional features:**
 
-- Per-method RPS rate limiting
-- Request mirroring to shadow backends (async, for traffic analysis or canary testing)
+- Request mirroring to shadow backends (async, for traffic analysis or canary testing), with an optional rate limit per mirror
 - Dynamic weight adjustment via HTTP admin API
 - Method-level routing rules (include/exclude lists per node)
 
@@ -300,7 +295,7 @@ Adding a new chain requires implementing the `EvmExecutor` trait — chain-speci
 | `eth_getStorageAt` | Storage slot value |
 | `eth_getTransactionCount` | Account nonce |
 | `eth_blockNumber` | Latest block number |
-| `eth_getBlockByNumber` / `eth_getBlockByHash` | Block header only (no transaction bodies) |
+| `eth_getBlockByNumber` / `eth_getBlockByHash` | Block header only (no transactions) |
 | `eth_chainId` | Chain ID |
 | `eth_baseFee` | Current base fee |
 
@@ -308,8 +303,8 @@ Adding a new chain requires implementing the `EvmExecutor` trait — chain-speci
 
 | Method | Description |
 |--------|-------------|
-| `eth_multiCall` | Batch execute multiple calls in parallel, with `fast_fail` and cache control |
-| `contractMultiCall` | Batch contract calls with `BlockOverrides` support |
+| `eth_multiCall` | Batch execute multiple calls in sequence, with `fast_fail` |
+| `contractMultiCall` | Batch contract calls with `BlockOverrides` support; runs in parallel with `--multicall-parallelism` |
 | `simulateTransactions` | Simulate a sequence of transactions and predict results |
 | `estimateGas` | Enhanced gas estimation |
 | `pre_traceCall` | Single call trace |
@@ -324,10 +319,10 @@ Adding a new chain requires implementing the `EvmExecutor` trait — chain-speci
 | | Monolithic Geth | Leafage |
 |---|---|---|
 | Scale-up method | Each instance syncs the full chain independently | Add leafage-evm instances |
-| Cost per instance | 1.3TB+ disk, hours of sync | 90GB disk, minutes (S3 snapshot) |
+| Cost per instance | ~1.9TB disk, hours of sync | ~120GiB disk, minutes (S3 snapshot) |
 | Scaling ceiling | Limited by P2P network and disk I/O | Kafka + S3 throughput (practically unlimited) |
 
-With Geth, 10x query capacity means 10x full nodes, each with 1.3TB of redundant data. With Leafage, it means 10x lightweight query nodes that share a single data pipeline.
+With Geth, 10x query capacity means 10x full nodes, each with ~1.9TB of redundant data. With Leafage, it means 10x lightweight query nodes that share a single data pipeline.
 
 ### Resource isolation
 
@@ -343,10 +338,10 @@ They run in different processes, on different machines, with independent resourc
 
 | | Geth Full | Geth Archive (flat state) | Geth Archive (+ trie) | leafage-evm State | leafage-evm Archive |
 |---|---|---|---|---|---|
-| ETH mainnet | ~900GB | **~2TB** | **~6.5TB** | **~90GB** | **~360GB** |
+| ETH mainnet (as of 2026.12) | ~1.9TB | **~2.5TB** | **~6.5TB** | **~120GiB** | **~240GiB** (schema v4) |
 | Stored data | Blocks, txs, receipts, latest state | + full flat state history | + historical trie data | State only | State + history |
 
-The comparison is starkest for Archive nodes. A Geth Archive node with full flat state history requires **~2TB** on Ethereum mainnet (or ~6.5TB if historical trie data is also retained). leafage-evm Archive stores only account state history (balance, nonce, code, storage) at **~360GB** — roughly **5–18x smaller** depending on the Geth configuration.
+The comparison is starkest for Archive nodes. A Geth Archive node with full flat state history requires **~2.5TB** on Ethereum mainnet (or ~6.5TB if historical trie data is also retained). leafage-evm Archive stores only account state history (balance, nonce, code, storage) at **~240GiB** with schema v4 — roughly **10–25x smaller** depending on the Geth configuration.
 
 This isn't a compression trick — it's a fundamental architectural difference. leafage-evm discards everything irrelevant to `eth_call`: transaction bodies, receipts, call traces, event logs, and trie nodes. What remains is the minimal dataset needed to execute state queries at any historical block.
 
@@ -354,7 +349,7 @@ This isn't a compression trick — it's a fundamental architectural difference. 
 
 leafage-evm is built for raw query throughput. The performance advantage comes from the combination of its storage engine and execution runtime:
 
-**RocksDB with purpose-built column families.** State is stored in a flat key-value layout — no Merkle Patricia Trie traversal. Account lookups are direct `db.get()` operations with O(1) complexity. Archive historical queries use RocksDB's `seek_for_prev` with prefix extractors tuned per column family (32-byte prefix for accounts, 64-byte for storage), keeping iterator seeks fast even across billions of keys.
+**RocksDB with purpose-built column families.** State is stored in a flat key-value layout — no Merkle Patricia Trie traversal. Account lookups are direct `db.get()` operations with O(1) complexity. Archive historical queries on the default schema v3 are point lookups too: each key carries its block number as a RocksDB timestamp, and a read asks for the newest version at or below the requested block.
 
 **revm — the fastest EVM implementation.** leafage-evm uses revm (Rust EVM), the same execution engine powering Reth, Foundry, and other performance-critical Ethereum tooling. Combined with Rust's zero-cost abstractions and alloy's optimized type system, `eth_call` execution avoids the overhead of Go's garbage collector and runtime that Geth carries.
 
@@ -378,8 +373,8 @@ One stack. One set of runbooks. All chains.
 
 | | Monolithic Geth | Leafage |
 |---|---|---|
-| Cold start | Sync from genesis or import snapshot (hours to days) | Download RocksDB snapshot from S3 (minutes), catch up from Kafka offset |
-| Failure recovery | Resync or restore from backup | New instance pulls snapshot + catches up on Kafka, auto-registers in etcd |
+| Cold start | Sync from genesis or import snapshot (hours to days) | Download a database snapshot from S3 (minutes), catch up from S3, then follow Kafka |
+| Failure recovery | Resync or restore from backup | New instance pulls snapshot + catches up from S3, then registers in etcd |
 | Scale-out response time | Slow (full sync required) | Fast (snapshot + incremental) |
 
 ### Enhanced query capabilities
@@ -388,7 +383,7 @@ leafage-evm provides business-optimized RPC methods beyond the standard `eth_*` 
 
 - **`contractMultiCall`** — batch multiple contract calls in a single request, with block parameter overrides
 - **`simulateTransactions`** — simulate transaction sequences and predict execution results
-- **`eth_multiCall`** — parallel batch calls with `fast_fail` and cache control
+- **`eth_multiCall`** — batch calls with `fast_fail`
 - **`pre_traceCall` / `pre_traceMany`** — call tracing without the full node's debug API overhead
 
 These methods either don't exist in standard Geth or require additional middleware to implement.
@@ -398,8 +393,8 @@ These methods either don't exist in standard Geth or require additional middlewa
 | Dimension | Monolithic Geth | Leafage |
 |-----------|----------------|---------|
 | Scaling model | Vertical (bigger machines) | Horizontal (more instances) |
-| Archive storage | ~2TB – 6.5TB (ETH mainnet) | ~360GB (5–18x smaller) |
-| State storage | ~900GB | ~90GB |
+| Archive storage | ~2.5TB – 6.5TB (ETH mainnet) | ~240GiB (schema v4, 10–25x smaller) |
+| State storage | ~1.9TB | ~120GiB |
 | State access | MPT traversal (multiple disk reads) | Flat KV lookup, O(1) |
 | EVM runtime | Go (GC pauses, runtime overhead) | revm / Rust (zero-cost abstractions) |
 | Hot-path queries | Always hits disk (LevelDB) | In-memory diff tree for latest 64 blocks |

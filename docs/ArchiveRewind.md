@@ -29,7 +29,10 @@ Head-only rewind does not repair fork contamination: if X@100=5 and old-branch
 X@101=9, replaying a new block 101 that does not write X exposes the old value 9.
 Default truncation removes that old version before replay.
 
-Snapshot/state rewind retains its existing pointer-only behavior. It cannot remove
+Snapshot/state rewind retains its existing pointer-only behavior and needs
+`--kafka-s3-config` or `--rpc-addr` to fetch the target block's header. It does not
+restore the state already on disk: until the node has replayed the blocks above the
+target, `latest` mixes the old head's state with the replayed one. It cannot remove
 stale fork state; regenerate a polluted state database from a repaired archive.
 
 Stop every database user, including initialization, migration, compaction and
@@ -126,7 +129,7 @@ truncation, retained balances, marker auto-detection and conflict rejection. Oth
 CLI tests cover parameter constraints, offset paths, and rejecting keep-offset
 before opening an archive for truncation. Modified Rust files pass rustfmt checks.
 
-The storage algorithm at `17e2c1c` was tested on lihe-dev-next on 2026-09-11/12
+The storage algorithm at `17e2c1c` was tested on a test host on 2026-09-11/12
 using the same candidate image and independent snapshot copies:
 
 | Case | Truncation | State comparisons | Limits |
