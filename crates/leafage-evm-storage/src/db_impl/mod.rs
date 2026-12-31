@@ -194,6 +194,27 @@ impl StateDBRead for MultiStateDB {
         }
     }
 
+    fn read_code_for_analysis(&self, code_hash: H256) -> Result<Option<Bytes>, StorageError> {
+        match self {
+            MultiStateDB::RocksDBState(db) => db.read_code_for_analysis(code_hash),
+            MultiStateDB::RocksDBArchive(db) => db.read_code_for_analysis(code_hash),
+        }
+    }
+
+    fn mark_code_analyzed(&self, code_hash: H256) {
+        match self {
+            MultiStateDB::RocksDBState(db) => db.mark_code_analyzed(code_hash),
+            MultiStateDB::RocksDBArchive(db) => db.mark_code_analyzed(code_hash),
+        }
+    }
+
+    fn cache_raw_code(&self, code_hash: H256, code: Bytes) {
+        match self {
+            MultiStateDB::RocksDBState(db) => db.cache_raw_code(code_hash, code),
+            MultiStateDB::RocksDBArchive(db) => db.cache_raw_code(code_hash, code),
+        }
+    }
+
     fn read_storage(&self, address: H256, key: H256) -> Result<U256, StorageError> {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_storage(address, key),
@@ -249,6 +270,16 @@ impl StateDBRead for MultiStateDB {
         match self {
             MultiStateDB::RocksDBState(db) => db.read_code_many(code_hashes),
             MultiStateDB::RocksDBArchive(db) => db.read_code_many(code_hashes),
+        }
+    }
+
+    fn read_code_many_for_analysis(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<Option<Bytes>>, StorageError> {
+        match self {
+            MultiStateDB::RocksDBState(db) => db.read_code_many_for_analysis(code_hashes),
+            MultiStateDB::RocksDBArchive(db) => db.read_code_many_for_analysis(code_hashes),
         }
     }
 

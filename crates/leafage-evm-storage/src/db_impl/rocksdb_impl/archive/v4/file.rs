@@ -6,12 +6,12 @@
 //! Frames are compressed with the file's dictionary and carry zstd's
 //! content checksum. Files are written once and never modified.
 
+use super::super::mmap::Mmap;
 use super::codec::{self, key_len, page_target, rd32, rd64, PageEnc, Val};
 use super::index::{Index, IndexBuilder, UNIT};
 use super::{corrupt, io_stats};
 use crate::db_impl::error::Error;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::cell::RefCell;
 use std::collections::BinaryHeap;
 use std::fs::File;
 #[cfg(target_os = "linux")]
@@ -23,7 +23,8 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use zstd::zstd_safe;
 
 /// Alignment of direct reads.
@@ -129,18 +130,101 @@ fn read_at(file: &File, buf: &mut [u8], start: u64) -> Result<usize, Error> {
     Ok(got)
 }
 
+const READ_CTX_POOL_SLOTS: usize = 64;
+const READ_CTX_PROBE_LEN: usize = 4;
+const READ_CTX_INIT_BUF: usize = 64 << 10;
+const READ_CTX_MAX_BUF: usize = 512 << 10;
+const READ_CTX_INIT_SCRATCH: usize = 32 << 10;
+const READ_CTX_MAX_SCRATCH: usize = 256 << 10;
+
 struct ReadCtx {
     buf: AlignedBuf,
     dctx: zstd_safe::DCtx<'static>,
     scratch: Vec<u8>,
 }
 
-thread_local! {
-    static READ_CTX: RefCell<ReadCtx> = RefCell::new(ReadCtx {
-        buf: AlignedBuf::new(64 << 10),
-        dctx: zstd_safe::DCtx::create(),
-        scratch: Vec::with_capacity(32 << 10),
-    });
+impl ReadCtx {
+    fn new() -> Self {
+        Self {
+            buf: AlignedBuf::new(READ_CTX_INIT_BUF),
+            dctx: zstd_safe::DCtx::create(),
+            scratch: Vec::with_capacity(READ_CTX_INIT_SCRATCH),
+        }
+    }
+
+    fn trim_oversized(&mut self) {
+        if self.buf.cap > READ_CTX_MAX_BUF {
+            self.buf = AlignedBuf::new(READ_CTX_INIT_BUF);
+        }
+        if self.scratch.capacity() > READ_CTX_MAX_SCRATCH {
+            self.scratch = Vec::with_capacity(READ_CTX_INIT_SCRATCH);
+        }
+    }
+}
+
+static READ_CTX_POOL: LazyLock<[Mutex<Option<ReadCtx>>; READ_CTX_POOL_SLOTS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(None)));
+
+static READ_CTX_HINT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn pool_start_slot() -> usize {
+    thread_local! {
+        static SLOT: usize = READ_CTX_HINT.fetch_add(1, Ordering::Relaxed) % READ_CTX_POOL_SLOTS;
+    }
+    SLOT.try_with(|&s| s).unwrap_or(0)
+}
+
+struct ReadCtxLease {
+    ctx: Option<ReadCtx>,
+    slot: usize,
+}
+
+impl ReadCtxLease {
+    #[inline]
+    fn get_mut(&mut self) -> &mut ReadCtx {
+        self.ctx.as_mut().expect("ReadCtxLease active until drop")
+    }
+}
+
+impl Drop for ReadCtxLease {
+    fn drop(&mut self) {
+        let Some(mut ctx) = self.ctx.take() else {
+            return;
+        };
+        ctx.trim_oversized();
+        let pool = &*READ_CTX_POOL;
+        for offset in 0..READ_CTX_PROBE_LEN {
+            let idx = (self.slot + offset) % READ_CTX_POOL_SLOTS;
+            if let Ok(mut guard) = pool[idx].try_lock() {
+                if guard.is_none() {
+                    *guard = Some(ctx);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn checkout_read_ctx() -> ReadCtxLease {
+    let start = pool_start_slot();
+    let pool = &*READ_CTX_POOL;
+    for offset in 0..READ_CTX_PROBE_LEN {
+        let idx = (start + offset) % READ_CTX_POOL_SLOTS;
+        if let Ok(mut guard) = pool[idx].try_lock() {
+            if let Some(ctx) = guard.take() {
+                return ReadCtxLease {
+                    ctx: Some(ctx),
+                    slot: idx,
+                };
+            }
+        }
+    }
+    ReadCtxLease {
+        ctx: Some(ReadCtx::new()),
+        slot: start,
+    }
 }
 
 /// Open `path` for reads with `O_DIRECT`; `None` where the filesystem or
@@ -183,10 +267,23 @@ fn fadvise_dontneed(file: &File) {
     let _ = file;
 }
 
-/// Borrow this thread's reusable Zstd decompression context (`DCtx`).
+/// Borrow a pooled reusable Zstd decompression context (`DCtx`).
 #[inline]
 pub(crate) fn with_thread_dctx<R>(f: impl FnOnce(&mut zstd_safe::DCtx<'static>) -> R) -> R {
-    READ_CTX.with(|ctx| f(&mut ctx.borrow_mut().dctx))
+    let mut lease = checkout_read_ctx();
+    f(&mut lease.get_mut().dctx)
+}
+
+/// Borrow a pooled scratch buffer (cleared) and Zstd decompression context
+/// (`DCtx`) from a single lease.
+#[inline]
+pub(crate) fn with_read_scratch_and_dctx<R>(
+    f: impl FnOnce(&mut Vec<u8>, &mut zstd_safe::DCtx<'static>) -> R,
+) -> R {
+    let mut lease = checkout_read_ctx();
+    let ctx = lease.get_mut();
+    ctx.scratch.clear();
+    f(&mut ctx.scratch, &mut ctx.dctx)
 }
 
 /// Decompress a zstd frame written with `dict` (or with none) using a
@@ -365,15 +462,14 @@ impl PageFile {
     /// device.
     pub(crate) fn read_page(&self, c: usize) -> Result<Arc<[u8]>, Error> {
         let (off, end) = self.index.range(c);
-        READ_CTX.with(|ctx| {
-            let ctx = &mut *ctx.borrow_mut();
-            let start = std::time::Instant::now();
-            let stored = self.read_range(&mut ctx.buf, off, end)?;
-            io_stats().note_read(end - off, start.elapsed());
-            decode_stored(&mut ctx.dctx, &self.dict, stored, &mut ctx.scratch)
-                .map_err(|e| corrupt(format!("{:?} page {c}: {e}", self.base)))?;
-            Ok(Arc::from(ctx.scratch.as_slice()))
-        })
+        let mut lease = checkout_read_ctx();
+        let ctx = lease.get_mut();
+        let start = std::time::Instant::now();
+        let stored = self.read_range(&mut ctx.buf, off, end)?;
+        io_stats().note_read(end - off, start.elapsed());
+        decode_stored(&mut ctx.dctx, &self.dict, stored, &mut ctx.scratch)
+            .map_err(|e| corrupt(format!("{:?} page {c}: {e}", self.base)))?;
+        Ok(Arc::from(ctx.scratch.as_slice()))
     }
 
     /// Read and decompress a sorted batch of pages in one coalesced `pread`
@@ -391,34 +487,33 @@ impl PageFile {
         let span_bytes = last_end
             .checked_sub(first_off)
             .ok_or_else(|| corrupt(format!("{:?} non-monotonic page span", self.base)))?;
-        READ_CTX.with(|ctx| {
-            let ctx = &mut *ctx.borrow_mut();
-            let span = self.read_range(&mut ctx.buf, first_off, last_end)?;
-            let mut out = Vec::with_capacity(pages.len());
-            for &c in pages {
-                let (off, end) = self.index.range(c as usize);
-                let rel_off = off
-                    .checked_sub(first_off)
-                    .and_then(|v| usize::try_from(v).ok());
-                let rel_end = end
-                    .checked_sub(first_off)
-                    .and_then(|v| usize::try_from(v).ok());
-                let Some(stored) = rel_off
-                    .zip(rel_end)
-                    .filter(|(s, e)| s <= e)
-                    .and_then(|(s, e)| span.get(s..e))
-                else {
-                    return Err(corrupt(format!(
-                        "{:?} page {c} range {off}..{end} outside coalesced span {first_off}..{last_end}",
-                        self.base
-                    )));
-                };
-                decode_stored(&mut ctx.dctx, &self.dict, stored, &mut ctx.scratch)
-                    .map_err(|e| corrupt(format!("{:?} page {c}: {e}", self.base)))?;
-                out.push((c, Arc::from(ctx.scratch.as_slice())));
-            }
-            Ok((out, span_bytes))
-        })
+        let mut lease = checkout_read_ctx();
+        let ctx = lease.get_mut();
+        let span = self.read_range(&mut ctx.buf, first_off, last_end)?;
+        let mut out = Vec::with_capacity(pages.len());
+        for &c in pages {
+            let (off, end) = self.index.range(c as usize);
+            let rel_off = off
+                .checked_sub(first_off)
+                .and_then(|v| usize::try_from(v).ok());
+            let rel_end = end
+                .checked_sub(first_off)
+                .and_then(|v| usize::try_from(v).ok());
+            let Some(stored) = rel_off
+                .zip(rel_end)
+                .filter(|(s, e)| s <= e)
+                .and_then(|(s, e)| span.get(s..e))
+            else {
+                return Err(corrupt(format!(
+                    "{:?} page {c} range {off}..{end} outside coalesced span {first_off}..{last_end}",
+                    self.base
+                )));
+            };
+            decode_stored(&mut ctx.dctx, &self.dict, stored, &mut ctx.scratch)
+                .map_err(|e| corrupt(format!("{:?} page {c}: {e}", self.base)))?;
+            out.push((c, Arc::from(ctx.scratch.as_slice())));
+        }
+        Ok((out, span_bytes))
     }
 }
 
@@ -678,8 +773,13 @@ impl MergeIter {
 // blocked bloom filter: one 512-bit block per key, 7 probes, ~10 bits/key
 // ---------------------------------------------------------------------------
 
+enum BloomBits {
+    Heap(Vec<u64>),
+    Mapped(Mmap),
+}
+
 pub(crate) struct Bloom {
-    bits: Vec<u64>,
+    bits: BloomBits,
     nblocks: u64,
 }
 
@@ -706,7 +806,7 @@ impl Bloom {
     pub(crate) fn new(keys: u64) -> Self {
         let nblocks = (keys.saturating_mul(10)).div_ceil(512).max(1);
         Self {
-            bits: vec![0; (nblocks * 8) as usize],
+            bits: BloomBits::Heap(vec![0; (nblocks * 8) as usize]),
             nblocks,
         }
     }
@@ -717,10 +817,13 @@ impl Bloom {
     }
 
     pub(crate) fn insert_hashes(&mut self, h1: u64, mut h2: u64) {
+        let BloomBits::Heap(bits) = &mut self.bits else {
+            panic!("cannot insert into a read-only mapped bloom filter");
+        };
         let b = ((h1 % self.nblocks) * 8) as usize;
         for _ in 0..7 {
             let bit = (h2 & 511) as usize;
-            self.bits[b + bit / 64] |= 1 << (bit % 64);
+            bits[b + bit / 64] |= 1 << (bit % 64);
             h2 >>= 9;
         }
     }
@@ -729,62 +832,129 @@ impl Bloom {
     pub(crate) fn may_contain(&self, key: &[u8]) -> bool {
         let (h1, mut h2) = key_hashes(key);
         let b = ((h1 % self.nblocks) * 8) as usize;
-        for _ in 0..7 {
-            let bit = (h2 & 511) as usize;
-            if self.bits[b + bit / 64] & (1 << (bit % 64)) == 0 {
-                return false;
+        match &self.bits {
+            BloomBits::Heap(bits) => {
+                for _ in 0..7 {
+                    let bit = (h2 & 511) as usize;
+                    if bits[b + bit / 64] & (1 << (bit % 64)) == 0 {
+                        return false;
+                    }
+                    h2 >>= 9;
+                }
             }
-            h2 >>= 9;
+            BloomBits::Mapped(mmap) => {
+                let bytes = &mmap.as_slice()[8..];
+                for _ in 0..7 {
+                    let bit = (h2 & 511) as usize;
+                    let word_idx = b + bit / 64;
+                    let off = word_idx * 8;
+                    let word = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                    if word & (1 << (bit % 64)) == 0 {
+                        return false;
+                    }
+                    h2 >>= 9;
+                }
+            }
         }
         true
     }
 
     pub(crate) fn mem_bytes(&self) -> u64 {
-        self.bits.len() as u64 * 8
+        self.nblocks * 64
     }
 
-    /// `nblocks u64 | bits | crc32`, little-endian.
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + self.bits.len() * 8);
-        out.extend_from_slice(&self.nblocks.to_le_bytes());
-        for x in &self.bits {
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        let crc = crc32fast::hash(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out
+    #[cfg(test)]
+    pub(crate) fn is_mapped(&self) -> bool {
+        matches!(self.bits, BloomBits::Mapped(_))
     }
 
-    pub(crate) fn from_bytes(b: &[u8]) -> Result<Self, Error> {
-        let bad = || corrupt("malformed filter");
-        if b.len() < 8 {
-            return Err(bad());
-        }
-        let nblocks = rd64(b, 0);
-        let body = nblocks
-            .checked_mul(64)
-            .and_then(|n| n.checked_add(8))
-            .ok_or_else(bad)? as usize;
-        if nblocks == 0 {
-            return Err(bad());
-        }
-        if b.len() == body + 4 {
-            if crc32fast::hash(&b[..body]) != rd32(b, body) {
-                return Err(corrupt("filter checksum mismatch"));
+    /// Stream `nblocks u64 | bits | crc32` (little-endian) from a heap-built
+    /// filter to `path` and sync it without allocating a full-file buffer.
+    pub(crate) fn write_synced(&self, path: &Path) -> Result<(), Error> {
+        const CHUNK_BYTES: usize = 64 << 10;
+        const CHUNK_WORDS: usize = CHUNK_BYTES / 8;
+
+        let BloomBits::Heap(bits) = &self.bits else {
+            return Err(corrupt("cannot serialize mapped filter"));
+        };
+
+        let file = File::create(path)?;
+        let mut writer = BufWriter::with_capacity(CHUNK_BYTES, file);
+        let mut hasher = crc32fast::Hasher::new();
+
+        let hdr = self.nblocks.to_le_bytes();
+        hasher.update(&hdr);
+        writer.write_all(&hdr)?;
+
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        for chunk in bits.chunks(CHUNK_WORDS) {
+            let n = chunk.len() * 8;
+            for (dst, &word) in buf[..n].chunks_exact_mut(8).zip(chunk) {
+                dst.copy_from_slice(&word.to_le_bytes());
             }
-        } else if b.len() != body {
-            // (The prototype wrote no checksum.)
-            return Err(bad());
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
         }
-        let bits = b[8..body]
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        Ok(Self { bits, nblocks })
+
+        let crc = hasher.finalize().to_le_bytes();
+        writer.write_all(&crc)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(())
     }
 
     pub(crate) fn load(path: &Path) -> Result<Self, Error> {
-        Self::from_bytes(&std::fs::read(path)?)
+        let bad = || corrupt("malformed filter");
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < 8 {
+            return Err(bad());
+        }
+        let mut hdr = [0u8; 8];
+        if read_at(&file, &mut hdr, 0)? < 8 {
+            return Err(bad());
+        }
+        let nblocks = rd64(&hdr, 0);
+        if nblocks == 0 {
+            return Err(bad());
+        }
+        let body_u64 = nblocks
+            .checked_mul(64)
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(bad)?;
+
+        if Some(file_len) == body_u64.checked_add(4) {
+            let mut hasher = crc32fast::Hasher::new();
+            let mut buf = vec![0u8; 64 << 10];
+            let mut off = 0u64;
+            while off < body_u64 {
+                let want = (body_u64 - off).min(buf.len() as u64) as usize;
+                let got = read_at(&file, &mut buf[..want], off)?;
+                if got < want {
+                    return Err(bad());
+                }
+                hasher.update(&buf[..got]);
+                off += got as u64;
+            }
+            let mut crc_bytes = [0u8; 4];
+            if read_at(&file, &mut crc_bytes, body_u64)? < 4 {
+                return Err(bad());
+            }
+            if hasher.finalize() != rd32(&crc_bytes, 0) {
+                return Err(corrupt("filter checksum mismatch"));
+            }
+        } else if file_len != body_u64 {
+            // Legacy checksum-less filter compatibility (the prototype wrote no
+            // trailing CRC32); any other length is malformed.
+            return Err(bad());
+        }
+
+        let map_len = usize::try_from(body_u64).map_err(|_| bad())?;
+        let mmap = Mmap::open_file(&file, map_len, false)?;
+        Ok(Self {
+            bits: BloomBits::Mapped(mmap),
+            nblocks,
+        })
     }
 }
 
@@ -968,14 +1138,19 @@ impl PageWriter {
         f.sync_all()?;
         fadvise_dontneed(f);
         write_file_synced(&index_path(&self.base), &self.index.finish(self.offset)?)?;
-        if let Some(b) = &self.bloom {
-            write_file_synced(&bloom_path(&self.base), &b.to_bytes())?;
-        }
+        let bloom = if let Some(b) = self.bloom.take() {
+            let path = bloom_path(&self.base);
+            b.write_synced(&path)?;
+            drop(b);
+            Some(Bloom::load(&path)?)
+        } else {
+            None
+        };
         Ok(WriterOut {
             records: self.records,
             bytes: self.offset,
             distinct: self.distinct,
-            bloom: self.bloom,
+            bloom,
             first_key: self.first_key,
         })
     }
@@ -1024,27 +1199,197 @@ const DICT_BYTES: usize = 112 << 10;
 mod tests {
     use super::*;
 
-    #[test]
-    fn bloom_round_trip() {
-        let mut b = Bloom::new(1000);
-        let key = |i: u32| {
-            let mut k = [0u8; 64];
-            for (j, c) in k.chunks_mut(4).enumerate() {
-                c.copy_from_slice(
-                    &(i.wrapping_mul(2654435761).rotate_left(j as u32) ^ j as u32).to_le_bytes(),
-                );
-            }
-            k
-        };
-        for i in 0..1000 {
-            b.insert(&key(i));
+    fn test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("leafage-v4-file-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_key(i: u32) -> [u8; 64] {
+        let mut k = [0u8; 64];
+        for (j, c) in k.chunks_mut(4).enumerate() {
+            c.copy_from_slice(
+                &(i.wrapping_mul(2654435761).rotate_left(j as u32) ^ j as u32).to_le_bytes(),
+            );
         }
-        let b = Bloom::from_bytes(&b.to_bytes()).unwrap();
-        assert!((0..1000).all(|i| b.may_contain(&key(i))));
-        let fp = (1000..21000).filter(|i| b.may_contain(&key(*i))).count();
+        k
+    }
+
+    #[test]
+    fn bloom_round_trip_and_unlink_survival() {
+        let dir = test_dir("bloom-round-trip");
+        let path = dir.join("seg.bloom");
+
+        let mut b = Bloom::new(1000);
+        assert!(!b.is_mapped());
+        let expected_mem = b.mem_bytes();
+        for i in 0..1000 {
+            b.insert(&test_key(i));
+        }
+        b.write_synced(&path).unwrap();
+        drop(b);
+
+        let mapped = Bloom::load(&path).unwrap();
+        assert!(mapped.is_mapped());
+        assert_eq!(mapped.mem_bytes(), expected_mem);
+        assert!((0..1000).all(|i| mapped.may_contain(&test_key(i))));
+        let fp = (1000..21000)
+            .filter(|i| mapped.may_contain(&test_key(*i)))
+            .count();
         assert!(fp < 600, "false positives {fp} of 20000");
-        let mut bytes = b.to_bytes();
-        bytes[20] ^= 4;
-        assert!(Bloom::from_bytes(&bytes).is_err());
+
+        // Unlinking the underlying file keeps the existing read-only mapping readable,
+        // and attempting to re-serialize a mapped filter is explicitly rejected.
+        assert!(mapped.write_synced(&dir.join("other.bloom")).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!((0..1000).all(|i| mapped.may_contain(&test_key(i))));
+
+        drop(mapped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bloom_load_validation_and_legacy_format() {
+        let dir = test_dir("bloom-validation");
+        let path = dir.join("seg.bloom");
+
+        let mut b = Bloom::new(200);
+        for i in 0..200 {
+            b.insert(&test_key(i));
+        }
+        b.write_synced(&path).unwrap();
+        let valid = std::fs::read(&path).unwrap();
+
+        // Legacy checksum-less format (without the trailing 4-byte CRC32).
+        let legacy_path = dir.join("legacy.bloom");
+        std::fs::write(&legacy_path, &valid[..valid.len() - 4]).unwrap();
+        let legacy = Bloom::load(&legacy_path).unwrap();
+        assert!(legacy.is_mapped());
+        assert!((0..200).all(|i| legacy.may_contain(&test_key(i))));
+
+        // Corrupted payload triggers CRC32 mismatch.
+        let mut bad_crc = valid.clone();
+        bad_crc[20] ^= 4;
+        let bad_crc_path = dir.join("bad-crc.bloom");
+        std::fs::write(&bad_crc_path, &bad_crc).unwrap();
+        assert!(Bloom::load(&bad_crc_path).is_err());
+
+        // Zero nblocks is rejected (both with and without trailing CRC).
+        let zero_path = dir.join("zero.bloom");
+        std::fs::write(&zero_path, [0u8; 12]).unwrap();
+        assert!(Bloom::load(&zero_path).is_err());
+        std::fs::write(&zero_path, [0u8; 8]).unwrap();
+        assert!(Bloom::load(&zero_path).is_err());
+
+        // Truncated (< 8 bytes and mid-body) and oversized files are rejected.
+        let trunc_path = dir.join("trunc.bloom");
+        std::fs::write(&trunc_path, &valid[..4]).unwrap();
+        assert!(Bloom::load(&trunc_path).is_err());
+        std::fs::write(&trunc_path, &valid[..valid.len() - 12]).unwrap();
+        assert!(Bloom::load(&trunc_path).is_err());
+
+        let mut oversized = valid;
+        oversized.extend_from_slice(&[0u8; 4]);
+        let over_path = dir.join("oversized.bloom");
+        std::fs::write(&over_path, &oversized).unwrap();
+        assert!(Bloom::load(&over_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_writer_finish_publishes_mapped_bloom() {
+        let dir = test_dir("writer-mapped-bloom");
+        let base = dir.join("seg-0001");
+        let dict = Dict::new(0, Vec::new());
+
+        let mut keys: Vec<[u8; 64]> = (0..32u32).map(test_key).collect();
+        keys.sort();
+
+        let mut w = PageWriter::new(&base, true, &dict, 3, Some(64)).unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            w.add(k, i as u64 + 1, &Val::Storage([i as u8; 32]))
+                .unwrap();
+        }
+        let out = w.finish().unwrap();
+        let bloom = out.bloom.expect("bloom requested");
+        assert!(bloom.is_mapped());
+        assert!(keys.iter().all(|k| bloom.may_contain(k)));
+
+        drop(bloom);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_ctx_pool_trims_oversized_buffers_and_bounds_concurrency() {
+        // Oversized scratch is trimmed on normal lease drop and cleared on checkout.
+        with_read_scratch_and_dctx(|scratch, _dctx| {
+            scratch.resize(READ_CTX_MAX_SCRATCH + (64 << 10), 0xAB);
+            assert!(scratch.capacity() > READ_CTX_MAX_SCRATCH);
+        });
+        with_read_scratch_and_dctx(|scratch, _dctx| {
+            assert!(scratch.is_empty());
+            assert!(scratch.capacity() <= READ_CTX_MAX_SCRATCH);
+        });
+
+        // Oversized AlignedBuf is trimmed even when unwinding from a panic.
+        let res = std::panic::catch_unwind(|| {
+            let mut lease = checkout_read_ctx();
+            let _ = lease.get_mut().buf.slice(READ_CTX_MAX_BUF + (128 << 10));
+            assert!(lease.get_mut().buf.cap > READ_CTX_MAX_BUF);
+            panic!("simulated panic during read");
+        });
+        assert!(res.is_err());
+        {
+            let mut lease = checkout_read_ctx();
+            assert!(lease.get_mut().buf.cap <= READ_CTX_MAX_BUF);
+        }
+
+        // Pre-populate all 64 slots, then launch 80 concurrent threads at a barrier:
+        // all 64 slots are checked out while 16 overflow threads allocate non-blocking
+        // fallback contexts, and on drop excess contexts are discarded rather than retained.
+        for slot in READ_CTX_POOL.iter() {
+            let mut guard = slot.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(ReadCtx::new());
+            }
+        }
+        let threads = READ_CTX_POOL_SLOTS + 16;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let remaining_at_peak = AtomicUsize::new(usize::MAX);
+        std::thread::scope(|scope| {
+            for thread_id in 0..threads {
+                let b = barrier.clone();
+                let rem = &remaining_at_peak;
+                scope.spawn(move || {
+                    with_read_scratch_and_dctx(|scratch, _dctx| {
+                        scratch.extend_from_slice(b"probe");
+                        b.wait();
+                        if thread_id == 0 {
+                            let still_parked = READ_CTX_POOL
+                                .iter()
+                                .filter(|slot| slot.lock().unwrap().is_some())
+                                .count();
+                            rem.store(still_parked, Ordering::Relaxed);
+                        }
+                        b.wait();
+                    });
+                });
+            }
+        });
+        assert!(
+            remaining_at_peak.load(Ordering::Relaxed) < 16,
+            "pool slots were not drained during >64-thread burst"
+        );
+        let populated = READ_CTX_POOL
+            .iter()
+            .filter(|slot| slot.lock().unwrap().is_some())
+            .count();
+        assert!(
+            (READ_CTX_POOL_SLOTS - READ_CTX_PROBE_LEN..=READ_CTX_POOL_SLOTS).contains(&populated),
+            "expected nearly full bounded pool after burst, got {populated}"
+        );
     }
 }

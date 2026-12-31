@@ -9,6 +9,7 @@ use quick_cache::sync::{Cache as QuickCache, DefaultLifecycle};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 use std::fmt::Debug;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use tracing::{debug, info, trace};
 
@@ -89,7 +90,7 @@ impl Weighter<H256, evm2::bytecode::Bytecode> for AnalyzedCodeWeighter {
 /// Typical weight of an analyzed contract, to size the cache's table.
 const TYPICAL_ANALYZED_CODE_BYTES: u64 = 8 * 1024;
 
-static ANALYZED_CODE_CACHE_BYTES: LazyLock<u64> = LazyLock::new(|| {
+pub(crate) static ANALYZED_CODE_CACHE_BYTES: LazyLock<u64> = LazyLock::new(|| {
     let mb = std::env::var("ANALYZED_CODE_CACHE_MB")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -114,10 +115,67 @@ pub(crate) struct AnalyzedCodeCache<S: StateTypes> {
     entries: Option<QuickCache<H256, S::Code, AnalyzedCodeWeighter>>,
 }
 
-pub(crate) static REVM_CODE_CACHE: LazyLock<AnalyzedCodeCache<RevmState>> =
-    LazyLock::new(AnalyzedCodeCache::new);
-pub(crate) static EVM2_CODE_CACHE: LazyLock<AnalyzedCodeCache<Evm2State>> =
-    LazyLock::new(AnalyzedCodeCache::new);
+static REVM_CACHE_INIT: AtomicBool = AtomicBool::new(false);
+static EVM2_CACHE_INIT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) static REVM_CODE_CACHE: LazyLock<AnalyzedCodeCache<RevmState>> = LazyLock::new(|| {
+    let cache = AnalyzedCodeCache::new();
+    REVM_CACHE_INIT.store(true, Ordering::Release);
+    cache
+});
+pub(crate) static EVM2_CODE_CACHE: LazyLock<AnalyzedCodeCache<Evm2State>> = LazyLock::new(|| {
+    let cache = AnalyzedCodeCache::new();
+    EVM2_CACHE_INIT.store(true, Ordering::Release);
+    cache
+});
+
+/// Check whether `hash` is currently resident in any initialized analyzed
+/// bytecode cache without perturbing cache eviction metadata or initializing
+/// an unused engine's cache.
+pub(crate) fn has_analyzed_code(hash: &H256) -> bool {
+    if REVM_CACHE_INIT.load(Ordering::Acquire)
+        && REVM_CODE_CACHE
+            .entries
+            .as_ref()
+            .is_some_and(|cache| cache.peek(hash).is_some())
+    {
+        return true;
+    }
+    if EVM2_CACHE_INIT.load(Ordering::Acquire)
+        && EVM2_CODE_CACHE
+            .entries
+            .as_ref()
+            .is_some_and(|cache| cache.peek(hash).is_some())
+    {
+        return true;
+    }
+    false
+}
+
+/// Look up raw contract bytecode from whichever analyzed-bytecode cache(s)
+/// have been initialized, without forcing initialization of an unused
+/// engine's cache. Returns zero-copy `Bytes` on hit.
+pub(crate) fn get_analyzed_raw_code(hash: &H256) -> Option<Bytes> {
+    if REVM_CACHE_INIT.load(Ordering::Acquire) {
+        if let Some(code) = REVM_CODE_CACHE
+            .entries
+            .as_ref()
+            .and_then(|cache| cache.get(hash))
+        {
+            return Some(RevmState::raw_code(&code));
+        }
+    }
+    if EVM2_CACHE_INIT.load(Ordering::Acquire) {
+        if let Some(code) = EVM2_CODE_CACHE
+            .entries
+            .as_ref()
+            .and_then(|cache| cache.get(hash))
+        {
+            return Some(Evm2State::raw_code(&code));
+        }
+    }
+    None
+}
 
 impl<S: StateTypes> AnalyzedCodeCache<S>
 where
@@ -133,10 +191,12 @@ where
     }
 
     #[inline]
-    pub(crate) fn insert(&self, hash: H256, code: S::Code) {
-        if let Some(cache) = &self.entries {
-            cache.insert(hash, code);
-        }
+    pub(crate) fn insert(&self, hash: H256, code: S::Code) -> bool {
+        let Some(cache) = &self.entries else {
+            return false;
+        };
+        cache.insert(hash, code);
+        cache.peek(&hash).is_some()
     }
 
     #[inline]
@@ -144,22 +204,27 @@ where
         self.entries.as_ref().map_or(0, |c| c.len())
     }
 
-    fn decode_and_cache(&self, hash: H256, raw: Option<Bytes>) -> S::Code {
+    fn decode_and_cache(&self, db: &impl StateDBRead, hash: H256, raw: Option<Bytes>) -> S::Code {
         let Some(raw) = raw else {
             return S::Code::default();
         };
-        let code = S::code(raw);
-        if let Some(cache) = &self.entries {
-            cache.insert(hash, code.clone());
+        let code = S::code(raw.clone());
+        if self.insert(hash, code.clone()) {
+            db.mark_code_analyzed(hash);
+        } else {
+            db.cache_raw_code(hash, raw);
         }
         code
     }
 
     fn read(&self, db: &impl StateDBRead, hash: H256) -> Result<S::Code, StorageError> {
-        if let Some(code) = self.entries.as_ref().and_then(|cache| cache.get(&hash)) {
+        let Some(cache) = &self.entries else {
+            return Ok(db.read_code(hash)?.map(S::code).unwrap_or_default());
+        };
+        if let Some(code) = cache.get(&hash) {
             return Ok(code);
         }
-        Ok(self.decode_and_cache(hash, db.read_code(hash)?))
+        Ok(self.decode_and_cache(db, hash, db.read_code_for_analysis(hash)?))
     }
 
     fn read_many(
@@ -186,10 +251,10 @@ where
             })
             .collect();
         if !missing.is_empty() {
-            let raw = db.read_code_many(&missing)?;
+            let raw = db.read_code_many_for_analysis(&missing)?;
             let slots = out.iter_mut().filter(|slot| slot.is_none());
             for (slot, (hash, code)) in slots.zip(missing.into_iter().zip(raw)) {
-                *slot = Some(self.decode_and_cache(hash, code));
+                *slot = Some(self.decode_and_cache(db, hash, code));
             }
         }
         Ok(out.into_iter().map(Option::unwrap_or_default).collect())
@@ -265,6 +330,22 @@ pub trait StateDBRead {
     /// code hash -> code
     fn read_code(&self, code_hash: H256) -> Result<Option<Bytes>, StorageError>;
 
+    /// Read contract code for EVM bytecode analysis: reuses any existing raw
+    /// cache hit in memory, and on a miss fetches from storage without raw
+    /// cache admission (since the caller promotes into `AnalyzedCodeCache`).
+    fn read_code_for_analysis(&self, code_hash: H256) -> Result<Option<Bytes>, StorageError> {
+        self.read_code(code_hash)
+    }
+
+    /// Record that `code_hash` exists in this database and is now admitted to
+    /// `AnalyzedCodeCache`, replacing any raw payload copy with a lightweight
+    /// database-local membership marker.
+    fn mark_code_analyzed(&self, _code_hash: H256) {}
+
+    /// Admit raw `code` into any backend-level raw code cache as a fallback
+    /// when `AnalyzedCodeCache` is disabled or rejects an overweight entry.
+    fn cache_raw_code(&self, _code_hash: H256, _code: Bytes) {}
+
     /// account address | storage index -> storage value
     fn read_storage(&self, address: H256, key: H256) -> Result<U256, StorageError>;
 
@@ -286,6 +367,14 @@ pub trait StateDBRead {
             .iter()
             .map(|code_hash| self.read_code(*code_hash))
             .collect()
+    }
+
+    /// Batched [`StateDBRead::read_code_for_analysis`].
+    fn read_code_many_for_analysis(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<Vec<Option<Bytes>>, StorageError> {
+        self.read_code_many(code_hashes)
     }
 
     /// Batched [`StateDBRead::read_storage`] over `(address, key)` pairs:
@@ -658,6 +747,10 @@ where
     fn last_committed_block(&self) -> Result<Option<BlockInfo>, Self::Error> {
         let latest_block_hash = self.0.read_latest_block_hash()?;
         Ok(self.0.read_block_info(latest_block_hash)?)
+    }
+
+    fn mark_code_analyzed(&self, code_hash: H256) {
+        self.0.mark_code_analyzed(code_hash);
     }
 }
 

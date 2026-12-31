@@ -45,12 +45,11 @@ use super::super::mmap::{fadvise_dontneed, Mmap};
 use super::codemap::{self, Entry, Map, Merged, Pace, Runs, UNPACED};
 use super::corrupt;
 use super::file::{
-    decompress_frame, decompress_frame_dctx, sync_dir, with_thread_dctx, write_file_synced, Dict,
+    decompress_frame, decompress_frame_dctx, sync_dir, write_file_synced, Dict,
 };
 use crate::db_impl::error::Error;
 use quick_cache::sync::Cache as QuickCache;
 use quick_cache::Weighter;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -844,13 +843,6 @@ pub(crate) struct Codes {
     state: RwLock<CodesState>,
 }
 
-thread_local! {
-    /// Per-thread scratch buffer for reading compressed code records (`hash 32 | zstd frame`)
-    /// without allocating a temporary `Vec<u8>` per lookup.
-    static CODE_READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-const MAX_RETAINED_CODE_READ_BUF: usize = 256 << 10;
 /// Maximum byte gap between adjacent sorted records in `code.dat` that will be
 /// coalesced into a single `pread` syscall.
 const CODE_SPAN_MAX_GAP: u64 = 16 << 10;
@@ -1023,15 +1015,8 @@ fn read_code_candidates(
     hash: &[u8; 32],
     candidates: &[u64],
 ) -> Result<Option<Vec<u8>>, Error> {
-    CODE_READ_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let res = with_thread_dctx(|dctx| {
-            read_code_candidates_with_ctx(dat, &mut buf, dctx, dict, hash, candidates)
-        });
-        if buf.capacity() > MAX_RETAINED_CODE_READ_BUF {
-            *buf = Vec::new();
-        }
-        res
+    super::file::with_read_scratch_and_dctx(|buf, dctx| {
+        read_code_candidates_with_ctx(dat, buf, dctx, dict, hash, candidates)
     })
 }
 
@@ -1058,19 +1043,32 @@ fn scatter_code(
 /// Compress each of `codes` with `dict` at `level`, on several threads when
 /// that pays.
 fn compress_codes(codes: &[&[u8]], dict: &Dict, level: i32) -> Result<Vec<Vec<u8>>, Error> {
+    if codes.is_empty() {
+        return Ok(Vec::new());
+    }
     let threads = if level > 9 && codes.len() >= 64 {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(16))
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
     } else {
         1
     };
+    let enc_dict = (!dict.raw.is_empty())
+        .then(|| zstd::dict::EncoderDictionary::copy(&dict.raw, level));
+    let enc_dict_ref = enc_dict.as_ref();
     let per = codes.len().div_ceil(threads).max(1);
     let parts: Vec<Result<Vec<Vec<u8>>, Error>> = std::thread::scope(|scope| {
         let workers: Vec<_> = codes
             .chunks(per)
             .map(|part| {
                 scope.spawn(move || -> Result<Vec<Vec<u8>>, Error> {
-                    let mut comp = compressor(level, dict)?;
-                    part.iter().map(|code| Ok(comp.compress(code)?)).collect()
+                    if let Some(prepared) = enc_dict_ref {
+                        let mut comp =
+                            zstd::bulk::Compressor::with_prepared_dictionary(prepared)?;
+                        comp.set_parameter(zstd_safe::CParameter::ChecksumFlag(true))?;
+                        part.iter().map(|code| Ok(comp.compress(code)?)).collect()
+                    } else {
+                        let mut comp = compressor(level, dict)?;
+                        part.iter().map(|code| Ok(comp.compress(code)?)).collect()
+                    }
                 })
             })
             .collect();
@@ -1394,49 +1392,42 @@ impl Codes {
             }
         }
 
-        CODE_READ_BUF.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            let res = with_thread_dctx(|dctx| -> Result<(), Error> {
-                for span in spans {
-                    let t_start = span.task_start as usize;
-                    let t_end = span.task_end as usize;
-                    if t_end == t_start + 1 && tasks[t_start].extra_idx != u32::MAX {
-                        let task = tasks[t_start];
-                        let h = hashes[order[task.order_start as usize] as usize];
-                        let cands = &collision_lists[task.extra_idx as usize];
-                        if let Some(code) = read_code_candidates_with_ctx(
-                            &self.dat, &mut buf, dctx, &dict, h, cands,
-                        )? {
-                            scatter_code(&mut out, order, task.order_start, task.order_end, code);
-                        }
-                        continue;
+        super::file::with_read_scratch_and_dctx(|buf, dctx| -> Result<(), Error> {
+            for span in spans {
+                let t_start = span.task_start as usize;
+                let t_end = span.task_end as usize;
+                if t_end == t_start + 1 && tasks[t_start].extra_idx != u32::MAX {
+                    let task = tasks[t_start];
+                    let h = hashes[order[task.order_start as usize] as usize];
+                    let cands = &collision_lists[task.extra_idx as usize];
+                    if let Some(code) =
+                        read_code_candidates_with_ctx(&self.dat, buf, dctx, &dict, h, cands)?
+                    {
+                        scatter_code(&mut out, order, task.order_start, task.order_end, code);
                     }
-                    for task in &tasks[t_start..t_end] {
-                        if unpack(task.packed_first).1 < 32 {
-                            return Err(corrupt("short archive v4 code record"));
-                        }
-                    }
-                    if buf.len() < span.len {
-                        buf.resize(span.len, 0);
-                    }
-                    self.dat.read_exact_at(&mut buf[..span.len], span.offset)?;
-                    for task in &tasks[t_start..t_end] {
-                        let (rec_off, rec_len) = unpack(task.packed_first);
-                        let rel = (rec_off - span.offset) as usize;
-                        let h = hashes[order[task.order_start as usize] as usize];
-                        if let Some(code) =
-                            decode_code_record(&buf[rel..rel + rec_len], h, &dict, dctx)?
-                        {
-                            scatter_code(&mut out, order, task.order_start, task.order_end, code);
-                        }
+                    continue;
+                }
+                for task in &tasks[t_start..t_end] {
+                    if unpack(task.packed_first).1 < 32 {
+                        return Err(corrupt("short archive v4 code record"));
                     }
                 }
-                Ok(())
-            });
-            if buf.capacity() > MAX_RETAINED_CODE_READ_BUF {
-                *buf = Vec::new();
+                if buf.len() < span.len {
+                    buf.resize(span.len, 0);
+                }
+                self.dat.read_exact_at(&mut buf[..span.len], span.offset)?;
+                for task in &tasks[t_start..t_end] {
+                    let (rec_off, rec_len) = unpack(task.packed_first);
+                    let rel = (rec_off - span.offset) as usize;
+                    let h = hashes[order[task.order_start as usize] as usize];
+                    if let Some(code) =
+                        decode_code_record(&buf[rel..rel + rec_len], h, &dict, dctx)?
+                    {
+                        scatter_code(&mut out, order, task.order_start, task.order_end, code);
+                    }
+                }
             }
-            res
+            Ok(())
         })?;
 
         Ok(out)
@@ -2660,5 +2651,57 @@ mod tests {
         drop(reopened);
         drop(codes);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compress_codes_with_prepared_dict_at_slow_level_round_trips_with_checksum() {
+        let piece = |p: u64| -> Vec<u8> {
+            (0..160u64)
+                .map(|b| (b.wrapping_mul(p * 2 + 1).wrapping_add(p >> 2)) as u8)
+                .collect()
+        };
+        let make_code = |i: u64| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(640);
+            for j in 0..4u64 {
+                bytes.extend(piece((i * 7 + j * 13) % 32));
+            }
+            bytes.extend_from_slice(&i.to_le_bytes());
+            bytes
+        };
+
+        let samples: Vec<Vec<u8>> = (0..400u64).map(make_code).collect();
+        let sample_refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+        let raw_dict = train_dict(&sample_refs, CODE_DICT_BYTES);
+        assert!(
+            !raw_dict.is_empty(),
+            "trained dictionary must be non-empty for prepared-dict test"
+        );
+        let dict = Dict::new(1, raw_dict);
+
+        let inputs: Vec<Vec<u8>> = (1000..1096u64).map(make_code).collect();
+        assert!(inputs.len() >= 80);
+        let input_refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+
+        let frames = compress_codes(&input_refs, &dict, LEVEL_SLOW).unwrap();
+        assert_eq!(frames.len(), inputs.len());
+
+        for (idx, (raw, frame)) in inputs.iter().zip(&frames).enumerate() {
+            assert_eq!(
+                zstd_safe::get_frame_content_size(frame).expect("valid frame content size"),
+                Some(raw.len() as u64),
+                "frame {idx} content size mismatch"
+            );
+            assert!(
+                frame.len() >= 5 && (frame[4] & 0x04) != 0,
+                "frame {idx} missing zstd content checksum flag"
+            );
+            let decoded = decompress_frame(frame, &dict, MAX_RAW, "archive v4 code").unwrap();
+            assert_eq!(&decoded, raw, "frame {idx} decompressed mismatch");
+        }
+
+        // Flipping the trailing checksum byte must fail decompression.
+        let mut damaged = frames[0].clone();
+        *damaged.last_mut().unwrap() ^= 0xff;
+        assert!(decompress_frame(&damaged, &dict, MAX_RAW, "archive v4 code").is_err());
     }
 }

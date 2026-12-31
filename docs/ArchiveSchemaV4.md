@@ -192,9 +192,12 @@ The store keeps a cache of decompressed pages, and reads the pages it
 misses through the kernel's page cache, which holds them as stored: two
 levels, the small one without a decompression per lookup, the large one
 sized by the kernel to the memory that is free and kept over a restart of
-the process. `--db-cache` is the memory of the store itself: the page
-index, the filters, the tables of the block and code files and the cache of
-block chunks take what they need, the cache of pages the rest. Serving nodes
+the process. `--db-cache` is the memory budget of the store itself: the page
+index, the logical filter reservation, the tables of the block and code files
+and the cache of block chunks take what they need, and the cache of
+decompressed pages takes the rest up to `ARCHIVE_V4_PAGE_CACHE_MB` (2048 by
+default; `0` uses the full residual). Segment `.bloom` filters are mapped
+read-only (`mmap`) from disk rather than copied onto the heap. Serving nodes
 persist the hot `(fid, page_idx)` coordinates of this page cache to
 `<db>/LEAFAGE_V4_HOT_PAGES` every 10 minutes and on graceful shutdown, and
 preload those pages with coalesced reads on open. `--db-cache` stays at
@@ -492,10 +495,13 @@ writes 58 – 75 GiB a day to its volume (CloudWatch, November 2026).
 
 Each step saves less than the one before and keeps a larger delta, which
 lookups pay for in filters to probe: the nodes under Results had a delta
-of 18 GiB at most. The filter limit is reserved from `--db-cache` when the
-store opens, so each step takes 512 MiB from the store's page cache
-(4.6 GiB of 8192 MiB on bsc at the default) unless `--db-cache` is raised
-by as much.
+of 18 GiB at most. The filter limit is reserved logically from `--db-cache`
+when the store opens (while the `.bloom` files themselves are mapped
+read-only in the kernel's reclaimable page cache), so when
+`ARCHIVE_V4_PAGE_CACHE_MB=0` each step takes 512 MiB from the store's residual
+page cache (4.6 GiB of 8192 MiB on bsc) unless `--db-cache` is raised by as
+much; at the default `ARCHIVE_V4_PAGE_CACHE_MB=2048` cap the page cache stays
+at 2 GiB as long as the residual exceeds 2 GiB.
 
 A bulk load (`archive-init`) runs the same store with the rewrite
 unthrottled and only when the delta is half of the base, and folds
@@ -650,6 +656,7 @@ replicas from the snapshot, as for v2 → v3. `--db-cache` stays as it is.
 | `ARCHIVE_V4_BASE_ZSTD_LEVEL` | 3 | zstd level of base files (15 – 19: about 3 % smaller, 5 – 10 times slower to write) |
 | `--archive-v4-code-map-min-codes` / `ARCHIVE_V4_CODE_MAP_MIN_CODES` | 0 | the option of `standalone`, or the variable where it is not given: number of codes from which the table from code hash to code is saved in `code.map` and mapped (0: never, it is in memory, 16 bytes per code). For a chain with codes by the ten million or more, e.g. 20000000 on opbnb ("Block infos and code") |
 | `ARCHIVE_V4_BLOCK_CACHE_MB` | 64 | memory for decoded chunks of block infos |
+| `ARCHIVE_V4_PAGE_CACHE_MB` | 2048 | maximum memory for the store's cache of decompressed pages within `--db-cache` (subject to a 64 MiB floor); `0` disables the cap and uses all of `--db-cache` left after the indexes, filters and block chunk cache |
 
 `ARCHIVE_STATE_CACHE_MB` and `ARCHIVE_CODE_CACHE_MB` work as on v3. The
 block index is always on (`ARCHIVE_BLOCK_INDEX` is not read), and the

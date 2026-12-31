@@ -83,6 +83,9 @@ pub(crate) struct Options {
     pub(crate) code_map_min_codes: u64,
     /// Memory for decoded chunks of block infos.
     pub(crate) block_cache_bytes: u64,
+    /// Maximum memory for the store's cache of decompressed pages within
+    /// `budget_bytes`; 0 disables the cap and uses the full residual.
+    pub(crate) max_page_cache_bytes: u64,
     /// How often the background looks whether a base rewrite is due.
     pub(crate) rewrite_check: Duration,
     /// Segment merges, base rewrites and merges of the code table wait while
@@ -123,6 +126,7 @@ impl Options {
             delta_filter_bytes: env_u64("ARCHIVE_V4_DELTA_FILTER_MB", 1024) << 20,
             code_map_min_codes: env_u64(side::SAVE_FROM_VAR, 0),
             block_cache_bytes: env_u64("ARCHIVE_V4_BLOCK_CACHE_MB", 64) << 20,
+            max_page_cache_bytes: env_u64("ARCHIVE_V4_PAGE_CACHE_MB", 2048) << 20,
             rewrite_check: Duration::from_secs_f64(
                 env_f64("ARCHIVE_V4_REWRITE_CHECK_SECS", 30.0).max(0.01),
             ),
@@ -144,6 +148,7 @@ impl Options {
             rewrite_bytes_per_sec: 0.0,
             delta_ratio: 0.5,
             delta_filter_bytes: u64::MAX,
+            max_page_cache_bytes: 0,
             pause_reads_per_sec: 0.0,
             rewrite_jitter: 0.0,
             page_cache_snapshot_path: None,
@@ -155,6 +160,7 @@ impl Options {
     pub(crate) fn maintenance(budget_bytes: u64) -> Self {
         Self {
             rewrite_bytes_per_sec: 0.0,
+            max_page_cache_bytes: 0,
             pause_reads_per_sec: 0.0,
             rewrite_jitter: 0.0,
             background: false,
@@ -377,7 +383,7 @@ impl IoReadGate {
 
 /// Shared bounded worker pool for parallel page reads and zstd dictionary
 /// decompression on multi-page cache misses. Persistent threads keep their
-/// thread-local `READ_CTX` (`AlignedBuf` + `zstd::DCtx` + scratch buffer) warm
+/// pooled `ReadCtx` (`AlignedBuf` + `zstd::DCtx` + scratch buffer) warm
 /// across batches without per-request thread spawn or buffer allocation churn.
 struct PageReadPool {
     workers: usize,
@@ -3695,7 +3701,12 @@ impl Store {
             } else {
                 opts.delta_filter_bytes
             });
-        let cache_bytes = opts.budget_bytes.saturating_sub(reserved).max(64 << 20);
+        let residual = opts.budget_bytes.saturating_sub(reserved).max(64 << 20);
+        let cache_bytes = if opts.max_page_cache_bytes == 0 {
+            residual
+        } else {
+            residual.min(opts.max_page_cache_bytes).max(64 << 20)
+        };
         let next_block = view.durable().map_or(0, |d| d + 1);
         warn_codes_held(&opts, 0, view.codes.count);
         let host = host_name();
@@ -4870,6 +4881,7 @@ pub(crate) mod tests {
             delta_filter_bytes: u64::MAX,
             code_map_min_codes: 0,
             block_cache_bytes: 1 << 20,
+            max_page_cache_bytes: 0,
             rewrite_check: Duration::from_millis(20),
             pause_reads_per_sec: 0.0,
             resume_after: Duration::ZERO,
@@ -6639,6 +6651,70 @@ pub(crate) mod tests {
         assert!(decode_hot_pages(&craft).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn max_page_cache_cap_and_mapped_segment_blooms() {
+        let dir = test_dir("page-cache-cap-and-bloom");
+        Store::create(&dir).unwrap();
+
+        let mut opts = small_options();
+        opts.budget_bytes = 512 << 20;
+        opts.block_cache_bytes = 1 << 20;
+
+        // 1) Nonzero cap limits cache_capacity_bytes below the residual.
+        let mut capped_opts = opts.clone();
+        capped_opts.max_page_cache_bytes = 96 << 20;
+        let store = Store::open(&dir, capped_opts).unwrap();
+        assert_eq!(store.inner.cache_capacity_bytes, 96 << 20);
+
+        // Apply records and flush: newly published segments must have mmap-backed blooms.
+        store
+            .apply(
+                1,
+                &[(
+                    address(1),
+                    Val::Account {
+                        nonce: 1,
+                        balance: [0; 32],
+                        code_hash: codec::KECCAK_EMPTY,
+                    },
+                )],
+                &[(slot_key(1, 1), [7; 32])],
+            )
+            .unwrap();
+        store.flush().unwrap();
+        {
+            let view = store.inner.view.load();
+            let seg_count = view.segs.iter().flatten().count();
+            assert_eq!(seg_count, 2);
+            assert!(view.segs.iter().flatten().all(|s| s.bloom.is_mapped()));
+        }
+        drop(store);
+
+        // 2) Small nonzero cap still respects the 64 MiB floor.
+        let mut floor_opts = opts.clone();
+        floor_opts.max_page_cache_bytes = 16 << 20;
+        let store_floor = Store::open(&dir, floor_opts).unwrap();
+        assert_eq!(store_floor.inner.cache_capacity_bytes, 64 << 20);
+        drop(store_floor);
+
+        // 3) Zero cap disables the limit and leaves the full residual; reopened segments stay mapped.
+        let mut uncapped_opts = opts;
+        uncapped_opts.max_page_cache_bytes = 0;
+        let store_uncapped = Store::open(&dir, uncapped_opts).unwrap();
+        assert!(store_uncapped.inner.cache_capacity_bytes > 256 << 20);
+        assert!(store_uncapped
+            .inner
+            .view
+            .load()
+            .segs
+            .iter()
+            .flatten()
+            .all(|s| s.bloom.is_mapped()));
+        drop(store_uncapped);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

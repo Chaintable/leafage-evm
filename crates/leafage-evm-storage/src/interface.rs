@@ -19,7 +19,7 @@ pub trait StateTypes: Clone + Debug + Send + Sync + 'static {
     fn code(code: Bytes) -> Self::Code;
     fn raw_code(code: &Self::Code) -> Bytes;
     fn account_code_hash(account: &Self::Account) -> H256;
-    fn cache_code(code_hash: H256, code: Self::Code);
+    fn cache_code(code_hash: H256, code: Self::Code) -> bool;
     fn code_cache_len() -> usize;
 }
 
@@ -47,8 +47,8 @@ impl StateTypes for RevmState {
         account.code_hash.0.into()
     }
 
-    fn cache_code(code_hash: H256, code: Bytecode) {
-        crate::db::REVM_CODE_CACHE.insert(code_hash, code);
+    fn cache_code(code_hash: H256, code: Bytecode) -> bool {
+        crate::db::REVM_CODE_CACHE.insert(code_hash, code)
     }
 
     fn code_cache_len() -> usize {
@@ -80,8 +80,8 @@ impl StateTypes for Evm2State {
         account.code_hash.0.into()
     }
 
-    fn cache_code(code_hash: H256, code: evm2::bytecode::Bytecode) {
-        crate::db::EVM2_CODE_CACHE.insert(code_hash, code);
+    fn cache_code(code_hash: H256, code: evm2::bytecode::Bytecode) -> bool {
+        crate::db::EVM2_CODE_CACHE.insert(code_hash, code)
     }
 
     fn code_cache_len() -> usize {
@@ -688,6 +688,10 @@ pub trait EvmStorageWrite {
     fn has_block(&self, _hash: H256) -> bool {
         true
     }
+
+    /// Record that `code_hash` belongs to this database and is now resident in
+    /// the process-wide analyzed bytecode cache.
+    fn mark_code_analyzed(&self, _code_hash: H256) {}
 }
 
 #[cfg(test)]
