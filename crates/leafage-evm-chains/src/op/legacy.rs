@@ -39,9 +39,9 @@ pub const OVM_FEE_WALLET: Address = address!("4200000000000000000000000000000000
 /// l2geth `dump.OvmWhitelistAddress` (OVM_DeployerWhitelist).
 pub const OVM_DEPLOYER_WHITELIST: Address = address!("4200000000000000000000000000000000000002");
 
-const COLD_SLOAD_COST: u16 = 2100;
-const COLD_ACCOUNT_ACCESS_COST: u16 = 2600;
-const SELFDESTRUCT_BASE_COST: u16 = 5000;
+pub const COLD_SLOAD_COST: u16 = 2100;
+pub const COLD_ACCOUNT_ACCESS_COST: u16 = 2600;
+pub const SELFDESTRUCT_BASE_COST: u16 = 5000;
 
 /// The Ethereum rules l2geth applied at a pre-Bedrock OP Mainnet block.
 pub fn op_legacy_spec_at(block_number: u64) -> SpecId {
@@ -53,7 +53,7 @@ pub fn op_legacy_spec_at(block_number: u64) -> SpecId {
 }
 
 /// SSTORE refund for clearing a slot under EIP-3529 (SSTORE_RESET - COLD_SLOAD + ACCESS_LIST_STORAGE_KEY).
-const EIP3529_SSTORE_CLEARS_REFUND: u64 = 4800;
+pub const EIP3529_SSTORE_CLEARS_REFUND: u64 = 4800;
 
 /// The gas parameters for `spec` (from [`op_legacy_spec_at`]). l2geth's Berlin
 /// table also enabled the EIP-3529 refund amounts, while its state transition
@@ -114,7 +114,7 @@ pub fn op_legacy_instructions<H: Host>(spec: SpecId) -> EthInstructions<EthInter
 }
 
 /// Storage key of `whitelist[deployer]` (mapping at slot 1).
-fn whitelist_key(deployer: Address) -> U256 {
+pub fn whitelist_key(deployer: Address) -> U256 {
     let mut preimage = [0u8; 64];
     preimage[12..32].copy_from_slice(deployer.as_slice());
     preimage[63] = 1;
@@ -123,7 +123,7 @@ fn whitelist_key(deployer: Address) -> U256 {
 
 /// l2geth `AddressWhitelisted`: an owner of zero (slot 0) disables the whitelist.
 /// `sload` reads a whitelist storage slot; `None` is a database failure.
-fn deployer_allowed(
+pub fn deployer_allowed(
     mut sload: impl FnMut(U256) -> Option<U256>,
     deployer: Address,
 ) -> Option<bool> {
