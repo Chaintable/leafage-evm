@@ -11,6 +11,7 @@ pub use core::MultiChainCfgEnv;
 pub(crate) mod debank;
 mod eth;
 pub(crate) mod mainnet;
+pub(crate) mod op;
 mod pre;
 pub(crate) mod utils;
 mod zksync_era;

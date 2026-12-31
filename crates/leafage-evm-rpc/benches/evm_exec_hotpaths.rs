@@ -19,13 +19,14 @@ use leafage_evm_storage::{
 use leafage_evm_types::{
     AccountStorageDiff, Address, Block, BlockId, BlockInfo, BlockNumberOrTag, BlockStorageDiff,
     Bytes, CallRequest, CfgEnv, DebankBlockContext, IndexValuePair, MainnetSpecId, NewAccount,
-    NewCode, H256, U256,
+    NewCode, OpSpecId, H256, U256,
 };
 use std::sync::Arc;
 use std::time::Duration;
 
 const CALLS: usize = 100;
 const ARBOS_STATE_ADDRESS: Address = address!("a4b05fffffffffffffffffffffffffffffffffff");
+const OP_L1_BLOCK_CONTRACT: Address = address!("4200000000000000000000000000000000000015");
 
 fn arbos_slot(storage_key: &[u8], offset: u64) -> H256 {
     let key = U256::from(offset).to_be_bytes::<32>();
@@ -152,6 +153,36 @@ fn setup_server(
             IndexValuePair {
                 index: keccak256(arbos_slot(l2_subspace.as_slice(), 7).as_slice()),
                 value: U256::from(32_000_000u64), // per_tx_gas_limit
+            },
+        ],
+    });
+
+    // Populate OP L1Block (`0x4200...0015`) account & Ecotone/Jovian scalars so OP benchmarks
+    // exercise populated L1 & operator fee reads.
+    genesis.new_accounts.push(NewAccount {
+        address: keccak256(OP_L1_BLOCK_CONTRACT.as_slice()),
+        balance: U256::ZERO,
+        nonce: 1,
+        code_hash: H256::ZERO,
+    });
+    genesis.storage_diffs.push(AccountStorageDiff {
+        address: keccak256(OP_L1_BLOCK_CONTRACT.as_slice()),
+        diffs: vec![
+            IndexValuePair {
+                index: keccak256(U256::from(1u64).to_be_bytes::<32>()),
+                value: U256::from(1_000_000_000u64),
+            },
+            IndexValuePair {
+                index: keccak256(U256::from(3u64).to_be_bytes::<32>()),
+                value: U256::from(1_368u64) << 160,
+            },
+            IndexValuePair {
+                index: keccak256(U256::from(7u64).to_be_bytes::<32>()),
+                value: U256::from(100u64),
+            },
+            IndexValuePair {
+                index: keccak256(U256::from(8u64).to_be_bytes::<32>()),
+                value: (U256::from(2u64) << 64) | (U256::from(400u64) << 96),
             },
         ],
     });
@@ -365,6 +396,49 @@ fn bench_hotpaths(c: &mut Criterion) {
         "127.0.0.1:19893",
     );
 
+    let mut op_cfg = CfgEnv::new_with_spec(OpSpecId::KARST);
+    op_cfg.disable_balance_check = true;
+    op_cfg.disable_eip3607 = true;
+    op_cfg.disable_block_gas_limit = true;
+    op_cfg.disable_base_fee = true;
+    op_cfg.chain_id = 10;
+    op_cfg.tx_gas_limit_cap = Some(50_000_000);
+    let op_pre_revm = setup_server(
+        "op-pre-revm",
+        MultiChainCfgEnv::Op(op_cfg.clone()),
+        50,
+        false,
+        true,
+        "127.0.0.1:19897",
+    );
+    let op_pre_evm2 = setup_server(
+        "op-pre-evm2",
+        MultiChainCfgEnv::Op(op_cfg.clone()),
+        50,
+        true,
+        true,
+        "127.0.0.1:19898",
+    );
+    // Unscheduled OP-Stack chain (chain_id = 845300) runs Post-Bedrock Karst at block 1.
+    let mut op_karst_cfg = op_cfg;
+    op_karst_cfg.chain_id = 845_300;
+    let op_revm = setup_server(
+        "op-revm",
+        MultiChainCfgEnv::Op(op_karst_cfg.clone()),
+        50,
+        false,
+        true,
+        "127.0.0.1:19899",
+    );
+    let op_evm2 = setup_server(
+        "op-evm2",
+        MultiChainCfgEnv::Op(op_karst_cfg),
+        50,
+        true,
+        true,
+        "127.0.0.1:19900",
+    );
+
     let mut group = c.benchmark_group("evm_exec_hotpaths");
     group.sample_size(40);
     group.warm_up_time(Duration::from_secs(1));
@@ -515,6 +589,118 @@ fn bench_hotpaths(c: &mut Criterion) {
                 .await
                 .unwrap();
                 assert_eq!(out.len(), 32);
+            });
+        });
+    });
+
+    group.bench_function("op_revm_contract_multicall_100", |b| {
+        b.iter(|| {
+            op_revm.rt.block_on(async {
+                let resp = DebankApiClient::contract_multi_call(
+                    &op_revm.client,
+                    op_revm.multicall_requests.clone(),
+                    Some(op_revm.ctx.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(resp.stats.success);
+            });
+        });
+    });
+
+    group.bench_function("op_evm2_contract_multicall_100", |b| {
+        b.iter(|| {
+            op_evm2.rt.block_on(async {
+                let resp = DebankApiClient::contract_multi_call(
+                    &op_evm2.client,
+                    op_evm2.multicall_requests.clone(),
+                    Some(op_evm2.ctx.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(resp.stats.success);
+            });
+        });
+    });
+
+    group.bench_function("op_revm_estimate_gas_2kb", |b| {
+        b.iter(|| {
+            op_revm.rt.block_on(async {
+                let gas = DebankApiClient::estimate_gas(
+                    &op_revm.client,
+                    op_revm.estimate_request.clone(),
+                    Some(op_revm.ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(gas > U256::ZERO);
+            });
+        });
+    });
+
+    group.bench_function("op_evm2_estimate_gas_2kb", |b| {
+        b.iter(|| {
+            op_evm2.rt.block_on(async {
+                let gas = DebankApiClient::estimate_gas(
+                    &op_evm2.client,
+                    op_evm2.estimate_request.clone(),
+                    Some(op_evm2.ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(gas > U256::ZERO);
+            });
+        });
+    });
+
+    group.bench_function("op_pre_bedrock_revm_multicall_100", |b| {
+        b.iter(|| {
+            op_pre_revm.rt.block_on(async {
+                let resp = DebankApiClient::contract_multi_call(
+                    &op_pre_revm.client,
+                    op_pre_revm.multicall_requests.clone(),
+                    Some(op_pre_revm.ctx.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(resp.stats.success);
+            });
+        });
+    });
+
+    group.bench_function("op_pre_bedrock_evm2_multicall_100", |b| {
+        b.iter(|| {
+            op_pre_evm2.rt.block_on(async {
+                let resp = DebankApiClient::contract_multi_call(
+                    &op_pre_evm2.client,
+                    op_pre_evm2.multicall_requests.clone(),
+                    Some(op_pre_evm2.ctx.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(resp.stats.success);
             });
         });
     });

@@ -24,8 +24,8 @@
 | **内存上限。** evm2 单帧内存上限 100 MiB，revm 不设上限。 | 只有 RPC gas 上限远高于默认值时才付得起。 |
 | **Amsterdam 的交易 gas 总量上限。** Amsterdam（EIP-8037）下 evm2 另外把单笔交易 gas 总量限制在 2^32 - 1，revm 43 不限。 | 只有 RPC gas 上限至少 2^32 时触发。 |
 | **`amsterdam_eip8246_delayed_clear_disabled`。** Amsterdam 下 revm 把清理交给调用方并保留余额；evm2 关闭 `EIP8246` 后，会销毁"在创建交易里自毁给自己"的合约的余额。 | 只有 Arc 设置，而 Arc 跑 Osaka 规则。 |
-| **`gas_params`。** 不转换，使用 spec 默认值。 | Arbitrum 在 `evm2` 入口中已按每笔交易的 `ArbOS` 版本动态选择分叉及对应的 `GasParams`，并独立门控 `EIP-7623` 特征位；其余链维持 spec 默认值。 |
-| **estimateGas 的 halt 文字。** 非 OOG 的 halt 用 evm2 `InstrStop` 的文字；revm 先取链自己的 halt 原因，所以 OP 系少一层 `Base(..)`，Monad 的 ReserveBalanceViolation 显示成 OutOfFunds。 | 只差错误文字，错误码相同。主网不受影响，OP、Monad 迁移时再看。 |
+| **`gas_params`。** 不转换，使用 spec 默认值。 | Arbitrum 按每笔交易的 `ArbOS` 版本动态选择分叉及对应的 `GasParams`，OP（含 Pre-Bedrock Berlin EIP-3529 退款参数）按区块动态选择分叉及对应的 `GasParams`；其余链维持 spec 默认值。 |
+| **estimateGas 的 halt 文字。** 非 OOG 的 halt 用 evm2 `InstrStop` 的文字；revm 先取链自己的 halt 原因，所以 OP 系少一层 `Base(..)`，Monad 的 ReserveBalanceViolation 显示成 OutOfFunds。 | 只差错误文字，错误码相同。主网不受影响，OP 的 `OpTxResultExt` 已保留 `Base(..)` / `PrecompileErrorWithContext(..)` / `FailedDeposit` 文字与 `op-revm` 一致，Monad 迁移时再看。 |
 
 ### trace
 
@@ -68,6 +68,10 @@ Arbitrum（`arbitrum`、`ape`、`classic`）默认仍走 revm 入口，通过 `-
 | 差异 | 影响范围 |
 |---|---|
 | **Stylus `setTrieSlots` 在 `pre_traceCall` 中的合成 `SSTORE` 步 `gas` / `gasCost`。** Stylus WASM 合约通过 hostio 写存储时，两个入口都会向 inspector 发送合成 `SSTORE` 步以驱动 `simulateTransactions` 的状态变更记录；revm 入口在合成 `Interpreter` 中使用占位 `gas = u64::MAX`、`gasCost = 0`，evm2 入口记录该 hostio 当前实际剩余 `gas`、实际 EIP-2929 `SSTORE` `gasCost` 与累计 `refund`。 | 仅影响调用含存储写入的已激活 Stylus 合约时的 `pre_traceCall` `structLogs`。交易总 `gas`、`returnValue`、`stack`、`storage` 以及 `simulateTransactions` / `pre_traceMany` 结果完全相同。 |
+
+## OP 特有的说明
+
+OP（`--evm-type=op`，含 Post-Bedrock OP Stack `Bedrock..Lagoon` 及 OP Mainnet Pre-Bedrock `l2geth` `Istanbul` / `Berlin`）默认仍走 revm 入口，通过 `--use-evm2-engine` 启用 evm2 入口。在公共差异之外无新增 OP 特有差异；此外 OP 在 evm2 入口中关闭了 `BALANCE_TOP_UP`（按 `op-revm` 规则扣费并保留 `value` 下界，避免高 `maxFeePerGas` 虚增 `msg.sender.balance`），并保留了顶层 `Base(PrecompileErrorWithContext(..))` halt 文字与 Karst `MODEXP` 长度校验优先顺序。
 
 ## 共同 bug（main 上也有，在其他 PR 中修复）
 

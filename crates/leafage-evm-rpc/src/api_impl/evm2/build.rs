@@ -387,9 +387,11 @@ where
                     run_chain_setup!(env, custom_evm_cfg)
                 }
             }
+            MultiChainCfgEnv::Op(env) => {
+                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+            }
             MultiChainCfgEnv::Hyper(_)
             | MultiChainCfgEnv::Zksync(_)
-            | MultiChainCfgEnv::Op(_)
             | MultiChainCfgEnv::Base(_)
             | MultiChainCfgEnv::Cosmos(_)
             | MultiChainCfgEnv::Mantle(_)
