@@ -423,7 +423,9 @@ where
                 ));
             }
             MultiChainCfgEnv::Citrea(env) => {
-                run_chain_setup!(env, None::<NoneEvmCustomConfig>)
+                run_chain_setup!(env, None::<NoneEvmCustomConfig>, |api| {
+                    super::citrea::rpc::register(&mut rpc_module, api)?;
+                })
             }
             MultiChainCfgEnv::Conflux(env) => {
                 run_chain_setup!(env, None::<NoneEvmCustomConfig>)
